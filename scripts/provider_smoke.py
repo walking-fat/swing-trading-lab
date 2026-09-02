@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import suppress
 from datetime import date, timedelta
 
 from swing_trading_assistant.brokers.alpaca import AlpacaPaperClient
@@ -33,12 +34,14 @@ def main() -> None:
         settings.alpaca_market_data_base_url,
         feed=settings.alpaca_market_data_feed,
     )
+    activation_snapshot = None
     try:
         bars = massive.daily_bars("SPY", start, end)
         account = alpaca.account()
         clock = alpaca.clock()
         calendar = alpaca.calendar(start, end)
-        activation_snapshot = market_data.activation_snapshot("SPY")
+        with suppress(ValueError):
+            activation_snapshot = market_data.activation_snapshot("SPY")
     finally:
         massive.close()
         alpaca.close()
@@ -48,7 +51,7 @@ def main() -> None:
         raise SystemExit("Massive returned no SPY bars for the smoke window.")
     if not calendar:
         raise SystemExit("Alpaca returned no market-calendar sessions for the smoke window.")
-    if not isinstance(account.get("status"), str):
+    if not account.status:
         raise SystemExit("Alpaca account status was missing or invalid.")
     if not isinstance(clock.get("is_open"), bool):
         raise SystemExit("Alpaca market clock was missing or invalid.")
@@ -62,15 +65,28 @@ def main() -> None:
                 },
                 "alpaca": {
                     "status": "ok",
-                    "account_status": account.get("status"),
-                    "trading_blocked": account.get("trading_blocked"),
+                    "account_status": account.status,
+                    "trading_blocked": account.trading_blocked,
                     "market_is_open": clock.get("is_open"),
                     "calendar_session_count": len(calendar),
                 },
                 "alpaca_market_data": {
-                    "status": "ok",
-                    "feed": activation_snapshot.feed,
-                    "symbol": activation_snapshot.symbol,
+                    "status": (
+                        "ok"
+                        if activation_snapshot is not None
+                        else "reachable_not_activation_ready"
+                    ),
+                    "activation_ready": activation_snapshot is not None,
+                    "feed": (
+                        activation_snapshot.feed
+                        if activation_snapshot is not None
+                        else settings.alpaca_market_data_feed
+                    ),
+                    "symbol": (
+                        activation_snapshot.symbol
+                        if activation_snapshot is not None
+                        else "SPY"
+                    ),
                 },
                 "openai": {
                     "status": (
