@@ -8,7 +8,8 @@ WORKDIR /app
 
 RUN groupadd --system app && useradd --system --gid app --home /app app
 
-COPY pyproject.toml README.md ./
+COPY pyproject.toml README.md Dockerfile compose.yaml ./
+COPY docs ./docs
 COPY src ./src
 COPY migrations ./migrations
 COPY scripts ./scripts

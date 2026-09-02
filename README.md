@@ -28,13 +28,14 @@ and a bounded typed exit-observation source. All execution gates remain disabled
 by default, and the composition has not had an online Paper canary, so this must
 not be described as full Champion Paper validation.
 
-Offline tests and static Alembic SQL generation pass. Docker/PostgreSQL startup,
-online migrations, and real provider smoke tests remain locally unverified
-because Docker is unavailable in the current development environment and the
-active worktree intentionally has no `.env`. The Paper submission path exists
-but is disabled by default, requires `APP_ENV=paper`, a separate connectivity
-gate, fresh complete reconciliation, and an explicitly armed broker client.
-Live execution remains rejected at startup and has no implementation path.
+Offline and containerized tests, static Alembic SQL generation, Docker startup,
+PostgreSQL health, repeatable online migrations, and API/worker readiness pass
+locally. A mode-600 ignored `.env` is now present in this worktree, but real
+provider smoke tests, PLAN_ONLY provider execution, and the supervised Alpaca
+Paper canary remain pending. The Paper submission path exists but is disabled by
+default, requires `APP_ENV=paper`, a separate connectivity gate, fresh complete
+reconciliation, and an explicitly armed broker client. Live execution remains
+rejected at startup and has no implementation path.
 
 Every execution defect and credible failure mode is assigned a permanent
 scenario ID in the Paper Safety Scenario Catalog. Applicable scenario tests are

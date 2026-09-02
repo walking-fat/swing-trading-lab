@@ -67,14 +67,14 @@ services:
     build:
       context: .
       target: dev
-    command: ["python", "-m", "pytest"]
+    command: ["python", "-m", "pytest", "-p", "no:cacheprovider"]
     profiles: ["tools"]
 
   lint:
     build:
       context: .
       target: dev
-    command: ["sh", "-c", "python -m ruff check . && python -m mypy"]
+    command: ["sh", "-c", "python -m ruff check --no-cache . && python -m mypy --cache-dir=/tmp/mypy-cache"]
     profiles: ["tools"]
 
 volumes:
