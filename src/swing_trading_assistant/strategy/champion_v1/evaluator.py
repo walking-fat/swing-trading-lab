@@ -1,0 +1,105 @@
+"""Pure setup evaluation for champion_trend_pullback 1.0.0."""
+
+from decimal import Decimal
+
+from swing_trading_assistant.strategy.champion_v1.indicators import sma, wilder_atr14
+from swing_trading_assistant.strategy.champion_v1.models import (
+    DailyBar,
+    Evaluation,
+    Regime,
+    SignalCandidate,
+)
+from swing_trading_assistant.strategy.champion_v1.pricing import (
+    CENT,
+    round_down_cent,
+    round_up_cent,
+)
+
+
+def _latest_pivot(bars: list[DailyBar], signal_index: int) -> int | None:
+    for pivot in range(signal_index - 2, signal_index - 9, -1):
+        if pivot < 5:
+            continue
+        window_high = max(bar.high for bar in bars[pivot - 5 : pivot + 2])
+        if bars[pivot].high == window_high:
+            return pivot
+    return None
+
+
+def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
+    if len(bars) < 210:
+        return Evaluation(None, ("INSUFFICIENT_HISTORY",))
+
+    t = len(bars) - 1
+    reasons: list[str] = []
+    sma50_t = sma(bars, t, 50)
+    sma200_t = sma(bars, t, 200)
+    if bars[t].close <= sma50_t:
+        reasons.append("CLOSE_NOT_ABOVE_SMA50")
+    if sma50_t <= sma200_t:
+        reasons.append("SMA50_NOT_ABOVE_SMA200")
+    if sma50_t <= sma(bars, t - 10, 50):
+        reasons.append("SMA50_NOT_RISING")
+    if effective_regime not in {Regime.GREEN, Regime.YELLOW}:
+        reasons.append("REGIME_INELIGIBLE")
+
+    pivot = _latest_pivot(bars, t)
+    if pivot is None:
+        reasons.append("NO_QUALIFYING_PIVOT")
+        return Evaluation(None, tuple(reasons))
+
+    pivot_high = bars[pivot].high
+    pullback_bars = bars[pivot + 1 : t + 1]
+    pullback_low = min(bar.low for bar in pullback_bars)
+    pullback_depth = (pivot_high - pullback_low) / pivot_high
+    if not Decimal("0.03") <= pullback_depth <= Decimal("0.10"):
+        reasons.append("PULLBACK_DEPTH_OUT_OF_RANGE")
+    if any(bar.high > pivot_high for bar in pullback_bars):
+        reasons.append("PIVOT_HIGH_EXCEEDED")
+    if any(bars[index].close < sma(bars, index, 50) for index in range(pivot + 1, t + 1)):
+        reasons.append("PULLBACK_CLOSED_BELOW_SMA50")
+
+    last = bars[t]
+    previous = bars[t - 1]
+    predicates = (
+        last.close > last.open,
+        last.close > previous.close,
+        last.high != last.low
+        and (last.close - last.low) / (last.high - last.low) >= Decimal("0.65"),
+    )
+    confirmation_count = sum(predicates)
+    if confirmation_count < 2:
+        reasons.append("REVERSAL_NOT_CONFIRMED")
+
+    atr14 = wilder_atr14(bars, t)
+    entry_trigger = round_up_cent(last.high + CENT)
+    maximum_entry = round_down_cent(
+        min(entry_trigger + (Decimal("0.50") * atr14), last.close * Decimal("1.02"))
+    )
+    initial_stop = round_down_cent(pullback_low - (Decimal("0.25") * atr14))
+    if initial_stop <= 0:
+        reasons.append("INITIAL_STOP_NON_POSITIVE")
+    if initial_stop >= entry_trigger:
+        reasons.append("INITIAL_STOP_NOT_BELOW_TRIGGER")
+    if maximum_entry < entry_trigger:
+        reasons.append("MAXIMUM_ENTRY_BELOW_TRIGGER")
+    if (maximum_entry - initial_stop) / maximum_entry > Decimal("0.08"):
+        reasons.append("ENTRY_RISK_DISTANCE_TOO_WIDE")
+
+    if reasons:
+        return Evaluation(None, tuple(reasons))
+    return Evaluation(
+        SignalCandidate(
+            pivot_session=bars[pivot].session,
+            signal_session=last.session,
+            pivot_high=pivot_high,
+            pullback_low=pullback_low,
+            pullback_depth=pullback_depth,
+            atr14=atr14,
+            confirmation_count=confirmation_count,
+            entry_trigger=entry_trigger,
+            maximum_entry=maximum_entry,
+            initial_stop=initial_stop,
+        ),
+        (),
+    )

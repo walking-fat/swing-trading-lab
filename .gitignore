@@ -1,0 +1,34 @@
+# Local secrets
+.env
+.env.*
+!.env.example
+secrets/
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+*.egg-info/
+
+# Node.js / Next.js
+node_modules/
+.next/
+out/
+coverage/
+
+# Runtime data and logs
+data/
+*.parquet
+*.log
+.coverage
+
+# Local tooling and operating system
+.DS_Store
+.idea/
+.vscode/
+
+# Local database state
+postgres-data/
