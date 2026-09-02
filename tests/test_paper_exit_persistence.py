@@ -262,6 +262,7 @@ def test_lookup_outcomes_map_to_append_only_attempt_events() -> None:
 def test_exit_recovery_queries_include_all_command_kinds_and_strict_attempt_state() -> None:
     assert "paper_exit_events" in RECOVERABLE_EXITS_SQL
     assert "latest.phase <> 'CLOSED'" in RECOVERABLE_EXITS_SQL
+    assert "CAST(:decision_hash AS text) IS NULL" in RECOVERABLE_EXITS_SQL
     assert "paper_exit_commands" in OUTSTANDING_EXIT_DISPATCHES_SQL
     assert "paper_exit_actions" in OUTSTANDING_EXIT_DISPATCHES_SQL
     assert "latest.event_type IS NULL" not in ALL_EVENT_EXIT_DISPATCHES_SQL

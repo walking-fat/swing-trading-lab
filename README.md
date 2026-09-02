@@ -25,14 +25,16 @@ exit actions. A pure, deterministic Champion exit state machine covers the
 `+1.5R` reduction, runner stop, earnings exit, and holding-day-10 rules. The
 default unattended Paper worker now composes verified database candidate context
 and a bounded typed exit-observation source. All execution gates remain disabled
-by default, and the composition has not had an online Paper canary, so this must
-not be described as full Champion Paper validation.
+by default. A supervised no-plan Paper dry canary reached the expected fail-closed
+boundary, but no order-bearing canary has occurred, so this must not be described
+as full Champion Paper validation.
 
 Offline and containerized tests, static Alembic SQL generation, Docker startup,
 PostgreSQL health, repeatable online migrations, and API/worker readiness pass
 locally. A mode-600 ignored `.env` is now present in this worktree, but real
-read-only provider smoke and a six-ETF PLAN_ONLY cycle now pass. The supervised
-Alpaca Paper canary remains pending. The Paper submission path exists but is
+read-only provider smoke, a six-ETF PLAN_ONLY cycle, and a no-plan Paper dry
+canary now pass. The first order-bearing supervised Alpaca Paper canary remains
+pending. The Paper submission path exists but is
 disabled by default, requires `APP_ENV=paper`, a separate connectivity gate,
 fresh complete reconciliation, and an explicitly armed broker client. Live
 execution remains rejected at startup and has no implementation path.

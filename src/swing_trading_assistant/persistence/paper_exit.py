@@ -104,7 +104,10 @@ JOIN LATERAL (
   LIMIT 1
 ) latest ON true
 WHERE plan.portfolio = 'CHAMPION_PAPER'
-  AND (:decision_hash IS NULL OR plan.decision_hash = :decision_hash)
+  AND (
+    CAST(:decision_hash AS text) IS NULL
+    OR plan.decision_hash = CAST(:decision_hash AS text)
+  )
   AND (:include_terminal OR latest.phase <> 'CLOSED')
 ORDER BY plan.published_at, plan.id
 LIMIT :limit

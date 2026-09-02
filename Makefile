@@ -1,4 +1,4 @@
-.PHONY: check-env config docker-up docker-down env health migrate test test-host
+.PHONY: check-env config docker-up docker-down env health migrate test test-host test-integration
 .PHONY: lint lint-host smoke plan verify-host
 
 check-env:
@@ -29,6 +29,9 @@ test:
 
 test-host:
 	PYTHONPATH=src python -m pytest -q
+
+test-integration:
+	docker compose run --rm integration-test
 
 lint:
 	docker compose run --rm lint

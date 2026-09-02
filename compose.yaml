@@ -77,5 +77,19 @@ services:
     command: ["sh", "-c", "python -m ruff check --no-cache . && python -m mypy --cache-dir=/tmp/mypy-cache"]
     profiles: ["tools"]
 
+  integration-test:
+    build:
+      context: .
+      target: dev
+    environment:
+      DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      RUN_POSTGRES_INTEGRATION: "1"
+    command:
+      ["python", "-m", "pytest", "-p", "no:cacheprovider", "tests/test_postgres_runtime_integration.py"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    profiles: ["tools"]
+
 volumes:
   postgres-data:
