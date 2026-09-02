@@ -33,6 +33,7 @@ def main() -> None:
                 "openai_api_key": summary["openai_api_key"],
                 "openai_model": summary["openai_model"],
                 "openai_reasoning_effort": summary["openai_reasoning_effort"],
+                "openai_research_enabled": summary["openai_research_enabled"],
                 "alpaca_paper_endpoint": summary["alpaca_trading_base_url"],
                 "provider_connectivity_enabled": summary["provider_connectivity_enabled"],
                 "paper_order_submission_enabled": summary["paper_order_submission_enabled"],

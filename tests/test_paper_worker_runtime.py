@@ -1,0 +1,1288 @@
+from __future__ import annotations
+
+import hashlib
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+from uuid import UUID
+
+import pytest
+from sqlalchemy.orm import Session, sessionmaker
+
+from swing_trading_assistant.brokers import AlpacaPaperAccount
+from swing_trading_assistant.config import Settings
+from swing_trading_assistant.execution import (
+    ApprovalStatus,
+    CommandKind,
+    ExecutionApproval,
+    ExecutionCommand,
+    PaperExecution,
+    PaperExecutionGates,
+    PaperExecutionState,
+    PaperExitPhase,
+    PaperExitTransition,
+    new_paper_execution,
+    new_paper_exit,
+)
+from swing_trading_assistant.ingestion import MarketSession
+from swing_trading_assistant.paper_worker_runtime import (
+    POSTGRES_SUPERVISOR_SAFETY,
+    PaperBootstrapInputs,
+    PaperRuntimeUnavailable,
+    PostgresCandidateDatabaseContextSource,
+    PostgresPaperExitRecoveryAdapter,
+    PostgresPaperPreflightAdapter,
+    PostgresPaperRecoveryAdapter,
+    PostgresPaperRuntimeFactory,
+    PostgresPendingPlanInputSource,
+    PostgresTriggeredClaimAdapter,
+    VerifiedCandidateDatabaseContext,
+    VerifiedCandidateProviderContext,
+    VerifiedPaperCandidateContextSource,
+    _candidate_context_from_rows,
+)
+from swing_trading_assistant.persistence import (
+    BrokerCheckpointResult,
+    ClaimableEntryPlan,
+    ClaimedEntryIntent,
+    KnownTerminalRecentOrders,
+    OutstandingDispatch,
+    PendingEntryPlan,
+    PreEntryBrokerCheckpointDraft,
+    RecoverablePaperExit,
+    RecoverablePaperWork,
+)
+from swing_trading_assistant.persistence.champion import CODE_HASH, PARAMETER_HASH
+from swing_trading_assistant.persistence.paper_execution import canonical_hash
+from swing_trading_assistant.planning import (
+    PaperTradePlan,
+    PortfolioSnapshot,
+    build_paper_trade_plan,
+)
+from swing_trading_assistant.planning.champion import plan_snapshot
+from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
+from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
+from swing_trading_assistant.workflows import PaperBootstrapWorkflow
+
+NOW = datetime(2025, 3, 10, 14, 0, tzinfo=UTC)
+PORTFOLIO_ID = UUID("11111111-1111-4111-8111-111111111111")
+PLAN_ID = UUID("22222222-2222-4222-8222-222222222222")
+CHECKPOINT_ID = UUID("33333333-3333-4333-8333-333333333333")
+INTENT_ID = UUID("44444444-4444-4444-8444-444444444444")
+DISPATCH_ID = UUID("55555555-5555-4555-8555-555555555555")
+ATTEMPT_ID = UUID("66666666-6666-4666-8666-666666666666")
+KNOWN_ORDERS_HASH = "a" * 64
+RECENT_SEMANTIC_HASH = canonical_hash(
+    {"broker": "ALPACA_PAPER", "broker_observed_at": NOW, "orders": ()}
+)
+
+
+def _plan() -> PaperTradePlan:
+    candidate = SignalCandidate(
+        pivot_session=date(2025, 3, 6),
+        signal_session=date(2025, 3, 7),
+        pivot_high=Decimal("100"),
+        pullback_low=Decimal("95"),
+        pullback_depth=Decimal("0.05"),
+        atr14=Decimal("2"),
+        confirmation_count=3,
+        confirmation_predicates=(True, True, True),
+        entry_trigger=Decimal("99.01"),
+        maximum_entry=Decimal("100.00"),
+        initial_stop=Decimal("94.50"),
+    )
+    sessions = (
+        MarketSession(
+            date(2025, 3, 10),
+            datetime(2025, 3, 10, 13, 30, tzinfo=UTC),
+            datetime(2025, 3, 10, 20, 0, tzinfo=UTC),
+        ),
+        MarketSession(
+            date(2025, 3, 11),
+            datetime(2025, 3, 11, 13, 30, tzinfo=UTC),
+            datetime(2025, 3, 11, 20, 0, tzinfo=UTC),
+        ),
+    )
+    plan = build_paper_trade_plan(
+        symbol="TEST",
+        candidate=candidate,
+        regime=Regime.GREEN,
+        portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+        activation_sessions=sessions,
+    )
+    assert plan is not None
+    return plan
+
+
+def _account() -> AlpacaPaperAccount:
+    return AlpacaPaperAccount(
+        status="ACTIVE",
+        currency="USD",
+        trading_blocked=False,
+        account_blocked=False,
+        trade_suspended_by_user=False,
+        cash=Decimal("20000"),
+        equity=Decimal("20000"),
+        non_marginable_buying_power=Decimal("20000"),
+    )
+
+
+def _pending(plan: PaperTradePlan) -> PendingEntryPlan:
+    return PendingEntryPlan(PLAN_ID, plan.decision_hash, NOW - timedelta(days=1), plan)
+
+
+def _claimable(plan: PaperTradePlan) -> ClaimableEntryPlan:
+    return ClaimableEntryPlan(
+        trade_plan_id=PLAN_ID,
+        decision_hash=plan.decision_hash,
+        quantity=plan.quantity,
+        entry_trigger=plan.entry_trigger,
+        maximum_entry=plan.maximum_entry,
+        initial_stop=plan.initial_stop,
+        valid_from=plan.valid_from,
+        expires_at=plan.expires_at,
+        published_at=NOW - timedelta(days=1),
+        paper_trade_plan=plan,
+        checkpoint_id=CHECKPOINT_ID,
+    )
+
+
+class FakeRepository:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+        self.pending: tuple[PendingEntryPlan, ...] = ()
+        self.recoverable: tuple[RecoverablePaperWork, ...] = ()
+        self.recoverable_exits: tuple[RecoverablePaperExit, ...] = ()
+        self.known_orders = KnownTerminalRecentOrders(
+            (), True, KNOWN_ORDERS_HASH, ()
+        )
+        self.checkpoint = BrokerCheckpointResult(
+            CHECKPOINT_ID,
+            "CLEAR",
+            (),
+            True,
+            KNOWN_ORDERS_HASH,
+            RECENT_SEMANTIC_HASH,
+        )
+        self.checkpoint_draft: PreEntryBrokerCheckpointDraft | None = None
+        self.claim_plan: PaperTradePlan | None = None
+        self.claim_values: dict[str, object] | None = None
+
+    def list_pending_entry_plans(
+        self, *, now: datetime, limit: int = 25
+    ) -> tuple[PendingEntryPlan, ...]:
+        self.events.append("list-pending")
+        return self.pending
+
+    def list_recoverable_paper_work(
+        self, *, limit: int = 100
+    ) -> tuple[RecoverablePaperWork, ...]:
+        self.events.append("list-recovery")
+        return self.recoverable
+
+    def list_recoverable_exits(
+        self, *, limit: int = 100
+    ) -> tuple[RecoverablePaperExit, ...]:
+        self.events.append("list-exit-recovery")
+        return self.recoverable_exits
+
+    def list_known_terminal_recent_orders(
+        self,
+        *,
+        portfolio_id: UUID,
+        observed_after: datetime,
+        observed_through: datetime,
+        limit: int = 500,
+    ) -> KnownTerminalRecentOrders:
+        self.events.append("list-known-orders")
+        return self.known_orders
+
+    def record_pre_entry_checkpoint(
+        self,
+        draft: PreEntryBrokerCheckpointDraft,
+        *,
+        freshness_seconds: int = 60,
+    ) -> BrokerCheckpointResult:
+        self.events.append("checkpoint")
+        self.checkpoint_draft = draft
+        return self.checkpoint
+
+    def claim_triggered_entry_intent(
+        self,
+        *,
+        decision_hash: str,
+        checkpoint_id: UUID,
+        known_terminal_recent_orders_snapshot_hash: str,
+        recent_order_semantic_snapshot_hash: str,
+        activation_evidence_hash: str,
+        initial_execution: PaperExecution,
+        activated_at: datetime,
+        submission_enabled: bool,
+        reconciliation_max_age_seconds: int = 60,
+    ) -> ClaimedEntryIntent | None:
+        self.events.append("claim-triggered")
+        self.claim_values = {
+            "decision_hash": decision_hash,
+            "checkpoint_id": checkpoint_id,
+            "known_terminal_recent_orders_snapshot_hash": (
+                known_terminal_recent_orders_snapshot_hash
+            ),
+            "recent_order_semantic_snapshot_hash": recent_order_semantic_snapshot_hash,
+            "activation_evidence_hash": activation_evidence_hash,
+            "initial_execution": initial_execution,
+            "activated_at": activated_at,
+            "submission_enabled": submission_enabled,
+        }
+        if self.claim_plan is None:
+            return None
+        return ClaimedEntryIntent(
+            _claimable(self.claim_plan),
+            INTENT_ID,
+            f"paper-entry:{decision_hash}",
+            initial_execution.client_order_id,
+            True,
+        )
+
+
+class FakeBootstrapBroker:
+    def __init__(self) -> None:
+        self.events: list[str] = []
+
+    def account(self) -> AlpacaPaperAccount:
+        self.events.append("account")
+        return _account()
+
+    def list_positions(self) -> tuple[Any, ...]:
+        self.events.append("positions")
+        return ()
+
+    def list_orders(self, **values: object) -> tuple[Any, ...]:
+        self.events.append("orders")
+        return ()
+
+
+class FixedInputs:
+    def __init__(self, value: PaperBootstrapInputs | None) -> None:
+        self.value = value
+
+    def inputs_for_cycle(self, *, now: datetime) -> PaperBootstrapInputs | None:
+        return self.value
+
+
+class CandidateContext:
+    def __init__(self, value: PaperBootstrapInputs | None) -> None:
+        self.value = value
+        self.seen: PaperTradePlan | None = None
+
+    def inputs_for_candidate(
+        self, *, plan: PaperTradePlan, now: datetime
+    ) -> PaperBootstrapInputs | None:
+        self.seen = plan
+        return self.value
+
+
+class FixedDatabaseContext:
+    def __init__(self, value: VerifiedCandidateDatabaseContext | None) -> None:
+        self.value = value
+
+    def candidate_context(
+        self, *, decision_hash: str, symbol: str, evaluated_at: datetime
+    ) -> VerifiedCandidateDatabaseContext | None:
+        return self.value
+
+
+class FixedProviderContext:
+    def __init__(self, value: VerifiedCandidateProviderContext | None) -> None:
+        self.value = value
+
+    def context_for_candidate(
+        self, *, plan: PaperTradePlan, now: datetime
+    ) -> VerifiedCandidateProviderContext | None:
+        return self.value
+
+
+class ClosableProvider:
+    def __init__(self, name: str, events: list[str]) -> None:
+        self.name = name
+        self.events = events
+
+    def close(self) -> None:
+        self.events.append(f"close-{self.name}")
+
+
+class MissingExitObservations:
+    def facts_for_exit(self, **values: object) -> None:
+        return None
+
+
+class FixedQuoteSource:
+    def __init__(self, last_trade: Decimal = Decimal("99.50")) -> None:
+        self.last_trade = last_trade
+        self.calls = 0
+
+    def activation_snapshot(self, symbol: str) -> AlpacaActivationSnapshot:
+        self.calls += 1
+        return AlpacaActivationSnapshot(
+            symbol=symbol,
+            feed="iex",
+            bid=Decimal("99.45"),
+            ask=Decimal("99.55"),
+            last_trade=self.last_trade,
+            quote_at=NOW,
+            trade_at=NOW,
+            quote_conditions=("R",),
+            trade_conditions=("@",),
+        )
+
+
+def _inputs(plan: PaperTradePlan, **changes: object) -> PaperBootstrapInputs:
+    values: dict[str, object] = {
+        "portfolio_id": PORTFOLIO_ID,
+        "candidate_plan": plan,
+        "instrument_ids": {},
+        "expected_positions": {},
+        "market_session_open": True,
+        "data_eligible": True,
+        "event_eligible": True,
+        "research_eligible": True,
+        "exposure_eligible": True,
+        "kill_switch_engaged": False,
+    }
+    values.update(changes)
+    return PaperBootstrapInputs(**values)  # type: ignore[arg-type]
+
+
+def _gates() -> PaperExecutionGates:
+    return PaperExecutionGates(
+        provider_connectivity_enabled=True,
+        paper_order_submission_enabled=True,
+        data_eligible=True,
+        event_eligible=True,
+        research_eligible=True,
+        cash_eligible=True,
+        exposure_eligible=True,
+        broker_policy_eligible=True,
+        reconciliation_clean=True,
+    )
+
+
+def _candidate_database_rows() -> dict[str, object]:
+    plan = _plan()
+    instrument_id = UUID("99999999-9999-4999-8999-999999999999")
+    trade_plan_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
+    signal_id = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
+    raw_payload_id = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
+    bar_hashes = tuple(
+        hashlib.sha256(f"candidate-bar:{index}".encode()).hexdigest()
+        for index in range(210)
+    )
+    candidate = {
+        "pivot_session": "2025-03-06",
+        "signal_session": "2025-03-07",
+    }
+    features = {"regime_history": []}
+    evaluation_snapshot = {
+        "schema_version": "1.0",
+        "strategy_id": plan.strategy_id,
+        "strategy_version": plan.strategy_version,
+        "parameter_hash": PARAMETER_HASH,
+        "code_hash": CODE_HASH,
+        "status": "ACCEPTED",
+        "effective_regime": plan.effective_regime.value,
+        "research_gate": "NOT_REQUIRED_RESEARCH_DISABLED",
+        "bar_content_hashes": list(bar_hashes),
+        "features": features,
+        "candidate": candidate,
+        "rejection_reasons": [],
+    }
+    evaluation_hash = canonical_hash(evaluation_snapshot)
+    input_hash = canonical_hash(
+        {
+            "bar_content_hashes": list(bar_hashes),
+            "effective_regime": plan.effective_regime.value,
+            "strategy_id": plan.strategy_id,
+            "strategy_version": plan.strategy_version,
+        }
+    )
+    evaluated = NOW - timedelta(minutes=10)
+    published = NOW - timedelta(minutes=5)
+    first_session = date(2024, 8, 10)
+    bars_ascending: list[dict[str, object]] = []
+    for index, bar_hash in enumerate(bar_hashes):
+        session_date = (
+            date(2025, 3, 7)
+            if index == len(bar_hashes) - 1
+            else first_session + timedelta(days=index)
+        )
+        close_at = datetime.combine(
+            session_date, datetime.min.time(), tzinfo=UTC
+        ) + timedelta(hours=20)
+        bars_ascending.append(
+            {
+                "session_date": session_date,
+                "raw_content_hash": bar_hash,
+                "provider": "massive",
+                "adjustment_basis": "split-adjusted-dividend-unadjusted",
+                "provider_timestamp": close_at,
+                "ingested_at": close_at + timedelta(minutes=21),
+                "quality_status": "VALID",
+                "is_complete": True,
+                "raw_payload_id": raw_payload_id,
+                "open_at": close_at - timedelta(hours=6, minutes=30),
+                "close_at": close_at,
+                "calendar_source": "alpaca",
+                "calendar_version": "alpaca-v2",
+            }
+        )
+    row: dict[str, object] = {
+        "trade_plan_id": trade_plan_id,
+        "plan_state": plan.state,
+        "plan_decision_hash": plan.decision_hash,
+        "plan_snapshot": plan_snapshot(plan),
+        "entry_trigger": plan.entry_trigger,
+        "maximum_entry": plan.maximum_entry,
+        "initial_stop": plan.initial_stop,
+        "quantity": plan.quantity,
+        "valid_from": plan.valid_from,
+        "expires_at": plan.expires_at,
+        "published_at": published,
+        "planned_risk": plan.planned_risk,
+        "maximum_notional": plan.maximum_notional,
+        "research_packet_id": None,
+        "signal_id": signal_id,
+        "signal_setup_key": plan.setup_key,
+        "signal_decision_hash": evaluation_hash,
+        "signal_snapshot": evaluation_snapshot,
+        "signal_session": date(2025, 3, 7),
+        "pivot_session": date(2025, 3, 6),
+        "evaluation_decision_hash": evaluation_hash,
+        "evaluation_input_hash": input_hash,
+        "evaluation_status": "ACCEPTED",
+        "selected_pivot_session": date(2025, 3, 6),
+        "evaluation_snapshot": evaluation_snapshot,
+        "evaluation_created_at": evaluated,
+        "feature_input_hash": input_hash,
+        "feature_snapshot": features,
+        "feature_created_at": evaluated,
+        "strategy_id": plan.strategy_id,
+        "strategy_version": plan.strategy_version,
+        "parameter_hash": PARAMETER_HASH,
+        "code_hash": CODE_HASH,
+        "strategy_status": "ACTIVE",
+        "instrument_id": instrument_id,
+        "symbol": plan.symbol,
+        "asset_type": "EQUITY_OR_ETF",
+        "currency": "USD",
+        "is_active": True,
+        "portfolio_id": PORTFOLIO_ID,
+        "portfolio_key": "CHAMPION_PAPER",
+        "environment": "PAPER",
+        "broker": "ALPACA_PAPER",
+        "execution_mode": "JOURNAL_FIRST",
+        "policy_version": "champion-v1",
+    }
+    return {
+        "plan": row,
+        "instruments": (
+            {
+                "id": instrument_id,
+                "symbol": plan.symbol,
+                "asset_type": "EQUITY_OR_ETF",
+                "currency": "USD",
+                "is_active": True,
+            },
+        ),
+        "bars": tuple(reversed(bars_ascending)),
+        "lifecycle": {
+            "competing_plan_count": 0,
+            "nonterminal_intent_count": 0,
+            "nonterminal_exit_count": 0,
+            "candidate_intent_count": 0,
+            "nonzero_internal_position_count": 0,
+        },
+        "breakers": (),
+    }
+
+
+class CandidateResult:
+    def __init__(self, rows: tuple[dict[str, object], ...] = ()) -> None:
+        self.rows = rows
+
+    def mappings(self) -> CandidateResult:
+        return self
+
+    def all(self) -> tuple[dict[str, object], ...]:
+        return self.rows
+
+
+class CandidateSession:
+    def __init__(self, results: list[CandidateResult]) -> None:
+        self.results = results
+
+    def __enter__(self) -> CandidateSession:
+        return self
+
+    def __exit__(self, *values: object) -> None:
+        return None
+
+    def execute(
+        self, statement: object, parameters: dict[str, object] | None = None
+    ) -> CandidateResult:
+        return self.results.pop(0)
+
+
+class CandidateFactory:
+    def __init__(self, session: CandidateSession) -> None:
+        self.session = session
+
+    def begin(self) -> CandidateSession:
+        return self.session
+
+
+def _context_from_candidate_rows(
+    rows: dict[str, object], *, evaluated_at: datetime = NOW
+) -> VerifiedCandidateDatabaseContext | None:
+    plan = _plan()
+    return _candidate_context_from_rows(
+        decision_hash=plan.decision_hash,
+        symbol=plan.symbol,
+        evaluated_at=evaluated_at,
+        plan=rows["plan"],  # type: ignore[arg-type]
+        instruments=rows["instruments"],  # type: ignore[arg-type]
+        bars=rows["bars"],  # type: ignore[arg-type]
+        lifecycle=rows["lifecycle"],  # type: ignore[arg-type]
+        breakers=rows["breakers"],  # type: ignore[arg-type]
+    )
+
+
+def test_recovery_adapter_classifies_every_outstanding_dispatch() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    lookup = OutstandingDispatch(
+        DISPATCH_ID,
+        INTENT_ID,
+        "ENTRY",
+        ExecutionCommand(
+            CommandKind.SUBMIT_ENTRY,
+            f"paper-entry:{plan.decision_hash}",
+            plan.quantity,
+            maximum_limit_price=plan.maximum_entry,
+            order_type="LIMIT",
+            time_in_force="DAY",
+        ),
+        ATTEMPT_ID,
+        1,
+        "UNKNOWN",
+        "PENDING",
+        False,
+        True,
+    )
+    pending = OutstandingDispatch(
+        UUID("77777777-7777-4777-8777-777777777777"),
+        INTENT_ID,
+        "ENTRY",
+        ExecutionCommand(
+            CommandKind.SUBMIT_ENTRY,
+            f"paper-entry:{plan.decision_hash}",
+            plan.quantity,
+            maximum_limit_price=plan.maximum_entry,
+            order_type="LIMIT",
+            time_in_force="DAY",
+        ),
+        UUID("88888888-8888-4888-8888-888888888888"),
+        2,
+        None,
+        "PENDING",
+        True,
+        False,
+    )
+    repository = FakeRepository()
+    repository.recoverable = (
+        RecoverablePaperWork(
+            INTENT_ID,
+            PLAN_ID,
+            plan,
+            execution,
+            "OUTBOXED",
+            (lookup, pending),
+        ),
+    )
+
+    batch = PostgresPaperRecoveryAdapter(repository).recoverable_work(now=NOW)
+
+    assert len(batch.work_items) == 1
+    assert batch.outstanding_dispatch_count == 2
+    assert batch.requires_lookup_count == 1
+    assert batch.pending_dispatch_count == 1
+    assert batch.blocked_dispatch_count == 0
+    assert len(batch.work_items[0].recovery_dispatches) == 2
+    assert batch.work_items[0].recovery_dispatches[0].requires_lookup is True
+
+
+def test_recovery_adapter_maps_every_sent_attempt_outcome_to_lookup_only() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY,
+        f"paper-entry:{plan.decision_hash}",
+        plan.quantity,
+        maximum_limit_price=plan.maximum_entry,
+        order_type="LIMIT",
+        time_in_force="DAY",
+    )
+
+    for latest_event in ("SENT", "UNKNOWN", "ERROR"):
+        repository = FakeRepository()
+        repository.recoverable = (
+            RecoverablePaperWork(
+                INTENT_ID,
+                PLAN_ID,
+                plan,
+                execution,
+                "OUTBOXED",
+                (
+                    OutstandingDispatch(
+                        DISPATCH_ID,
+                        INTENT_ID,
+                        "ENTRY",
+                        command,
+                        ATTEMPT_ID,
+                        1,
+                        latest_event,
+                        "PENDING",
+                        False,
+                        True,
+                    ),
+                ),
+            ),
+        )
+
+        batch = PostgresPaperRecoveryAdapter(repository).recoverable_work(now=NOW)
+
+        recovered = batch.work_items[0].recovery_dispatches[0]
+        assert recovered.requires_lookup is True
+        assert recovered.should_dispatch is False
+
+
+def test_recovery_adapter_maps_sent_protection_to_lookup_only() -> None:
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan),
+        state=PaperExecutionState.CANCEL_PENDING,
+        submission_requested=True,
+        broker_order_id="entry-order",
+        filled_quantity=1,
+        cancel_requested=True,
+        risk_increase_frozen=True,
+    )
+    protection = OutstandingDispatch(
+        DISPATCH_ID,
+        INTENT_ID,
+        "ENSURE_PROTECTIVE_STOP",
+        ExecutionCommand(
+            CommandKind.ENSURE_PROTECTIVE_STOP,
+            f"protect:{execution.client_order_id}:1",
+            1,
+            broker_order_id="entry-order",
+            order_type="STOP_MARKET",
+            time_in_force="GTC",
+            protective_stop_price=plan.initial_stop,
+        ),
+        ATTEMPT_ID,
+        1,
+        "SENT",
+        "PENDING",
+        False,
+        True,
+    )
+    repository = FakeRepository()
+    repository.recoverable = (
+        RecoverablePaperWork(
+            INTENT_ID,
+            PLAN_ID,
+            plan,
+            execution,
+            "OUTBOXED",
+            (protection,),
+        ),
+    )
+
+    batch = PostgresPaperRecoveryAdapter(repository).recoverable_work(now=NOW)
+
+    assert batch.outstanding_dispatch_count == 1
+    assert batch.requires_lookup_count == 1
+    assert batch.blocked_dispatch_count == 0
+    recovered = batch.work_items[0].recovery_dispatches[0]
+    assert recovered.command.kind is CommandKind.ENSURE_PROTECTIVE_STOP
+    assert recovered.requires_lookup is True
+    assert recovered.should_dispatch is False
+
+
+def test_postgres_exit_recovery_adapter_preserves_verified_full_chain() -> None:
+    plan = _plan()
+    exit = new_paper_exit(plan)
+    repository = FakeRepository()
+    repository.recoverable_exits = (
+        RecoverablePaperExit(
+            trade_plan_id=PLAN_ID,
+            plan=plan,
+            previous_exit=exit,
+            exit=exit,
+            transition=PaperExitTransition(exit),
+            exit_event_version=1,
+            dispatches=(),
+        ),
+    )
+
+    batch = PostgresPaperExitRecoveryAdapter(
+        repository,
+        limit=25,
+    ).recoverable_exit_work(now=NOW)
+
+    assert repository.events == ["list-exit-recovery"]
+    assert len(batch.work_items) == 1
+    work = batch.work_items[0]
+    assert work.plan == plan
+    assert work.previous_exit == exit
+    assert work.transition == PaperExitTransition(exit)
+    assert work.dispatches == ()
+    assert work.exit_event_version == 1
+    assert work.exit.phase is PaperExitPhase.AWAITING_ENTRY_TERMINAL
+
+
+def test_postgres_exit_recovery_adapter_rejects_snapshot_transition_drift() -> None:
+    plan = _plan()
+    exit = new_paper_exit(plan)
+    repository = FakeRepository()
+    repository.recoverable_exits = (
+        RecoverablePaperExit(
+            trade_plan_id=PLAN_ID,
+            plan=plan,
+            previous_exit=exit,
+            exit=exit,
+            transition=PaperExitTransition(
+                replace(exit, phase=PaperExitPhase.QUARANTINED)
+            ),
+            exit_event_version=1,
+            dispatches=(),
+        ),
+    )
+
+    with pytest.raises(ValueError, match="conflicts"):
+        PostgresPaperExitRecoveryAdapter(repository).recoverable_exit_work(now=NOW)
+
+
+def test_recovery_adapter_maps_cancel_and_reconcile_lifecycle_purposes() -> None:
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan),
+        state=PaperExecutionState.CANCEL_PENDING,
+        submission_requested=True,
+        broker_order_id="entry-order",
+        filled_quantity=1,
+        cancel_requested=True,
+        risk_increase_frozen=True,
+    )
+    cancel = OutstandingDispatch(
+        DISPATCH_ID,
+        INTENT_ID,
+        CommandKind.CANCEL_ENTRY_REMAINDER.value,
+        ExecutionCommand(
+            CommandKind.CANCEL_ENTRY_REMAINDER,
+            f"cancel:{execution.client_order_id}:kill-switch",
+            execution.remaining_quantity,
+            broker_order_id="entry-order",
+        ),
+        ATTEMPT_ID,
+        1,
+        "ERROR",
+        "PENDING",
+        False,
+        True,
+    )
+    reconcile = OutstandingDispatch(
+        UUID("77777777-7777-4777-8777-777777777777"),
+        INTENT_ID,
+        CommandKind.RECONCILE.value,
+        ExecutionCommand(
+            CommandKind.RECONCILE,
+            f"reconcile:{execution.client_order_id}",
+            execution.remaining_quantity,
+            lookup_client_order_id=execution.client_order_id,
+        ),
+        UUID("88888888-8888-4888-8888-888888888888"),
+        1,
+        None,
+        "PENDING",
+        True,
+        False,
+    )
+    repository = FakeRepository()
+    repository.recoverable = (
+        RecoverablePaperWork(
+            INTENT_ID,
+            PLAN_ID,
+            plan,
+            execution,
+            "OUTBOXED",
+            (cancel, reconcile),
+        ),
+    )
+
+    batch = PostgresPaperRecoveryAdapter(repository).recoverable_work(now=NOW)
+
+    assert batch.blocked_dispatch_count == 0
+    assert batch.requires_lookup_count == 1
+    assert batch.pending_dispatch_count == 1
+    recovered = batch.work_items[0].recovery_dispatches
+    assert tuple(item.command.kind for item in recovered) == (
+        CommandKind.CANCEL_ENTRY_REMAINDER,
+        CommandKind.RECONCILE,
+    )
+    assert recovered[0].requires_lookup is True
+    assert recovered[1].should_dispatch is True
+
+
+def test_pending_plan_source_selects_before_bootstrap_checkpoint() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    repository.pending = (_pending(plan),)
+    context = CandidateContext(_inputs(plan))
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository, context=context
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == plan
+    assert context.seen == plan
+    assert repository.events == ["list-pending"]
+
+
+def test_postgres_candidate_source_verifies_full_database_context() -> None:
+    rows = _candidate_database_rows()
+    session = CandidateSession(
+        [
+            CandidateResult(),
+            CandidateResult((rows["plan"],)),  # type: ignore[arg-type]
+            CandidateResult(rows["instruments"]),  # type: ignore[arg-type]
+            CandidateResult(rows["bars"]),  # type: ignore[arg-type]
+            CandidateResult((rows["lifecycle"],)),  # type: ignore[arg-type]
+            CandidateResult(rows["breakers"]),  # type: ignore[arg-type]
+        ]
+    )
+
+    result = PostgresCandidateDatabaseContextSource(
+        CandidateFactory(session)  # type: ignore[arg-type]
+    ).candidate_context(
+        decision_hash=_plan().decision_hash,
+        symbol="TEST",
+        evaluated_at=NOW,
+    )
+
+    assert result is not None
+    assert result.portfolio_id == PORTFOLIO_ID
+    assert result.instrument_mapping_complete is True
+    assert result.instrument_ids == {
+        "TEST": UUID("99999999-9999-4999-8999-999999999999")
+    }
+    assert result.expected_positions == {}
+    assert result.expected_positions_complete is True
+    assert result.data_lineage_complete is True
+    assert result.data_lineage_fresh is True
+    assert result.research_policy_complete is True
+    assert result.research_eligible is True
+    assert result.exposure_snapshot_complete is True
+    assert result.exposure_eligible is True
+    assert result.aggregate_breaker_state_complete is True
+    assert result.kill_switch_engaged is False
+    assert session.results == []
+
+
+@pytest.mark.parametrize("corruption", ("missing", "mismatch", "corrupt"))
+def test_candidate_context_rejects_missing_mismatched_or_corrupt_facts(
+    corruption: str,
+) -> None:
+    rows = _candidate_database_rows()
+    if corruption == "missing":
+        rows["instruments"] = ()
+    elif corruption == "mismatch":
+        plan = dict(rows["plan"])  # type: ignore[arg-type]
+        plan["policy_version"] = "different-policy"
+        rows["plan"] = plan
+    else:
+        bars = list(rows["bars"])  # type: ignore[arg-type]
+        broken = dict(bars[0])
+        broken["raw_content_hash"] = "f" * 64
+        bars[0] = broken
+        rows["bars"] = tuple(bars)
+
+    assert _context_from_candidate_rows(rows) is None
+
+
+def test_candidate_context_marks_expired_lineage_stale() -> None:
+    rows = _candidate_database_rows()
+
+    result = _context_from_candidate_rows(
+        rows,
+        evaluated_at=_plan().expires_at,
+    )
+
+    assert result is not None
+    assert result.data_lineage_complete is True
+    assert result.data_lineage_fresh is False
+
+
+def test_candidate_context_does_not_invent_empty_exposure_with_active_lifecycle() -> None:
+    rows = _candidate_database_rows()
+    lifecycle = dict(rows["lifecycle"])  # type: ignore[arg-type]
+    lifecycle["nonterminal_exit_count"] = 1
+    rows["lifecycle"] = lifecycle
+
+    result = _context_from_candidate_rows(rows)
+
+    assert result is not None
+    assert result.expected_positions == {}
+    assert result.expected_positions_complete is False
+    assert result.exposure_snapshot_complete is False
+    assert result.exposure_eligible is False
+
+
+def test_candidate_context_aggregates_verified_open_breaker() -> None:
+    rows = _candidate_database_rows()
+    breaker = {
+        "scope_type": "SYSTEM",
+        "scope_key": "PAPER_EXECUTION",
+        "breaker_type": "PROVIDER_FAILURE",
+        "event_version": 1,
+        "state": "OPEN",
+        "reason_code": "PROVIDER_UNAVAILABLE",
+        "evidence": {"source": "alpaca"},
+        "occurred_at": NOW - timedelta(seconds=1),
+    }
+    breaker["event_hash"] = canonical_hash(
+        {
+            key: breaker[key]
+            for key in (
+                "scope_type",
+                "scope_key",
+                "breaker_type",
+                "state",
+                "reason_code",
+                "evidence",
+            )
+        }
+    )
+    rows["breakers"] = (breaker,)
+
+    result = _context_from_candidate_rows(rows)
+
+    assert result is not None
+    assert result.aggregate_breaker_state_complete is True
+    assert result.kill_switch_engaged is True
+
+
+def test_verified_candidate_context_preserves_sourced_negative_gates() -> None:
+    plan = _plan()
+    database = VerifiedCandidateDatabaseContext(
+        portfolio_id=PORTFOLIO_ID,
+        decision_hash=plan.decision_hash,
+        symbol=plan.symbol,
+        evaluated_at=NOW,
+        instrument_ids={},
+        instrument_mapping_complete=True,
+        expected_positions={},
+        expected_positions_complete=True,
+        data_lineage_complete=True,
+        data_lineage_fresh=False,
+        research_policy_complete=True,
+        research_eligible=False,
+        exposure_snapshot_complete=True,
+        exposure_eligible=False,
+        aggregate_breaker_state_complete=True,
+        kill_switch_engaged=True,
+    )
+    provider = VerifiedCandidateProviderContext(
+        symbol=plan.symbol,
+        observed_at=NOW,
+        complete=True,
+        market_session_open=False,
+        event_eligible=False,
+    )
+
+    result = VerifiedPaperCandidateContextSource(
+        database=FixedDatabaseContext(database),
+        provider=FixedProviderContext(provider),  # type: ignore[arg-type]
+    ).inputs_for_candidate(plan=plan, now=NOW)
+
+    assert result is not None
+    assert result.market_session_open is False
+    assert result.data_eligible is False
+    assert result.event_eligible is False
+    assert result.research_eligible is False
+    assert result.exposure_eligible is False
+    assert result.kill_switch_engaged is True
+
+
+def test_verified_candidate_context_fails_closed_on_incomplete_db_fact() -> None:
+    plan = _plan()
+    database = VerifiedCandidateDatabaseContext(
+        portfolio_id=PORTFOLIO_ID,
+        decision_hash=plan.decision_hash,
+        symbol=plan.symbol,
+        evaluated_at=NOW,
+        instrument_ids={},
+        instrument_mapping_complete=False,
+        expected_positions={},
+        expected_positions_complete=True,
+        data_lineage_complete=True,
+        data_lineage_fresh=True,
+        research_policy_complete=True,
+        research_eligible=True,
+        exposure_snapshot_complete=True,
+        exposure_eligible=True,
+        aggregate_breaker_state_complete=True,
+        kill_switch_engaged=False,
+    )
+    provider = VerifiedCandidateProviderContext(
+        symbol=plan.symbol,
+        observed_at=NOW,
+        complete=True,
+        market_session_open=True,
+        event_eligible=True,
+    )
+
+    result = VerifiedPaperCandidateContextSource(
+        database=FixedDatabaseContext(database),
+        provider=FixedProviderContext(provider),  # type: ignore[arg-type]
+    ).inputs_for_candidate(plan=plan, now=NOW)
+
+    assert result is None
+
+
+def test_default_paper_composition_fails_before_constructing_clients() -> None:
+    settings = Settings(
+        app_env="paper",
+        provider_connectivity_enabled=True,
+        paper_order_submission_enabled=True,
+        massive_api_key="configured",
+        alpaca_paper_api_key="configured",
+        alpaca_paper_api_secret="configured",
+    )
+
+    with pytest.raises(PaperRuntimeUnavailable, match="candidate database"):
+        PostgresPaperRuntimeFactory(candidate_database_builder=None).create_paper(
+            settings,
+            order_submission_enabled=True,
+        )
+
+    with pytest.raises(PaperRuntimeUnavailable, match="exit observation"):
+        PostgresPaperRuntimeFactory(exit_observation_builder=None).create_paper(
+            settings,
+            order_submission_enabled=True,
+        )
+
+
+def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> None:
+    settings = Settings(
+        app_env="paper",
+        provider_connectivity_enabled=True,
+        paper_order_submission_enabled=True,
+        massive_api_key="configured",
+        alpaca_paper_api_key="configured",
+        alpaca_paper_api_secret="configured",
+    )
+    events: list[str] = []
+
+    def session_builder(value: Settings) -> sessionmaker[Session]:
+        assert value is settings
+        events.append("session")
+        return sessionmaker()
+
+    def alpaca_builder(
+        key_id: str,
+        secret: str,
+        base_url: str,
+        *,
+        order_submission_enabled: bool,
+    ) -> ClosableProvider:
+        assert (key_id, secret) == ("configured", "configured")
+        assert base_url == "https://paper-api.alpaca.markets"
+        assert order_submission_enabled is True
+        events.append("alpaca-armed")
+        return ClosableProvider("alpaca", events)
+
+    def market_data_builder(
+        key_id: str,
+        secret: str,
+        base_url: str,
+        *,
+        feed: str,
+    ) -> ClosableProvider:
+        assert (key_id, secret, feed) == ("configured", "configured", "iex")
+        assert base_url == "https://data.alpaca.markets"
+        events.append("market-data")
+        return ClosableProvider("market-data", events)
+
+    def massive_builder(api_key: str, base_url: str) -> ClosableProvider:
+        assert api_key == "configured"
+        assert base_url == "https://api.massive.com"
+        events.append("massive")
+        return ClosableProvider("massive", events)
+
+    def candidate_builder(
+        factory: sessionmaker[Session],
+    ) -> FixedDatabaseContext:
+        events.append("candidate-context")
+        return FixedDatabaseContext(None)
+
+    def exit_builder(
+        factory: sessionmaker[Session],
+        broker: object,
+        market_data: object,
+        provider: object,
+    ) -> MissingExitObservations:
+        events.append("exit-observations")
+        return MissingExitObservations()
+
+    runtime = PostgresPaperRuntimeFactory(
+        candidate_database_builder=candidate_builder,
+        exit_observation_builder=exit_builder,  # type: ignore[arg-type]
+        session_factory_builder=session_builder,
+        alpaca_builder=alpaca_builder,  # type: ignore[arg-type]
+        market_data_builder=market_data_builder,  # type: ignore[arg-type]
+        massive_builder=massive_builder,  # type: ignore[arg-type]
+    ).create_paper(settings, order_submission_enabled=True)
+
+    assert runtime.safety == POSTGRES_SUPERVISOR_SAFETY
+    assert events == [
+        "session",
+        "candidate-context",
+        "alpaca-armed",
+        "market-data",
+        "massive",
+        "exit-observations",
+    ]
+    runtime.close()
+    assert events[-3:] == ["close-massive", "close-market-data", "close-alpaca"]
+
+
+def test_missing_or_closed_event_gate_fails_before_broker_or_checkpoint_call() -> None:
+    plan = _plan()
+    for event_eligible in (None, False):
+        repository = FakeRepository()
+        broker = FakeBootstrapBroker()
+        adapter = PostgresPaperPreflightAdapter(
+            repository=repository,
+            bootstrap=PaperBootstrapWorkflow(broker),
+            inputs=FixedInputs(_inputs(plan, event_eligible=event_eligible)),
+        )
+
+        result = adapter.run_preflight(now=NOW)
+
+        assert result.safe_for_new_entry is False
+        assert broker.events == []
+        assert repository.events == []
+
+
+def test_bootstrap_persists_exact_plan_notional_and_correlated_complete_reads() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    broker = FakeBootstrapBroker()
+    adapter = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=FixedInputs(_inputs(plan)),
+    )
+
+    result = adapter.run_preflight(now=NOW)
+
+    assert broker.events == ["account", "positions", "orders", "orders"]
+    assert repository.events == ["list-known-orders", "checkpoint"]
+    assert result.safe_for_new_entry is True
+    assert result.candidate_plan == plan
+    assert result.checkpoint_id == CHECKPOINT_ID
+    draft = repository.checkpoint_draft
+    assert draft is not None
+    assert draft.required_notional == plan.maximum_notional
+    assert draft.account_is_complete is True
+    assert draft.positions_are_complete is True
+    assert draft.open_orders_are_complete is True
+    assert draft.recent_orders_are_complete is True
+    assert draft.positions == ()
+    assert draft.open_order_client_ids == ()
+    assert draft.recent_order_client_ids == ()
+    assert draft.known_terminal_recent_order_client_ids == ()
+    assert draft.known_terminal_recent_orders_are_complete is True
+    assert draft.known_terminal_recent_orders_snapshot_hash == KNOWN_ORDERS_HASH
+    assert draft.known_terminal_recent_orders_observed_after == NOW - timedelta(days=7)
+    assert draft.known_terminal_recent_orders_observed_through == NOW
+    assert result.known_terminal_recent_orders_snapshot_hash == KNOWN_ORDERS_HASH
+    assert result.recent_order_semantic_snapshot_hash == RECENT_SEMANTIC_HASH
+
+
+def test_triggered_claim_uses_exact_checkpoint_and_bound_activation_evidence() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    repository.claim_plan = plan
+    quotes = FixedQuoteSource()
+    adapter = PostgresTriggeredClaimAdapter(repository=repository, quote_source=quotes)
+
+    work = adapter.claim_next(
+        now=NOW,
+        submission_enabled=True,
+        account=_account(),
+        checkpoint_id=CHECKPOINT_ID,
+        known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
+        recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        candidate_plan=plan,
+        gates=_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        regular_session_open=True,
+    )
+
+    assert work is not None
+    assert work.plan == plan
+    assert work.activation_observation is not None
+    assert work.activation_observation.last_trade == Decimal("99.50")
+    assert quotes.calls == 1
+    assert repository.events == ["claim-triggered"]
+    values = repository.claim_values
+    assert values is not None
+    assert values["checkpoint_id"] == CHECKPOINT_ID
+    assert values["decision_hash"] == plan.decision_hash
+    assert values["known_terminal_recent_orders_snapshot_hash"] == KNOWN_ORDERS_HASH
+    assert values["recent_order_semantic_snapshot_hash"] == RECENT_SEMANTIC_HASH
+    assert len(str(values["activation_evidence_hash"])) == 64
+
+
+def test_untriggered_quote_never_creates_an_active_claim() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    repository.claim_plan = plan
+    adapter = PostgresTriggeredClaimAdapter(
+        repository=repository,
+        quote_source=FixedQuoteSource(last_trade=Decimal("98.00")),
+    )
+
+    work = adapter.claim_next(
+        now=NOW,
+        submission_enabled=True,
+        account=_account(),
+        checkpoint_id=CHECKPOINT_ID,
+        known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
+        recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        candidate_plan=plan,
+        gates=_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        regular_session_open=True,
+    )
+
+    assert work is None
+    assert repository.events == []
+
+
+def test_adapter_capabilities_do_not_arm_the_default_runtime() -> None:
+    assert POSTGRES_SUPERVISOR_SAFETY.safe_for_recovery is True
+    assert POSTGRES_SUPERVISOR_SAFETY.safe_for_new_claim is True

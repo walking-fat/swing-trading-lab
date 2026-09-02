@@ -1,10 +1,11 @@
+import unittest
 from datetime import date, timedelta
 from decimal import Decimal
-import unittest
 
 from swing_trading_assistant.strategy.champion_v1 import (
     DailyBar,
     Regime,
+    effective_regime,
     evaluate,
     raw_regime,
     round_down_cent,
@@ -73,3 +74,33 @@ class ChampionV1Test(unittest.TestCase):
         self.assertEqual(result.candidate.pullback_low, Decimal("208"))
         self.assertEqual(result.candidate.confirmation_count, 3)
         self.assertEqual(result.candidate.entry_trigger, Decimal("217.01"))
+
+        prefixed = [_bar(-5 + i, "90", "91", "89", "90") for i in range(5)] + bars
+        repeated = evaluate(prefixed, Regime.GREEN)
+        self.assertEqual(repeated.candidate, result.candidate)
+        self.assertEqual(repeated.decision_snapshot, result.decision_snapshot)
+
+    def test_invalid_bar_order_fails_closed(self) -> None:
+        bars = [_bar(i, "100", "101", "99", "100") for i in range(210)]
+        bars[-1] = _bar(208, "100", "101", "99", "100")
+        result = evaluate(bars, Regime.GREEN)
+        self.assertEqual(result.rejection_reasons, ("INVALID_BAR_ORDER",))
+
+    def test_effective_regime_requires_two_confirming_sessions(self) -> None:
+        sensors = []
+        for index in range(201):
+            close = Decimal("100") + Decimal(index)
+            sensors.append(
+                _bar(
+                    index,
+                    str(close - 1),
+                    str(close + 1),
+                    str(close - 2),
+                    str(close),
+                )
+            )
+        self.assertIsNone(effective_regime(sensors[:200], sensors[:200], sensors[:200]))
+        self.assertIs(
+            effective_regime(sensors, sensors, sensors),
+            Regime.GREEN,
+        )

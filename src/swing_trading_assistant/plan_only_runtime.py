@@ -1,0 +1,373 @@
+"""Concrete, read-only Champion PLAN_ONLY worker runtime.
+
+This module may read market data and persist immutable plans.  It never arms an
+Alpaca client for order submission and deliberately has no Paper runtime.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from threading import Lock
+from typing import Any, Protocol
+
+from swing_trading_assistant.brokers.alpaca import AlpacaPaperClient
+from swing_trading_assistant.config import ConfigurationError, Settings
+from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
+from swing_trading_assistant.persistence import PostgresChampionRepository
+from swing_trading_assistant.planning import PortfolioSnapshot
+from swing_trading_assistant.providers import MassiveClient, MassiveDailyBarsResponse
+from swing_trading_assistant.worker import (
+    PaperWorkerRuntime,
+    PlanOnlyCycleResult,
+    PlanOnlyRunner,
+)
+from swing_trading_assistant.workflows import ChampionDailyWorkflow, ChampionRunSummary
+from swing_trading_assistant.workflows.champion_daily import (
+    ChampionRepository,
+    DailyBarsSource,
+)
+
+_SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}\Z")
+_MAX_CORE_UNIVERSE = 80
+_HISTORY_SESSION_COUNT = 210
+_CALENDAR_LOOKBACK = timedelta(days=500)
+_CALENDAR_LOOKAHEAD = timedelta(days=14)
+_BAR_CLOSE_DELAY = timedelta(minutes=20)
+_SUCCESS_PROBE_INTERVAL = timedelta(hours=4)
+_FAILURE_RETRY_INTERVAL = timedelta(minutes=15)
+
+
+@dataclass(frozen=True, slots=True)
+class ChampionPlanOnlyInputs:
+    symbols: tuple[str, ...]
+    portfolio: PortfolioSnapshot
+
+
+class ProcessLocalPlanOnlyCadence:
+    """Bound provider work when no durable processed-session read API exists."""
+
+    def __init__(
+        self,
+        *,
+        success_probe_interval: timedelta = _SUCCESS_PROBE_INTERVAL,
+        failure_retry_interval: timedelta = _FAILURE_RETRY_INTERVAL,
+    ) -> None:
+        if success_probe_interval <= timedelta(0) or failure_retry_interval <= timedelta(0):
+            raise ValueError("PLAN_ONLY cadence intervals must be positive.")
+        self._success_probe_interval = success_probe_interval
+        self._failure_retry_interval = failure_retry_interval
+        self._lock = Lock()
+        self._not_before: datetime | None = None
+        self._last_outcome: str | None = None
+        self._successful_signal_session: date | None = None
+
+    def deferred(self, now: datetime) -> PlanOnlyCycleResult | None:
+        with self._lock:
+            if self._not_before is not None and now < self._not_before:
+                if self._last_outcome == "SUCCESS":
+                    return PlanOnlyCycleResult(already_processed=True)
+                return PlanOnlyCycleResult(retry_deferred=True)
+            # Reserve the retry window before releasing the lock. This keeps two
+            # accidental concurrent cycles from starting the same provider work.
+            self._last_outcome = "FAILURE"
+            self._not_before = now + self._failure_retry_interval
+            return None
+
+    def already_processed(self, signal_session: date) -> bool:
+        with self._lock:
+            return self._successful_signal_session == signal_session
+
+    def record_success(self, signal_session: date, now: datetime) -> None:
+        with self._lock:
+            self._successful_signal_session = signal_session
+            self._last_outcome = "SUCCESS"
+            self._not_before = now + self._success_probe_interval
+
+    def record_failure(self, now: datetime) -> None:
+        with self._lock:
+            self._last_outcome = "FAILURE"
+            self._not_before = now + self._failure_retry_interval
+
+
+class ClosableDailyBarsSource(Protocol):
+    def daily_bars_response(
+        self, symbol: str, start: date, end: date
+    ) -> MassiveDailyBarsResponse: ...
+
+    def close(self) -> None: ...
+
+
+class ReadOnlyCalendarSource(Protocol):
+    def calendar(self, start: date, end: date) -> list[dict[str, Any]]: ...
+
+    def close(self) -> None: ...
+
+
+class ChampionWorkflowRunner(Protocol):
+    def run(
+        self,
+        *,
+        symbols: tuple[str, ...],
+        history_sessions: tuple[MarketSession, ...],
+        activation_sessions: tuple[MarketSession, MarketSession],
+        portfolio: PortfolioSnapshot,
+        now: datetime,
+    ) -> ChampionRunSummary: ...
+
+
+class MassiveClientBuilder(Protocol):
+    def __call__(self, api_key: str, base_url: str) -> ClosableDailyBarsSource: ...
+
+
+class AlpacaCalendarClientBuilder(Protocol):
+    def __call__(
+        self,
+        key_id: str,
+        secret: str,
+        base_url: str,
+        *,
+        order_submission_enabled: bool,
+    ) -> ReadOnlyCalendarSource: ...
+
+
+class ChampionRepositoryBuilder(Protocol):
+    def __call__(self, settings: Settings) -> ChampionRepository: ...
+
+
+class ChampionWorkflowBuilder(Protocol):
+    def __call__(
+        self, source: DailyBarsSource, repository: ChampionRepository
+    ) -> ChampionWorkflowRunner: ...
+
+
+class PaperRuntimeFactory(Protocol):
+    def create_paper(
+        self, settings: Settings, *, order_submission_enabled: bool
+    ) -> PaperWorkerRuntime: ...
+
+
+def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
+    """Parse reviewed universe and capital facts without permissive defaults."""
+    raw_symbols = env.get("CORE_UNIVERSE_SYMBOLS")
+    if raw_symbols is None:
+        raise ConfigurationError("CORE_UNIVERSE_SYMBOLS is required for PLAN_ONLY mode.")
+    symbols = tuple(part.strip().upper() for part in raw_symbols.split(","))
+    if (
+        not symbols
+        or any(not symbol or _SYMBOL.fullmatch(symbol) is None for symbol in symbols)
+        or len(symbols) != len(set(symbols))
+        or len(symbols) > _MAX_CORE_UNIVERSE
+    ):
+        raise ConfigurationError(
+            "CORE_UNIVERSE_SYMBOLS must contain 1-80 unique valid equity symbols."
+        )
+    portfolio = PortfolioSnapshot(
+        equity=_required_positive_decimal(env, "CHAMPION_PAPER_EQUITY"),
+        settled_unreserved_cash=_required_positive_decimal(
+            env, "CHAMPION_PAPER_SETTLED_CASH"
+        ),
+    )
+    return ChampionPlanOnlyInputs(symbols=symbols, portfolio=portfolio)
+
+
+class ChampionPlanOnlyRunner:
+    """One-shot provider runner whose clients are closed after every cycle."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings,
+        inputs: ChampionPlanOnlyInputs,
+        massive_builder: MassiveClientBuilder,
+        alpaca_builder: AlpacaCalendarClientBuilder,
+        repository_builder: ChampionRepositoryBuilder,
+        workflow_builder: ChampionWorkflowBuilder,
+        cadence: ProcessLocalPlanOnlyCadence,
+    ) -> None:
+        self._settings = settings
+        self._inputs = inputs
+        self._massive_builder = massive_builder
+        self._alpaca_builder = alpaca_builder
+        self._repository_builder = repository_builder
+        self._workflow_builder = workflow_builder
+        self._cadence = cadence
+
+    def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult:
+        _require_plan_only_settings(self._settings)
+        _require_aware(now)
+        deferred = self._cadence.deferred(now)
+        if deferred is not None:
+            return deferred
+        assert self._settings.massive_api_key
+        assert self._settings.alpaca_paper_api_key
+        assert self._settings.alpaca_paper_api_secret
+
+        massive: ClosableDailyBarsSource | None = None
+        alpaca: ReadOnlyCalendarSource | None = None
+        try:
+            alpaca = self._alpaca_builder(
+                self._settings.alpaca_paper_api_key,
+                self._settings.alpaca_paper_api_secret,
+                self._settings.alpaca_trading_base_url,
+                order_submission_enabled=False,
+            )
+            history, activation = _calendar_windows(alpaca, now)
+            signal_session = history[-1].session_date
+            if self._cadence.already_processed(signal_session):
+                self._cadence.record_success(signal_session, now)
+                return PlanOnlyCycleResult(already_processed=True)
+            massive = self._massive_builder(
+                self._settings.massive_api_key, self._settings.massive_base_url
+            )
+            repository = self._repository_builder(self._settings)
+            workflow = self._workflow_builder(massive, repository)
+            summary = workflow.run(
+                symbols=self._inputs.symbols,
+                history_sessions=history,
+                activation_sessions=activation,
+                portfolio=self._inputs.portfolio,
+                now=now,
+            )
+            if summary.submission_attempted:
+                raise RuntimeError("PLAN_ONLY workflow reported an execution side effect.")
+            if (summary.published_plan_symbol is None) != (
+                summary.published_plan_hash is None
+            ):
+                raise RuntimeError("PLAN_ONLY workflow returned an incomplete plan identity.")
+            if summary.signal_session != signal_session:
+                raise RuntimeError("PLAN_ONLY workflow returned the wrong signal session.")
+            if (
+                summary.evaluated != len(self._inputs.symbols)
+                or summary.accepted < 0
+                or summary.rejected < 0
+                or summary.accepted + summary.rejected != summary.evaluated
+                or summary.capacity_skipped < 0
+                or summary.quarantined < 0
+            ):
+                raise RuntimeError("PLAN_ONLY workflow returned inconsistent counts.")
+            self._cadence.record_success(signal_session, now)
+            return PlanOnlyCycleResult(
+                evaluated=summary.evaluated,
+                published=int(summary.published_plan_hash is not None),
+                submission_attempted=False,
+            )
+        except Exception:
+            self._cadence.record_failure(now)
+            raise
+        finally:
+            try:
+                if alpaca is not None:
+                    alpaca.close()
+            finally:
+                if massive is not None:
+                    massive.close()
+
+
+class DefaultWorkerRuntimeFactory:
+    """Default runtime supports PLAN_ONLY and explicitly gated autonomous Paper."""
+
+    def __init__(
+        self,
+        *,
+        env: Mapping[str, str] | None = None,
+        massive_builder: MassiveClientBuilder = MassiveClient,
+        alpaca_builder: AlpacaCalendarClientBuilder = AlpacaPaperClient,
+        repository_builder: ChampionRepositoryBuilder | None = None,
+        workflow_builder: ChampionWorkflowBuilder = ChampionDailyWorkflow,
+        cadence: ProcessLocalPlanOnlyCadence | None = None,
+        paper_runtime_factory: PaperRuntimeFactory | None = None,
+    ) -> None:
+        self._env = os.environ if env is None else env
+        self._massive_builder = massive_builder
+        self._alpaca_builder = alpaca_builder
+        self._repository_builder = repository_builder or _postgres_repository
+        self._workflow_builder = workflow_builder
+        self._cadence = cadence or ProcessLocalPlanOnlyCadence()
+        if paper_runtime_factory is None:
+            from swing_trading_assistant.paper_worker_runtime import (
+                PostgresPaperRuntimeFactory,
+            )
+
+            paper_runtime_factory = PostgresPaperRuntimeFactory()
+        self._paper_runtime_factory = paper_runtime_factory
+
+    def create_plan_only(self, settings: Settings) -> PlanOnlyRunner:
+        _require_plan_only_settings(settings)
+        return ChampionPlanOnlyRunner(
+            settings=settings,
+            inputs=parse_plan_only_inputs(self._env),
+            massive_builder=self._massive_builder,
+            alpaca_builder=self._alpaca_builder,
+            repository_builder=self._repository_builder,
+            workflow_builder=self._workflow_builder,
+            cadence=self._cadence,
+        )
+
+    def create_paper(
+        self, settings: Settings, *, order_submission_enabled: bool
+    ) -> PaperWorkerRuntime:
+        return self._paper_runtime_factory.create_paper(
+            settings,
+            order_submission_enabled=order_submission_enabled,
+        )
+
+
+def _calendar_windows(
+    source: ReadOnlyCalendarSource, now: datetime
+) -> tuple[tuple[MarketSession, ...], tuple[MarketSession, MarketSession]]:
+    calendar = normalize_market_calendar(
+        source.calendar(
+            (now - _CALENDAR_LOOKBACK).date(),
+            (now + _CALENDAR_LOOKAHEAD).date(),
+        )
+    )
+    completed = tuple(
+        session for session in calendar if now >= session.close_at + _BAR_CLOSE_DELAY
+    )
+    if len(completed) < _HISTORY_SESSION_COUNT:
+        raise RuntimeError("Provider calendar lacks the required completed sessions.")
+    signal_session = completed[-1]
+    future = tuple(
+        session
+        for session in calendar
+        if session.session_date > signal_session.session_date
+    )
+    if len(future) < 2:
+        raise RuntimeError("Provider calendar lacks two activation sessions.")
+    return completed[-_HISTORY_SESSION_COUNT:], (future[0], future[1])
+
+
+def _required_positive_decimal(env: Mapping[str, str], name: str) -> Decimal:
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        raise ConfigurationError(f"{name} is required for PLAN_ONLY mode.")
+    try:
+        value = Decimal(raw.strip())
+    except InvalidOperation as error:
+        raise ConfigurationError(f"{name} must be a positive decimal number.") from error
+    if not value.is_finite() or value <= 0:
+        raise ConfigurationError(f"{name} must be a positive decimal number.")
+    return value
+
+
+def _require_plan_only_settings(settings: Settings) -> None:
+    settings.validate()
+    if not settings.provider_connectivity_enabled:
+        raise ConfigurationError("PLAN_ONLY requires provider connectivity.")
+    if settings.paper_order_submission_enabled or settings.live_execution_enabled:
+        raise ConfigurationError("PLAN_ONLY requires every execution gate to be disabled.")
+
+
+def _require_aware(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("PLAN_ONLY cycle timestamp must be timezone-aware.")
+
+
+def _postgres_repository(settings: Settings) -> PostgresChampionRepository:
+    return PostgresChampionRepository(build_session_factory(settings))

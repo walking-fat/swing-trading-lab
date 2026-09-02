@@ -1,27 +1,1150 @@
-"""Worker process entry point; scheduled job claiming follows in M1."""
+"""Fail-closed supervisor for plan-only and autonomous Paper cycles.
+
+The default entry point composes the concrete PostgreSQL Paper runtime only when
+every explicit configuration and ``PaperRuntimeSafety`` gate is satisfied. With
+the default-disabled gates it performs no provider access or broker mutation.
+"""
+
+from __future__ import annotations
 
 import json
 import time
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, timedelta
+from enum import StrEnum
+from typing import Protocol
+from uuid import UUID
 
+from swing_trading_assistant.brokers import AlpacaPaperAccount, client_order_id_for
 from swing_trading_assistant.config import Settings
+from swing_trading_assistant.execution import (
+    ActivationObservation,
+    ApprovalStatus,
+    ExecutionApproval,
+    ExitObservation,
+    PaperExecution,
+    PaperExecutionGates,
+    PaperExecutionState,
+    PaperExit,
+    PaperExitPhase,
+    PaperExitTransition,
+    apply_exit_observation,
+    new_paper_exit,
+)
+from swing_trading_assistant.planning import PaperTradePlan
+from swing_trading_assistant.workflows import (
+    ExitApplicationStatus,
+    JournaledDispatch,
+    JournaledExitDispatch,
+    PaperExecutionWorkflowResult,
+    PaperExitApplicationGates,
+    PaperExitApplicationResult,
+    PaperExitBrokerSnapshot,
+)
+
+DEFAULT_POLL_SECONDS = 30.0
+MAX_PREFLIGHT_AGE = timedelta(seconds=60)
+MAX_EXIT_FACT_AGE = timedelta(seconds=5)
+
+
+class WorkerMode(StrEnum):
+    DISABLED = "DISABLED"
+    PLAN_ONLY = "PLAN_ONLY"
+    PAPER = "PAPER"
+
+
+class WorkerCycleStatus(StrEnum):
+    IDLE = "IDLE"
+    PLAN_ONLY_COMPLETE = "PLAN_ONLY_COMPLETE"
+    RECOVERY_COMPLETE = "RECOVERY_COMPLETE"
+    PAPER_CYCLE_COMPLETE = "PAPER_CYCLE_COMPLETE"
+    BLOCKED = "BLOCKED"
+    FAILED_CLOSED = "FAILED_CLOSED"
+
+
+@dataclass(frozen=True, slots=True)
+class PlanOnlyCycleResult:
+    evaluated: int = 0
+    published: int = 0
+    submission_attempted: bool = False
+    already_processed: bool = False
+    retry_deferred: bool = False
+
+    def __post_init__(self) -> None:
+        if self.evaluated < 0 or self.published < 0 or self.published > self.evaluated:
+            raise ValueError("Plan-only cycle counts are invalid.")
+        if self.already_processed and self.retry_deferred:
+            raise ValueError("Plan-only cycle cannot have two idle outcomes.")
+        if (self.already_processed or self.retry_deferred) and (
+            self.evaluated or self.published or self.submission_attempted
+        ):
+            raise ValueError("An idle plan-only cycle cannot report work or submission.")
+
+
+@dataclass(frozen=True, slots=True)
+class PaperCyclePreflight:
+    """Sanitized readiness facts collected before recovery, claim, or activation."""
+
+    account: AlpacaPaperAccount | None = None
+    candidate_plan: PaperTradePlan | None = None
+    account_complete: bool = False
+    account_eligible: bool = False
+    market_session_open: bool = False
+    reconciliation_complete: bool = False
+    reconciliation_clear: bool = False
+    bootstrap_clear: bool = False
+    broker_observed_at: datetime | None = None
+    checkpoint_id: UUID | None = None
+    known_terminal_recent_orders_snapshot_hash: str | None = None
+    recent_order_semantic_snapshot_hash: str | None = None
+    data_eligible: bool = False
+    event_eligible: bool = False
+    research_eligible: bool = False
+    cash_eligible: bool = False
+    exposure_eligible: bool = False
+    broker_policy_eligible: bool = False
+    kill_switch_engaged: bool = True
+
+    @property
+    def safe_for_new_entry(self) -> bool:
+        return all(
+            (
+                self.account_complete,
+                self.account_eligible,
+                _account_policy_eligible(self.account),
+                self.market_session_open,
+                self.reconciliation_complete,
+                self.reconciliation_clear,
+                self.bootstrap_clear,
+                self.data_eligible,
+                self.event_eligible,
+                self.research_eligible,
+                self.cash_eligible,
+                self.exposure_eligible,
+                self.broker_policy_eligible,
+                not self.kill_switch_engaged,
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExecutionWork:
+    plan: PaperTradePlan
+    execution: PaperExecution
+    activation_observation: ActivationObservation | None = None
+    recovery_dispatches: tuple[JournaledDispatch, ...] = ()
+
+    def __post_init__(self) -> None:
+        expected_client_order_id = client_order_id_for(
+            f"paper-entry:{self.plan.decision_hash}"
+        )
+        if (
+            self.execution.plan_decision_hash != self.plan.decision_hash
+            or self.execution.setup_key != self.plan.setup_key
+            or self.execution.client_order_id != expected_client_order_id
+            or self.execution.requested_quantity != self.plan.quantity
+        ):
+            raise ValueError("Recovered execution does not match its immutable plan.")
+        if (
+            self.activation_observation is not None
+            and self.activation_observation.symbol != self.plan.symbol
+        ):
+            raise ValueError("Activation observation does not match its immutable plan.")
+
+
+@dataclass(frozen=True, slots=True)
+class PaperRecoveryBatch:
+    work_items: tuple[PaperExecutionWork, ...] = ()
+    outstanding_dispatch_count: int = 0
+    requires_lookup_count: int = 0
+    pending_dispatch_count: int = 0
+    blocked_dispatch_count: int = 0
+
+    def __post_init__(self) -> None:
+        counts = (
+            self.outstanding_dispatch_count,
+            self.requires_lookup_count,
+            self.pending_dispatch_count,
+            self.blocked_dispatch_count,
+        )
+        if any(value < 0 for value in counts):
+            raise ValueError("Recovery dispatch counts cannot be negative.")
+        if (
+            self.requires_lookup_count
+            + self.pending_dispatch_count
+            + self.blocked_dispatch_count
+            != self.outstanding_dispatch_count
+        ):
+            raise ValueError("Recovery dispatch classification is incomplete.")
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitRecoveryWork:
+    """One hash-verified durable exit event and its complete action chain."""
+
+    plan: PaperTradePlan
+    previous_exit: PaperExit
+    transition: PaperExitTransition
+    dispatches: tuple[JournaledExitDispatch, ...] = ()
+    exit_event_version: int = 1
+
+    def __post_init__(self) -> None:
+        current = self.transition.exit
+        expected_entry_id = client_order_id_for(
+            f"paper-entry:{self.plan.decision_hash}"
+        )
+        if (
+            isinstance(self.exit_event_version, bool)
+            or not isinstance(self.exit_event_version, int)
+            or self.exit_event_version <= 0
+        ):
+            raise ValueError("Recovered exit event version must be positive.")
+        if any(
+            value.setup_key != self.plan.setup_key
+            or value.plan_decision_hash != self.plan.decision_hash
+            or value.symbol != self.plan.symbol
+            or value.entry_client_order_id != expected_entry_id
+            for value in (self.previous_exit, current)
+        ):
+            raise ValueError("Recovered exit does not match its immutable plan.")
+        if bool(self.dispatches) != bool(self.transition.commands):
+            raise ValueError("Recovered exit command and action chain are incomplete.")
+        if len(self.transition.commands) > 1:
+            raise ValueError("Recovered exit contains multiple commands.")
+
+    @property
+    def exit(self) -> PaperExit:
+        return self.transition.exit
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitRecoveryBatch:
+    work_items: tuple[PaperExitRecoveryWork, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitCycleFacts:
+    """One coherent typed observation and its application broker snapshot."""
+
+    observation: ExitObservation
+    broker_snapshot: PaperExitBrokerSnapshot
+
+    def __post_init__(self) -> None:
+        observation = self.observation
+        snapshot = self.broker_snapshot
+        if (
+            observation.symbol != snapshot.symbol
+            or observation.broker_observed_at != snapshot.observed_at
+            or observation.broker_snapshot_complete != snapshot.complete
+            or observation.regular_session_open != snapshot.regular_session_open
+            or observation.broker_position_quantity != snapshot.position_quantity
+            or observation.broker_available_long_quantity
+            != snapshot.available_long_quantity
+            or observation.aggregate_open_sell_quantity
+            != snapshot.aggregate_open_sell_quantity
+        ):
+            raise ValueError("Paper exit observation and broker snapshot conflict.")
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitSupervisorResult:
+    recovered_exits: int = 0
+    stable: bool = True
+    reason_codes: tuple[str, ...] = ()
+    exit_states: tuple[str, ...] = ()
+    application_statuses: tuple[str, ...] = ()
+    broker_calls: int = 0
+    owned_plan_decision_hashes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PaperRuntimeSafety:
+    """Capabilities a concrete runtime must prove before the supervisor uses it.
+
+    Defaults deliberately describe the current unintegrated persistence boundary.
+    A deployment must not set these from configuration alone; they describe tested
+    implementation properties of its recovery, checkpoint, and claim adapters.
+    """
+
+    recovery_hydrates_latest_execution: bool = False
+    recovery_hydrates_outstanding_dispatches: bool = False
+    ambiguous_submissions_lookup_first: bool = False
+    exit_recovery_hydrates_latest_state: bool = False
+    exit_recovery_hydrates_full_action_chain: bool = False
+    exit_observation_source_is_typed: bool = False
+    entry_exit_initialized_before_mutation: bool = False
+    atomic_bootstrap_checkpoint: bool = False
+    trigger_evaluated_before_claim: bool = False
+
+    @property
+    def safe_for_recovery(self) -> bool:
+        return all(
+            (
+                self.recovery_hydrates_latest_execution,
+                self.recovery_hydrates_outstanding_dispatches,
+                self.ambiguous_submissions_lookup_first,
+            )
+        )
+
+    @property
+    def safe_for_new_claim(self) -> bool:
+        return all(
+            (
+                self.safe_for_recovery,
+                self.safe_for_exit_recovery,
+                self.atomic_bootstrap_checkpoint,
+                self.trigger_evaluated_before_claim,
+            )
+        )
+
+    @property
+    def safe_for_exit_recovery(self) -> bool:
+        return all(
+            (
+                self.exit_recovery_hydrates_latest_state,
+                self.exit_recovery_hydrates_full_action_chain,
+                self.exit_observation_source_is_typed,
+                self.entry_exit_initialized_before_mutation,
+            )
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerCycleReport:
+    mode: str
+    status: str
+    reason_codes: tuple[str, ...]
+    recovered_intents: int
+    claimed_new_intent: bool
+    submission_attempted: bool
+    review_states: tuple[str, ...]
+    plan_only_evaluated: int = 0
+    plan_only_published: int = 0
+    recovered_exits: int = 0
+    exit_states: tuple[str, ...] = ()
+    exit_application_statuses: tuple[str, ...] = ()
+    exit_broker_calls: int = 0
+
+
+class PlanOnlyRunner(Protocol):
+    def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult: ...
+
+
+class PaperPreflightRunner(Protocol):
+    """Reads account, market-session, and reconciliation truth in that order."""
+
+    def run_preflight(self, *, now: datetime) -> PaperCyclePreflight: ...
+
+
+class PaperRecoverySource(Protocol):
+    """Hydrates nonterminal intents without creating a new intent."""
+
+    def recoverable_work(self, *, now: datetime) -> PaperRecoveryBatch: ...
+
+
+class PaperExitRecoverySource(Protocol):
+    """Hydrates every latest nonterminal durable exit without broker reads."""
+
+    def recoverable_exit_work(self, *, now: datetime) -> PaperExitRecoveryBatch: ...
+
+
+class PaperExitObservationSource(Protocol):
+    """Supplies coherent provider facts; unavailable facts are never invented."""
+
+    def facts_for_exit(
+        self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
+    ) -> PaperExitCycleFacts | None: ...
+
+
+class PaperExitApplicationRunner(Protocol):
+    def record_broker_observations(
+        self,
+        *,
+        broker_snapshot: PaperExitBrokerSnapshot,
+        observed_at: datetime,
+    ) -> tuple[str, ...]: ...
+
+    def apply(
+        self,
+        *,
+        plan: PaperTradePlan,
+        previous_exit: PaperExit,
+        transition: PaperExitTransition,
+        broker_snapshot: PaperExitBrokerSnapshot,
+        gates: PaperExitApplicationGates,
+        now: datetime,
+    ) -> PaperExitApplicationResult: ...
+
+    def recover(
+        self,
+        *,
+        plan: PaperTradePlan,
+        previous_exit: PaperExit,
+        transition: PaperExitTransition,
+        dispatches: tuple[JournaledExitDispatch, ...],
+        broker_snapshot: PaperExitBrokerSnapshot,
+        gates: PaperExitApplicationGates,
+        now: datetime,
+    ) -> PaperExitApplicationResult: ...
+
+
+class PaperExitInitializer(Protocol):
+    """Idempotently anchor a claimed plan in the durable exit journal."""
+
+    def initialize_exit(
+        self, *, plan: PaperTradePlan, exit: PaperExit, recorded_at: datetime
+    ) -> object: ...
+
+
+class PaperClaimSource(Protocol):
+    """Claims at most one plan after durable readiness and recovery gates pass.
+
+    Implementations must claim only after a provider-bound activation observation
+    has passed the immutable plan trigger and must atomically exclude plans whose
+    maximum notional exceeds either typed account cash or non-marginable buying
+    power. The worker repeats the account check before it can activate.
+    """
+
+    def claim_next(
+        self,
+        *,
+        now: datetime,
+        submission_enabled: bool,
+        account: AlpacaPaperAccount,
+        checkpoint_id: UUID,
+        known_terminal_recent_orders_snapshot_hash: str,
+        recent_order_semantic_snapshot_hash: str,
+        candidate_plan: PaperTradePlan,
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        regular_session_open: bool,
+    ) -> PaperExecutionWork | None: ...
+
+
+class PaperExecutionRunner(Protocol):
+    def activate(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        now: datetime,
+        regular_session_open: bool,
+        activation_observation: ActivationObservation,
+    ) -> PaperExecutionWorkflowResult: ...
+
+    def reconcile(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        now: datetime,
+    ) -> PaperExecutionWorkflowResult: ...
+
+    def recover_entry_dispatches(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatches: tuple[JournaledDispatch, ...],
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        now: datetime,
+    ) -> PaperExecutionWorkflowResult: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PaperWorkerRuntime:
+    preflight: PaperPreflightRunner
+    recovery: PaperRecoverySource
+    claims: PaperClaimSource
+    execution_workflow: PaperExecutionRunner
+    exit_recovery: PaperExitRecoverySource | None = None
+    exit_observations: PaperExitObservationSource | None = None
+    exit_application_workflow: PaperExitApplicationRunner | None = None
+    exit_initializer: PaperExitInitializer | None = None
+    safety: PaperRuntimeSafety = PaperRuntimeSafety()
+    close_callback: Callable[[], None] | None = None
+
+    def close(self) -> None:
+        if self.close_callback is not None:
+            self.close_callback()
+
+
+class WorkerRuntimeFactory(Protocol):
+    def create_plan_only(self, settings: Settings) -> PlanOnlyRunner: ...
+
+    def create_paper(
+        self, settings: Settings, *, order_submission_enabled: bool
+    ) -> PaperWorkerRuntime: ...
+
+
+def worker_mode(settings: Settings) -> WorkerMode:
+    """Classify only validated settings; no client or database is constructed."""
+    settings.validate()
+    if not settings.provider_connectivity_enabled:
+        return WorkerMode.DISABLED
+    if not settings.paper_order_submission_enabled:
+        return WorkerMode.PLAN_ONLY
+    if settings.app_env != "paper":
+        raise ValueError("Autonomous Paper mode requires APP_ENV=paper.")
+    return WorkerMode.PAPER
+
+
+def run_worker_cycle(
+    *, settings: Settings, factory: WorkerRuntimeFactory, now: datetime
+) -> WorkerCycleReport:
+    """Run exactly one cycle and convert runtime failures to a sanitized report."""
+    try:
+        _require_aware(now)
+        mode = worker_mode(settings)
+        if mode is WorkerMode.DISABLED:
+            return _report(mode, WorkerCycleStatus.IDLE, ("CONNECTIVITY_DISABLED",))
+        if mode is WorkerMode.PLAN_ONLY:
+            return _run_plan_only(factory.create_plan_only(settings), mode, now)
+        runtime = factory.create_paper(
+            settings,
+            order_submission_enabled=settings.paper_order_submission_enabled,
+        )
+        try:
+            return _run_paper_cycle(runtime, settings, now)
+        finally:
+            runtime.close()
+    except Exception:
+        return _report(
+            WorkerMode.DISABLED,
+            WorkerCycleStatus.FAILED_CLOSED,
+            ("WORKER_CYCLE_FAILED",),
+        )
+
+
+def _run_plan_only(
+    runner: PlanOnlyRunner, mode: WorkerMode, now: datetime
+) -> WorkerCycleReport:
+    result = runner.run_cycle(now=now)
+    if result.submission_attempted:
+        return _report(
+            mode,
+            WorkerCycleStatus.FAILED_CLOSED,
+            ("PLAN_ONLY_SUBMISSION_VIOLATION",),
+        )
+    if result.already_processed:
+        return _report(
+            mode,
+            WorkerCycleStatus.IDLE,
+            ("SIGNAL_SESSION_ALREADY_PROCESSED",),
+        )
+    if result.retry_deferred:
+        return _report(
+            mode,
+            WorkerCycleStatus.IDLE,
+            ("PLAN_ONLY_RETRY_DEFERRED",),
+        )
+    return WorkerCycleReport(
+        mode=mode.value,
+        status=WorkerCycleStatus.PLAN_ONLY_COMPLETE.value,
+        reason_codes=(),
+        recovered_intents=0,
+        claimed_new_intent=False,
+        submission_attempted=False,
+        review_states=(),
+        plan_only_evaluated=result.evaluated,
+        plan_only_published=result.published,
+    )
+
+
+def _run_paper_cycle(
+    runtime: PaperWorkerRuntime, settings: Settings, now: datetime
+) -> WorkerCycleReport:
+    if not runtime.safety.safe_for_recovery:
+        return _report(
+            WorkerMode.PAPER,
+            WorkerCycleStatus.BLOCKED,
+            ("DURABLE_RECOVERY_NOT_INTEGRATED",),
+        )
+    if not runtime.safety.safe_for_exit_recovery:
+        return _report(
+            WorkerMode.PAPER,
+            WorkerCycleStatus.BLOCKED,
+            ("DURABLE_EXIT_RECOVERY_NOT_INTEGRATED",),
+        )
+    if (
+        runtime.exit_recovery is None
+        or runtime.exit_observations is None
+        or runtime.exit_application_workflow is None
+        or runtime.exit_initializer is None
+    ):
+        return _report(
+            WorkerMode.PAPER,
+            WorkerCycleStatus.BLOCKED,
+            ("EXIT_RECOVERY_RUNTIME_MISSING",),
+        )
+
+    exit_result = _run_exit_supervision(
+        recovery=runtime.exit_recovery,
+        observations=runtime.exit_observations,
+        application=runtime.exit_application_workflow,
+        settings=settings,
+        now=now,
+    )
+    try:
+        preflight = runtime.preflight.run_preflight(now=now)
+    except Exception:
+        return _with_exit_result(
+            _report(
+                WorkerMode.PAPER,
+                WorkerCycleStatus.FAILED_CLOSED,
+                tuple(
+                    dict.fromkeys(
+                        ("ENTRY_PREFLIGHT_FAILED", *exit_result.reason_codes)
+                    )
+                ),
+            ),
+            exit_result,
+        )
+    gates = _execution_gates(settings, preflight)
+    approval = ExecutionApproval(ApprovalStatus.NOT_REQUIRED)
+
+    recovery = runtime.recovery.recoverable_work(now=now)
+    recovered_entry_items = recovery.work_items
+    for work in recovered_entry_items:
+        runtime.exit_initializer.initialize_exit(
+            plan=work.plan,
+            exit=new_paper_exit(work.plan),
+            recorded_at=now,
+        )
+    exit_owned_plans = frozenset(exit_result.owned_plan_decision_hashes)
+    work_items = tuple(
+        work
+        for work in recovered_entry_items
+        if work.plan.decision_hash not in exit_owned_plans
+    )
+    if recovery.blocked_dispatch_count:
+        return _with_exit_result(WorkerCycleReport(
+            mode=WorkerMode.PAPER.value,
+            status=WorkerCycleStatus.BLOCKED.value,
+            reason_codes=("UNSUPPORTED_OUTSTANDING_DISPATCH_BLOCKED",),
+            recovered_intents=len(work_items),
+            claimed_new_intent=False,
+            submission_attempted=False,
+            review_states=tuple(item.execution.state.value for item in work_items),
+        ), exit_result)
+    recovery_results: list[PaperExecutionWorkflowResult] = []
+    for work in work_items:
+        if work.recovery_dispatches:
+            recovery_results.append(
+                runtime.execution_workflow.recover_entry_dispatches(
+                    plan=work.plan,
+                    execution=work.execution,
+                    dispatches=work.recovery_dispatches,
+                    gates=gates,
+                    approval=approval,
+                    now=now,
+                )
+            )
+        else:
+            recovery_results.append(
+                runtime.execution_workflow.reconcile(
+                    plan=work.plan,
+                    execution=work.execution,
+                    gates=gates,
+                    approval=approval,
+                    now=now,
+                )
+            )
+
+    review_states = tuple(result.execution.state.value for result in recovery_results)
+    if work_items:
+        recovery_safe = all(_recovery_is_stable(result) for result in recovery_results)
+        combined_safe = recovery_safe and exit_result.stable
+        return _with_exit_result(WorkerCycleReport(
+            mode=WorkerMode.PAPER.value,
+            status=(
+                WorkerCycleStatus.RECOVERY_COMPLETE.value
+                if combined_safe
+                else WorkerCycleStatus.BLOCKED.value
+            ),
+            reason_codes=(
+                ("EXISTING_INTENTS_RECOVERED",)
+                if combined_safe
+                else tuple(
+                    dict.fromkeys(
+                        (
+                            *(() if recovery_safe else ("EXISTING_INTENT_REQUIRES_ATTENTION",)),
+                            *exit_result.reason_codes,
+                        )
+                    )
+                )
+            ),
+            recovered_intents=len(work_items),
+            claimed_new_intent=False,
+            submission_attempted=any(
+                result.entry_submission_attempted for result in recovery_results
+            ),
+            review_states=review_states,
+        ), exit_result)
+
+    if not exit_result.stable:
+        return _with_exit_result(
+            _report(
+                WorkerMode.PAPER,
+                WorkerCycleStatus.BLOCKED,
+                exit_result.reason_codes or ("EXISTING_EXIT_REQUIRES_ATTENTION",),
+            ),
+            exit_result,
+        )
+
+    if not runtime.safety.safe_for_new_claim:
+        return _with_exit_result(_report(
+            WorkerMode.PAPER,
+            WorkerCycleStatus.BLOCKED,
+            ("SAFE_NEW_CLAIM_NOT_INTEGRATED",),
+        ), exit_result)
+
+    if not preflight.safe_for_new_entry or not _preflight_snapshot_fresh(preflight, now):
+        return _with_exit_result(_report(
+            WorkerMode.PAPER,
+            WorkerCycleStatus.BLOCKED,
+            _preflight_reason_codes(preflight, now),
+        ), exit_result)
+
+    account = preflight.account
+    checkpoint_id = preflight.checkpoint_id
+    known_orders_hash = preflight.known_terminal_recent_orders_snapshot_hash
+    recent_orders_hash = preflight.recent_order_semantic_snapshot_hash
+    candidate_plan = preflight.candidate_plan
+    if (
+        account is None
+        or checkpoint_id is None
+        or candidate_plan is None
+        or known_orders_hash is None
+        or recent_orders_hash is None
+    ):
+        return _with_exit_result(_report(
+            WorkerMode.PAPER,
+            WorkerCycleStatus.BLOCKED,
+            ("ACCOUNT_SNAPSHOT_MISSING",),
+        ), exit_result)
+    claimed = runtime.claims.claim_next(
+        now=now,
+        submission_enabled=settings.paper_order_submission_enabled,
+        account=account,
+        checkpoint_id=checkpoint_id,
+        known_terminal_recent_orders_snapshot_hash=known_orders_hash,
+        recent_order_semantic_snapshot_hash=recent_orders_hash,
+        candidate_plan=candidate_plan,
+        gates=gates,
+        approval=approval,
+        regular_session_open=preflight.market_session_open,
+    )
+    if claimed is None:
+        return _with_exit_result(_report(
+            WorkerMode.PAPER,
+            WorkerCycleStatus.IDLE,
+            ("NO_TRIGGERED_PLAN",),
+        ), exit_result)
+    runtime.exit_initializer.initialize_exit(
+        plan=claimed.plan,
+        exit=new_paper_exit(claimed.plan),
+        recorded_at=now,
+    )
+    if claimed.plan.decision_hash in exit_owned_plans:
+        return _with_exit_result(WorkerCycleReport(
+            mode=WorkerMode.PAPER.value,
+            status=WorkerCycleStatus.FAILED_CLOSED.value,
+            reason_codes=("CLAIM_SOURCE_EXIT_OWNERSHIP_VIOLATION",),
+            recovered_intents=0,
+            claimed_new_intent=True,
+            submission_attempted=False,
+            review_states=(claimed.execution.state.value,),
+        ), exit_result)
+    if not _account_allows_plan(account, claimed.plan):
+        return _with_exit_result(WorkerCycleReport(
+            mode=WorkerMode.PAPER.value,
+            status=WorkerCycleStatus.FAILED_CLOSED.value,
+            reason_codes=("CLAIM_SOURCE_ACCOUNT_POLICY_VIOLATION",),
+            recovered_intents=0,
+            claimed_new_intent=True,
+            submission_attempted=False,
+            review_states=(claimed.execution.state.value,),
+        ), exit_result)
+    observation = claimed.activation_observation
+    if observation is None:
+        return _with_exit_result(WorkerCycleReport(
+            mode=WorkerMode.PAPER.value,
+            status=WorkerCycleStatus.FAILED_CLOSED.value,
+            reason_codes=("CLAIMED_ACTIVATION_EVIDENCE_MISSING",),
+            recovered_intents=0,
+            claimed_new_intent=True,
+            submission_attempted=False,
+            review_states=(claimed.execution.state.value,),
+        ), exit_result)
+    result = runtime.execution_workflow.activate(
+        plan=claimed.plan,
+        execution=claimed.execution,
+        gates=gates,
+        approval=approval,
+        now=now,
+        regular_session_open=preflight.market_session_open,
+        activation_observation=observation,
+    )
+    return _with_exit_result(WorkerCycleReport(
+        mode=WorkerMode.PAPER.value,
+        status=WorkerCycleStatus.PAPER_CYCLE_COMPLETE.value,
+        reason_codes=(
+            ()
+            if not result.review.eligibility_reasons
+            else ("ENTRY_WORKFLOW_REVIEW_REQUIRED",)
+        ),
+        recovered_intents=0,
+        claimed_new_intent=True,
+        submission_attempted=result.entry_submission_attempted,
+        review_states=(result.execution.state.value,),
+    ), exit_result)
+
+
+def _run_exit_supervision(
+    *,
+    recovery: PaperExitRecoverySource,
+    observations: PaperExitObservationSource,
+    application: PaperExitApplicationRunner,
+    settings: Settings,
+    now: datetime,
+) -> PaperExitSupervisorResult:
+    batch = recovery.recoverable_exit_work(now=now)
+    if not batch.work_items:
+        return PaperExitSupervisorResult()
+
+    states: list[str] = []
+    statuses: list[str] = []
+    codes: list[str] = []
+    broker_calls = 0
+    all_stable = True
+    gates = PaperExitApplicationGates(
+        provider_connectivity_enabled=settings.provider_connectivity_enabled,
+        paper_order_submission_enabled=settings.paper_order_submission_enabled,
+    )
+    for work in batch.work_items:
+        states.append(work.exit.phase.value)
+        facts = observations.facts_for_exit(
+            plan=work.plan,
+            exit=work.exit,
+            now=now,
+        )
+        if facts is None:
+            all_stable = False
+            statuses.append(ExitApplicationStatus.BLOCKED.value)
+            codes.append("EXIT_FACTS_UNAVAILABLE")
+            continue
+        if not _exit_facts_are_current(work, facts, now):
+            all_stable = False
+            statuses.append(ExitApplicationStatus.BLOCKED.value)
+            codes.append("EXIT_FACTS_INCOMPLETE_OR_STALE")
+            continue
+        observation_codes = application.record_broker_observations(
+            broker_snapshot=facts.broker_snapshot,
+            observed_at=facts.observation.broker_observed_at,
+        )
+        if observation_codes:
+            all_stable = False
+            statuses.append(ExitApplicationStatus.BLOCKED.value)
+            codes.extend(observation_codes)
+            continue
+        if work.exit.phase is PaperExitPhase.QUARANTINED:
+            all_stable = False
+            statuses.append(ExitApplicationStatus.QUARANTINED.value)
+            codes.append("EXISTING_EXIT_QUARANTINED")
+            continue
+
+        actionable_chain = any(
+            item.should_dispatch or item.requires_lookup for item in work.dispatches
+        )
+        if work.dispatches:
+            recovered = application.recover(
+                plan=work.plan,
+                previous_exit=work.previous_exit,
+                transition=work.transition,
+                dispatches=work.dispatches,
+                broker_snapshot=facts.broker_snapshot,
+                gates=gates,
+                now=now,
+            )
+            broker_calls += recovered.broker_calls
+            if recovered.status is not ExitApplicationStatus.APPLIED:
+                all_stable = False
+                states[-1] = recovered.exit.phase.value
+                statuses.append(recovered.status.value)
+                codes.extend(recovered.discrepancy_codes)
+                continue
+            if actionable_chain:
+                all_stable = False
+                statuses.append(recovered.status.value)
+                codes.append("EXISTING_EXIT_ACTION_CHAIN_ADVANCED")
+                continue
+
+        transition = apply_exit_observation(work.exit, work.plan, facts.observation)
+        applied = application.apply(
+            plan=work.plan,
+            previous_exit=work.exit,
+            transition=transition,
+            broker_snapshot=facts.broker_snapshot,
+            gates=gates,
+            now=now,
+        )
+        broker_calls += applied.broker_calls
+        states[-1] = applied.exit.phase.value
+        statuses.append(applied.status.value)
+        if not _exit_application_is_stable(applied):
+            all_stable = False
+            codes.extend(applied.discrepancy_codes)
+            if not applied.discrepancy_codes:
+                codes.append("EXISTING_EXIT_REQUIRES_ATTENTION")
+
+    return PaperExitSupervisorResult(
+        recovered_exits=len(batch.work_items),
+        stable=all_stable,
+        reason_codes=tuple(dict.fromkeys(codes)),
+        exit_states=tuple(states),
+        application_statuses=tuple(statuses),
+        broker_calls=broker_calls,
+        owned_plan_decision_hashes=tuple(
+            work.plan.decision_hash
+            for work, state in zip(batch.work_items, states, strict=True)
+            if _exit_owns_execution(work, state)
+        ),
+    )
+
+
+def _exit_facts_are_current(
+    work: PaperExitRecoveryWork,
+    facts: PaperExitCycleFacts,
+    now: datetime,
+) -> bool:
+    observation = facts.observation
+    snapshot = facts.broker_snapshot
+    if (
+        observation.setup_key != work.plan.setup_key
+        or observation.plan_decision_hash != work.plan.decision_hash
+        or observation.symbol != work.plan.symbol
+        or observation.entry_client_order_id != work.exit.entry_client_order_id
+        or not observation.broker_snapshot_complete
+        or not observation.event_snapshot_current
+        or not observation.market_snapshot_current
+        or not snapshot.complete
+    ):
+        return False
+    for observed_at in (
+        observation.observed_at,
+        observation.broker_observed_at,
+        snapshot.observed_at,
+        observation.last_trade_at,
+    ):
+        if observed_at.tzinfo is None or observed_at.utcoffset() is None:
+            return False
+        age = now - observed_at
+        if not timedelta(0) <= age <= MAX_EXIT_FACT_AGE:
+            return False
+    return True
+
+
+def _exit_application_is_stable(result: PaperExitApplicationResult) -> bool:
+    return bool(
+        result.status is ExitApplicationStatus.APPLIED
+        and not result.discrepancy_codes
+        and result.exit.phase
+        in {
+            PaperExitPhase.INITIAL_PROTECTION,
+            PaperExitPhase.RUNNER,
+            PaperExitPhase.CLOSED,
+        }
+    )
+
+
+def _exit_owns_execution(work: PaperExitRecoveryWork, state: str) -> bool:
+    if state in {
+        PaperExitPhase.INITIAL_PROTECTION.value,
+        PaperExitPhase.FIRST_REDUCTION_PENDING.value,
+        PaperExitPhase.RUNNER.value,
+        PaperExitPhase.RUNNER_STOP_PENDING.value,
+        PaperExitPhase.FULL_EXIT_PENDING.value,
+        PaperExitPhase.PROTECTIVE_EXIT_PENDING.value,
+        PaperExitPhase.CLOSED.value,
+    }:
+        return True
+    return bool(
+        state == PaperExitPhase.QUARANTINED.value
+        and work.exit.frozen_entry_quantity > 0
+        and work.exit.previous_confirmed_stop is not None
+    )
+
+
+def _with_exit_result(
+    report: WorkerCycleReport, result: PaperExitSupervisorResult
+) -> WorkerCycleReport:
+    return replace(
+        report,
+        recovered_exits=result.recovered_exits,
+        exit_states=result.exit_states,
+        exit_application_statuses=result.application_statuses,
+        exit_broker_calls=result.broker_calls,
+    )
+
+
+def _execution_gates(
+    settings: Settings, preflight: PaperCyclePreflight
+) -> PaperExecutionGates:
+    return PaperExecutionGates(
+        provider_connectivity_enabled=settings.provider_connectivity_enabled,
+        paper_order_submission_enabled=settings.paper_order_submission_enabled,
+        live_execution_enabled=settings.live_execution_enabled,
+        data_eligible=preflight.data_eligible,
+        event_eligible=preflight.event_eligible,
+        research_eligible=preflight.research_eligible,
+        cash_eligible=preflight.account_complete
+        and preflight.account_eligible
+        and preflight.cash_eligible,
+        exposure_eligible=preflight.exposure_eligible,
+        broker_policy_eligible=preflight.account_complete
+        and preflight.account_eligible
+        and preflight.broker_policy_eligible,
+        reconciliation_clean=preflight.reconciliation_complete
+        and preflight.reconciliation_clear
+        and preflight.bootstrap_clear,
+        kill_switch_engaged=preflight.kill_switch_engaged,
+    )
+
+
+def _recovery_is_stable(result: PaperExecutionWorkflowResult) -> bool:
+    return (
+        result.reconciliation.clean
+        and result.execution.state
+        not in {
+            PaperExecutionState.SUBMISSION_UNCERTAIN,
+            PaperExecutionState.QUARANTINED,
+        }
+    )
+
+
+def _account_policy_eligible(account: AlpacaPaperAccount | None) -> bool:
+    return bool(
+        account is not None
+        and account.status == "ACTIVE"
+        and account.currency == "USD"
+        and not account.trading_blocked
+        and not account.account_blocked
+        and not account.trade_suspended_by_user
+        and account.equity.is_finite()
+        and account.equity > 0
+        and account.cash.is_finite()
+        and account.cash >= 0
+        and account.non_marginable_buying_power.is_finite()
+        and account.non_marginable_buying_power >= 0
+    )
+
+
+def _account_allows_plan(account: AlpacaPaperAccount, plan: PaperTradePlan) -> bool:
+    return bool(
+        _account_policy_eligible(account)
+        and plan.maximum_notional.is_finite()
+        and plan.maximum_notional > 0
+        and account.cash >= plan.maximum_notional
+        and account.non_marginable_buying_power >= plan.maximum_notional
+    )
+
+
+def _preflight_snapshot_fresh(preflight: PaperCyclePreflight, now: datetime) -> bool:
+    observed_at = preflight.broker_observed_at
+    if observed_at is None or not preflight.checkpoint_id:
+        return False
+    _require_aware(observed_at)
+    age = now - observed_at
+    return timedelta(0) <= age <= MAX_PREFLIGHT_AGE
+
+
+def _preflight_reason_codes(
+    preflight: PaperCyclePreflight, now: datetime
+) -> tuple[str, ...]:
+    reasons: list[str] = []
+    if not preflight.account_complete:
+        reasons.append("ACCOUNT_SNAPSHOT_INCOMPLETE")
+    if not preflight.account_eligible or not _account_policy_eligible(preflight.account):
+        reasons.append("ACCOUNT_POLICY_BLOCKED")
+    if not preflight.market_session_open:
+        reasons.append("MARKET_SESSION_CLOSED")
+    if not preflight.reconciliation_complete:
+        reasons.append("RECONCILIATION_INCOMPLETE")
+    if not preflight.reconciliation_clear:
+        reasons.append("RECONCILIATION_NOT_CLEAR")
+    if not preflight.bootstrap_clear:
+        reasons.append("BOOTSTRAP_NOT_CLEAR")
+    if not _preflight_snapshot_fresh(preflight, now):
+        reasons.append("PREFLIGHT_SNAPSHOT_NOT_FRESH")
+    if not preflight.data_eligible:
+        reasons.append("DATA_INELIGIBLE")
+    if not preflight.event_eligible:
+        reasons.append("EVENT_INELIGIBLE")
+    if not preflight.research_eligible:
+        reasons.append("RESEARCH_INELIGIBLE")
+    if not preflight.cash_eligible:
+        reasons.append("CASH_INELIGIBLE")
+    if not preflight.exposure_eligible:
+        reasons.append("EXPOSURE_INELIGIBLE")
+    if not preflight.broker_policy_eligible:
+        reasons.append("BROKER_POLICY_INELIGIBLE")
+    if preflight.kill_switch_engaged:
+        reasons.append("KILL_SWITCH_ENGAGED")
+    return tuple(reasons) or ("PAPER_PREFLIGHT_NOT_CLEAR",)
+
+
+def _require_aware(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Worker cycle timestamp must be timezone-aware.")
+
+
+def _report(
+    mode: WorkerMode, status: WorkerCycleStatus, reason_codes: tuple[str, ...]
+) -> WorkerCycleReport:
+    return WorkerCycleReport(
+        mode=mode.value,
+        status=status.value,
+        reason_codes=reason_codes,
+        recovered_intents=0,
+        claimed_new_intent=False,
+        submission_attempted=False,
+        review_states=(),
+    )
+
+
+def run_worker_loop(
+    *,
+    settings: Settings,
+    factory: WorkerRuntimeFactory,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    sleep: Callable[[float], None] = time.sleep,
+    emit: Callable[[str], None] = print,
+    poll_seconds: float = DEFAULT_POLL_SECONDS,
+    max_cycles: int | None = None,
+) -> None:
+    """Run sanitized cycles; a failed cycle never widens authorization."""
+    if poll_seconds <= 0:
+        raise ValueError("poll_seconds must be positive.")
+    completed = 0
+    while max_cycles is None or completed < max_cycles:
+        report = run_worker_cycle(settings=settings, factory=factory, now=clock())
+        emit(json.dumps(asdict(report), sort_keys=True))
+        completed += 1
+        if max_cycles is None or completed < max_cycles:
+            sleep(poll_seconds)
 
 
 def main() -> None:
-    settings = Settings.from_env()
-    print(
-        json.dumps(
-            {
-                "event": "worker_started",
-                "environment": settings.app_env,
-                "provider_connectivity_enabled": settings.provider_connectivity_enabled,
-                "paper_order_submission_enabled": settings.paper_order_submission_enabled,
-            },
-            sort_keys=True,
-        ),
-        flush=True,
-    )
-    while True:
-        time.sleep(30)
+    from swing_trading_assistant.plan_only_runtime import DefaultWorkerRuntimeFactory
+
+    run_worker_loop(settings=Settings.from_env(), factory=DefaultWorkerRuntimeFactory())
 
 
 if __name__ == "__main__":

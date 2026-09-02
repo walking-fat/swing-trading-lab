@@ -1,6 +1,6 @@
 """Immutable inputs and outputs for Champion V1."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 from enum import StrEnum
@@ -31,6 +31,7 @@ class SignalCandidate:
     pullback_depth: Decimal
     atr14: Decimal
     confirmation_count: int
+    confirmation_predicates: tuple[bool, bool, bool]
     entry_trigger: Decimal
     maximum_entry: Decimal
     initial_stop: Decimal
@@ -40,3 +41,4 @@ class SignalCandidate:
 class Evaluation:
     candidate: SignalCandidate | None
     rejection_reasons: tuple[str, ...]
+    decision_snapshot: dict[str, object] = field(default_factory=dict)

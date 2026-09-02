@@ -1,0 +1,981 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+from swing_trading_assistant.brokers import (
+    AlpacaPaperAmbiguousSubmission,
+    AlpacaPaperError,
+    AlpacaPaperOrder,
+    PaperOrderRequest,
+    PaperOrderSide,
+    client_order_id_for,
+)
+from swing_trading_assistant.execution import (
+    ApprovalStatus,
+    CommandKind,
+    ExecutionApproval,
+    ExecutionCommand,
+    PaperExecution,
+    PaperExecutionGates,
+    PaperExecutionState,
+    ReconciliationReport,
+    Transition,
+    new_paper_execution,
+)
+from swing_trading_assistant.ingestion import MarketSession
+from swing_trading_assistant.persistence import (
+    entry_client_order_id,
+    entry_intent_idempotency_key,
+)
+from swing_trading_assistant.planning import (
+    PaperTradePlan,
+    PortfolioSnapshot,
+    build_paper_trade_plan,
+)
+from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
+from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
+from swing_trading_assistant.workflows.paper_execution import (
+    DispatchOutcome,
+    JournaledDispatch,
+    PaperExecutionWorkflow,
+    activation_observation_from_alpaca,
+)
+
+NOW = datetime(2025, 3, 10, 14, 0, tzinfo=UTC)
+ORDER_ID = "11111111-1111-4111-8111-111111111111"
+STOP_ID = "22222222-2222-4222-8222-222222222222"
+
+
+def _plan() -> PaperTradePlan:
+    candidate = SignalCandidate(
+        pivot_session=date(2025, 3, 6),
+        signal_session=date(2025, 3, 7),
+        pivot_high=Decimal("100"),
+        pullback_low=Decimal("95"),
+        pullback_depth=Decimal("0.05"),
+        atr14=Decimal("2"),
+        confirmation_count=3,
+        confirmation_predicates=(True, True, True),
+        entry_trigger=Decimal("99.01"),
+        maximum_entry=Decimal("100.00"),
+        initial_stop=Decimal("94.50"),
+    )
+    sessions = (
+        MarketSession(
+            date(2025, 3, 10),
+            datetime(2025, 3, 10, 13, 30, tzinfo=UTC),
+            datetime(2025, 3, 10, 20, 0, tzinfo=UTC),
+        ),
+        MarketSession(
+            date(2025, 3, 11),
+            datetime(2025, 3, 11, 13, 30, tzinfo=UTC),
+            datetime(2025, 3, 11, 20, 0, tzinfo=UTC),
+        ),
+    )
+    plan = build_paper_trade_plan(
+        symbol="TEST",
+        candidate=candidate,
+        regime=Regime.GREEN,
+        portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+        activation_sessions=sessions,
+    )
+    assert plan is not None
+    return plan
+
+
+def _open_gates(**changes: bool) -> PaperExecutionGates:
+    values = {
+        "provider_connectivity_enabled": True,
+        "paper_order_submission_enabled": True,
+        "data_eligible": True,
+        "event_eligible": True,
+        "research_eligible": True,
+        "cash_eligible": True,
+        "exposure_eligible": True,
+        "broker_policy_eligible": True,
+        "reconciliation_clean": True,
+    }
+    values.update(changes)
+    return PaperExecutionGates(**values)
+
+
+def _alpaca_order(
+    execution: PaperExecution,
+    *,
+    status: str = "accepted",
+    filled: str = "0",
+    client_order_id: str | None = None,
+) -> AlpacaPaperOrder:
+    return AlpacaPaperOrder(
+        broker_order_id=ORDER_ID,
+        client_order_id=client_order_id or execution.client_order_id,
+        symbol="TEST",
+        quantity=Decimal(execution.requested_quantity),
+        filled_quantity=Decimal(filled),
+        side=PaperOrderSide.BUY,
+        order_type="limit",
+        time_in_force="day",
+        status=status,
+        limit_price=Decimal("100.00"),
+        stop_price=None,
+        submitted_at=NOW.isoformat(),
+        filled_at=None,
+        canceled_at=None,
+    )
+
+
+class FakeQuoteSource:
+    def __init__(self, events: list[str], *, symbol: str = "TEST") -> None:
+        self.events = events
+        self.symbol = symbol
+
+    def activation_snapshot(self, symbol: str) -> AlpacaActivationSnapshot:
+        self.events.append(f"quote:{symbol}")
+        return AlpacaActivationSnapshot(
+            symbol=self.symbol,
+            feed="iex",
+            bid=Decimal("99.45"),
+            ask=Decimal("99.55"),
+            last_trade=Decimal("99.50"),
+            quote_at=NOW - timedelta(seconds=1),
+            trade_at=NOW - timedelta(seconds=1),
+            quote_conditions=("R",),
+            trade_conditions=("@",),
+        )
+
+
+class FakeJournal:
+    def __init__(
+        self,
+        events: list[str],
+        *,
+        entry_should_dispatch: bool = True,
+        entry_requires_lookup: bool = False,
+        followup_should_dispatch: bool = True,
+        followup_requires_lookup: bool = False,
+        sent_boundary_result: bool = True,
+    ) -> None:
+        self.events = events
+        self.entry_should_dispatch = entry_should_dispatch
+        self.entry_requires_lookup = entry_requires_lookup
+        self.followup_should_dispatch = followup_should_dispatch
+        self.followup_requires_lookup = followup_requires_lookup
+        self.sent_boundary_result = sent_boundary_result
+        self.reviews: list[object] = []
+        self._sequence = 0
+
+    def _prepared(
+        self,
+        command: ExecutionCommand,
+        *,
+        should_dispatch: bool = True,
+        requires_lookup: bool = False,
+    ) -> JournaledDispatch:
+        self._sequence += 1
+        return JournaledDispatch(
+            f"dispatch-{self._sequence}",
+            command,
+            should_dispatch,
+            True,
+            True,
+            True,
+            requires_lookup,
+        )
+
+    def prepare_entry_submission(self, **values: object) -> JournaledDispatch:
+        self.events.append("journal:intent+outbox+attempt")
+        return self._prepared(
+            values["command"],  # type: ignore[arg-type]
+            should_dispatch=self.entry_should_dispatch,
+            requires_lookup=self.entry_requires_lookup,
+        )
+
+    def journal_transition(self, **values: object) -> tuple[JournaledDispatch, ...]:
+        transition = values["transition"]
+        assert isinstance(transition, Transition)
+        self.events.append(f"journal:transition:{transition.execution.state.value}")
+        return tuple(
+            self._prepared(
+                command,
+                should_dispatch=self.followup_should_dispatch,
+                requires_lookup=self.followup_requires_lookup,
+            )
+            for command in transition.commands
+        )
+
+    def record_dispatch_outcome(self, **values: object) -> None:
+        outcome = values["outcome"]
+        assert isinstance(outcome, DispatchOutcome)
+        self.events.append(f"journal:outcome:{outcome.value}")
+
+    def mark_dispatch_sent(self, **values: object) -> bool:
+        self.events.append(f"journal:sent:{values['dispatch_id']}")
+        return self.sent_boundary_result
+
+    def reconciliation_report(self, **values: object) -> ReconciliationReport:
+        execution = values["execution"]
+        assert isinstance(execution, PaperExecution)
+        clean = not execution.discrepancy_codes and (
+            execution.protected_quantity >= execution.filled_quantity
+        )
+        return ReconciliationReport(
+            clean,
+            execution.discrepancy_codes,
+            execution.filled_quantity,
+            execution.filled_quantity if execution.broker_order_id else None,
+            execution.filled_quantity,
+            execution.protected_quantity,
+        )
+
+    def record_review(self, **values: object) -> None:
+        self.events.append("journal:review")
+        self.reviews.append(values["report"])
+
+
+class FakeBroker:
+    def __init__(self, events: list[str]) -> None:
+        self.events = events
+        self.entry_order: AlpacaPaperOrder | None = None
+        self.lookup_order: AlpacaPaperOrder | None = None
+        self.ambiguous_entry = False
+        self.reject_protection = False
+        self.reject_cancel = False
+        self.lookup_error = False
+        self.submissions: list[PaperOrderRequest] = []
+        self.client_orders: dict[str, AlpacaPaperOrder] = {}
+
+    def submit_order(self, order: PaperOrderRequest) -> AlpacaPaperOrder:
+        self.submissions.append(order)
+        self.events.append(f"broker:submit:{order.side.value}")
+        if order.side is PaperOrderSide.BUY:
+            if self.ambiguous_entry:
+                self.ambiguous_entry = False
+                raise AlpacaPaperAmbiguousSubmission("unknown")
+            assert self.entry_order is not None
+            return self.entry_order
+        if self.reject_protection:
+            raise AlpacaPaperError("rejected")
+        return AlpacaPaperOrder(
+            broker_order_id=STOP_ID,
+            client_order_id=client_order_id_for(order.idempotency_key),
+            symbol=order.symbol,
+            quantity=Decimal(order.quantity),
+            filled_quantity=Decimal(0),
+            side=PaperOrderSide.SELL,
+            order_type="stop",
+            time_in_force="gtc",
+            status="accepted",
+            limit_price=None,
+            stop_price=order.stop_price,
+            submitted_at=NOW.isoformat(),
+            filled_at=None,
+            canceled_at=None,
+        )
+
+    def cancel_order(self, broker_order_id: str) -> None:
+        self.events.append(f"broker:cancel:{broker_order_id}")
+        if self.reject_cancel:
+            raise AlpacaPaperError("cancel outcome unknown")
+
+    def get_order(self, broker_order_id: str) -> AlpacaPaperOrder:
+        self.events.append(f"broker:get:{broker_order_id}")
+        assert self.lookup_order is not None
+        return self.lookup_order
+
+    def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder:
+        self.events.append(f"broker:lookup:{client_order_id}")
+        if self.lookup_error:
+            raise AlpacaPaperError("lookup unavailable")
+        if client_order_id in self.client_orders:
+            return self.client_orders[client_order_id]
+        assert self.lookup_order is not None
+        return self.lookup_order
+
+
+def _workflow(
+    events: list[str],
+    *,
+    symbol: str = "TEST",
+    entry_should_dispatch: bool = True,
+    entry_requires_lookup: bool = False,
+    followup_should_dispatch: bool = True,
+    followup_requires_lookup: bool = False,
+    sent_boundary_result: bool = True,
+) -> tuple[PaperExecutionWorkflow, FakeJournal, FakeBroker]:
+    journal = FakeJournal(
+        events,
+        entry_should_dispatch=entry_should_dispatch,
+        entry_requires_lookup=entry_requires_lookup,
+        followup_should_dispatch=followup_should_dispatch,
+        followup_requires_lookup=followup_requires_lookup,
+        sent_boundary_result=sent_boundary_result,
+    )
+    broker = FakeBroker(events)
+    workflow = PaperExecutionWorkflow(
+        journal=journal,
+        quote_source=FakeQuoteSource(events, symbol=symbol),
+        broker=broker,
+    )
+    return workflow, journal, broker
+
+
+def test_default_and_plan_only_gates_make_zero_external_calls() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    for gates in (
+        PaperExecutionGates(),
+        _open_gates(paper_order_submission_enabled=False),
+    ):
+        events: list[str] = []
+        workflow, journal, broker = _workflow(events)
+        result = workflow.activate(
+            plan=plan,
+            execution=execution,
+            gates=gates,
+            approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+            now=NOW,
+            regular_session_open=True,
+        )
+        assert not any(event.startswith(("quote:", "broker:")) for event in events)
+        assert broker.submissions == []
+        assert result.broker_calls == 0
+        assert len(journal.reviews) == 1
+
+
+def test_entry_is_durably_prepared_before_one_submit_and_identity_matches_adapter() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    )
+    assert events.index("journal:intent+outbox+attempt") < events.index("broker:submit:buy")
+    assert events.index("journal:sent:dispatch-1") < events.index("broker:submit:buy")
+    assert len(broker.submissions) == 1
+    request = broker.submissions[0]
+    assert request.idempotency_key == f"paper-entry:{plan.decision_hash}"
+    assert request.idempotency_key == entry_intent_idempotency_key(plan.decision_hash)
+    assert client_order_id_for(request.idempotency_key) == execution.client_order_id
+    assert execution.client_order_id == entry_client_order_id(plan.decision_hash)
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+
+
+def test_claimed_activation_uses_exact_evidence_without_a_second_quote_read() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+    observation = activation_observation_from_alpaca(
+        AlpacaActivationSnapshot(
+            symbol=plan.symbol,
+            feed="iex",
+            bid=Decimal("99.45"),
+            ask=Decimal("99.55"),
+            last_trade=Decimal("99.50"),
+            quote_at=NOW - timedelta(seconds=1),
+            trade_at=NOW - timedelta(seconds=1),
+            quote_conditions=("R",),
+            trade_conditions=("@",),
+        ),
+        observed_at=NOW,
+        regular_session_open=True,
+    )
+
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+        activation_observation=observation,
+    )
+
+    assert not any(event.startswith("quote:") for event in events)
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+
+
+def test_ps_004_durable_sent_entry_is_looked_up_and_never_reposts() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events, sent_boundary_result=False)
+    broker.lookup_order = _alpaca_order(execution)
+
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    )
+
+    assert broker.submissions == []
+    assert f"broker:lookup:{execution.client_order_id}" in events
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+    assert result.broker_calls == 1
+
+
+def test_ps_004_persisted_sent_entry_replay_is_lookup_only() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(
+        events,
+        entry_should_dispatch=False,
+        entry_requires_lookup=True,
+    )
+    broker.lookup_order = _alpaca_order(execution)
+
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    )
+
+    assert broker.submissions == []
+    assert not any(event.startswith("journal:sent:") for event in events)
+    assert f"broker:lookup:{execution.client_order_id}" in events
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+    assert result.broker_calls == 1
+
+
+def test_ps_004_unresolved_entry_replay_journals_uncertain_state() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(
+        events,
+        entry_should_dispatch=False,
+        entry_requires_lookup=True,
+        followup_should_dispatch=False,
+    )
+    broker.lookup_error = True
+
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    )
+
+    assert broker.submissions == []
+    assert "journal:outcome:UNKNOWN" in events
+    assert "journal:transition:SUBMISSION_UNCERTAIN" in events
+    assert result.execution.state is PaperExecutionState.SUBMISSION_UNCERTAIN
+    assert result.broker_calls == 1
+
+
+def test_worker_recovers_persisted_sent_entry_with_lookup_only() -> None:
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan),
+        state=PaperExecutionState.SUBMISSION_PENDING,
+        submission_requested=True,
+    )
+    command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY,
+        f"paper-entry:{plan.decision_hash}",
+        plan.quantity,
+        maximum_limit_price=plan.maximum_entry,
+        order_type="LIMIT",
+        time_in_force="DAY",
+    )
+    dispatch = JournaledDispatch(
+        "persisted-entry-dispatch",
+        command,
+        False,
+        True,
+        True,
+        True,
+        requires_lookup=True,
+    )
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.lookup_order = _alpaca_order(execution)
+
+    result = workflow.recover_entry_dispatches(
+        plan=plan,
+        execution=execution,
+        dispatches=(dispatch,),
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+    )
+
+    assert broker.submissions == []
+    assert not any(event.startswith("journal:sent:") for event in events)
+    assert events.count(f"broker:lookup:{execution.client_order_id}") == 1
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+    assert result.broker_calls == 1
+    assert result.entry_submission_attempted is False
+
+
+def test_worker_may_send_genuinely_pending_entry_once_after_sent_boundary() -> None:
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan),
+        state=PaperExecutionState.SUBMISSION_PENDING,
+        submission_requested=True,
+    )
+    command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY,
+        f"paper-entry:{plan.decision_hash}",
+        plan.quantity,
+        maximum_limit_price=plan.maximum_entry,
+        order_type="LIMIT",
+        time_in_force="DAY",
+    )
+    dispatch = JournaledDispatch(
+        "persisted-entry-dispatch",
+        command,
+        True,
+        True,
+        True,
+        True,
+    )
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+
+    result = workflow.recover_entry_dispatches(
+        plan=plan,
+        execution=execution,
+        dispatches=(dispatch,),
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+    )
+
+    assert events.index("journal:sent:persisted-entry-dispatch") < events.index(
+        "broker:submit:buy"
+    )
+    assert len(broker.submissions) == 1
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+    assert result.entry_submission_attempted is True
+
+
+def test_pending_recovery_respects_current_kill_switch_without_broker_side_effect() -> None:
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan),
+        state=PaperExecutionState.SUBMISSION_PENDING,
+        submission_requested=True,
+    )
+    command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY,
+        f"paper-entry:{plan.decision_hash}",
+        plan.quantity,
+        maximum_limit_price=plan.maximum_entry,
+        order_type="LIMIT",
+        time_in_force="DAY",
+    )
+    dispatch = JournaledDispatch(
+        "persisted-entry-dispatch",
+        command,
+        True,
+        True,
+        True,
+        True,
+    )
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+
+    result = workflow.recover_entry_dispatches(
+        plan=plan,
+        execution=execution,
+        dispatches=(dispatch,),
+        gates=_open_gates(kill_switch_engaged=True),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+    )
+
+    assert broker.submissions == []
+    assert not any(event.startswith(("broker:", "journal:sent:")) for event in events)
+    assert result.broker_calls == 0
+    assert result.entry_submission_attempted is False
+
+
+def test_ps_004_sent_protection_and_cancel_recover_by_lookup_without_replay() -> None:
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan),
+        state=PaperExecutionState.CANCEL_PENDING,
+        submission_requested=True,
+        broker_order_id=ORDER_ID,
+        filled_quantity=2,
+        cancel_requested=True,
+        risk_increase_frozen=True,
+    )
+    protection_key = f"protect:{execution.client_order_id}:2"
+    protection = JournaledDispatch(
+        "persisted-protection",
+        ExecutionCommand(
+            CommandKind.ENSURE_PROTECTIVE_STOP,
+            protection_key,
+            2,
+            broker_order_id=ORDER_ID,
+            order_type="STOP_MARKET",
+            time_in_force="GTC",
+            protective_stop_price=plan.initial_stop,
+        ),
+        False,
+        True,
+        True,
+        True,
+        requires_lookup=True,
+    )
+    cancel = JournaledDispatch(
+        "persisted-cancel",
+        ExecutionCommand(
+            CommandKind.CANCEL_ENTRY_REMAINDER,
+            f"cancel:{execution.client_order_id}:protection-pending",
+            execution.remaining_quantity,
+            broker_order_id=ORDER_ID,
+        ),
+        False,
+        True,
+        True,
+        True,
+        requires_lookup=True,
+    )
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    protection_client_id = client_order_id_for(protection_key)
+    broker.client_orders[protection_client_id] = AlpacaPaperOrder(
+        broker_order_id=STOP_ID,
+        client_order_id=protection_client_id,
+        symbol=plan.symbol,
+        quantity=Decimal(2),
+        filled_quantity=Decimal(0),
+        side=PaperOrderSide.SELL,
+        order_type="stop",
+        time_in_force="gtc",
+        status="accepted",
+        limit_price=None,
+        stop_price=plan.initial_stop,
+        submitted_at=NOW.isoformat(),
+        filled_at=None,
+        canceled_at=None,
+    )
+    broker.lookup_order = _alpaca_order(
+        execution, status="partially_filled", filled="2"
+    )
+
+    result = workflow.recover_entry_dispatches(
+        plan=plan,
+        execution=execution,
+        dispatches=(cancel, protection),
+        gates=_open_gates(kill_switch_engaged=True),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+    )
+
+    assert broker.submissions == []
+    assert not any(event.startswith("broker:cancel:") for event in events)
+    assert not any(event.startswith("journal:sent:") for event in events)
+    assert events.index(f"broker:lookup:{protection_client_id}") < events.index(
+        f"broker:get:{ORDER_ID}"
+    )
+    assert result.execution.protected_quantity == 2
+    assert result.entry_submission_attempted is False
+
+
+def test_pending_protection_precedes_cancel_across_each_sent_boundary() -> None:
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan),
+        state=PaperExecutionState.CANCEL_PENDING,
+        submission_requested=True,
+        broker_order_id=ORDER_ID,
+        filled_quantity=2,
+        cancel_requested=True,
+        risk_increase_frozen=True,
+    )
+    protection = JournaledDispatch(
+        "persisted-protection",
+        ExecutionCommand(
+            CommandKind.ENSURE_PROTECTIVE_STOP,
+            f"protect:{execution.client_order_id}:2",
+            2,
+            broker_order_id=ORDER_ID,
+            order_type="STOP_MARKET",
+            time_in_force="GTC",
+            protective_stop_price=plan.initial_stop,
+        ),
+        True,
+        True,
+        True,
+        True,
+    )
+    cancel = JournaledDispatch(
+        "persisted-cancel",
+        ExecutionCommand(
+            CommandKind.CANCEL_ENTRY_REMAINDER,
+            f"cancel:{execution.client_order_id}:protection-pending",
+            execution.remaining_quantity,
+            broker_order_id=ORDER_ID,
+        ),
+        True,
+        True,
+        True,
+        True,
+    )
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+
+    result = workflow.recover_entry_dispatches(
+        plan=plan,
+        execution=execution,
+        dispatches=(cancel, protection),
+        gates=_open_gates(kill_switch_engaged=True, exposure_eligible=False),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+    )
+
+    assert events.index("journal:sent:persisted-protection") < events.index(
+        "broker:submit:sell"
+    )
+    assert events.index("broker:submit:sell") < events.index(
+        "journal:sent:persisted-cancel"
+    )
+    assert events.index("journal:sent:persisted-cancel") < events.index(
+        f"broker:cancel:{ORDER_ID}"
+    )
+    assert result.execution.protected_quantity == 2
+    assert result.entry_submission_attempted is False
+
+
+def test_replayed_journal_does_not_dispatch_a_second_submit() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events, entry_should_dispatch=False)
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    )
+    assert result.execution.submission_requested
+    assert broker.submissions == []
+    assert not any(event.startswith("broker:") for event in events)
+
+
+def test_ambiguous_submit_is_looked_up_by_exact_client_id_without_resubmit() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.ambiguous_entry = True
+    broker.lookup_order = _alpaca_order(execution)
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    )
+    assert [request.side for request in broker.submissions] == [PaperOrderSide.BUY]
+    assert f"broker:lookup:{execution.client_order_id}" in events
+    assert events.index("journal:outcome:UNKNOWN") < events.index(
+        f"broker:lookup:{execution.client_order_id}"
+    )
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+    assert result.broker_calls == 2
+
+
+def test_partial_fill_journals_then_protects_before_canceling_remainder() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+    submitted = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    ).execution
+    events.clear()
+    broker.submissions.clear()
+    broker.lookup_order = _alpaca_order(submitted, status="partially_filled", filled="2")
+    result = workflow.reconcile(
+        plan=plan,
+        execution=submitted,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW + timedelta(seconds=2),
+    )
+    transition_index = events.index("journal:transition:PARTIALLY_FILLED")
+    protect_index = events.index("broker:submit:sell")
+    cancel_index = events.index(f"broker:cancel:{ORDER_ID}")
+    assert transition_index < protect_index < cancel_index
+    assert result.execution.filled_quantity == 2
+    assert result.execution.protected_quantity == 2
+    assert not result.execution.risk_increase_frozen
+    assert broker.submissions[0].side is PaperOrderSide.SELL
+    assert broker.submissions[0].quantity == 2
+
+
+def test_ps_004_sent_followups_recover_with_reads_and_no_mutation_replay() -> None:
+    plan = _plan()
+    initial_execution = new_paper_execution(plan)
+    setup_events: list[str] = []
+    setup_workflow, _, setup_broker = _workflow(setup_events)
+    setup_broker.entry_order = _alpaca_order(initial_execution)
+    submitted = setup_workflow.activate(
+        plan=plan,
+        execution=initial_execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    ).execution
+
+    events: list[str] = []
+    workflow, _, broker = _workflow(
+        events,
+        followup_should_dispatch=False,
+        followup_requires_lookup=True,
+    )
+    broker.lookup_order = _alpaca_order(
+        submitted, status="partially_filled", filled="2"
+    )
+    protection_key = f"protect:{submitted.client_order_id}:2"
+    protection_client_id = client_order_id_for(protection_key)
+    broker.client_orders[protection_client_id] = AlpacaPaperOrder(
+        broker_order_id=STOP_ID,
+        client_order_id=protection_client_id,
+        symbol=plan.symbol,
+        quantity=Decimal(2),
+        filled_quantity=Decimal(0),
+        side=PaperOrderSide.SELL,
+        order_type="stop",
+        time_in_force="gtc",
+        status="accepted",
+        limit_price=None,
+        stop_price=plan.initial_stop,
+        submitted_at=NOW.isoformat(),
+        filled_at=None,
+        canceled_at=None,
+    )
+
+    result = workflow.reconcile(
+        plan=plan,
+        execution=submitted,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW + timedelta(seconds=2),
+    )
+
+    assert broker.submissions == []
+    assert not any(event.startswith("broker:cancel:") for event in events)
+    assert not any(event.startswith("journal:sent:") for event in events)
+    assert f"broker:lookup:{protection_client_id}" in events
+    assert events.count(f"broker:get:{ORDER_ID}") == 2
+    assert result.execution.protected_quantity == 2
+    assert result.execution.state is PaperExecutionState.CANCEL_PENDING
+    assert result.broker_calls == 3
+
+
+def test_cancel_error_after_sent_is_unknown_not_a_proven_rejection() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+    submitted = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    ).execution
+    events.clear()
+    broker.submissions.clear()
+    broker.reject_cancel = True
+    broker.lookup_order = _alpaca_order(submitted, status="partially_filled", filled="2")
+
+    workflow.reconcile(
+        plan=plan,
+        execution=submitted,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW + timedelta(seconds=2),
+    )
+
+    cancel_index = events.index(f"broker:cancel:{ORDER_ID}")
+    assert "journal:outcome:UNKNOWN" in events[cancel_index + 1 :]
+    assert "journal:outcome:REJECTED" not in events[cancel_index + 1 :]
+
+
+def test_untrusted_snapshot_symbol_cannot_reach_broker() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events, symbol="WRONG")
+    result = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    )
+    assert result.eligibility.reasons == ("ACTIVATION_SYMBOL_MISMATCH",)
+    assert broker.submissions == []
+    assert not any(event.startswith("broker:") for event in events)
+
+
+def test_protection_rejection_quarantines_but_still_cancels_entry_remainder() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+    submitted = workflow.activate(
+        plan=plan,
+        execution=execution,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW,
+        regular_session_open=True,
+    ).execution
+    events.clear()
+    broker.submissions.clear()
+    broker.reject_protection = True
+    broker.lookup_order = _alpaca_order(submitted, status="partially_filled", filled="2")
+    result = workflow.reconcile(
+        plan=plan,
+        execution=submitted,
+        gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        now=NOW + timedelta(seconds=2),
+    )
+    assert events.index("broker:submit:sell") < events.index(f"broker:cancel:{ORDER_ID}")
+    assert result.execution.state is PaperExecutionState.QUARANTINED
+    assert result.execution.risk_increase_frozen
+    assert "PROTECTIVE_SUBMISSION_REJECTED" in result.execution.discrepancy_codes

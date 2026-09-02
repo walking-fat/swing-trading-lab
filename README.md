@@ -12,10 +12,33 @@ progressively easier to execute.
 ## Current status
 
 The accepted product, architecture, risk policy, and Champion V1 strategy are
-documented. M0 implementation is in progress: the repository, local Docker
-Compose/PostgreSQL foundation, migrations, configuration safety gates, and
-read-only provider adapters now exist. No production infrastructure,
-credentials, or Live execution code exists.
+documented. The current M1/M2 increment implements normalized daily-bar
+ingestion, deterministic Champion evaluation and ranking, immutable Paper Trade
+Plans, quote activation, a journal-first Alpaca Paper order lifecycle,
+broker-observed reconciliation, circuit breakers, append-only audits, database
+readiness, and strict provider boundaries. The OpenAI Responses adapter is
+limited to structured research and explanation.
+
+The broker-application slice covers entry, partial-fill protection, entry
+remainder cancellation, and journal-first application and recovery of Champion
+exit actions. A pure, deterministic Champion exit state machine covers the
+`+1.5R` reduction, runner stop, earnings exit, and holding-day-10 rules. The
+default unattended Paper worker now composes verified database candidate context
+and a bounded typed exit-observation source. All execution gates remain disabled
+by default, and the composition has not had an online Paper canary, so this must
+not be described as full Champion Paper validation.
+
+Offline tests and static Alembic SQL generation pass. Docker/PostgreSQL startup,
+online migrations, and real provider smoke tests remain locally unverified
+because Docker is unavailable in the current development environment and the
+active worktree intentionally has no `.env`. The Paper submission path exists
+but is disabled by default, requires `APP_ENV=paper`, a separate connectivity
+gate, fresh complete reconciliation, and an explicitly armed broker client.
+Live execution remains rejected at startup and has no implementation path.
+
+Every execution defect and credible failure mode is assigned a permanent
+scenario ID in the Paper Safety Scenario Catalog. Applicable scenario tests are
+release requirements for every strategy or execution change.
 
 ## V1 operating model
 
@@ -29,8 +52,10 @@ credentials, or Live execution code exists.
   accounts are available
 - Live broker: Robinhood Agentic Cash
 - Paper execution: autonomous and continuously running
-- Live entries and risk-increasing changes: explicit human approval required
-- Live risk-reducing exits: may be preauthorized inside an approved Trade Plan
+- Live account: decision support only; the owner manually decides and places every
+  buy, sell, or hold action
+- Future Live automation: out of scope unless accepted as a separate decision and
+  implemented behind new capability and safety reviews
 - Data: Massive Starter plus official public sources
 - AI: a structured research and explanation layer, not an autonomous strategy
   author
@@ -46,6 +71,8 @@ credentials, or Live execution code exists.
 - [Delivery Plan and Decision Register](docs/06-delivery-plan-and-decision-register.md)
 - [Champion V1 Strategy](docs/07-champion-v1-strategy.md)
 - [M1 Low-Level Design](docs/08-m1-low-level-design.md)
+- [Paper Safety Scenario Catalog](docs/10-paper-safety-scenario-catalog.md)
+- [Offline Verification Report](docs/11-offline-verification-report.md)
 - [External Account Setup](docs/setup/external-account-checklist.md)
 - [Local Development Setup](docs/setup/local-development.md)
 - [Architecture Decision Records](docs/decisions/README.md)
@@ -55,11 +82,12 @@ credentials, or Live execution code exists.
 1. Documentation, decision register, and acceptance criteria
 2. Repository skeleton, local Docker Compose, PostgreSQL, and migrations
 3. Massive market-data ingestion and normalized market calendar
-4. Strategy engine and autonomous Alpaca Paper vertical slice
-5. Reconciliation, evaluation, notifications, and circuit breakers
-6. Read-only dashboard for Today, Research, Paper Lab, and Reviews
-7. Robinhood read/reconciliation integration
-8. Approval-gated Live Canary execution
+4. Strategy evaluation and audited, plan-only Alpaca Paper vertical slice
+5. Reviewed Paper order lifecycle and autonomous submission gate
+6. Reconciliation, evaluation, notifications, and circuit breakers
+7. Read-only dashboard for Today, Research, Paper Lab, and Reviews
+8. Robinhood read-only reconciliation and manual decision support
+9. Reconsider any Live automation only through a separate future decision
 
 Paper trading should begin as early as safely possible and continue while the
 dashboard and live integration are being built.

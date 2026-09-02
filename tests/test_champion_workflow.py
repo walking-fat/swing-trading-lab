@@ -1,0 +1,151 @@
+import unittest
+import uuid
+from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
+from zoneinfo import ZoneInfo
+
+from swing_trading_assistant.ingestion import MarketSession
+from swing_trading_assistant.persistence import PersistedOutcome
+from swing_trading_assistant.planning import PortfolioSnapshot
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.workflows import ChampionDailyWorkflow
+
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+def _sessions(count: int = 212) -> tuple[MarketSession, ...]:
+    result = []
+    start = date(2025, 1, 2)
+    for index in range(count):
+        session_date = start + timedelta(days=index)
+        result.append(
+            MarketSession(
+                session_date,
+                datetime.combine(session_date, time(9, 30), NEW_YORK).astimezone(UTC),
+                datetime.combine(session_date, time(16, 0), NEW_YORK).astimezone(UTC),
+            )
+        )
+    return tuple(result)
+
+
+def _raw(
+    session: MarketSession,
+    open_: Decimal,
+    high: Decimal,
+    low: Decimal,
+    close: Decimal,
+) -> dict[str, object]:
+    provider_time = datetime.combine(session.session_date, time(0), NEW_YORK).astimezone(UTC)
+    return {
+        "t": int(provider_time.timestamp() * 1000),
+        "o": str(open_),
+        "h": str(high),
+        "l": str(low),
+        "c": str(close),
+        "v": "10000000",
+    }
+
+
+def _sensor_response(symbol: str, sessions: tuple[MarketSession, ...]) -> MassiveDailyBarsResponse:
+    rows = []
+    for index, session in enumerate(sessions):
+        close = Decimal("100") + Decimal(index) * Decimal("0.5")
+        rows.append(_raw(session, close - 1, close + 1, close - 2, close))
+    return MassiveDailyBarsResponse(symbol, "OK", tuple(rows), {"status": "OK", "results": rows})
+
+
+def _candidate_response(
+    symbol: str, sessions: tuple[MarketSession, ...]
+) -> MassiveDailyBarsResponse:
+    rows = []
+    for index, session in enumerate(sessions[:204]):
+        close = Decimal("100") + Decimal(index) * Decimal("0.5")
+        rows.append(
+            _raw(
+                session,
+                close - Decimal("0.4"),
+                close + Decimal("0.8"),
+                close - Decimal("0.8"),
+                close,
+            )
+        )
+    fixtures = (
+        ("207", "220", "206", "216"),
+        ("215", "218", "214", "216"),
+        ("214", "216", "211", "213"),
+        ("212", "214", "208", "212"),
+        ("211", "215", "210", "213"),
+        ("212", "217", "211", "216"),
+    )
+    for session, values in zip(sessions[204:], fixtures, strict=True):
+        rows.append(_raw(session, *(Decimal(value) for value in values)))
+    return MassiveDailyBarsResponse(symbol, "OK", tuple(rows), {"status": "OK", "results": rows})
+
+
+class FakeSource:
+    def __init__(self, responses: dict[str, MassiveDailyBarsResponse]) -> None:
+        self.responses = responses
+
+    def daily_bars_response(self, symbol: str, start: date, end: date) -> MassiveDailyBarsResponse:
+        return self.responses[symbol]
+
+
+class FakeRepository:
+    def __init__(self) -> None:
+        self.outcomes: list[dict[str, object]] = []
+        self.sensors: list[str] = []
+
+    def persist_sensor_data(self, **values: object) -> bool:
+        self.sensors.append(str(values["symbol"]))
+        return True
+
+    def persist_outcome(self, **values: object) -> PersistedOutcome:
+        self.outcomes.append(values)
+        return PersistedOutcome(uuid.uuid4(), None, None, True, values["plan"] is not None)
+
+
+class ChampionWorkflowTest(unittest.TestCase):
+    def test_vertical_slice_publishes_one_plan_without_submission(self) -> None:
+        all_sessions = _sessions()
+        history = all_sessions[:210]
+        source = FakeSource(
+            {
+                "SPY": _sensor_response("SPY", history),
+                "QQQ": _sensor_response("QQQ", history),
+                "XLK": _sensor_response("XLK", history),
+                "TEST": _candidate_response("TEST", history),
+                "TWIN": _candidate_response("TWIN", history),
+                "FLAT": MassiveDailyBarsResponse(
+                    "FLAT",
+                    "OK",
+                    tuple(
+                        _raw(session, Decimal("100"), Decimal("101"), Decimal("99"), Decimal("100"))
+                        for session in history
+                    ),
+                    {"status": "OK"},
+                ),
+            }
+        )
+        repository = FakeRepository()
+        summary = ChampionDailyWorkflow(source, repository).run(
+            symbols=("TWIN", "TEST", "FLAT"),
+            history_sessions=history,
+            activation_sessions=(all_sessions[210], all_sessions[211]),
+            portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+            now=history[-1].close_at + timedelta(minutes=20),
+        )
+        self.assertEqual(repository.sensors, ["SPY", "QQQ", "XLK"])
+        self.assertEqual(summary.evaluated, 3)
+        self.assertEqual(summary.accepted, 2)
+        self.assertEqual(summary.rejected, 1)
+        self.assertEqual(summary.capacity_skipped, 1)
+        self.assertEqual(summary.published_plan_symbol, "TEST")
+        self.assertFalse(summary.submission_attempted)
+        plans = [outcome["plan"] for outcome in repository.outcomes if outcome["plan"]]
+        self.assertEqual(len(plans), 1)
+        candidate_statuses = {
+            str(outcome["symbol"]): str(outcome["evaluation_status"])
+            for outcome in repository.outcomes
+            if outcome["symbol"] != "FLAT"
+        }
+        self.assertEqual(candidate_statuses, {"TEST": "ACCEPTED", "TWIN": "ACCEPTED"})

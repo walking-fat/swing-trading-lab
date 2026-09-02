@@ -1,0 +1,235 @@
+"""Read-only ingestion to audited, non-executable Champion Paper plans."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import date, datetime
+from typing import Protocol
+
+from swing_trading_assistant.ingestion import (
+    MarketSession,
+    NormalizedDailyBar,
+    normalize_massive_daily_bars,
+)
+from swing_trading_assistant.persistence import PersistedOutcome
+from swing_trading_assistant.planning import (
+    PaperTradePlan,
+    PortfolioSnapshot,
+    build_paper_trade_plan,
+)
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.strategy.champion_v1 import (
+    Evaluation,
+    Regime,
+    effective_regime,
+    evaluate,
+    priority_sort_key,
+    priority_values,
+    regime_observations,
+)
+
+SENSORS = ("SPY", "QQQ", "XLK")
+
+
+class DailyBarsSource(Protocol):
+    def daily_bars_response(
+        self, symbol: str, start: date, end: date
+    ) -> MassiveDailyBarsResponse: ...
+
+
+class ChampionRepository(Protocol):
+    def persist_sensor_data(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        recorded_at: datetime,
+    ) -> bool: ...
+
+    def persist_outcome(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        evaluation: Evaluation,
+        regime: Regime,
+        evaluation_status: str,
+        plan: PaperTradePlan | None,
+        recorded_at: datetime,
+    ) -> PersistedOutcome: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ChampionRunSummary:
+    signal_session: date
+    effective_regime: Regime
+    evaluated: int
+    accepted: int
+    rejected: int
+    capacity_skipped: int
+    quarantined: int
+    published_plan_symbol: str | None
+    published_plan_hash: str | None
+    submission_attempted: bool = False
+
+
+class ChampionDailyWorkflow:
+    """Orchestrates external reads before atomic persistence calls."""
+
+    def __init__(self, source: DailyBarsSource, repository: ChampionRepository) -> None:
+        self._source = source
+        self._repository = repository
+
+    def run(
+        self,
+        *,
+        symbols: tuple[str, ...],
+        history_sessions: tuple[MarketSession, ...],
+        activation_sessions: tuple[MarketSession, MarketSession],
+        portfolio: PortfolioSnapshot,
+        now: datetime,
+    ) -> ChampionRunSummary:
+        if len(history_sessions) < 210:
+            raise ValueError("Champion workflow requires at least 210 complete market sessions.")
+        sessions = history_sessions[-210:]
+        signal_session = sessions[-1].session_date
+        normalized_symbols = tuple(dict.fromkeys(symbol.strip().upper() for symbol in symbols))
+        if not normalized_symbols or any(not symbol for symbol in normalized_symbols):
+            raise ValueError("At least one non-empty Core Universe symbol is required.")
+        if activation_sessions[0].session_date <= signal_session:
+            raise ValueError("Activation sessions must follow the signal session.")
+        if activation_sessions[1].session_date <= activation_sessions[0].session_date:
+            raise ValueError("Two ordered activation sessions are required.")
+
+        responses: dict[str, MassiveDailyBarsResponse] = {}
+        bars_by_symbol: dict[str, tuple[NormalizedDailyBar, ...]] = {}
+        for symbol in tuple(dict.fromkeys((*SENSORS, *normalized_symbols))):
+            response = self._source.daily_bars_response(
+                symbol, sessions[0].session_date, signal_session
+            )
+            if response.symbol != symbol:
+                raise ValueError("Provider response symbol does not match the request.")
+            responses[symbol] = response
+            bars_by_symbol[symbol] = normalize_massive_daily_bars(
+                response,
+                expected_sessions=sessions,
+                ingested_at=now,
+            )
+
+        sensor_ok = all(
+            self._repository.persist_sensor_data(
+                symbol=symbol,
+                sessions=sessions,
+                bars=bars_by_symbol[symbol],
+                provider_response=responses[symbol],
+                recorded_at=now,
+            )
+            for symbol in SENSORS
+        )
+        if not sensor_ok:
+            raise ValueError("A market-sensor conflict quarantined this Champion run.")
+        spy = [value.bar for value in bars_by_symbol["SPY"]]
+        qqq = [value.bar for value in bars_by_symbol["QQQ"]]
+        xlk = [value.bar for value in bars_by_symbol["XLK"]]
+        observations = regime_observations(spy, qqq, xlk)
+        regime = effective_regime(spy, qqq, xlk)
+        if regime is None:
+            raise ValueError(
+                "Market regime is unavailable after the required confirmation history."
+            )
+
+        evaluated: dict[str, Evaluation] = {}
+        ranked: list[tuple[tuple[object, ...], str]] = []
+        regime_history = [
+            {
+                "session": observation.session.isoformat(),
+                "predicates": list(observation.predicates),
+                "score": observation.score,
+                "raw_regime": observation.raw_regime.value,
+            }
+            for observation in observations
+        ]
+        for symbol in normalized_symbols:
+            symbol_bars = [value.bar for value in bars_by_symbol[symbol]]
+            result = evaluate(symbol_bars, regime)
+            snapshot = {**result.decision_snapshot, "regime_history": regime_history}
+            if result.candidate is not None:
+                values = priority_values(
+                    symbol=symbol,
+                    bars=symbol_bars,
+                    qqq_bars=qqq,
+                    candidate=result.candidate,
+                )
+                snapshot["priority"] = {
+                    "excess_return_vs_qqq_20": str(values[0]),
+                    "confirmation_count": values[1],
+                    "stop_distance_fraction": str(values[2]),
+                    "median_dollar_volume_20": str(values[3]),
+                    "symbol": values[4],
+                }
+                ranked.append((priority_sort_key(values), symbol))
+            evaluated[symbol] = Evaluation(
+                result.candidate,
+                result.rejection_reasons,
+                snapshot,
+            )
+        ranked.sort(key=lambda item: item[0])
+
+        selected_symbol: str | None = None
+        selected_plan: PaperTradePlan | None = None
+        for _, symbol in ranked:
+            candidate = evaluated[symbol].candidate
+            assert candidate is not None
+            plan = build_paper_trade_plan(
+                symbol=symbol,
+                candidate=candidate,
+                regime=regime,
+                portfolio=portfolio,
+                activation_sessions=activation_sessions,
+            )
+            if plan is not None:
+                selected_symbol = symbol
+                selected_plan = plan
+                break
+
+        accepted = rejected = capacity_skipped = quarantined = 0
+        for symbol in normalized_symbols:
+            result = evaluated[symbol]
+            plan = selected_plan if symbol == selected_symbol else None
+            if result.candidate is None:
+                status = "REJECTED"
+                rejected += 1
+            else:
+                status = "ACCEPTED"
+                accepted += 1
+            if result.candidate is not None and plan is None:
+                capacity_skipped += 1
+            persisted = self._repository.persist_outcome(
+                symbol=symbol,
+                sessions=sessions,
+                bars=bars_by_symbol[symbol],
+                provider_response=responses[symbol],
+                evaluation=result,
+                regime=regime,
+                evaluation_status=status,
+                plan=plan,
+                recorded_at=now,
+            )
+            if persisted.quarantined:
+                quarantined += 1
+
+        return ChampionRunSummary(
+            signal_session=signal_session,
+            effective_regime=regime,
+            evaluated=len(normalized_symbols),
+            accepted=accepted,
+            rejected=rejected,
+            capacity_skipped=capacity_skipped,
+            quarantined=quarantined,
+            published_plan_symbol=selected_symbol,
+            published_plan_hash=selected_plan.decision_hash if selected_plan else None,
+        )

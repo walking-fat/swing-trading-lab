@@ -1,0 +1,191 @@
+"""Immutable, non-executable Champion V1 Paper Trade Plans."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, time
+from decimal import ROUND_FLOOR, Decimal
+from zoneinfo import ZoneInfo
+
+from swing_trading_assistant.ingestion import MarketSession
+from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
+
+CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
+STRATEGY_ID = "champion_trend_pullback"
+STRATEGY_VERSION = "1.0.0"
+NEW_YORK = ZoneInfo("America/New_York")
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioSnapshot:
+    equity: Decimal
+    settled_unreserved_cash: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ExitLifecycle:
+    initial_protection: str
+    initial_stop: str
+    pullback_low: str
+    first_target_r_multiple: str
+    first_reduction_fraction: str
+    runner_floor: str
+    runner_trailing_atr_multiple: str
+    fixed_atr14: str
+    time_exit_holding_day: int
+    after_hours_disabled: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PaperTradePlan:
+    strategy_id: str
+    strategy_version: str
+    portfolio: str
+    symbol: str
+    side: str
+    effective_regime: Regime
+    portfolio_equity: Decimal
+    settled_unreserved_cash: Decimal
+    risk_budget: Decimal
+    notional_cap: Decimal
+    sizing_risk_per_share: Decimal
+    quantity: int
+    entry_order_type: str
+    entry_trigger: Decimal
+    maximum_entry: Decimal
+    initial_stop: Decimal
+    pullback_low: Decimal
+    planned_risk: Decimal
+    maximum_notional: Decimal
+    valid_from: datetime
+    expires_at: datetime
+    exit_lifecycle: ExitLifecycle
+    setup_key: str
+    decision_hash: str
+    state: str = "PUBLISHED_NO_SUBMISSION"
+
+
+def build_paper_trade_plan(
+    *,
+    symbol: str,
+    candidate: SignalCandidate,
+    regime: Regime,
+    portfolio: PortfolioSnapshot,
+    activation_sessions: tuple[MarketSession, MarketSession],
+) -> PaperTradePlan | None:
+    """Size and publish a plan artifact; this function cannot submit an order."""
+    if regime not in {Regime.GREEN, Regime.YELLOW}:
+        return None
+    if portfolio.equity <= 0 or portfolio.settled_unreserved_cash < 0:
+        raise ValueError("Portfolio equity must be positive and settled cash non-negative.")
+    multiplier = Decimal("1.00") if regime is Regime.GREEN else Decimal("0.50")
+    slippage = max(Decimal("0.01"), candidate.maximum_entry * Decimal("0.0010"))
+    sizing_risk_per_share = candidate.maximum_entry - candidate.initial_stop + slippage
+    risk_budget = portfolio.equity * Decimal("0.0025") * multiplier
+    notional_cap = portfolio.equity * Decimal("0.10") * multiplier
+    theoretical = min(
+        risk_budget / sizing_risk_per_share,
+        notional_cap / candidate.maximum_entry,
+        portfolio.settled_unreserved_cash / candidate.maximum_entry,
+    )
+    quantity = int(theoretical.to_integral_value(rounding=ROUND_FLOOR))
+    if quantity < 2:
+        return None
+
+    valid_from = datetime.combine(
+        activation_sessions[0].session_date, time(9, 45), NEW_YORK
+    ).astimezone(UTC)
+    scheduled_expiration = datetime.combine(
+        activation_sessions[1].session_date, time(15, 45), NEW_YORK
+    ).astimezone(UTC)
+    expires_at = min(scheduled_expiration, activation_sessions[1].close_at)
+    if valid_from >= activation_sessions[0].close_at or valid_from >= expires_at:
+        raise ValueError("Activation sessions do not contain the required entry window.")
+    setup_key = ":".join(
+        (
+            STRATEGY_ID,
+            STRATEGY_VERSION,
+            symbol,
+            candidate.pivot_session.isoformat(),
+            candidate.signal_session.isoformat(),
+        )
+    )
+    exit_lifecycle = ExitLifecycle(
+        initial_protection="GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL",
+        initial_stop=str(candidate.initial_stop),
+        pullback_low=str(candidate.pullback_low),
+        first_target_r_multiple="1.50",
+        first_reduction_fraction="0.50_FLOOR",
+        runner_floor="ACTUAL_ENTRY",
+        runner_trailing_atr_multiple="2.00",
+        fixed_atr14=str(candidate.atr14),
+        time_exit_holding_day=10,
+        after_hours_disabled=True,
+    )
+    canonical = {
+        "strategy_id": STRATEGY_ID,
+        "strategy_version": STRATEGY_VERSION,
+        "portfolio": CHAMPION_PORTFOLIO,
+        "symbol": symbol,
+        "side": "BUY_LONG",
+        "effective_regime": regime.value,
+        "portfolio_equity": str(portfolio.equity),
+        "settled_unreserved_cash": str(portfolio.settled_unreserved_cash),
+        "risk_budget": str(risk_budget),
+        "notional_cap": str(notional_cap),
+        "sizing_risk_per_share": str(sizing_risk_per_share),
+        "quantity": quantity,
+        "entry_order_type": "BOUNDED_MARKETABLE_LIMIT",
+        "entry_trigger": str(candidate.entry_trigger),
+        "maximum_entry": str(candidate.maximum_entry),
+        "initial_stop": str(candidate.initial_stop),
+        "valid_from": valid_from.isoformat(),
+        "expires_at": expires_at.isoformat(),
+        "exit_lifecycle": asdict(exit_lifecycle),
+        "setup_key": setup_key,
+    }
+    decision_hash = hashlib.sha256(
+        json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    planned_risk = Decimal(quantity) * (candidate.maximum_entry - candidate.initial_stop)
+    return PaperTradePlan(
+        strategy_id=STRATEGY_ID,
+        strategy_version=STRATEGY_VERSION,
+        portfolio=CHAMPION_PORTFOLIO,
+        symbol=symbol,
+        side="BUY_LONG",
+        effective_regime=regime,
+        portfolio_equity=portfolio.equity,
+        settled_unreserved_cash=portfolio.settled_unreserved_cash,
+        risk_budget=risk_budget,
+        notional_cap=notional_cap,
+        sizing_risk_per_share=sizing_risk_per_share,
+        quantity=quantity,
+        entry_order_type="BOUNDED_MARKETABLE_LIMIT",
+        entry_trigger=candidate.entry_trigger,
+        maximum_entry=candidate.maximum_entry,
+        initial_stop=candidate.initial_stop,
+        pullback_low=candidate.pullback_low,
+        planned_risk=planned_risk,
+        maximum_notional=Decimal(quantity) * candidate.maximum_entry,
+        valid_from=valid_from,
+        expires_at=expires_at,
+        exit_lifecycle=exit_lifecycle,
+        setup_key=setup_key,
+        decision_hash=decision_hash,
+    )
+
+
+def plan_snapshot(plan: PaperTradePlan) -> dict[str, object]:
+    """Return a stable JSON-safe representation for persistence and audits."""
+    values = asdict(plan)
+    for key, value in tuple(values.items()):
+        if isinstance(value, Decimal):
+            values[key] = str(value)
+        elif isinstance(value, datetime):
+            values[key] = value.isoformat()
+        elif isinstance(value, Regime):
+            values[key] = value.value
+    return values

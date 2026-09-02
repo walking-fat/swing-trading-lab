@@ -1,0 +1,1112 @@
+"""Journal-first application orchestration for Alpaca Paper execution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from decimal import Decimal
+from enum import StrEnum
+from typing import Protocol
+
+from swing_trading_assistant.brokers import (
+    AlpacaOrderStatusClass,
+    AlpacaPaperAmbiguousSubmission,
+    AlpacaPaperError,
+    AlpacaPaperOrder,
+    PaperOrderRequest,
+    PaperOrderSide,
+    PaperOrderType,
+    PaperTimeInForce,
+    classify_order_status,
+    client_order_id_for,
+)
+from swing_trading_assistant.execution import (
+    ActivationObservation,
+    BrokerOrderObservation,
+    BrokerOrderStatus,
+    CommandKind,
+    EligibilityOutcome,
+    EligibilityReview,
+    ExecutionApproval,
+    ExecutionCommand,
+    ExecutionReviewReport,
+    PaperExecution,
+    PaperExecutionGates,
+    ReconciliationReport,
+    Transition,
+    apply_broker_observation,
+    build_review_report,
+    check_plan_eligibility,
+    confirm_protection,
+    mark_submission_rejected,
+    mark_submission_uncertain,
+    quarantine_execution,
+    request_submission,
+)
+from swing_trading_assistant.planning import PaperTradePlan
+from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
+
+
+class BrokerOrderMappingError(ValueError):
+    """A broker observation cannot safely enter the execution domain."""
+
+
+class DispatchOutcome(StrEnum):
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    REJECTED = "REJECTED"
+    UNKNOWN = "UNKNOWN"
+    CANCEL_REQUESTED = "CANCEL_REQUESTED"
+    LOOKUP_ACKNOWLEDGED = "LOOKUP_ACKNOWLEDGED"
+    LOOKUP_UNRESOLVED = "LOOKUP_UNRESOLVED"
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledDispatch:
+    """A command whose intent, outbox row, and attempt are already durable."""
+
+    dispatch_id: str
+    command: ExecutionCommand
+    should_dispatch: bool
+    intent_persisted: bool
+    outbox_persisted: bool
+    attempt_persisted: bool
+    requires_lookup: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.dispatch_id:
+            raise ValueError("dispatch_id must not be empty.")
+        if self.should_dispatch and not (
+            self.intent_persisted and self.outbox_persisted and self.attempt_persisted
+        ):
+            raise ValueError(
+                "A broker command cannot dispatch before intent, outbox, and attempt persist."
+            )
+        if self.should_dispatch and self.requires_lookup:
+            raise ValueError("A dispatch cannot be both new and lookup-only.")
+        if self.requires_lookup and not (
+            self.intent_persisted and self.outbox_persisted and self.attempt_persisted
+        ):
+            raise ValueError("A lookup-only dispatch must be fully durable.")
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExecutionWorkflowResult:
+    execution: PaperExecution
+    eligibility: EligibilityReview
+    reconciliation: ReconciliationReport
+    review: ExecutionReviewReport
+    broker_calls: int
+    entry_submission_attempted: bool = False
+
+
+class PaperExecutionJournal(Protocol):
+    """Transaction boundary for durable command preparation and observations.
+
+    Preparing an entry atomically stores its intent, outbox command, and attempt.
+    Journaled transitions atomically store the state and every follow-up command.
+    Returned dispatches are used only after those methods have committed.
+    """
+
+    def prepare_entry_submission(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        command: ExecutionCommand,
+        prepared_at: datetime,
+    ) -> JournaledDispatch: ...
+
+    def journal_transition(
+        self,
+        *,
+        plan: PaperTradePlan,
+        transition: Transition,
+        broker_order: AlpacaPaperOrder | None,
+        recorded_at: datetime,
+    ) -> tuple[JournaledDispatch, ...]: ...
+
+    def record_dispatch_outcome(
+        self,
+        *,
+        dispatch_id: str,
+        outcome: DispatchOutcome,
+        broker_order: AlpacaPaperOrder | None,
+        recorded_at: datetime,
+    ) -> None: ...
+
+    def mark_dispatch_sent(self, *, dispatch_id: str, sent_at: datetime) -> bool:
+        """Commit the no-replay boundary before a broker-mutating HTTP call."""
+        ...
+
+    def reconciliation_report(
+        self, *, plan: PaperTradePlan, execution: PaperExecution
+    ) -> ReconciliationReport: ...
+
+    def record_review(
+        self, *, report: ExecutionReviewReport, recorded_at: datetime
+    ) -> None: ...
+
+
+class ActivationQuoteSource(Protocol):
+    def activation_snapshot(self, symbol: str) -> AlpacaActivationSnapshot: ...
+
+
+class PaperBroker(Protocol):
+    def submit_order(self, order: PaperOrderRequest) -> AlpacaPaperOrder: ...
+
+    def cancel_order(self, broker_order_id: str) -> None: ...
+
+    def get_order(self, broker_order_id: str) -> AlpacaPaperOrder: ...
+
+    def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder: ...
+
+
+def activation_observation_from_alpaca(
+    snapshot: AlpacaActivationSnapshot,
+    *,
+    observed_at: datetime,
+    regular_session_open: bool,
+) -> ActivationObservation:
+    return ActivationObservation(
+        source="ALPACA_MARKET_DATA",
+        symbol=snapshot.symbol,
+        feed=snapshot.feed,
+        observed_at=observed_at,
+        last_trade=snapshot.last_trade,
+        bid=snapshot.bid,
+        ask=snapshot.ask,
+        last_trade_at=snapshot.trade_at,
+        quote_at=snapshot.quote_at,
+        regular_session_open=regular_session_open,
+        quote_conditions=snapshot.quote_conditions,
+        trade_conditions=snapshot.trade_conditions,
+    )
+
+
+def broker_observation_from_alpaca(
+    order: AlpacaPaperOrder,
+    *,
+    observed_at: datetime,
+) -> BrokerOrderObservation:
+    """Map only supported, whole-share, bounded entry observations."""
+    quantity = _whole_quantity(order.quantity, "order quantity")
+    filled = _whole_quantity(order.filled_quantity, "filled quantity", allow_zero=True)
+    if order.side is not PaperOrderSide.BUY:
+        raise BrokerOrderMappingError("Entry observation side is not BUY.")
+    if order.order_type != PaperOrderType.LIMIT.value:
+        raise BrokerOrderMappingError("Entry observation is not a limit order.")
+    if order.time_in_force != PaperTimeInForce.DAY.value:
+        raise BrokerOrderMappingError("Entry observation is not DAY time-in-force.")
+    if order.limit_price is None:
+        raise BrokerOrderMappingError("Entry observation is missing its limit price.")
+
+    normalized_status = order.status.strip().lower()
+    status_class = classify_order_status(normalized_status)
+    if status_class is AlpacaOrderStatusClass.WORKING:
+        status = (
+            BrokerOrderStatus.ACCEPTED
+            if normalized_status in {"accepted", "accepted_for_bidding"}
+            else BrokerOrderStatus.NEW
+        )
+    elif status_class is AlpacaOrderStatusClass.PARTIALLY_FILLED:
+        status = BrokerOrderStatus.PARTIALLY_FILLED
+    elif status_class is AlpacaOrderStatusClass.FILLED:
+        status = BrokerOrderStatus.FILLED
+    elif status_class is AlpacaOrderStatusClass.CANCEL_PENDING:
+        status = BrokerOrderStatus.CANCEL_PENDING
+    elif status_class is AlpacaOrderStatusClass.TERMINAL_UNFILLED:
+        terminal_status = {
+            "canceled": BrokerOrderStatus.CANCELED,
+            "expired": BrokerOrderStatus.EXPIRED,
+            "rejected": BrokerOrderStatus.REJECTED,
+        }
+        status = terminal_status[normalized_status]
+    else:
+        raise BrokerOrderMappingError("Alpaca order status requires review and reconciliation.")
+
+    return BrokerOrderObservation(
+        broker_order_id=order.broker_order_id,
+        client_order_id=order.client_order_id,
+        symbol=order.symbol,
+        side="BUY",
+        requested_quantity=quantity,
+        limit_price=order.limit_price,
+        status=status,
+        cumulative_filled_quantity=filled,
+        observed_at=observed_at,
+    )
+
+
+def _whole_quantity(value: Decimal, name: str, *, allow_zero: bool = False) -> int:
+    if not value.is_finite() or value != value.to_integral_value():
+        raise BrokerOrderMappingError(f"Alpaca {name} must be a whole-share quantity.")
+    result = int(value)
+    if result < 0 or (result == 0 and not allow_zero):
+        raise BrokerOrderMappingError(f"Alpaca {name} is outside its valid range.")
+    return result
+
+
+def _entry_recovery_dispatch_matches(
+    plan: PaperTradePlan,
+    execution: PaperExecution,
+    dispatch: JournaledDispatch,
+) -> bool:
+    command = dispatch.command
+    if not execution.submission_requested or not (
+        dispatch.should_dispatch or dispatch.requires_lookup
+    ):
+        return False
+    if command.kind is CommandKind.SUBMIT_ENTRY:
+        return bool(
+            command.idempotency_key == f"paper-entry:{plan.decision_hash}"
+            and command.quantity == plan.quantity == execution.requested_quantity
+            and command.maximum_limit_price == plan.maximum_entry
+            and command.broker_order_id is None
+            and command.order_type == "LIMIT"
+            and command.time_in_force == "DAY"
+            and command.order_class is None
+            and command.protective_stop_price is None
+            and command.lookup_client_order_id is None
+        )
+    if command.kind is CommandKind.ENSURE_PROTECTIVE_STOP:
+        return bool(
+            execution.broker_order_id is not None
+            and command.idempotency_key.startswith(
+                f"protect:{execution.client_order_id}:"
+            )
+            and command.quantity <= execution.filled_quantity
+            - execution.protected_quantity
+            and command.maximum_limit_price is None
+            and command.broker_order_id == execution.broker_order_id
+            and command.order_type == "STOP_MARKET"
+            and command.time_in_force == "GTC"
+            and command.order_class is None
+            and command.protective_stop_price == plan.initial_stop
+            and command.lookup_client_order_id is None
+        )
+    if command.kind is CommandKind.CANCEL_ENTRY_REMAINDER:
+        return bool(
+            execution.broker_order_id is not None
+            and command.idempotency_key.startswith(
+                f"cancel:{execution.client_order_id}:"
+            )
+            and command.quantity <= execution.requested_quantity
+            and command.maximum_limit_price is None
+            and command.broker_order_id == execution.broker_order_id
+            and command.order_type is None
+            and command.time_in_force is None
+            and command.order_class is None
+            and command.protective_stop_price is None
+            and command.lookup_client_order_id is None
+        )
+    if command.kind is CommandKind.RECONCILE:
+        return bool(
+            command.idempotency_key == f"reconcile:{execution.client_order_id}"
+            and command.quantity <= execution.requested_quantity
+            and command.maximum_limit_price is None
+            and command.broker_order_id is None
+            and command.order_type is None
+            and command.time_in_force is None
+            and command.order_class is None
+            and command.protective_stop_price is None
+            and command.lookup_client_order_id == execution.client_order_id
+        )
+    return False
+
+
+def _recovery_submission_allowed(gates: PaperExecutionGates) -> bool:
+    return all(
+        (
+            gates.provider_connectivity_enabled,
+            gates.paper_order_submission_enabled,
+            not gates.live_execution_enabled,
+            not gates.kill_switch_engaged,
+            gates.data_eligible,
+            gates.event_eligible,
+            gates.research_eligible,
+            gates.cash_eligible,
+            gates.exposure_eligible,
+            gates.broker_policy_eligible,
+            gates.reconciliation_clean,
+        )
+    )
+
+
+def _recovery_risk_reduction_allowed(gates: PaperExecutionGates) -> bool:
+    return (
+        gates.provider_connectivity_enabled
+        and gates.paper_order_submission_enabled
+        and not gates.live_execution_enabled
+    )
+
+
+class PaperExecutionWorkflow:
+    """Journal-first Paper execution with no hidden retry behavior."""
+
+    def __init__(
+        self,
+        *,
+        journal: PaperExecutionJournal,
+        quote_source: ActivationQuoteSource,
+        broker: PaperBroker,
+    ) -> None:
+        self._journal = journal
+        self._quote_source = quote_source
+        self._broker = broker
+
+    def activate(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        now: datetime,
+        regular_session_open: bool,
+        activation_observation: ActivationObservation | None = None,
+    ) -> PaperExecutionWorkflowResult:
+        eligibility = check_plan_eligibility(
+            plan=plan,
+            execution=execution,
+            gates=gates,
+            approval=approval,
+            observation=activation_observation,
+            now=now,
+        )
+        if eligibility.reasons == ("ACTIVATION_OBSERVATION_MISSING",):
+            observation = activation_observation_from_alpaca(
+                self._quote_source.activation_snapshot(plan.symbol),
+                observed_at=now,
+                regular_session_open=regular_session_open,
+            )
+            eligibility = check_plan_eligibility(
+                plan=plan,
+                execution=execution,
+                gates=gates,
+                approval=approval,
+                observation=observation,
+                now=now,
+            )
+        broker_calls = 0
+        entry_submission_attempted = False
+        if eligibility.outcome is EligibilityOutcome.ELIGIBLE:
+            transition = request_submission(execution, plan, eligibility)
+            execution = transition.execution
+            command = transition.commands[0]
+            prepared = self._journal.prepare_entry_submission(
+                plan=plan,
+                execution=execution,
+                command=command,
+                prepared_at=now,
+            )
+            if prepared.command != command:
+                transition = quarantine_execution(execution, "JOURNALED_COMMAND_MISMATCH")
+                execution = transition.execution
+                self._journal.journal_transition(
+                    plan=plan,
+                    transition=transition,
+                    broker_order=None,
+                    recorded_at=now,
+                )
+            elif prepared.should_dispatch:
+                execution, broker_calls, entry_submission_attempted = self._dispatch_entry(
+                    plan=plan,
+                    execution=execution,
+                    prepared=prepared,
+                    now=now,
+                )
+            elif prepared.requires_lookup:
+                execution, broker_calls = self._lookup_entry_after_sent(
+                    plan, execution, prepared, now
+                )
+        return self._result(
+            plan,
+            execution,
+            eligibility,
+            now,
+            broker_calls,
+            entry_submission_attempted=entry_submission_attempted,
+        )
+
+    def reconcile(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        now: datetime,
+    ) -> PaperExecutionWorkflowResult:
+        eligibility = check_plan_eligibility(
+            plan=plan,
+            execution=execution,
+            gates=gates,
+            approval=approval,
+            observation=None,
+            now=now,
+        )
+        if not gates.provider_connectivity_enabled or not execution.submission_requested:
+            return self._result(plan, execution, eligibility, now, 0)
+        try:
+            if execution.broker_order_id is None:
+                order = self._broker.get_order_by_client_order_id(execution.client_order_id)
+            else:
+                order = self._broker.get_order(execution.broker_order_id)
+        except AlpacaPaperError:
+            return self._result(plan, execution, eligibility, now, 1)
+        broker_calls = 1
+        transition = self._transition_for_order(plan, execution, order, now)
+        execution = transition.execution
+        dispatches = self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            broker_order=order,
+            recorded_at=now,
+        )
+        if gates.paper_order_submission_enabled:
+            execution, followup_calls = self._dispatch_followups(
+                plan=plan,
+                execution=execution,
+                dispatches=dispatches,
+                now=now,
+            )
+            broker_calls += followup_calls
+        return self._result(plan, execution, eligibility, now, broker_calls)
+
+    def recover_entry_dispatches(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatches: tuple[JournaledDispatch, ...],
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        now: datetime,
+    ) -> PaperExecutionWorkflowResult:
+        """Resume durable entry-lifecycle work without replaying sent mutations."""
+        eligibility = check_plan_eligibility(
+            plan=plan,
+            execution=execution,
+            gates=gates,
+            approval=approval,
+            observation=None,
+            now=now,
+        )
+        if not dispatches:
+            return self._result(plan, execution, eligibility, now, 0)
+        dispatch_ids = {dispatch.dispatch_id for dispatch in dispatches}
+        idempotency_keys = {
+            dispatch.command.idempotency_key for dispatch in dispatches
+        }
+        entry_dispatches = tuple(
+            dispatch
+            for dispatch in dispatches
+            if dispatch.command.kind is CommandKind.SUBMIT_ENTRY
+        )
+        protection_quantity = sum(
+            dispatch.command.quantity
+            for dispatch in dispatches
+            if dispatch.command.kind is CommandKind.ENSURE_PROTECTIVE_STOP
+        )
+        if (
+            len(dispatch_ids) != len(dispatches)
+            or len(idempotency_keys) != len(dispatches)
+            or any(
+                not _entry_recovery_dispatch_matches(plan, execution, dispatch)
+                for dispatch in dispatches
+            )
+            or (entry_dispatches and len(dispatches) != 1)
+            or protection_quantity
+            > execution.filled_quantity - execution.protected_quantity
+        ):
+            transition = quarantine_execution(execution, "ENTRY_RECOVERY_DISPATCH_INVALID")
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return self._result(plan, transition.execution, eligibility, now, 0)
+        if not gates.provider_connectivity_enabled:
+            return self._result(plan, execution, eligibility, now, 0)
+
+        entry_submission_attempted = False
+        if entry_dispatches:
+            dispatch = entry_dispatches[0]
+            if dispatch.requires_lookup:
+                execution, broker_calls = self._lookup_entry_after_sent(
+                    plan, execution, dispatch, now
+                )
+            elif dispatch.should_dispatch and _recovery_submission_allowed(gates):
+                (
+                    execution,
+                    broker_calls,
+                    entry_submission_attempted,
+                ) = self._dispatch_entry(
+                    plan=plan,
+                    execution=execution,
+                    prepared=dispatch,
+                    now=now,
+                )
+            else:
+                broker_calls = 0
+        else:
+            executable = tuple(
+                dispatch
+                for dispatch in dispatches
+                if dispatch.requires_lookup
+                or dispatch.command.kind is CommandKind.RECONCILE
+                or _recovery_risk_reduction_allowed(gates)
+            )
+            execution, broker_calls = self._dispatch_followups(
+                plan=plan,
+                execution=execution,
+                dispatches=executable,
+                now=now,
+            )
+        return self._result(
+            plan,
+            execution,
+            eligibility,
+            now,
+            broker_calls,
+            entry_submission_attempted=entry_submission_attempted,
+        )
+
+    def _transition_for_order(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        order: AlpacaPaperOrder,
+        now: datetime,
+    ) -> Transition:
+        try:
+            observation = broker_observation_from_alpaca(order, observed_at=now)
+        except BrokerOrderMappingError:
+            return quarantine_execution(execution, "BROKER_ORDER_MAPPING_FAILED")
+        return apply_broker_observation(execution, plan, observation)
+
+    def _dispatch_entry(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        prepared: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int, bool]:
+        command = prepared.command
+        request = PaperOrderRequest(
+            symbol=plan.symbol,
+            quantity=command.quantity,
+            side=PaperOrderSide.BUY,
+            order_type=PaperOrderType.LIMIT,
+            time_in_force=PaperTimeInForce.DAY,
+            idempotency_key=command.idempotency_key,
+            limit_price=command.maximum_limit_price,
+        )
+        if client_order_id_for(request.idempotency_key) != execution.client_order_id:
+            transition = quarantine_execution(execution, "CLIENT_ORDER_ID_DERIVATION_MISMATCH")
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return transition.execution, 0, False
+        if not self._journal.mark_dispatch_sent(
+            dispatch_id=prepared.dispatch_id, sent_at=now
+        ):
+            recovered, calls = self._lookup_entry_after_sent(
+                plan, execution, prepared, now
+            )
+            return recovered, calls, False
+        try:
+            order = self._broker.submit_order(request)
+        except AlpacaPaperAmbiguousSubmission:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=prepared.dispatch_id,
+                outcome=DispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            transition = mark_submission_uncertain(execution)
+            dispatches = self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            reconciled, calls = self._dispatch_followups(
+                plan=plan,
+                execution=transition.execution,
+                dispatches=dispatches,
+                now=now,
+            )
+            return reconciled, 1 + calls, True
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=prepared.dispatch_id,
+                outcome=DispatchOutcome.REJECTED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            transition = mark_submission_rejected(execution)
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return transition.execution, 1, True
+
+        self._journal.record_dispatch_outcome(
+            dispatch_id=prepared.dispatch_id,
+            outcome=DispatchOutcome.ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        transition = self._transition_for_order(plan, execution, order, now)
+        dispatches = self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            broker_order=order,
+            recorded_at=now,
+        )
+        execution, calls = self._dispatch_followups(
+            plan=plan,
+            execution=transition.execution,
+            dispatches=dispatches,
+            now=now,
+        )
+        return execution, 1 + calls, True
+
+    def _lookup_entry_after_sent(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        """Resolve a durable SENT entry without ever replaying its POST."""
+        try:
+            order = self._broker.get_order_by_client_order_id(execution.client_order_id)
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            transition = mark_submission_uncertain(execution)
+            followups = self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            updated, calls = self._dispatch_followups(
+                plan=plan,
+                execution=transition.execution,
+                dispatches=followups,
+                now=now,
+            )
+            return updated, 1 + calls
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=DispatchOutcome.ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        transition = self._transition_for_order(plan, execution, order, now)
+        followups = self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            broker_order=order,
+            recorded_at=now,
+        )
+        updated, calls = self._dispatch_followups(
+            plan=plan,
+            execution=transition.execution,
+            dispatches=followups,
+            now=now,
+        )
+        return updated, 1 + calls
+
+    def _dispatch_followups(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatches: tuple[JournaledDispatch, ...],
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        calls = 0
+        priority = {
+            CommandKind.ENSURE_PROTECTIVE_STOP: 0,
+            CommandKind.CANCEL_ENTRY_REMAINDER: 1,
+            CommandKind.RECONCILE: 2,
+            CommandKind.SUBMIT_ENTRY: 3,
+        }
+        ordered = sorted(
+            (
+                item
+                for item in dispatches
+                if item.should_dispatch or item.requires_lookup
+            ),
+            key=lambda item: priority[item.command.kind],
+        )
+        for dispatch in ordered:
+            command = dispatch.command
+            if command.kind is CommandKind.CANCEL_ENTRY_REMAINDER:
+                if dispatch.requires_lookup:
+                    execution, cancel_calls = self._lookup_cancel_after_sent(
+                        plan, execution, dispatch, now
+                    )
+                else:
+                    execution, cancel_calls = self._dispatch_cancel(
+                        plan, execution, dispatch, now
+                    )
+                calls += cancel_calls
+            elif command.kind is CommandKind.ENSURE_PROTECTIVE_STOP:
+                if dispatch.requires_lookup:
+                    execution, protection_calls = self._lookup_protection_after_sent(
+                        plan, execution, dispatch, now
+                    )
+                else:
+                    execution, protection_calls = self._dispatch_protection(
+                        plan, execution, dispatch, now
+                    )
+                calls += protection_calls
+            elif command.kind is CommandKind.RECONCILE:
+                execution, lookup_calls = self._dispatch_uncertain_lookup(
+                    plan, execution, dispatch, now
+                )
+                calls += lookup_calls
+        return execution, calls
+
+    def _dispatch_cancel(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        broker_order_id = dispatch.command.broker_order_id
+        if broker_order_id is None:
+            transition = quarantine_execution(execution, "CANCEL_COMMAND_MISSING_BROKER_ORDER_ID")
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return transition.execution, 0
+        if not self._journal.mark_dispatch_sent(
+            dispatch_id=dispatch.dispatch_id, sent_at=now
+        ):
+            return self._lookup_cancel_after_sent(plan, execution, dispatch, now)
+        try:
+            self._broker.cancel_order(broker_order_id)
+        except AlpacaPaperError:
+            outcome = DispatchOutcome.UNKNOWN
+        else:
+            outcome = DispatchOutcome.CANCEL_REQUESTED
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=outcome,
+            broker_order=None,
+            recorded_at=now,
+        )
+        return execution, 1
+
+    def _lookup_cancel_after_sent(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        """Resolve a durable SENT cancel by reading; never replay its DELETE."""
+        broker_order_id = dispatch.command.broker_order_id
+        if broker_order_id is None:
+            transition = quarantine_execution(
+                execution, "CANCEL_COMMAND_MISSING_BROKER_ORDER_ID"
+            )
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return transition.execution, 0
+        try:
+            order = self._broker.get_order(broker_order_id)
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return execution, 1
+
+        transition = self._transition_for_order(plan, execution, order, now)
+        status_class = classify_order_status(order.status)
+        resolved = status_class in {
+            AlpacaOrderStatusClass.CANCEL_PENDING,
+            AlpacaOrderStatusClass.FILLED,
+            AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+        }
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=(
+                DispatchOutcome.CANCEL_REQUESTED
+                if resolved
+                else DispatchOutcome.UNKNOWN
+            ),
+            broker_order=None,
+            recorded_at=now,
+        )
+        followups = self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            broker_order=order,
+            recorded_at=now,
+        )
+        unrelated_followups = tuple(
+            item
+            for item in followups
+            if item.command.idempotency_key != dispatch.command.idempotency_key
+        )
+        updated, calls = self._dispatch_followups(
+            plan=plan,
+            execution=transition.execution,
+            dispatches=unrelated_followups,
+            now=now,
+        )
+        return updated, 1 + calls
+
+    def _dispatch_uncertain_lookup(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        client_order_id = dispatch.command.lookup_client_order_id
+        if client_order_id != execution.client_order_id:
+            transition = quarantine_execution(execution, "LOOKUP_CLIENT_ORDER_ID_MISMATCH")
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return transition.execution, 0
+        try:
+            order = self._broker.get_order_by_client_order_id(client_order_id)
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.LOOKUP_UNRESOLVED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return execution, 1
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=DispatchOutcome.LOOKUP_ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        transition = self._transition_for_order(plan, execution, order, now)
+        followups = self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            broker_order=order,
+            recorded_at=now,
+        )
+        updated, calls = self._dispatch_followups(
+            plan=plan,
+            execution=transition.execution,
+            dispatches=followups,
+            now=now,
+        )
+        return updated, 1 + calls
+
+    def _dispatch_protection(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        command = dispatch.command
+        request = PaperOrderRequest(
+            symbol=plan.symbol,
+            quantity=command.quantity,
+            side=PaperOrderSide.SELL,
+            order_type=PaperOrderType.STOP,
+            time_in_force=PaperTimeInForce.GTC,
+            idempotency_key=command.idempotency_key,
+            stop_price=command.protective_stop_price,
+        )
+        if not self._journal.mark_dispatch_sent(
+            dispatch_id=dispatch.dispatch_id, sent_at=now
+        ):
+            return self._lookup_protection_after_sent(plan, execution, dispatch, now)
+        try:
+            order = self._broker.submit_order(request)
+        except AlpacaPaperAmbiguousSubmission:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            calls = 1
+            try:
+                order = self._broker.get_order_by_client_order_id(
+                    client_order_id_for(command.idempotency_key)
+                )
+            except AlpacaPaperError:
+                transition = quarantine_execution(execution, "PROTECTIVE_SUBMISSION_UNRESOLVED")
+                self._journal.journal_transition(
+                    plan=plan,
+                    transition=transition,
+                    broker_order=None,
+                    recorded_at=now,
+                )
+                return transition.execution, calls + 1
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.LOOKUP_ACKNOWLEDGED,
+                broker_order=order,
+                recorded_at=now,
+            )
+            calls += 1
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.REJECTED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            transition = quarantine_execution(execution, "PROTECTIVE_SUBMISSION_REJECTED")
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return transition.execution, 1
+        else:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.ACKNOWLEDGED,
+                broker_order=order,
+                recorded_at=now,
+            )
+            calls = 1
+
+        if not _protection_matches(order, plan, command):
+            transition = quarantine_execution(execution, "PROTECTIVE_ORDER_MISMATCH")
+        else:
+            transition = confirm_protection(
+                execution,
+                protected_quantity=execution.protected_quantity + command.quantity,
+            )
+        self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            broker_order=order,
+            recorded_at=now,
+        )
+        return transition.execution, calls
+
+    def _lookup_protection_after_sent(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        """Resolve a durable SENT protective order without replaying its POST."""
+        command = dispatch.command
+        try:
+            order = self._broker.get_order_by_client_order_id(
+                client_order_id_for(command.idempotency_key)
+            )
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=DispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            transition = quarantine_execution(execution, "PROTECTIVE_SUBMISSION_UNRESOLVED")
+            self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return transition.execution, 1
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=DispatchOutcome.ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        if not _protection_matches(order, plan, command):
+            transition = quarantine_execution(execution, "PROTECTIVE_ORDER_MISMATCH")
+        else:
+            transition = confirm_protection(
+                execution,
+                protected_quantity=execution.protected_quantity + command.quantity,
+            )
+        self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            broker_order=order,
+            recorded_at=now,
+        )
+        return transition.execution, 1
+
+    def _result(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        eligibility: EligibilityReview,
+        now: datetime,
+        broker_calls: int,
+        *,
+        entry_submission_attempted: bool = False,
+    ) -> PaperExecutionWorkflowResult:
+        reconciliation = self._journal.reconciliation_report(plan=plan, execution=execution)
+        review = build_review_report(execution, eligibility, reconciliation)
+        self._journal.record_review(report=review, recorded_at=now)
+        return PaperExecutionWorkflowResult(
+            execution=execution,
+            eligibility=eligibility,
+            reconciliation=reconciliation,
+            review=review,
+            broker_calls=broker_calls,
+            entry_submission_attempted=entry_submission_attempted,
+        )
+
+
+def _protection_matches(
+    order: AlpacaPaperOrder,
+    plan: PaperTradePlan,
+    command: ExecutionCommand,
+) -> bool:
+    return (
+        order.client_order_id == client_order_id_for(command.idempotency_key)
+        and order.symbol == plan.symbol
+        and order.side is PaperOrderSide.SELL
+        and order.order_type == PaperOrderType.STOP.value
+        and order.time_in_force == PaperTimeInForce.GTC.value
+        and order.quantity == Decimal(command.quantity)
+        and order.stop_price == plan.initial_stop
+    )

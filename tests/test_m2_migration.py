@@ -1,0 +1,218 @@
+import importlib.util
+import io
+import unittest
+from pathlib import Path
+
+from alembic import command
+from alembic.config import Config
+
+ROOT = Path(__file__).resolve().parents[1]
+MIGRATION = ROOT / "migrations" / "versions" / "0003_m2_paper_execution_journal.py"
+RECOVERY_MIGRATION = ROOT / "migrations" / "versions" / "0004_m2_worker_recovery.py"
+WORKFLOW_MIGRATION = ROOT / "migrations" / "versions" / "0005_m2_paper_workflow_journal.py"
+CHECKPOINT_MIGRATION = ROOT / "migrations" / "versions" / "0006_m2_unattended_checkpoint.py"
+EXIT_MIGRATION = ROOT / "migrations" / "versions" / "0007_m2_paper_exit_journal.py"
+KNOWN_ORDERS_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0008_ps020_known_recent_order_checkpoint.py"
+)
+ORDER_SEMANTICS_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0009_ps026_recent_order_semantics.py"
+)
+
+
+class M2MigrationTest(unittest.TestCase):
+    def test_offline_upgrade_compiles_all_m2_journal_tables(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0002_m1_vertical_slice:head", sql=True)
+        sql = output.getvalue()
+        for table in (
+            "order_intent_events",
+            "paper_order_attempts",
+            "paper_order_attempt_events",
+            "paper_order_observations",
+            "paper_fill_observations",
+            "paper_position_snapshots",
+            "paper_position_snapshot_items",
+            "paper_position_reconciliations",
+            "circuit_breaker_events",
+        ):
+            self.assertIn(f"CREATE TABLE {table}", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_append_only", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_no_truncate", sql)
+        self.assertIn("CREATE TRIGGER order_intents_append_only", sql)
+        self.assertIn("record_hash VARCHAR(64) NOT NULL", sql)
+        self.assertIn(
+            "FOREIGN KEY(observed_snapshot_id, portfolio_id) REFERENCES "
+            "paper_position_snapshots (id, portfolio_id) ON DELETE RESTRICT",
+            sql,
+        )
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_migration_is_explicitly_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location("m2_migration", MIGRATION)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_worker_recovery_upgrade_adds_atomic_entry_guards(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0003_m2_paper_execution_journal:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("CREATE UNIQUE INDEX uq_order_intents_one_entry_per_plan", sql)
+        self.assertIn("WHERE purpose = 'ENTRY'", sql)
+        self.assertIn("CREATE INDEX ix_trade_plans_paper_entry_claim", sql)
+        self.assertIn("CREATE INDEX ix_order_intents_entry_recovery", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_worker_recovery_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location("m2_recovery_migration", RECOVERY_MIGRATION)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_workflow_upgrade_adds_append_only_dispatch_and_read_models(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0004_m2_worker_recovery:head", sql=True)
+        sql = output.getvalue()
+        for table in (
+            "paper_dispatches",
+            "paper_account_observations",
+            "paper_execution_events",
+            "paper_execution_reviews",
+            "paper_reconciliation_reports",
+        ):
+            self.assertIn(f"CREATE TABLE {table}", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_append_only", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_no_truncate", sql)
+        self.assertIn("CANCEL_PENDING", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_workflow_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location("m2_workflow_migration", WORKFLOW_MIGRATION)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_unattended_checkpoint_upgrade_is_append_only_and_correlated(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0005_m2_paper_workflow_journal:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE paper_broker_checkpoints", sql)
+        self.assertIn("paper_broker_checkpoints_append_only", sql)
+        self.assertIn("paper_broker_checkpoints_no_truncate", sql)
+        self.assertIn("FOREIGN KEY(position_snapshot_id, portfolio_id)", sql)
+        self.assertIn("broker = 'ALPACA_PAPER'", sql)
+        self.assertIn("open_order_client_ids JSONB NOT NULL", sql)
+        self.assertIn("open_orders_complete BOOLEAN NOT NULL", sql)
+        self.assertIn("recent_order_client_ids JSONB NOT NULL", sql)
+        self.assertIn("recent_orders_complete BOOLEAN NOT NULL", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_unattended_checkpoint_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "m2_checkpoint_migration", CHECKPOINT_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_paper_exit_upgrade_adds_append_only_transition_and_dispatch_journals(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0006_m2_unattended_checkpoint:head", sql=True)
+        sql = output.getvalue()
+        for table in (
+            "paper_exit_events",
+            "paper_exit_commands",
+            "paper_exit_actions",
+            "paper_exit_dispatches",
+        ):
+            self.assertIn(f"CREATE TABLE {table}", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_append_only", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_no_truncate", sql)
+        self.assertIn("previous_exit_hash VARCHAR(64)", sql)
+        self.assertIn("transition_hash VARCHAR(64) NOT NULL", sql)
+        self.assertIn("action_hashes JSONB NOT NULL", sql)
+        self.assertIn("exit_action_id UUID NOT NULL", sql)
+        self.assertIn("required_protective_release_quantity INTEGER NOT NULL", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_paper_exit_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location("m2_exit_migration", EXIT_MIGRATION)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_known_recent_order_checkpoint_binding_is_additive_and_fail_closed(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0007_m2_paper_exit_journal:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("known_terminal_recent_order_client_ids JSONB", sql)
+        self.assertIn("known_terminal_recent_orders_complete BOOLEAN", sql)
+        self.assertIn("known_terminal_recent_orders_snapshot_hash VARCHAR(64)", sql)
+        self.assertIn("known_terminal_recent_orders_observed_after TIMESTAMP", sql)
+        self.assertIn("known_terminal_recent_orders_observed_through TIMESTAMP", sql)
+        self.assertIn("CREATE FUNCTION paper_client_order_id_array_is_valid", sql)
+        self.assertIn("count(DISTINCT item)", sql)
+        self.assertIn(
+            "paper_client_order_id_array_is_valid(known_terminal_recent_order_client_ids)",
+            sql,
+        )
+        self.assertIn("known_terminal_recent_orders_snapshot_hash ~", sql)
+        self.assertIn("recent_order_client_ids <@ known_terminal_recent_order_client_ids", sql)
+        self.assertIn("NOT VALID", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_known_recent_order_checkpoint_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "ps020_known_orders_migration", KNOWN_ORDERS_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_current_broker_order_semantics_are_durably_bound(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0008_ps020_known_recent_orders:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("CREATE FUNCTION paper_recent_order_semantics_are_valid", sql)
+        self.assertIn("recent_order_semantic_snapshot JSONB", sql)
+        self.assertIn("recent_order_semantic_snapshot_hash VARCHAR(64)", sql)
+        self.assertIn("count(DISTINCT item ->> 'client_order_id')", sql)
+        self.assertIn("count(DISTINCT item ->> 'broker_order_id')", sql)
+        self.assertIn("NOT IN ('canceled', 'expired', 'filled', 'rejected', 'replaced')", sql)
+        self.assertIn("ck_paper_checkpoint_recent_order_semantics", sql)
+        self.assertIn("NOT VALID", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_current_broker_order_semantics_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "ps026_order_semantics_migration", ORDER_SEMANTICS_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+
+if __name__ == "__main__":
+    unittest.main()

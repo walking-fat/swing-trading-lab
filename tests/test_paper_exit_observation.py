@@ -1,0 +1,901 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+import pytest
+
+import swing_trading_assistant.paper_exit_observation as observation_module
+from swing_trading_assistant.brokers import (
+    AlpacaPaperFill,
+    AlpacaPaperOrder,
+    AlpacaPaperPosition,
+    AlpacaPositionSide,
+    PaperOrderSide,
+    client_order_id_for,
+)
+from swing_trading_assistant.config import Settings
+from swing_trading_assistant.execution import PaperExitPhase, new_paper_exit
+from swing_trading_assistant.paper_exit_observation import (
+    PostgresEmergencyExitStateSource,
+    PostgresPaperExitObservationSource,
+    _first_reduction_id,
+)
+from swing_trading_assistant.paper_worker_runtime import PostgresPaperRuntimeFactory
+from swing_trading_assistant.persistence.paper_execution import canonical_hash
+from swing_trading_assistant.plan_only_runtime import DefaultWorkerRuntimeFactory
+from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
+from swing_trading_assistant.providers import (
+    MassiveCorporateEvent,
+    MassiveCorporateEventStatus,
+    MassiveDailyBarsResponse,
+    MassiveTickerProfile,
+    MassiveTickerType,
+)
+from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
+from swing_trading_assistant.strategy.champion_v1 import Regime
+
+NOW = datetime(2026, 9, 2, 18, 0, tzinfo=UTC)
+
+
+def _plan() -> PaperTradePlan:
+    return PaperTradePlan(
+        strategy_id="champion_trend_pullback",
+        strategy_version="1.0.0",
+        portfolio="CHAMPION_PAPER",
+        symbol="AAPL",
+        side="BUY_LONG",
+        effective_regime=Regime.GREEN,
+        portfolio_equity=Decimal("10000"),
+        settled_unreserved_cash=Decimal("1000"),
+        risk_budget=Decimal("50"),
+        notional_cap=Decimal("1000"),
+        sizing_risk_per_share=Decimal("6"),
+        quantity=4,
+        entry_order_type="BOUNDED_MARKETABLE_LIMIT",
+        entry_trigger=Decimal("99"),
+        maximum_entry=Decimal("100"),
+        initial_stop=Decimal("94"),
+        pullback_low=Decimal("95"),
+        planned_risk=Decimal("24"),
+        maximum_notional=Decimal("400"),
+        valid_from=datetime(2026, 9, 1, 13, 30, tzinfo=UTC),
+        expires_at=datetime(2026, 9, 3, 20, 0, tzinfo=UTC),
+        exit_lifecycle=ExitLifecycle(
+            initial_protection="GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL",
+            initial_stop="94",
+            pullback_low="95",
+            first_target_r_multiple="1.50",
+            first_reduction_fraction="0.50_FLOOR",
+            runner_floor="ACTUAL_ENTRY",
+            runner_trailing_atr_multiple="2.00",
+            fixed_atr14="2.00",
+            time_exit_holding_day=10,
+            after_hours_disabled=True,
+        ),
+        setup_key="champion:exit:observation",
+        decision_hash="c" * 64,
+    )
+
+
+def _order(
+    *,
+    broker_id: str,
+    client_id: str,
+    side: PaperOrderSide,
+    quantity: str,
+    filled: str,
+    order_type: str,
+    time_in_force: str,
+    status: str,
+    limit: str | None = None,
+    stop: str | None = None,
+) -> AlpacaPaperOrder:
+    return AlpacaPaperOrder(
+        broker_order_id=broker_id,
+        client_order_id=client_id,
+        symbol="AAPL",
+        quantity=Decimal(quantity),
+        filled_quantity=Decimal(filled),
+        side=side,
+        order_type=order_type,
+        time_in_force=time_in_force,
+        status=status,
+        limit_price=Decimal(limit) if limit is not None else None,
+        stop_price=Decimal(stop) if stop is not None else None,
+        submitted_at=NOW.isoformat(),
+        filled_at=NOW.isoformat() if filled != "0" else None,
+        canceled_at=None,
+    )
+
+
+def _fill(
+    *,
+    broker_id: str,
+    activity_id: str,
+    side: PaperOrderSide,
+    quantity: str,
+    cumulative: str | None = None,
+    leaves: str = "0",
+    order_status: str = "filled",
+) -> AlpacaPaperFill:
+    value = Decimal(quantity)
+    return AlpacaPaperFill(
+        activity_id=activity_id,
+        broker_order_id=broker_id,
+        symbol="AAPL",
+        side=side,
+        quantity=value,
+        price=Decimal("100") if side is PaperOrderSide.BUY else Decimal("106"),
+        cumulative_quantity=Decimal(cumulative) if cumulative is not None else value,
+        leaves_quantity=Decimal(leaves),
+        transaction_at=datetime(2026, 9, 1, 14, 0, tzinfo=UTC),
+        order_status=order_status,
+    )
+
+
+class Emergency:
+    def __init__(self, value: bool | None = False) -> None:
+        self.value = value
+
+    def emergency_exit_required(self, **_: object) -> bool | None:
+        return self.value
+
+
+class _RowsResult:
+    def __init__(self, rows: tuple[dict[str, object], ...]) -> None:
+        self._rows = rows
+
+    def mappings(self) -> _RowsResult:
+        return self
+
+    def all(self) -> tuple[dict[str, object], ...]:
+        return self._rows
+
+
+class _EmergencySession:
+    def __init__(self, rows: tuple[dict[str, object], ...]) -> None:
+        self._rows = rows
+
+    def __enter__(self) -> _EmergencySession:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def execute(self, statement: object) -> _RowsResult:
+        if "SELECT event_version" in str(statement):
+            return _RowsResult(self._rows)
+        return _RowsResult(())
+
+
+class _EmergencyFactory:
+    def __init__(self, rows: tuple[dict[str, object], ...]) -> None:
+        self._rows = rows
+        self.kw: dict[str, object] = {}
+
+    def begin(self) -> _EmergencySession:
+        return _EmergencySession(self._rows)
+
+
+def _breaker_row(
+    version: int,
+    state: str,
+    *,
+    occurred_at: datetime = datetime(2025, 1, 1, tzinfo=UTC),
+) -> dict[str, object]:
+    required = state in {"OPEN", "HALF_OPEN"}
+    evidence = {"emergency_exit_required": required}
+    reason = f"TEST_{state}"
+    return {
+        "event_version": version,
+        "state": state,
+        "reason_code": reason,
+        "event_hash": canonical_hash(
+            {
+                "scope_type": "PORTFOLIO",
+                "scope_key": "CHAMPION_PAPER",
+                "breaker_type": "EMERGENCY_EXIT",
+                "state": state,
+                "reason_code": reason,
+                "evidence": evidence,
+            }
+        ),
+        "evidence": evidence,
+        "occurred_at": occurred_at,
+    }
+
+
+class Broker:
+    def __init__(self, plan: PaperTradePlan) -> None:
+        self.closed = False
+        self.calendar_calls = 0
+        self.order_calls = 0
+        self.fill_calls = 0
+        self.position_calls = 0
+        self.orders = (
+            _order(
+                broker_id="entry-order",
+                client_id=client_order_id_for(f"paper-entry:{plan.decision_hash}"),
+                side=PaperOrderSide.BUY,
+                quantity="4",
+                filled="4",
+                order_type="limit",
+                time_in_force="day",
+                status="filled",
+                limit="100",
+            ),
+            _order(
+                broker_id="protective-order",
+                client_id=client_order_id_for("protect:entry:4"),
+                side=PaperOrderSide.SELL,
+                quantity="4",
+                filled="0",
+                order_type="stop",
+                time_in_force="gtc",
+                status="new",
+                stop="94",
+            ),
+        )
+        self.fills = (
+            _fill(
+                broker_id="entry-order",
+                activity_id="entry-fill",
+                side=PaperOrderSide.BUY,
+                quantity="4",
+            ),
+        )
+        self.positions = (
+            AlpacaPaperPosition(
+                asset_id="asset-aapl",
+                symbol="AAPL",
+                quantity=Decimal("4"),
+                available_quantity=Decimal("0"),
+                side=AlpacaPositionSide.LONG,
+                average_entry_price=Decimal("100"),
+                current_price=Decimal("105"),
+                market_value=Decimal("420"),
+            ),
+        )
+
+    def list_orders(self, **_: object) -> tuple[AlpacaPaperOrder, ...]:
+        self.order_calls += 1
+        return self.orders
+
+    def list_fill_activities(self, **_: object) -> tuple[AlpacaPaperFill, ...]:
+        self.fill_calls += 1
+        return self.fills
+
+    def list_positions(self) -> tuple[AlpacaPaperPosition, ...]:
+        self.position_calls += 1
+        return self.positions
+
+    def calendar(self, start: date, end: date) -> list[dict[str, str]]:
+        self.calendar_calls += 1
+        rows: list[dict[str, str]] = []
+        current = start
+        while current <= end:
+            if current.weekday() < 5:
+                rows.append({"date": current.isoformat(), "open": "09:30", "close": "16:00"})
+            current += timedelta(days=1)
+        return rows
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class Market:
+    def __init__(self) -> None:
+        self.closed = False
+        self.calls = 0
+        self.snapshot = AlpacaActivationSnapshot(
+            symbol="AAPL",
+            feed="iex",
+            bid=Decimal("104.90"),
+            ask=Decimal("105.10"),
+            last_trade=Decimal("105"),
+            quote_at=NOW - timedelta(seconds=1),
+            trade_at=NOW - timedelta(seconds=1),
+            quote_conditions=(),
+            trade_conditions=(),
+        )
+
+    def activation_snapshot(self, _: str) -> AlpacaActivationSnapshot:
+        self.calls += 1
+        return self.snapshot
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class Events:
+    def __init__(self) -> None:
+        self.closed = False
+        self.daily_calls = 0
+        self.profile_calls = 0
+        self.event_calls = 0
+        self.daily_results: tuple[dict[str, object], ...] = (
+            {
+                "t": int(datetime(2026, 9, 1, 4, 0, tzinfo=UTC).timestamp() * 1000),
+                "o": 100,
+                "h": 103,
+                "l": 99,
+                "c": 102,
+                "v": 100000,
+            },
+        )
+        self.corporate_events: tuple[MassiveCorporateEvent, ...] = ()
+
+    def daily_bars_response(self, symbol: str, start: date, end: date) -> MassiveDailyBarsResponse:
+        self.daily_calls += 1
+        return MassiveDailyBarsResponse(symbol, "OK", self.daily_results, {})
+
+    def ticker_profile(self, symbol: str, *, as_of: date) -> MassiveTickerProfile:
+        self.profile_calls += 1
+        return MassiveTickerProfile(
+            symbol,
+            MassiveTickerType.COMMON_STOCK,
+            True,
+            "stocks",
+            "us",
+            "USD",
+        )
+
+    def earnings_events(
+        self, symbol: str, *, start: date, end: date
+    ) -> tuple[MassiveCorporateEvent, ...]:
+        self.event_calls += 1
+        return self.corporate_events
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _source(
+    broker: Broker,
+    market: Market,
+    events: Events,
+    emergency: Emergency | None = None,
+) -> PostgresPaperExitObservationSource:
+    return PostgresPaperExitObservationSource(
+        object(),  # type: ignore[arg-type]
+        broker,  # type: ignore[arg-type]
+        market,  # type: ignore[arg-type]
+        events,  # type: ignore[arg-type]
+        emergency_state=emergency or Emergency(),
+    )
+
+
+def test_typed_exit_source_builds_coherent_entry_protection_market_and_calendar_facts() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    facts = _source(broker, Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=new_paper_exit(plan),
+        now=NOW,
+    )
+    assert facts is not None
+    assert facts.observation.holding_day == 2
+    assert facts.observation.highest_complete_close == Decimal("102")
+    assert facts.observation.confirmed_stop == Decimal("94")
+    assert facts.observation.confirmed_protective_quantity == 4
+    assert facts.broker_snapshot.position_quantity == 4
+    assert facts.broker_snapshot.aggregate_open_sell_quantity == 4
+    assert facts.broker_snapshot.recent_orders == broker.orders
+
+
+def test_ps_032_prior_plan_terminal_orders_do_not_block_current_exit() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    prior_entry = replace(
+        _order(
+            broker_id="prior-entry-order",
+            client_id=client_order_id_for(f"paper-entry:{'d' * 64}"),
+            side=PaperOrderSide.BUY,
+            quantity="2",
+            filled="2",
+            order_type="limit",
+            time_in_force="day",
+            status="filled",
+            limit="90",
+        ),
+        submitted_at="2026-08-31T14:00:00+00:00",
+        filled_at="2026-08-31T15:00:00+00:00",
+    )
+    prior_exit = replace(
+        _order(
+            broker_id="prior-exit-order",
+            client_id=client_order_id_for("paper-exit:prior-plan:time-exit"),
+            side=PaperOrderSide.SELL,
+            quantity="2",
+            filled="2",
+            order_type="market",
+            time_in_force="day",
+            status="filled",
+        ),
+        submitted_at="2026-08-31T15:30:00+00:00",
+        filled_at="2026-08-31T16:00:00+00:00",
+    )
+    broker.orders = (prior_entry, prior_exit, *broker.orders)
+    broker.fills = (
+        replace(
+            _fill(
+                broker_id="prior-entry-order",
+                activity_id="prior-entry-fill",
+                side=PaperOrderSide.BUY,
+                quantity="2",
+            ),
+            transaction_at=datetime(2026, 8, 31, 15, 0, tzinfo=UTC),
+        ),
+        replace(
+            _fill(
+                broker_id="prior-exit-order",
+                activity_id="prior-exit-fill",
+                side=PaperOrderSide.SELL,
+                quantity="2",
+            ),
+            transaction_at=datetime(2026, 8, 31, 16, 0, tzinfo=UTC),
+        ),
+        broker.fills[0],
+    )
+
+    facts = _source(broker, Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=new_paper_exit(plan),
+        now=NOW,
+    )
+
+    assert facts is not None
+    assert facts.observation.broker_position_quantity == 4
+    assert facts.observation.entry_fills[0].fill_id == "entry-fill"
+    # Historical rows remain visible so the supervisor's journal boundary must
+    # prove their exact ownership before it can derive or apply a transition.
+    assert facts.broker_snapshot.recent_orders == broker.orders
+
+
+def test_ps_032_terminal_manual_order_is_retained_for_journal_rejection() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    manual = _order(
+        broker_id="manual-canceled-order",
+        client_id="manual-order",
+        side=PaperOrderSide.SELL,
+        quantity="1",
+        filled="0",
+        order_type="market",
+        time_in_force="day",
+        status="canceled",
+    )
+    broker.orders = (*broker.orders, manual)
+
+    facts = _source(broker, Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=new_paper_exit(plan),
+        now=NOW,
+    )
+
+    assert facts is not None
+    assert manual in facts.broker_snapshot.recent_orders
+
+
+def test_ps_032_unscoped_system_order_without_valid_submission_time_fails_closed() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    broker.orders = (
+        *broker.orders,
+        replace(
+            _order(
+                broker_id="unscoped-system-order",
+                client_id=client_order_id_for("unscoped-system-order"),
+                side=PaperOrderSide.BUY,
+                quantity="1",
+                filled="0",
+                order_type="limit",
+                time_in_force="day",
+                status="canceled",
+                limit="80",
+            ),
+            submitted_at="not-a-timestamp",
+        ),
+    )
+
+    assert _source(broker, Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=new_paper_exit(plan),
+        now=NOW,
+    ) is None
+
+
+def test_exit_source_classifies_broker_confirmed_first_reduction() -> None:
+    plan = _plan()
+    base_exit = new_paper_exit(plan)
+    pending = replace(
+        base_exit,
+        phase=PaperExitPhase.FIRST_REDUCTION_PENDING,
+        first_reduction_quantity=2,
+    )
+    reduction_id = _first_reduction_id(plan, pending)
+    assert reduction_id is not None
+    pending = replace(pending, pending_command_id=reduction_id)
+    broker = Broker(plan)
+    broker.orders = (
+        broker.orders[0],
+        replace(broker.orders[1], quantity=Decimal("2")),
+        _order(
+            broker_id="reduction-order",
+            client_id=reduction_id,
+            side=PaperOrderSide.SELL,
+            quantity="2",
+            filled="2",
+            order_type="market",
+            time_in_force="day",
+            status="filled",
+        ),
+    )
+    broker.fills = (
+        broker.fills[0],
+        _fill(
+            broker_id="reduction-order",
+            activity_id="reduction-fill",
+            side=PaperOrderSide.SELL,
+            quantity="2",
+        ),
+    )
+    broker.positions = (replace(broker.positions[0], quantity=Decimal("2")),)
+    facts = _source(broker, Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=pending,
+        now=NOW,
+    )
+    assert facts is not None
+    assert facts.observation.first_reduction_client_order_id == reduction_id
+    assert facts.observation.first_reduction_filled_quantity == 2
+    assert facts.observation.first_reduction_order_terminal
+
+
+def test_exit_source_fails_closed_on_saturation_fractional_or_stale_facts() -> None:
+    plan = _plan()
+    exit = new_paper_exit(plan)
+
+    saturated = Broker(plan)
+    saturated.orders = saturated.orders * 250
+    assert _source(saturated, Market(), Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+    fractional = Broker(plan)
+    fractional.positions = (
+        replace(fractional.positions[0], quantity=Decimal("4.5")),
+    )
+    assert _source(fractional, Market(), Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+    stale_market = Market()
+    stale_market.snapshot = replace(stale_market.snapshot, trade_at=NOW - timedelta(seconds=6))
+    assert _source(Broker(plan), stale_market, Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+
+def test_exit_source_rejects_a_snapshot_that_took_too_long_to_assemble(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ticks = iter((100.0, 106.0))
+    monkeypatch.setattr(observation_module, "monotonic", lambda: next(ticks))
+    plan = _plan()
+    assert _source(Broker(plan), Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=new_paper_exit(plan),
+        now=NOW,
+    ) is None
+
+
+def test_exit_source_rejects_inconsistent_fill_leaves_status_and_order_state() -> None:
+    plan = _plan()
+    exit = new_paper_exit(plan)
+    bad_leaves = Broker(plan)
+    bad_leaves.fills = (replace(bad_leaves.fills[0], leaves_quantity=Decimal("1")),)
+    assert _source(bad_leaves, Market(), Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+    bad_fill_status = Broker(plan)
+    bad_fill_status.fills = (
+        replace(bad_fill_status.fills[0], order_status="partially_filled"),
+    )
+    assert _source(bad_fill_status, Market(), Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+    bad_order_state = Broker(plan)
+    bad_order_state.orders = (replace(bad_order_state.orders[0], status="new"),) + (
+        bad_order_state.orders[1],
+    )
+    assert _source(bad_order_state, Market(), Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+
+def test_exit_source_caches_slow_facts_but_keeps_market_reads_fresh() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    market = Market()
+    events = Events()
+    source = _source(broker, market, events)
+    exit = new_paper_exit(plan)
+
+    assert source.facts_for_exit(plan=plan, exit=exit, now=NOW) is not None
+    later = NOW + timedelta(seconds=30)
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=later - timedelta(seconds=1),
+        trade_at=later - timedelta(seconds=1),
+    )
+    assert source.facts_for_exit(plan=plan, exit=exit, now=later) is not None
+    assert broker.calendar_calls == 1
+    assert broker.order_calls == 2
+    assert broker.fill_calls == 2
+    assert broker.position_calls == 2
+    assert market.calls == 2
+    assert events.daily_calls == 1
+    assert events.profile_calls == 1
+    assert events.event_calls == 1
+
+
+def test_exit_source_refreshes_slow_facts_at_event_decision_boundary() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    market = Market()
+    events = Events()
+    source = _source(broker, market, events)
+    exit = new_paper_exit(plan)
+    before = datetime(2026, 9, 2, 19, 44, 59, tzinfo=UTC)
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=before - timedelta(seconds=1),
+        trade_at=before - timedelta(seconds=1),
+    )
+    assert source.facts_for_exit(plan=plan, exit=exit, now=before) is not None
+
+    boundary = before + timedelta(seconds=1)
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=boundary - timedelta(seconds=1),
+        trade_at=boundary - timedelta(seconds=1),
+    )
+    assert source.facts_for_exit(plan=plan, exit=exit, now=boundary) is not None
+    assert broker.calendar_calls == 2
+    assert events.daily_calls == 2
+    assert events.profile_calls == 2
+    assert events.event_calls == 2
+
+
+def test_exit_source_refreshes_at_new_complete_close_and_never_uses_expired_cache() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    market = Market()
+    events = Events()
+    events.daily_results = (
+        *events.daily_results,
+        {
+            "t": int(datetime(2026, 9, 2, 4, 0, tzinfo=UTC).timestamp() * 1000),
+            "o": 102,
+            "h": 106,
+            "l": 101,
+            "c": 104,
+            "v": 100001,
+        },
+    )
+    source = _source(broker, market, events)
+    exit = new_paper_exit(plan)
+    before = datetime(2026, 9, 2, 20, 19, 59, tzinfo=UTC)
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=before - timedelta(seconds=1),
+        trade_at=before - timedelta(seconds=1),
+    )
+    first = source.facts_for_exit(plan=plan, exit=exit, now=before)
+    assert first is not None
+    assert first.observation.highest_complete_close == Decimal("102")
+
+    boundary = before + timedelta(seconds=1)
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=boundary - timedelta(seconds=1),
+        trade_at=boundary - timedelta(seconds=1),
+    )
+    second = source.facts_for_exit(plan=plan, exit=exit, now=boundary)
+    assert second is not None
+    assert second.observation.highest_complete_close == Decimal("104")
+    assert broker.calendar_calls == 2
+    assert events.daily_calls == 2
+
+    expired = boundary + timedelta(minutes=5)
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=expired - timedelta(seconds=1),
+        trade_at=expired - timedelta(seconds=1),
+    )
+    events.daily_results = ()
+    assert source.facts_for_exit(plan=plan, exit=exit, now=expired) is None
+    assert events.daily_calls == 3
+
+
+def test_exit_source_rejects_unknown_open_order_incomplete_bar_and_uncertain_event() -> None:
+    plan = _plan()
+    exit = new_paper_exit(plan)
+    unknown = Broker(plan)
+    unknown.orders = (
+        *unknown.orders,
+        _order(
+            broker_id="manual-order",
+            client_id="manual-order",
+            side=PaperOrderSide.SELL,
+            quantity="1",
+            filled="0",
+            order_type="market",
+            time_in_force="day",
+            status="new",
+        ),
+    )
+    assert _source(unknown, Market(), Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+    missing_bar = Events()
+    missing_bar.daily_results = ()
+    assert _source(Broker(plan), Market(), missing_bar).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+    uncertain = Events()
+    uncertain.corporate_events = (
+        MassiveCorporateEvent(
+            "AAPL",
+            date(2026, 9, 3),
+            "earnings_announcement_date",
+            MassiveCorporateEventStatus.PENDING_APPROVAL,
+        ),
+    )
+    assert _source(Broker(plan), Market(), uncertain).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+    assert _source(Broker(plan), Market(), Events(), Emergency(None)).facts_for_exit(
+        plan=plan, exit=exit, now=NOW
+    ) is None
+
+
+def test_emergency_breaker_defaults_closed_and_persists_latest_valid_state() -> None:
+    plan = _plan()
+    empty = PostgresEmergencyExitStateSource(
+        _EmergencyFactory(())  # type: ignore[arg-type]
+    )
+    assert empty.emergency_exit_required(plan=plan, now=NOW) is False
+
+    valid_rows = (_breaker_row(1, "CLOSED"), _breaker_row(2, "OPEN"))
+    source = PostgresEmergencyExitStateSource(
+        _EmergencyFactory(valid_rows)  # type: ignore[arg-type]
+    )
+    assert source.emergency_exit_required(plan=plan, now=NOW) is True
+
+
+def test_emergency_breaker_rejects_invalid_transition_or_future_event() -> None:
+    plan = _plan()
+    invalid = PostgresEmergencyExitStateSource(
+        _EmergencyFactory(  # type: ignore[arg-type]
+            (_breaker_row(1, "CLOSED"), _breaker_row(2, "HALF_OPEN"))
+        )
+    )
+    assert invalid.emergency_exit_required(plan=plan, now=NOW) is None
+
+    future = PostgresEmergencyExitStateSource(
+        _EmergencyFactory(  # type: ignore[arg-type]
+            (_breaker_row(1, "CLOSED", occurred_at=NOW + timedelta(seconds=1)),)
+        )
+    )
+    assert future.emergency_exit_required(plan=plan, now=NOW) is None
+
+
+def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plan = _plan()
+    brokers: list[Broker] = []
+    markets: list[Market] = []
+    events: list[Events] = []
+
+    def session_builder(_: Settings) -> _EmergencyFactory:
+        return _EmergencyFactory(())
+
+    def candidate_builder(_: object) -> object:
+        return object()
+
+    def alpaca_builder(*_: object, **__: object) -> Broker:
+        client = Broker(plan)
+        brokers.append(client)
+        return client
+
+    def market_builder(*_: object, **__: object) -> Market:
+        client = Market()
+        markets.append(client)
+        return client
+
+    def massive_builder(*_: object, **__: object) -> Events:
+        client = Events()
+        events.append(client)
+        return client
+
+    paper_factory = PostgresPaperRuntimeFactory(
+        candidate_database_builder=candidate_builder,  # type: ignore[arg-type]
+        session_factory_builder=session_builder,  # type: ignore[arg-type]
+        alpaca_builder=alpaca_builder,  # type: ignore[arg-type]
+        market_data_builder=market_builder,  # type: ignore[arg-type]
+        massive_builder=massive_builder,  # type: ignore[arg-type]
+    )
+    factory_constructions = 0
+
+    def paper_factory_builder() -> PostgresPaperRuntimeFactory:
+        nonlocal factory_constructions
+        factory_constructions += 1
+        return paper_factory
+
+    monkeypatch.setattr(
+        "swing_trading_assistant.paper_worker_runtime.PostgresPaperRuntimeFactory",
+        paper_factory_builder,
+    )
+    default_factory = DefaultWorkerRuntimeFactory(env={})
+    settings = Settings(
+        app_env="paper",
+        provider_connectivity_enabled=True,
+        paper_order_submission_enabled=True,
+        massive_api_key="configured",
+        alpaca_paper_api_key="configured",
+        alpaca_paper_api_secret="configured",
+    )
+    exit = new_paper_exit(plan)
+
+    first_runtime = default_factory.create_paper(
+        settings,
+        order_submission_enabled=True,
+    )
+    assert first_runtime.exit_observations is not None
+    assert first_runtime.exit_observations.facts_for_exit(
+        plan=plan,
+        exit=exit,
+        now=NOW,
+    ) is not None
+    first_runtime.close()
+
+    assert brokers[0].closed and markets[0].closed and events[0].closed
+    second_runtime = default_factory.create_paper(
+        settings,
+        order_submission_enabled=True,
+    )
+    assert brokers[1] is not brokers[0]
+    assert markets[1] is not markets[0]
+    assert events[1] is not events[0]
+    assert not brokers[1].closed and not markets[1].closed and not events[1].closed
+    later = NOW + timedelta(seconds=30)
+    markets[1].snapshot = replace(
+        markets[1].snapshot,
+        quote_at=later - timedelta(seconds=1),
+        trade_at=later - timedelta(seconds=1),
+    )
+    assert second_runtime.exit_observations is not None
+    assert second_runtime.exit_observations.facts_for_exit(
+        plan=plan,
+        exit=exit,
+        now=later,
+    ) is not None
+
+    assert brokers[0].calendar_calls == 1
+    assert brokers[1].calendar_calls == 0
+    assert events[0].daily_calls == events[0].profile_calls == events[0].event_calls == 1
+    assert events[1].daily_calls == events[1].profile_calls == events[1].event_calls == 0
+    assert brokers[1].order_calls == brokers[1].fill_calls == brokers[1].position_calls == 1
+    assert markets[1].calls == 1
+    second_runtime.close()
+    assert brokers[1].closed and markets[1].closed and events[1].closed
+    assert factory_constructions == 1

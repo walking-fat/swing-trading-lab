@@ -1,7 +1,14 @@
 """Public contract for champion_trend_pullback version 1.0.0."""
 
 from swing_trading_assistant.strategy.champion_v1.evaluator import evaluate
-from swing_trading_assistant.strategy.champion_v1.indicators import raw_regime, sma, wilder_atr14
+from swing_trading_assistant.strategy.champion_v1.indicators import (
+    effective_regime,
+    raw_regime,
+    regime_observations,
+    regime_scores,
+    sma,
+    wilder_atr14,
+)
 from swing_trading_assistant.strategy.champion_v1.models import (
     DailyBar,
     Evaluation,
@@ -12,6 +19,10 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_down_cent,
     round_up_cent,
 )
+from swing_trading_assistant.strategy.champion_v1.ranking import (
+    priority_sort_key,
+    priority_values,
+)
 
 __all__ = [
     "DailyBar",
@@ -19,7 +30,12 @@ __all__ = [
     "Regime",
     "SignalCandidate",
     "evaluate",
+    "effective_regime",
     "raw_regime",
+    "regime_observations",
+    "regime_scores",
+    "priority_sort_key",
+    "priority_values",
     "round_down_cent",
     "round_up_cent",
     "sma",

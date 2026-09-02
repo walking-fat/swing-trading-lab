@@ -1,4 +1,4 @@
-FROM python:3.12-slim-bookworm
+FROM python:3.12-slim-bookworm AS base
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -12,8 +12,14 @@ COPY pyproject.toml README.md ./
 COPY src ./src
 COPY migrations ./migrations
 COPY scripts ./scripts
+COPY tests ./tests
 COPY alembic.ini ./
 
+FROM base AS dev
+RUN python -m pip install --no-cache-dir ".[dev]"
+USER app
+
+FROM base AS runtime
 RUN python -m pip install --no-cache-dir .
 
 USER app

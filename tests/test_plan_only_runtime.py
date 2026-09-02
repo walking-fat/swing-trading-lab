@@ -1,0 +1,366 @@
+from __future__ import annotations
+
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import pytest
+
+from swing_trading_assistant.config import ConfigurationError, Settings
+from swing_trading_assistant.plan_only_runtime import (
+    DefaultWorkerRuntimeFactory,
+    ProcessLocalPlanOnlyCadence,
+    parse_plan_only_inputs,
+)
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.worker import (
+    WorkerCycleStatus,
+    run_worker_cycle,
+)
+from swing_trading_assistant.workflows import ChampionRunSummary
+
+NOW = datetime(2026, 9, 2, 22, 0, tzinfo=UTC)
+VALID_ENV = {
+    "CORE_UNIVERSE_SYMBOLS": "aapl,MSFT",
+    "CHAMPION_PAPER_EQUITY": "20000",
+    "CHAMPION_PAPER_SETTLED_CASH": "15000.50",
+}
+
+
+def _settings() -> Settings:
+    return Settings(
+        provider_connectivity_enabled=True,
+        massive_api_key="configured",
+        alpaca_paper_api_key="configured",
+        alpaca_paper_api_secret="configured",
+    )
+
+
+def _calendar() -> list[dict[str, Any]]:
+    first = NOW.date() - timedelta(days=210)
+    rows = [
+        {
+            "date": (first + timedelta(days=index)).isoformat(),
+            "open": "09:30",
+            "close": "16:00",
+        }
+        for index in range(210)
+    ]
+    rows.extend(
+        {
+            "date": value.isoformat(),
+            "open": "09:30",
+            "close": "16:00",
+        }
+        for value in (NOW.date() + timedelta(days=1), NOW.date() + timedelta(days=2))
+    )
+    return rows
+
+
+class FakeMassive:
+    def __init__(self) -> None:
+        self.closed = False
+
+    def daily_bars_response(
+        self, symbol: str, start: date, end: date
+    ) -> MassiveDailyBarsResponse:
+        raise AssertionError("The fake workflow must own no hidden provider reads.")
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeAlpacaCalendar:
+    def __init__(self) -> None:
+        self.closed = False
+        self.calendar_calls = 0
+
+    def calendar(self, start: date, end: date) -> list[dict[str, Any]]:
+        self.calendar_calls += 1
+        return _calendar()
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class FakeWorkflow:
+    def __init__(
+        self,
+        *,
+        submission_attempted: bool = False,
+        fail: bool = False,
+    ) -> None:
+        self.submission_attempted = submission_attempted
+        self.fail = fail
+        self.values: dict[str, object] = {}
+        self.run_count = 0
+
+    def run(self, **values: object) -> ChampionRunSummary:
+        self.run_count += 1
+        self.values = values
+        if self.fail:
+            raise RuntimeError("provider detail that must remain sanitized")
+        history = values["history_sessions"]
+        activation = values["activation_sessions"]
+        assert isinstance(history, tuple) and len(history) == 210
+        assert isinstance(activation, tuple) and len(activation) == 2
+        return ChampionRunSummary(
+            signal_session=history[-1].session_date,
+            effective_regime=Regime.GREEN,
+            evaluated=2,
+            accepted=1,
+            rejected=1,
+            capacity_skipped=0,
+            quarantined=0,
+            published_plan_symbol="AAPL",
+            published_plan_hash="immutable-decision-hash",
+            submission_attempted=self.submission_attempted,
+        )
+
+
+def _factory(
+    *,
+    env: dict[str, str] | None = None,
+    workflow: FakeWorkflow | None = None,
+    cadence: ProcessLocalPlanOnlyCadence | None = None,
+) -> tuple[
+    DefaultWorkerRuntimeFactory,
+    list[FakeMassive],
+    list[FakeAlpacaCalendar],
+    list[bool],
+    FakeWorkflow,
+]:
+    massive_clients: list[FakeMassive] = []
+    alpaca_clients: list[FakeAlpacaCalendar] = []
+    alpaca_arms: list[bool] = []
+    selected_workflow = workflow or FakeWorkflow()
+
+    def build_massive(api_key: str, base_url: str) -> FakeMassive:
+        client = FakeMassive()
+        massive_clients.append(client)
+        return client
+
+    def build_alpaca(
+        key_id: str,
+        secret: str,
+        base_url: str,
+        *,
+        order_submission_enabled: bool,
+    ) -> FakeAlpacaCalendar:
+        alpaca_arms.append(order_submission_enabled)
+        client = FakeAlpacaCalendar()
+        alpaca_clients.append(client)
+        return client
+
+    factory = DefaultWorkerRuntimeFactory(
+        env=VALID_ENV if env is None else env,
+        massive_builder=build_massive,
+        alpaca_builder=build_alpaca,
+        repository_builder=lambda settings: object(),  # type: ignore[arg-type]
+        workflow_builder=lambda source, repository: selected_workflow,
+        cadence=cadence,
+    )
+    return (
+        factory,
+        massive_clients,
+        alpaca_clients,
+        alpaca_arms,
+        selected_workflow,
+    )
+
+
+def test_plan_only_inputs_are_strict_and_normalized() -> None:
+    inputs = parse_plan_only_inputs(VALID_ENV)
+
+    assert inputs.symbols == ("AAPL", "MSFT")
+    assert inputs.portfolio.equity == Decimal("20000")
+    assert inputs.portfolio.settled_unreserved_cash == Decimal("15000.50")
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"CORE_UNIVERSE_SYMBOLS": ""},
+        {"CORE_UNIVERSE_SYMBOLS": "AAPL,AAPL"},
+        {"CORE_UNIVERSE_SYMBOLS": "AAPL,$BAD"},
+        {"CHAMPION_PAPER_EQUITY": "NaN"},
+        {"CHAMPION_PAPER_EQUITY": "0"},
+        {"CHAMPION_PAPER_SETTLED_CASH": "not-a-number"},
+    ],
+)
+def test_plan_only_inputs_fail_closed(changes: dict[str, str]) -> None:
+    env = {**VALID_ENV, **changes}
+
+    with pytest.raises(ConfigurationError):
+        parse_plan_only_inputs(env)
+
+
+def test_plan_only_inputs_require_every_reviewed_value() -> None:
+    for missing in VALID_ENV:
+        env = dict(VALID_ENV)
+        del env[missing]
+        with pytest.raises(ConfigurationError):
+            parse_plan_only_inputs(env)
+
+
+def test_default_factory_runs_one_sanitized_disarmed_plan_cycle() -> None:
+    factory, massive, alpaca, arms, workflow = _factory()
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.plan_only_evaluated == 2
+    assert report.plan_only_published == 1
+    assert report.submission_attempted is False
+    assert arms == [False]
+    assert massive[0].closed is True
+    assert alpaca[0].closed is True
+    assert alpaca[0].calendar_calls == 1
+    assert workflow.values["symbols"] == ("AAPL", "MSFT")
+
+
+def test_plan_only_failure_is_sanitized_and_closes_both_clients() -> None:
+    factory, massive, alpaca, _, _ = _factory(workflow=FakeWorkflow(fail=True))
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.FAILED_CLOSED
+    assert report.reason_codes == ("WORKER_CYCLE_FAILED",)
+    assert massive[0].closed is True
+    assert alpaca[0].closed is True
+
+
+def test_successful_signal_session_is_idle_without_refetching_until_probe() -> None:
+    factory, massive, alpaca, _, workflow = _factory()
+
+    first = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    second = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(seconds=30)
+    )
+
+    assert first.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert second.status == WorkerCycleStatus.IDLE
+    assert second.reason_codes == ("SIGNAL_SESSION_ALREADY_PROCESSED",)
+    assert second.submission_attempted is False
+    assert workflow.run_count == 1
+    assert len(massive) == len(alpaca) == 1
+
+
+def test_success_probe_reads_calendar_but_does_not_refetch_same_universe() -> None:
+    factory, massive, alpaca, _, workflow = _factory()
+    run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    report = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(hours=4)
+    )
+
+    assert report.status == WorkerCycleStatus.IDLE
+    assert report.reason_codes == ("SIGNAL_SESSION_ALREADY_PROCESSED",)
+    assert workflow.run_count == 1
+    assert len(massive) == 1
+    assert len(alpaca) == 2
+    assert all(client.closed for client in massive)
+    assert all(client.closed for client in alpaca)
+
+
+def test_failed_cycle_retry_is_deferred_until_bounded_interval() -> None:
+    factory, massive, alpaca, _, workflow = _factory(workflow=FakeWorkflow(fail=True))
+
+    first = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    deferred = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=1)
+    )
+    retried = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=15)
+    )
+
+    assert first.status == WorkerCycleStatus.FAILED_CLOSED
+    assert deferred.status == WorkerCycleStatus.IDLE
+    assert deferred.reason_codes == ("PLAN_ONLY_RETRY_DEFERRED",)
+    assert deferred.submission_attempted is False
+    assert retried.status == WorkerCycleStatus.FAILED_CLOSED
+    assert workflow.run_count == 2
+    assert len(massive) == len(alpaca) == 2
+
+
+def test_plan_only_rejects_a_workflow_reporting_submission() -> None:
+    factory, massive, alpaca, _, _ = _factory(
+        workflow=FakeWorkflow(submission_attempted=True)
+    )
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.FAILED_CLOSED
+    assert report.submission_attempted is False
+    assert massive[0].closed is True
+    assert alpaca[0].closed is True
+
+
+def test_invalid_inputs_construct_no_provider_clients() -> None:
+    factory, massive, alpaca, arms, _ = _factory(env={})
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.FAILED_CLOSED
+    assert massive == []
+    assert alpaca == []
+    assert arms == []
+
+
+def test_default_factory_builds_only_explicitly_gated_paper_runtime_offline() -> None:
+    factory, massive, alpaca, _, _ = _factory()
+    settings = replace(
+        _settings(),
+        app_env="paper",
+        paper_order_submission_enabled=True,
+        live_execution_enabled=False,
+    )
+
+    runtime = factory.create_paper(settings, order_submission_enabled=True)
+    broker = runtime.execution_workflow._broker  # type: ignore[attr-defined]
+    try:
+        assert str(broker._client.base_url) == "https://paper-api.alpaca.markets"  # noqa: SLF001
+        assert broker._order_submission_enabled is True  # noqa: SLF001
+    finally:
+        runtime.close()
+
+    assert massive == []
+    assert alpaca == []
+
+
+@pytest.mark.parametrize(
+    ("settings", "armed"),
+    (
+        (_settings(), False),
+        (replace(_settings(), app_env="paper"), False),
+        (
+            replace(
+                _settings(),
+                app_env="paper",
+                paper_order_submission_enabled=True,
+            ),
+            False,
+        ),
+        (
+            replace(
+                _settings(),
+                app_env="paper",
+                paper_order_submission_enabled=True,
+                live_execution_enabled=True,
+            ),
+            True,
+        ),
+    ),
+)
+def test_default_factory_rejects_false_or_mismatched_paper_gates(
+    settings: Settings, armed: bool
+) -> None:
+    factory, massive, alpaca, _, _ = _factory()
+
+    with pytest.raises(ConfigurationError):
+        factory.create_paper(settings, order_submission_enabled=armed)
+
+    assert massive == []
+    assert alpaca == []

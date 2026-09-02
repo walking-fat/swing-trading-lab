@@ -18,7 +18,9 @@ services:
       - postgres-data:/var/lib/postgresql/data
 
   migrate:
-    build: .
+    build:
+      context: .
+      target: runtime
     env_file:
       - path: .env
         required: false
@@ -31,7 +33,9 @@ services:
     restart: "no"
 
   api:
-    build: .
+    build:
+      context: .
+      target: runtime
     env_file:
       - path: .env
         required: false
@@ -45,7 +49,9 @@ services:
     restart: unless-stopped
 
   worker:
-    build: .
+    build:
+      context: .
+      target: runtime
     env_file:
       - path: .env
         required: false
@@ -56,6 +62,20 @@ services:
       migrate:
         condition: service_completed_successfully
     restart: unless-stopped
+
+  test:
+    build:
+      context: .
+      target: dev
+    command: ["python", "-m", "pytest"]
+    profiles: ["tools"]
+
+  lint:
+    build:
+      context: .
+      target: dev
+    command: ["sh", "-c", "python -m ruff check . && python -m mypy"]
+    profiles: ["tools"]
 
 volumes:
   postgres-data:

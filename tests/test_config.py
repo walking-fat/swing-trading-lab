@@ -16,9 +16,60 @@ class SettingsTest(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "must remain disabled"):
             Settings.from_env({"LIVE_EXECUTION_ENABLED": "true"})
 
+    def test_paper_order_submission_requires_connectivity(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "requires provider connectivity"):
+            Settings.from_env(
+                {
+                    "APP_ENV": "paper",
+                    "PAPER_ORDER_SUBMISSION_ENABLED": "true",
+                }
+            )
+
+    def test_paper_order_submission_requires_paper_environment(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "APP_ENV=paper"):
+            Settings.from_env(
+                {
+                    "PROVIDER_CONNECTIVITY_ENABLED": "true",
+                    "PAPER_ORDER_SUBMISSION_ENABLED": "true",
+                    "MASSIVE_API_KEY": "configured",
+                    "ALPACA_PAPER_API_KEY": "configured",
+                    "ALPACA_PAPER_API_SECRET": "configured",
+                }
+            )
+
+    def test_paper_order_submission_can_be_explicitly_armed(self) -> None:
+        settings = Settings.from_env(
+            {
+                "APP_ENV": "paper",
+                "PROVIDER_CONNECTIVITY_ENABLED": "true",
+                "PAPER_ORDER_SUBMISSION_ENABLED": "true",
+                "MASSIVE_API_KEY": "configured",
+                "ALPACA_PAPER_API_KEY": "configured",
+                "ALPACA_PAPER_API_SECRET": "configured",
+            }
+        )
+        self.assertTrue(settings.paper_order_submission_enabled)
+        self.assertFalse(settings.live_execution_enabled)
+
     def test_non_paper_alpaca_endpoint_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "Paper endpoint"):
             Settings.from_env({"ALPACA_TRADING_BASE_URL": "https://api.alpaca.markets"})
+
+    def test_delayed_activation_feed_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "real-time equity feed"):
+            Settings.from_env({"ALPACA_MARKET_DATA_FEED": "delayed_sip"})
+
+    def test_provider_credentials_cannot_be_sent_to_unapproved_hosts(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "Massive"):
+            Settings.from_env({"MASSIVE_BASE_URL": "https://example.invalid"})
+        with self.assertRaisesRegex(ConfigurationError, "OpenAI"):
+            Settings.from_env({"OPENAI_BASE_URL": "https://example.invalid/v1"})
+
+    def test_invalid_boolean_error_does_not_echo_value(self) -> None:
+        secret_like_value = "not-a-bool-secret"
+        with self.assertRaises(ConfigurationError) as raised:
+            Settings.from_env({"PROVIDER_CONNECTIVITY_ENABLED": secret_like_value})
+        self.assertNotIn(secret_like_value, str(raised.exception))
 
     def test_invalid_openai_reasoning_effort_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "OPENAI_REASONING_EFFORT"):

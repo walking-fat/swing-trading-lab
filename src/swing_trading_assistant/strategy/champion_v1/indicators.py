@@ -1,8 +1,18 @@
 """Deterministic indicators and regime classification."""
 
+from dataclasses import dataclass
+from datetime import date
 from decimal import Decimal
 
 from swing_trading_assistant.strategy.champion_v1.models import DailyBar, Regime
+
+
+@dataclass(frozen=True, slots=True)
+class RegimeObservation:
+    session: date
+    predicates: tuple[bool, bool, bool, bool, bool]
+    score: int
+    raw_regime: Regime
 
 
 def _mean(values: list[Decimal]) -> Decimal:
@@ -43,3 +53,65 @@ def raw_regime(score: int) -> Regime:
     if score >= 2:
         return Regime.YELLOW
     return Regime.RED
+
+
+def regime_observations(
+    spy: list[DailyBar], qqq: list[DailyBar], xlk: list[DailyBar]
+) -> list[RegimeObservation]:
+    """Return the exact five regime predicates on aligned sessions."""
+    if not (len(spy) == len(qqq) == len(xlk)):
+        raise ValueError("Sensor histories must have equal length")
+    if any(
+        spy[index].session != qqq[index].session
+        or spy[index].session != xlk[index].session
+        for index in range(len(spy))
+    ):
+        raise ValueError("Sensor histories must be session-aligned")
+    observations: list[RegimeObservation] = []
+    for index in range(199, len(spy)):
+        predicates = (
+            spy[index].close > sma(spy, index, 50),
+            sma(spy, index, 50) > sma(spy, index, 200),
+            qqq[index].close > sma(qqq, index, 50),
+            sma(qqq, index, 50) > sma(qqq, index, 200),
+            xlk[index].close > sma(xlk, index, 50),
+        )
+        score = sum(predicates)
+        observations.append(
+            RegimeObservation(spy[index].session, predicates, score, raw_regime(score))
+        )
+    return observations
+
+
+def regime_scores(
+    spy: list[DailyBar], qqq: list[DailyBar], xlk: list[DailyBar]
+) -> list[tuple[date, int]]:
+    return [
+        (observation.session, observation.score)
+        for observation in regime_observations(spy, qqq, xlk)
+    ]
+
+
+def effective_regime(
+    spy: list[DailyBar], qqq: list[DailyBar], xlk: list[DailyBar]
+) -> Regime | None:
+    """Apply the two-session confirmation rule over the available history."""
+    effective: Regime | None = None
+    pending: Regime | None = None
+    pending_count = 0
+    for observation in regime_observations(spy, qqq, xlk):
+        current_raw = observation.raw_regime
+        if current_raw == effective:
+            pending = None
+            pending_count = 0
+            continue
+        if current_raw == pending:
+            pending_count += 1
+        else:
+            pending = current_raw
+            pending_count = 1
+        if pending_count >= 2:
+            effective = current_raw
+            pending = None
+            pending_count = 0
+    return effective

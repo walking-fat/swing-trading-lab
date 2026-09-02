@@ -28,7 +28,22 @@ def _latest_pivot(bars: list[DailyBar], signal_index: int) -> int | None:
 
 def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
     if len(bars) < 210:
-        return Evaluation(None, ("INSUFFICIENT_HISTORY",))
+        return Evaluation(
+            None,
+            ("INSUFFICIENT_HISTORY",),
+            {"history_count": len(bars), "canonical_history_count": 210},
+        )
+
+    # Pin the Wilder seed and every lookback to one canonical input window.
+    # Otherwise the same latest 210 bars could produce a different ATR merely
+    # because a caller happened to fetch additional older history.
+    bars = bars[-210:]
+    if any(bars[index - 1].session >= bars[index].session for index in range(1, len(bars))):
+        return Evaluation(
+            None,
+            ("INVALID_BAR_ORDER",),
+            {"history_count": len(bars), "canonical_history_count": 210},
+        )
 
     t = len(bars) - 1
     reasons: list[str] = []
@@ -43,10 +58,21 @@ def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
     if effective_regime not in {Regime.GREEN, Regime.YELLOW}:
         reasons.append("REGIME_INELIGIBLE")
 
+    snapshot: dict[str, object] = {
+        "history_count": len(bars),
+        "canonical_history_count": 210,
+        "signal_session": bars[t].session.isoformat(),
+        "effective_regime": effective_regime.value,
+        "sma50": str(sma50_t),
+        "sma200": str(sma200_t),
+        "sma50_t_minus_10": str(sma(bars, t - 10, 50)),
+    }
+
     pivot = _latest_pivot(bars, t)
     if pivot is None:
         reasons.append("NO_QUALIFYING_PIVOT")
-        return Evaluation(None, tuple(reasons))
+        snapshot["pivot_candidates"] = []
+        return Evaluation(None, tuple(reasons), snapshot)
 
     pivot_high = bars[pivot].high
     pullback_bars = bars[pivot + 1 : t + 1]
@@ -86,8 +112,24 @@ def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
     if (maximum_entry - initial_stop) / maximum_entry > Decimal("0.08"):
         reasons.append("ENTRY_RISK_DISTANCE_TOO_WIDE")
 
+    snapshot.update(
+        {
+            "selected_pivot_index": pivot,
+            "pivot_session": bars[pivot].session.isoformat(),
+            "pivot_high": str(pivot_high),
+            "pullback_low": str(pullback_low),
+            "pullback_depth": str(pullback_depth),
+            "confirmation_predicates": list(predicates),
+            "confirmation_count": confirmation_count,
+            "atr14": str(atr14),
+            "entry_trigger": str(entry_trigger),
+            "maximum_entry": str(maximum_entry),
+            "initial_stop": str(initial_stop),
+        }
+    )
+
     if reasons:
-        return Evaluation(None, tuple(reasons))
+        return Evaluation(None, tuple(reasons), snapshot)
     return Evaluation(
         SignalCandidate(
             pivot_session=bars[pivot].session,
@@ -97,9 +139,11 @@ def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
             pullback_depth=pullback_depth,
             atr14=atr14,
             confirmation_count=confirmation_count,
+            confirmation_predicates=predicates,
             entry_trigger=entry_trigger,
             maximum_entry=maximum_entry,
             initial_stop=initial_stop,
         ),
         (),
+        snapshot,
     )

@@ -1,0 +1,700 @@
+"""Atomic PostgreSQL persistence for Champion ingestion, decisions, plans, and audits."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from decimal import Decimal
+from typing import Any
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
+
+from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.planning.champion import PaperTradePlan, plan_snapshot
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.strategy.champion_v1 import Evaluation, Regime
+
+NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
+STRATEGY_ID = "champion_trend_pullback"
+STRATEGY_VERSION = "1.0.0"
+PARAMETER_HASH = hashlib.sha256(b"champion_trend_pullback:1.0.0:docs/07").hexdigest()
+CODE_HASH = hashlib.sha256(b"champion_v1:canonical-210-session-window:v1").hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedOutcome:
+    evaluation_id: uuid.UUID
+    signal_id: uuid.UUID | None
+    trade_plan_id: uuid.UUID | None
+    created_evaluation: bool
+    created_plan: bool
+    quarantined: bool = False
+
+
+class PostgresChampionRepository:
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        self._factory = factory
+
+    def persist_sensor_data(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        recorded_at: datetime,
+    ) -> bool:
+        """Persist regime-sensor lineage. Return false on conflicting bar facts."""
+        if recorded_at.tzinfo is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        if not bars:
+            raise ValueError("At least one normalized sensor bar is required.")
+        symbol = symbol.upper()
+        instrument_id = _id(f"instrument:{symbol}")
+        payload_envelope = {
+            "request": {
+                "symbol": symbol,
+                "start": bars[0].bar.session.isoformat(),
+                "end": bars[-1].bar.session.isoformat(),
+                "adjusted": True,
+            },
+            "response": provider_response.raw_payload,
+        }
+        payload_hash = _hash_json(payload_envelope)
+        payload_id = _id(f"raw:massive:{payload_hash}")
+        now = recorded_at.astimezone(UTC)
+        with self._factory.begin() as session:
+            _store_sessions(session, sessions, now)
+            session.execute(
+                text(
+                    """
+                    INSERT INTO instruments
+                      (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                    VALUES (:id, :symbol, 'MARKET_SENSOR', 'US', 'USD', true, :created_at)
+                    ON CONFLICT (symbol) DO NOTHING
+                    """
+                ),
+                {"id": instrument_id, "symbol": symbol, "created_at": now},
+            )
+            session.execute(
+                text(
+                    """
+                    INSERT INTO raw_provider_payloads
+                      (id, provider, endpoint, content_hash, retrieved_at, payload)
+                    VALUES (:id, 'massive', '/v2/aggs/ticker', :content_hash,
+                            :retrieved_at, CAST(:payload AS jsonb))
+                    ON CONFLICT (provider, content_hash) DO NOTHING
+                    """
+                ),
+                {
+                    "id": payload_id,
+                    "content_hash": payload_hash,
+                    "retrieved_at": now,
+                    "payload": _json(payload_envelope),
+                },
+            )
+            conflict = _store_bars(session, instrument_id, payload_id, bars)
+            if conflict is None:
+                return True
+            _append_audit(
+                session,
+                action="SENSOR_BAR_CONFLICT_QUARANTINED",
+                entity_type="instrument",
+                entity_id=instrument_id,
+                idempotency_key=f"sensor-bar-conflict:{symbol}:{conflict}",
+                data={"symbol": symbol, "session": conflict},
+                occurred_at=now,
+            )
+            return False
+
+    def persist_outcome(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        evaluation: Evaluation,
+        regime: Regime,
+        evaluation_status: str,
+        plan: PaperTradePlan | None,
+        recorded_at: datetime,
+    ) -> PersistedOutcome:
+        if recorded_at.tzinfo is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        if not bars:
+            raise ValueError("At least one normalized bar is required.")
+        symbol = symbol.upper()
+        instrument_id = _id(f"instrument:{symbol}")
+        strategy_version_id = _id(f"strategy:{STRATEGY_ID}:{STRATEGY_VERSION}")
+        evaluation_key = f"{STRATEGY_ID}:{STRATEGY_VERSION}:{symbol}:{bars[-1].bar.session}"
+        evaluation_id = _id(f"evaluation:{evaluation_key}")
+        input_hash = _input_hash(bars, regime)
+        snapshot = _evaluation_snapshot(evaluation, bars, regime, evaluation_status)
+        decision_hash = _hash_json(snapshot)
+        setup_key = None
+        if evaluation.candidate is not None:
+            setup_key = ":".join(
+                (
+                    STRATEGY_ID,
+                    STRATEGY_VERSION,
+                    symbol,
+                    evaluation.candidate.pivot_session.isoformat(),
+                    evaluation.candidate.signal_session.isoformat(),
+                )
+            )
+        signal_id = _id(f"signal:{setup_key}") if setup_key is not None else None
+        trade_plan_id = _id(f"plan:{plan.decision_hash}") if plan is not None else None
+        if plan is not None and plan.setup_key != setup_key:
+            raise ValueError("Trade Plan setup identity does not match its evaluation.")
+        payload_envelope = {
+            "request": {
+                "symbol": symbol,
+                "start": bars[0].bar.session.isoformat(),
+                "end": bars[-1].bar.session.isoformat(),
+                "adjusted": True,
+            },
+            "response": provider_response.raw_payload,
+        }
+        payload_hash = _hash_json(payload_envelope)
+        payload_id = _id(f"raw:massive:{payload_hash}")
+        now = recorded_at.astimezone(UTC)
+
+        with self._factory.begin() as session:
+            _store_sessions(session, sessions, now)
+            session.execute(
+                text(
+                    """
+                    INSERT INTO instruments
+                      (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                    VALUES (:id, :symbol, 'EQUITY_OR_ETF', 'US', 'USD', true, :created_at)
+                    ON CONFLICT (symbol) DO NOTHING
+                    """
+                ),
+                {"id": instrument_id, "symbol": symbol, "created_at": now},
+            )
+            session.execute(
+                text(
+                    """
+                    INSERT INTO universe_memberships
+                      (id, instrument_id, universe, effective_from, effective_through,
+                       review_status, reason, created_at)
+                    VALUES (:id, :instrument_id, 'CORE', :effective_from, NULL,
+                            'ACTIVE', 'M1 configured Core Universe seed', :created_at)
+                    ON CONFLICT (instrument_id, universe, effective_from) DO NOTHING
+                    """
+                ),
+                {
+                    "id": _id(f"membership:CORE:{symbol}:{sessions[0].session_date}"),
+                    "instrument_id": instrument_id,
+                    "effective_from": sessions[0].session_date,
+                    "created_at": now,
+                },
+            )
+            session.execute(
+                text(
+                    """
+                    INSERT INTO raw_provider_payloads
+                      (id, provider, endpoint, content_hash, retrieved_at, payload)
+                    VALUES (:id, 'massive', '/v2/aggs/ticker', :content_hash,
+                            :retrieved_at, CAST(:payload AS jsonb))
+                    ON CONFLICT (provider, content_hash) DO NOTHING
+                    """
+                ),
+                {
+                    "id": payload_id,
+                    "content_hash": payload_hash,
+                    "retrieved_at": now,
+                    "payload": _json(payload_envelope),
+                },
+            )
+
+            conflict = _store_bars(session, instrument_id, payload_id, bars)
+            if conflict is not None:
+                _append_audit(
+                    session,
+                    action="DAILY_BAR_CONFLICT_QUARANTINED",
+                    entity_type="instrument",
+                    entity_id=instrument_id,
+                    idempotency_key=f"bar-conflict:{symbol}:{conflict}",
+                    data={"symbol": symbol, "session": conflict},
+                    occurred_at=now,
+                )
+                return PersistedOutcome(
+                    evaluation_id, None, None, False, False, quarantined=True
+                )
+
+            session.execute(
+                text(
+                    """
+                    INSERT INTO strategy_versions
+                      (id, strategy_id, version, parameter_hash, code_hash, status, activated_at)
+                    VALUES (:id, :strategy_id, :version, :parameter_hash, :code_hash,
+                            'ACTIVE', :activated_at)
+                    ON CONFLICT (strategy_id, version) DO NOTHING
+                    """
+                ),
+                {
+                    "id": strategy_version_id,
+                    "strategy_id": STRATEGY_ID,
+                    "version": STRATEGY_VERSION,
+                    "parameter_hash": PARAMETER_HASH,
+                    "code_hash": CODE_HASH,
+                    "activated_at": now,
+                },
+            )
+            feature_id = _id(f"features:{evaluation_key}:{input_hash}")
+            session.execute(
+                text(
+                    """
+                    INSERT INTO feature_snapshots
+                      (id, instrument_id, strategy_version_id, signal_session,
+                       input_hash, features, created_at)
+                    VALUES (:id, :instrument_id, :strategy_version_id, :signal_session,
+                            :input_hash, CAST(:features AS jsonb), :created_at)
+                    ON CONFLICT (instrument_id, strategy_version_id, signal_session) DO NOTHING
+                    """
+                ),
+                {
+                    "id": feature_id,
+                    "instrument_id": instrument_id,
+                    "strategy_version_id": strategy_version_id,
+                    "signal_session": bars[-1].bar.session,
+                    "input_hash": input_hash,
+                    "features": _json(evaluation.decision_snapshot),
+                    "created_at": now,
+                },
+            )
+
+            existing_hash = session.execute(
+                text(
+                    """
+                    SELECT decision_hash FROM strategy_evaluations
+                    WHERE instrument_id = :instrument_id
+                      AND strategy_version_id = :strategy_version_id
+                      AND signal_session = :signal_session
+                    """
+                ),
+                {
+                    "instrument_id": instrument_id,
+                    "strategy_version_id": strategy_version_id,
+                    "signal_session": bars[-1].bar.session,
+                },
+            ).scalar_one_or_none()
+            if existing_hash is not None and existing_hash != decision_hash:
+                _append_audit(
+                    session,
+                    action="EVALUATION_INPUT_CONFLICT_QUARANTINED",
+                    entity_type="instrument",
+                    entity_id=instrument_id,
+                    idempotency_key=f"evaluation-conflict:{evaluation_key}:{decision_hash}",
+                    data={"evaluation_key": evaluation_key, "new_decision_hash": decision_hash},
+                    occurred_at=now,
+                )
+                return PersistedOutcome(
+                    evaluation_id, None, None, False, False, quarantined=True
+                )
+
+            inserted_evaluation = session.execute(
+                text(
+                    """
+                    INSERT INTO strategy_evaluations
+                      (id, instrument_id, strategy_version_id, signal_session, input_hash,
+                       decision_hash, status, selected_pivot_session, rejection_reasons,
+                       decision_snapshot, created_at)
+                    VALUES (:id, :instrument_id, :strategy_version_id, :signal_session,
+                            :input_hash, :decision_hash, :status, :pivot_session,
+                            CAST(:reasons AS jsonb), CAST(:snapshot AS jsonb), :created_at)
+                    ON CONFLICT (instrument_id, strategy_version_id, signal_session) DO NOTHING
+                    RETURNING id
+                    """
+                ),
+                {
+                    "id": evaluation_id,
+                    "instrument_id": instrument_id,
+                    "strategy_version_id": strategy_version_id,
+                    "signal_session": bars[-1].bar.session,
+                    "input_hash": input_hash,
+                    "decision_hash": decision_hash,
+                    "status": evaluation_status,
+                    "pivot_session": (
+                        evaluation.candidate.pivot_session if evaluation.candidate else None
+                    ),
+                    "reasons": _json(list(evaluation.rejection_reasons)),
+                    "snapshot": _json(snapshot),
+                    "created_at": now,
+                },
+            ).scalar_one_or_none()
+            created_evaluation = inserted_evaluation is not None
+            if not created_evaluation and existing_hash is None:
+                concurrent_hash = session.execute(
+                    text(
+                        """
+                        SELECT decision_hash FROM strategy_evaluations
+                        WHERE instrument_id = :instrument_id
+                          AND strategy_version_id = :strategy_version_id
+                          AND signal_session = :signal_session
+                        """
+                    ),
+                    {
+                        "instrument_id": instrument_id,
+                        "strategy_version_id": strategy_version_id,
+                        "signal_session": bars[-1].bar.session,
+                    },
+                ).scalar_one()
+                if concurrent_hash != decision_hash:
+                    _append_audit(
+                        session,
+                        action="EVALUATION_INPUT_CONFLICT_QUARANTINED",
+                        entity_type="instrument",
+                        entity_id=instrument_id,
+                        idempotency_key=f"evaluation-conflict:{evaluation_key}:{decision_hash}",
+                        data={
+                            "evaluation_key": evaluation_key,
+                            "new_decision_hash": decision_hash,
+                        },
+                        occurred_at=now,
+                    )
+                    return PersistedOutcome(
+                        evaluation_id, None, None, False, False, quarantined=True
+                    )
+            _append_audit(
+                session,
+                action="CHAMPION_EVALUATED",
+                entity_type="strategy_evaluation",
+                entity_id=evaluation_id,
+                idempotency_key=f"evaluation:{decision_hash}",
+                data={
+                    "symbol": symbol,
+                    "status": evaluation_status,
+                    "decision_hash": decision_hash,
+                },
+                occurred_at=now,
+            )
+
+            if signal_id is not None and setup_key is not None:
+                assert evaluation.candidate is not None
+                session.execute(
+                    text(
+                        """
+                        INSERT INTO signals
+                          (id, instrument_id, strategy_version_id, signal_session, pivot_session,
+                           decision_snapshot, created_at, setup_key, decision_hash)
+                        VALUES (:id, :instrument_id, :strategy_version_id, :signal_session,
+                                :pivot_session, CAST(:snapshot AS jsonb), :created_at,
+                                :setup_key, :decision_hash)
+                        ON CONFLICT (setup_key) DO NOTHING
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "id": signal_id,
+                        "instrument_id": instrument_id,
+                        "strategy_version_id": strategy_version_id,
+                        "signal_session": evaluation.candidate.signal_session,
+                        "pivot_session": evaluation.candidate.pivot_session,
+                        "snapshot": _json(snapshot),
+                        "created_at": now,
+                        "setup_key": setup_key,
+                        "decision_hash": decision_hash,
+                    },
+                )
+                _append_audit(
+                    session,
+                    action="CHAMPION_SIGNAL_STORED",
+                    entity_type="signal",
+                    entity_id=signal_id,
+                    idempotency_key=f"signal:{decision_hash}",
+                    data={
+                        "symbol": symbol,
+                        "evaluation_status": evaluation_status,
+                        "setup_key": setup_key,
+                    },
+                    occurred_at=now,
+                )
+                if plan is None:
+                    _append_audit(
+                        session,
+                        action="PAPER_TRADE_PLAN_NOT_PUBLISHED",
+                        entity_type="signal",
+                        entity_id=signal_id,
+                        idempotency_key=f"plan-skipped:{decision_hash}",
+                        data={
+                            "symbol": symbol,
+                            "reason": "CAPACITY_OR_MINIMUM_SIZE",
+                            "submission_enabled": False,
+                        },
+                        occurred_at=now,
+                    )
+
+            created_plan = False
+            if plan is not None and signal_id is not None and trade_plan_id is not None:
+                created_plan = (
+                    session.execute(
+                        text(
+                            """
+                            INSERT INTO trade_plans
+                              (id, signal_id, portfolio, revision, state, entry_trigger,
+                               maximum_entry, initial_stop, quantity, valid_from, expires_at,
+                               published_at, decision_hash, planned_risk, maximum_notional,
+                               exit_lifecycle, decision_snapshot, research_packet_id)
+                            VALUES (:id, :signal_id, :portfolio, 1, :state, :entry_trigger,
+                                    :maximum_entry, :initial_stop, :quantity, :valid_from,
+                                    :expires_at, :published_at, :decision_hash, :planned_risk,
+                                    :maximum_notional, CAST(:exit_lifecycle AS jsonb),
+                                    CAST(:decision_snapshot AS jsonb), NULL)
+                            ON CONFLICT (decision_hash) DO NOTHING
+                            RETURNING id
+                            """
+                        ),
+                        {
+                            "id": trade_plan_id,
+                            "signal_id": signal_id,
+                            "portfolio": plan.portfolio,
+                            "state": plan.state,
+                            "entry_trigger": plan.entry_trigger,
+                            "maximum_entry": plan.maximum_entry,
+                            "initial_stop": plan.initial_stop,
+                            "quantity": plan.quantity,
+                            "valid_from": plan.valid_from,
+                            "expires_at": plan.expires_at,
+                            "published_at": now,
+                            "decision_hash": plan.decision_hash,
+                            "planned_risk": plan.planned_risk,
+                            "maximum_notional": plan.maximum_notional,
+                            "exit_lifecycle": _json(asdict(plan.exit_lifecycle)),
+                            "decision_snapshot": _json(plan_snapshot(plan)),
+                        },
+                    ).scalar_one_or_none()
+                    is not None
+                )
+                _append_audit(
+                    session,
+                    action="PAPER_TRADE_PLAN_PUBLISHED",
+                    entity_type="trade_plan",
+                    entity_id=trade_plan_id,
+                    idempotency_key=f"plan:{plan.decision_hash}",
+                    data={
+                        "portfolio": plan.portfolio,
+                        "symbol": symbol,
+                        "state": plan.state,
+                        "submission_enabled": False,
+                        "decision_hash": plan.decision_hash,
+                    },
+                    occurred_at=now,
+                )
+            return PersistedOutcome(
+                evaluation_id,
+                signal_id,
+                trade_plan_id,
+                created_evaluation,
+                created_plan,
+            )
+
+
+def _store_sessions(
+    session: Session, sessions: tuple[MarketSession, ...], ingested_at: datetime
+) -> None:
+    for market_session in sessions:
+        session.execute(
+            text(
+                """
+                INSERT INTO market_sessions
+                  (session_date, open_at, close_at, source, calendar_version, ingested_at)
+                VALUES (:session_date, :open_at, :close_at, :source, :version, :ingested_at)
+                ON CONFLICT (session_date) DO UPDATE SET
+                  open_at = EXCLUDED.open_at,
+                  close_at = EXCLUDED.close_at,
+                  source = EXCLUDED.source,
+                  calendar_version = EXCLUDED.calendar_version,
+                  ingested_at = EXCLUDED.ingested_at
+                """
+            ),
+            {
+                "session_date": market_session.session_date,
+                "open_at": market_session.open_at,
+                "close_at": market_session.close_at,
+                "source": market_session.source,
+                "version": market_session.calendar_version,
+                "ingested_at": ingested_at,
+            },
+        )
+
+
+def _store_bars(
+    session: Session,
+    instrument_id: uuid.UUID,
+    payload_id: uuid.UUID,
+    bars: tuple[NormalizedDailyBar, ...],
+) -> str | None:
+    for normalized in bars:
+        existing_hash = session.execute(
+            text(
+                """
+                SELECT raw_content_hash FROM daily_bars
+                WHERE instrument_id = :instrument_id AND session_date = :session_date
+                  AND provider = :provider AND adjustment_basis = :adjustment_basis
+                """
+            ),
+            {
+                "instrument_id": instrument_id,
+                "session_date": normalized.bar.session,
+                "provider": normalized.provider,
+                "adjustment_basis": normalized.adjustment_basis,
+            },
+        ).scalar_one_or_none()
+        if existing_hash is not None and existing_hash != normalized.raw_content_hash:
+            return normalized.bar.session.isoformat()
+        inserted_hash = session.execute(
+            text(
+                """
+                INSERT INTO daily_bars
+                  (id, instrument_id, session_date, open, high, low, close, volume,
+                   provider, adjustment_basis, provider_timestamp, ingested_at,
+                   raw_content_hash, raw_payload_id, quality_status, is_complete)
+                VALUES (:id, :instrument_id, :session_date, :open, :high, :low, :close,
+                        :volume, :provider, :adjustment_basis, :provider_timestamp,
+                        :ingested_at, :raw_content_hash, :raw_payload_id, 'VALID', true)
+                ON CONFLICT (instrument_id, session_date, provider, adjustment_basis)
+                DO NOTHING
+                RETURNING raw_content_hash
+                """
+            ),
+            {
+                "id": _id(
+                    f"bar:{instrument_id}:{normalized.bar.session}:{normalized.provider}:"
+                    f"{normalized.adjustment_basis}"
+                ),
+                "instrument_id": instrument_id,
+                "session_date": normalized.bar.session,
+                "open": normalized.bar.open,
+                "high": normalized.bar.high,
+                "low": normalized.bar.low,
+                "close": normalized.bar.close,
+                "volume": normalized.bar.volume,
+                "provider": normalized.provider,
+                "adjustment_basis": normalized.adjustment_basis,
+                "provider_timestamp": normalized.provider_timestamp,
+                "ingested_at": normalized.ingested_at,
+                "raw_content_hash": normalized.raw_content_hash,
+                "raw_payload_id": payload_id,
+            },
+        ).scalar_one_or_none()
+        if existing_hash is None and inserted_hash is None:
+            concurrent_hash = session.execute(
+                text(
+                    """
+                    SELECT raw_content_hash FROM daily_bars
+                    WHERE instrument_id = :instrument_id AND session_date = :session_date
+                      AND provider = :provider AND adjustment_basis = :adjustment_basis
+                    """
+                ),
+                {
+                    "instrument_id": instrument_id,
+                    "session_date": normalized.bar.session,
+                    "provider": normalized.provider,
+                    "adjustment_basis": normalized.adjustment_basis,
+                },
+            ).scalar_one()
+            if concurrent_hash != normalized.raw_content_hash:
+                return normalized.bar.session.isoformat()
+    return None
+
+
+def _append_audit(
+    session: Session,
+    *,
+    action: str,
+    entity_type: str,
+    entity_id: uuid.UUID,
+    idempotency_key: str,
+    data: dict[str, object],
+    occurred_at: datetime,
+) -> None:
+    session.execute(
+        text(
+            """
+            INSERT INTO audit_events
+              (id, actor, action, entity_type, entity_id, event_data, occurred_at,
+               idempotency_key)
+            VALUES (:id, 'system:champion-v1-worker', :action, :entity_type, :entity_id,
+                    CAST(:event_data AS jsonb), :occurred_at, :idempotency_key)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            """
+        ),
+        {
+            "id": _id(f"audit:{idempotency_key}"),
+            "action": action,
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "event_data": _json(data),
+            "occurred_at": occurred_at,
+            "idempotency_key": idempotency_key,
+        },
+    )
+
+
+def _evaluation_snapshot(
+    evaluation: Evaluation,
+    bars: tuple[NormalizedDailyBar, ...],
+    regime: Regime,
+    status: str,
+) -> dict[str, object]:
+    candidate: dict[str, object] | None = None
+    if evaluation.candidate is not None:
+        candidate = _json_safe(asdict(evaluation.candidate))
+    return {
+        "schema_version": "1.0",
+        "strategy_id": STRATEGY_ID,
+        "strategy_version": STRATEGY_VERSION,
+        "parameter_hash": PARAMETER_HASH,
+        "code_hash": CODE_HASH,
+        "status": status,
+        "effective_regime": regime.value,
+        "research_gate": "NOT_REQUIRED_RESEARCH_DISABLED",
+        "bar_content_hashes": [bar.raw_content_hash for bar in bars],
+        "features": evaluation.decision_snapshot,
+        "candidate": candidate,
+        "rejection_reasons": list(evaluation.rejection_reasons),
+    }
+
+
+def _input_hash(bars: tuple[NormalizedDailyBar, ...], regime: Regime) -> str:
+    return _hash_json(
+        {
+            "bar_content_hashes": [bar.raw_content_hash for bar in bars],
+            "effective_regime": regime.value,
+            "strategy_id": STRATEGY_ID,
+            "strategy_version": STRATEGY_VERSION,
+        }
+    )
+
+
+def _hash_json(value: object) -> str:
+    return hashlib.sha256(_json(value).encode()).hexdigest()
+
+
+def _json(value: object) -> str:
+    return json.dumps(_json_safe(value), sort_keys=True, separators=(",", ":"))
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).isoformat()
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
+def _id(name: str) -> uuid.UUID:
+    return uuid.uuid5(NAMESPACE, name)

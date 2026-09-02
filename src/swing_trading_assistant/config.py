@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from typing import Mapping
 
 
 class ConfigurationError(ValueError):
@@ -20,7 +20,19 @@ def _as_bool(value: str | None, *, default: bool = False) -> bool:
         return True
     if normalized in {"0", "false", "no", "off", ""}:
         return False
-    raise ConfigurationError(f"Invalid boolean value: {value!r}")
+    raise ConfigurationError("Invalid boolean value; expected true or false.")
+
+
+def _as_positive_int(value: str | None, *, default: int, name: str) -> int:
+    if value is None:
+        return default
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise ConfigurationError(f"{name} must be an integer.") from error
+    if parsed <= 0:
+        raise ConfigurationError(f"{name} must be positive.")
+    return parsed
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,10 +46,14 @@ class Settings:
     alpaca_paper_api_secret: str | None = None
     alpaca_trading_base_url: str = "https://paper-api.alpaca.markets"
     alpaca_market_data_base_url: str = "https://data.alpaca.markets"
+    alpaca_market_data_feed: str = "iex"
     openai_api_key: str | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-5.6-sol"
     openai_reasoning_effort: str = "medium"
+    openai_max_output_tokens: int = 2000
     provider_connectivity_enabled: bool = False
+    openai_research_enabled: bool = False
     paper_order_submission_enabled: bool = False
     live_execution_enabled: bool = False
 
@@ -61,12 +77,20 @@ class Settings:
             alpaca_market_data_base_url=source.get(
                 "ALPACA_MARKET_DATA_BASE_URL", "https://data.alpaca.markets"
             ),
+            alpaca_market_data_feed=source.get("ALPACA_MARKET_DATA_FEED", "iex").lower(),
             openai_api_key=source.get("OPENAI_API_KEY") or None,
+            openai_base_url=source.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
             openai_model=source.get("OPENAI_MODEL", "gpt-5.6-sol"),
             openai_reasoning_effort=source.get("OPENAI_REASONING_EFFORT", "medium"),
+            openai_max_output_tokens=_as_positive_int(
+                source.get("OPENAI_MAX_OUTPUT_TOKENS"),
+                default=2000,
+                name="OPENAI_MAX_OUTPUT_TOKENS",
+            ),
             provider_connectivity_enabled=_as_bool(
                 source.get("PROVIDER_CONNECTIVITY_ENABLED")
             ),
+            openai_research_enabled=_as_bool(source.get("OPENAI_RESEARCH_ENABLED")),
             paper_order_submission_enabled=_as_bool(
                 source.get("PAPER_ORDER_SUBMISSION_ENABLED")
             ),
@@ -82,11 +106,39 @@ class Settings:
             raise ConfigurationError(
                 "OPENAI_REASONING_EFFORT must be one of: low, medium, high."
             )
+        if self.openai_base_url.rstrip("/") != "https://api.openai.com/v1":
+            raise ConfigurationError("V1 OpenAI requests must use the official API endpoint.")
+        if self.openai_research_enabled:
+            if not self.provider_connectivity_enabled:
+                raise ConfigurationError(
+                    "OpenAI research requires provider connectivity to be enabled."
+                )
+            if not self.openai_api_key:
+                raise ConfigurationError(
+                    "OpenAI research is enabled but OPENAI_API_KEY is missing."
+                )
         if self.live_execution_enabled:
             raise ConfigurationError("Live execution is not implemented and must remain disabled.")
+        if self.paper_order_submission_enabled:
+            if not self.provider_connectivity_enabled:
+                raise ConfigurationError(
+                    "Paper order submission requires provider connectivity to be enabled."
+                )
+            if self.app_env != "paper":
+                raise ConfigurationError(
+                    "Paper order submission is permitted only when APP_ENV=paper."
+                )
 
         if self.alpaca_trading_base_url.rstrip("/") != "https://paper-api.alpaca.markets":
             raise ConfigurationError("V1 Alpaca trading endpoint must be the Paper endpoint.")
+        if self.alpaca_market_data_base_url.rstrip("/") != "https://data.alpaca.markets":
+            raise ConfigurationError("V1 Alpaca market-data endpoint must be official.")
+        if self.alpaca_market_data_feed not in {"iex", "sip"}:
+            raise ConfigurationError(
+                "ALPACA_MARKET_DATA_FEED must be a real-time equity feed: iex or sip."
+            )
+        if self.massive_base_url.rstrip("/") != "https://api.massive.com":
+            raise ConfigurationError("V1 Massive requests must use the official API endpoint.")
 
         if self.provider_connectivity_enabled:
             missing = [
@@ -104,14 +156,14 @@ class Settings:
                     + ", ".join(missing)
                 )
 
-        if self.paper_order_submission_enabled and not self.provider_connectivity_enabled:
-            raise ConfigurationError(
-                "Paper order submission requires provider connectivity to be enabled."
-            )
-
     def safe_summary(self) -> dict[str, object]:
         values = asdict(self)
-        for key in ("massive_api_key", "alpaca_paper_api_key", "alpaca_paper_api_secret", "openai_api_key"):
+        for key in (
+            "massive_api_key",
+            "alpaca_paper_api_key",
+            "alpaca_paper_api_secret",
+            "openai_api_key",
+        ):
             values[key] = "configured" if values[key] else "missing"
         values["database_url"] = "configured"
         return values

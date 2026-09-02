@@ -1,0 +1,1310 @@
+"""Journal-first application of pure Champion V1 Paper exit commands.
+
+The workflow accepts only complete, current broker facts. It persists every
+derived broker action before crossing a durable SENT boundary and has no blind
+mutation retry path. Protective capacity is released and confirmed before any
+replacement protection or regular-session market sell is submitted.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+from typing import Protocol, runtime_checkable
+from uuid import UUID
+
+from swing_trading_assistant.brokers import (
+    AlpacaOrderStatusClass,
+    AlpacaPaperAmbiguousSubmission,
+    AlpacaPaperError,
+    AlpacaPaperOrder,
+    PaperOrderRequest,
+    PaperOrderSide,
+    PaperOrderType,
+    PaperTimeInForce,
+    classify_order_status,
+    client_order_id_for,
+)
+from swing_trading_assistant.execution import (
+    PaperExit,
+    PaperExitCommand,
+    PaperExitCommandKind,
+    PaperExitPhase,
+    PaperExitTransition,
+)
+from swing_trading_assistant.planning import PaperTradePlan
+
+_BROKER_FACT_MAX_AGE = timedelta(seconds=5)
+
+
+class ExitApplicationStatus(StrEnum):
+    APPLIED = "APPLIED"
+    BLOCKED = "BLOCKED"
+    QUARANTINED = "QUARANTINED"
+
+
+class ExitBrokerActionKind(StrEnum):
+    CANCEL_ORDER = "CANCEL_ORDER"
+    SUBMIT_MARKET_SELL = "SUBMIT_MARKET_SELL"
+    SUBMIT_STOP_SELL = "SUBMIT_STOP_SELL"
+
+
+class ExitDispatchOutcome(StrEnum):
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    REJECTED = "REJECTED"
+    UNKNOWN = "UNKNOWN"
+    LOOKUP_ACKNOWLEDGED = "LOOKUP_ACKNOWLEDGED"
+    LOOKUP_UNRESOLVED = "LOOKUP_UNRESOLVED"
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitApplicationGates:
+    provider_connectivity_enabled: bool = False
+    paper_order_submission_enabled: bool = False
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.provider_connectivity_enabled, bool) or not isinstance(
+            self.paper_order_submission_enabled, bool
+        ):
+            raise ValueError("Paper exit application gates must be boolean.")
+
+    @property
+    def open(self) -> bool:
+        return self.provider_connectivity_enabled and self.paper_order_submission_enabled
+
+
+@dataclass(frozen=True, slots=True)
+class ExitOrderIdentity:
+    broker_order_id: str
+    client_order_id: str
+    symbol: str
+    quantity: int
+    filled_quantity: int
+    side: PaperOrderSide
+    order_type: str
+    time_in_force: str
+    stop_price: Decimal | None
+
+
+@dataclass(frozen=True, slots=True)
+class ExitBrokerAction:
+    action_id: str
+    kind: ExitBrokerActionKind
+    command_id: str
+    cancel_identity: ExitOrderIdentity | None = None
+    request: PaperOrderRequest | None = None
+
+    def __post_init__(self) -> None:
+        is_cancel = self.kind is ExitBrokerActionKind.CANCEL_ORDER
+        if is_cancel != (self.cancel_identity is not None):
+            raise ValueError("Cancel actions require exactly one order identity.")
+        if is_cancel == (self.request is not None):
+            raise ValueError("Submit actions require exactly one order request.")
+
+
+@dataclass(frozen=True, slots=True)
+class JournaledExitDispatch:
+    dispatch_id: str
+    action: ExitBrokerAction
+    should_dispatch: bool
+    intent_persisted: bool
+    outbox_persisted: bool
+    attempt_persisted: bool
+    requires_lookup: bool = False
+
+    def __post_init__(self) -> None:
+        try:
+            parsed_dispatch_id = UUID(self.dispatch_id)
+        except (AttributeError, TypeError, ValueError) as error:
+            raise ValueError("dispatch_id must be a canonical UUID string.") from error
+        if str(parsed_dispatch_id) != self.dispatch_id:
+            raise ValueError("dispatch_id must be a canonical UUID string.")
+        if self.should_dispatch and self.requires_lookup:
+            raise ValueError("A dispatch cannot be both new and lookup-only.")
+        if (self.should_dispatch or self.requires_lookup) and not all(
+            (self.intent_persisted, self.outbox_persisted, self.attempt_persisted)
+        ):
+            raise ValueError("An actionable exit dispatch must be fully durable.")
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitBrokerSnapshot:
+    observed_at: datetime
+    complete: bool
+    regular_session_open: bool
+    symbol: str
+    position_quantity: int
+    available_long_quantity: int
+    aggregate_open_sell_quantity: int
+    entry_order: AlpacaPaperOrder | None
+    protective_orders: tuple[AlpacaPaperOrder, ...]
+    recent_orders: tuple[AlpacaPaperOrder, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitApplicationResult:
+    exit: PaperExit
+    status: ExitApplicationStatus
+    discrepancy_codes: tuple[str, ...]
+    broker_calls: int
+
+
+@runtime_checkable
+class PaperExitJournal(Protocol):
+    """Persistence boundary; transition and derived actions commit atomically."""
+
+    def journal_transition(
+        self,
+        *,
+        plan: PaperTradePlan,
+        transition: PaperExitTransition,
+        actions: tuple[ExitBrokerAction, ...],
+        recorded_at: datetime,
+    ) -> tuple[JournaledExitDispatch, ...]: ...
+
+    def mark_dispatch_sent(self, *, dispatch_id: str, sent_at: datetime) -> bool: ...
+
+    def record_dispatch_outcome(
+        self,
+        *,
+        dispatch_id: str,
+        outcome: ExitDispatchOutcome,
+        broker_order: AlpacaPaperOrder | None,
+        recorded_at: datetime,
+    ) -> None: ...
+
+    def record_broker_observation(
+        self,
+        *,
+        broker_order: AlpacaPaperOrder,
+        observed_at: datetime,
+    ) -> None: ...
+
+
+class PaperExitBroker(Protocol):
+    def submit_order(self, order: PaperOrderRequest) -> AlpacaPaperOrder: ...
+
+    def cancel_order(self, broker_order_id: str) -> None: ...
+
+    def get_order(self, broker_order_id: str) -> AlpacaPaperOrder: ...
+
+    def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder: ...
+
+
+class PaperExitApplicationWorkflow:
+    """Apply one already-decided exit transition under fail-closed boundaries."""
+
+    def __init__(self, *, journal: PaperExitJournal, broker: PaperExitBroker) -> None:
+        self._journal = journal
+        self._broker = broker
+
+    def record_broker_observations(
+        self,
+        *,
+        broker_snapshot: PaperExitBrokerSnapshot,
+        observed_at: datetime,
+    ) -> tuple[str, ...]:
+        """Persist complete typed broker facts before exit state derivation."""
+        _require_aware(observed_at)
+        if not broker_snapshot.complete or broker_snapshot.observed_at != observed_at:
+            return ("EXIT_BROKER_OBSERVATION_SNAPSHOT_INCOMPLETE",)
+
+        orders = (
+            *((broker_snapshot.entry_order,) if broker_snapshot.entry_order is not None else ()),
+            *broker_snapshot.protective_orders,
+            *broker_snapshot.recent_orders,
+        )
+        unique: dict[tuple[str, str], AlpacaPaperOrder] = {}
+        for order in orders:
+            if order.symbol != broker_snapshot.symbol:
+                return ("EXIT_BROKER_OBSERVATION_SYMBOL_MISMATCH",)
+            key = (order.broker_order_id, order.client_order_id)
+            previous = unique.get(key)
+            if previous is not None and previous != order:
+                return ("EXIT_BROKER_OBSERVATION_IDENTITY_CONFLICT",)
+            unique[key] = order
+
+        try:
+            for order in unique.values():
+                self._journal.record_broker_observation(
+                    broker_order=order,
+                    observed_at=observed_at,
+                )
+        except (RuntimeError, ValueError):
+            return ("EXIT_BROKER_OBSERVATION_JOURNAL_FAILED",)
+        return ()
+
+    def apply(
+        self,
+        *,
+        plan: PaperTradePlan,
+        previous_exit: PaperExit,
+        transition: PaperExitTransition,
+        broker_snapshot: PaperExitBrokerSnapshot,
+        gates: PaperExitApplicationGates,
+        now: datetime,
+    ) -> PaperExitApplicationResult:
+        _require_aware(now)
+        codes = _application_codes(
+            plan,
+            previous_exit,
+            transition,
+            broker_snapshot,
+            now,
+            require_regular_session=bool(transition.commands),
+            validate_current_command_capacity=True,
+        )
+        actions: tuple[ExitBrokerAction, ...] = ()
+        if not codes and transition.commands:
+            actions, action_codes = _actions_for(
+                plan, transition.exit, transition.commands[0], broker_snapshot
+            )
+            codes.extend(action_codes)
+        if codes:
+            return self._quarantine(plan, transition.exit, codes, now, 0)
+
+        dispatches = self._journal.journal_transition(
+            plan=plan,
+            transition=transition,
+            actions=actions,
+            recorded_at=now,
+        )
+        if tuple(item.action for item in dispatches) != actions:
+            return self._quarantine(
+                plan,
+                transition.exit,
+                ["JOURNALED_EXIT_ACTION_MISMATCH"],
+                now,
+                0,
+            )
+        if not actions:
+            return PaperExitApplicationResult(
+                transition.exit, ExitApplicationStatus.APPLIED, (), 0
+            )
+        if not gates.open:
+            return PaperExitApplicationResult(
+                transition.exit,
+                ExitApplicationStatus.BLOCKED,
+                ("PAPER_EXIT_APPLICATION_DISABLED",),
+                0,
+            )
+
+        broker_calls = 0
+        for dispatch in dispatches:
+            if not dispatch.should_dispatch and not dispatch.requires_lookup:
+                continue
+            ok, calls, code = self._apply_dispatch(dispatch, now)
+            broker_calls += calls
+            if not ok:
+                return self._quarantine(
+                    plan,
+                    transition.exit,
+                    [code],
+                    now,
+                    broker_calls,
+                )
+        return PaperExitApplicationResult(
+            transition.exit, ExitApplicationStatus.APPLIED, (), broker_calls
+        )
+
+    def recover(
+        self,
+        *,
+        plan: PaperTradePlan,
+        previous_exit: PaperExit,
+        transition: PaperExitTransition,
+        dispatches: tuple[JournaledExitDispatch, ...],
+        broker_snapshot: PaperExitBrokerSnapshot,
+        gates: PaperExitApplicationGates,
+        now: datetime,
+    ) -> PaperExitApplicationResult:
+        """Resume one persisted full action chain without re-deriving old facts."""
+        _require_aware(now)
+        has_new_mutation = any(item.should_dispatch for item in dispatches)
+        codes = _application_codes(
+            plan,
+            previous_exit,
+            transition,
+            broker_snapshot,
+            now,
+            require_regular_session=has_new_mutation,
+            validate_current_command_capacity=False,
+        )
+        codes.extend(_recovery_chain_codes(transition, dispatches))
+        if codes:
+            return self._quarantine(plan, transition.exit, codes, now, 0)
+        if not gates.open:
+            return PaperExitApplicationResult(
+                transition.exit,
+                ExitApplicationStatus.BLOCKED,
+                ("PAPER_EXIT_APPLICATION_DISABLED",),
+                0,
+            )
+
+        available = broker_snapshot.available_long_quantity
+        open_sells = broker_snapshot.aggregate_open_sell_quantity
+        open_broker_ids = {
+            order.broker_order_id for order in broker_snapshot.protective_orders
+        }
+        open_client_ids = {
+            order.client_order_id for order in broker_snapshot.protective_orders
+        }
+        broker_calls = 0
+        for dispatch in dispatches:
+            action = dispatch.action
+            if not dispatch.should_dispatch and not dispatch.requires_lookup:
+                continue
+            request = action.request
+            if (
+                action.kind is ExitBrokerActionKind.SUBMIT_MARKET_SELL
+                and dispatch.should_dispatch
+            ):
+                assert request is not None
+                if (
+                    request.quantity > available
+                    or open_sells + request.quantity
+                    > broker_snapshot.position_quantity
+                ):
+                    return self._quarantine(
+                        plan,
+                        transition.exit,
+                        ["RECOVERED_EXIT_SELL_EXCEEDS_CURRENT_CAPACITY"],
+                        now,
+                        broker_calls,
+                    )
+            if (
+                action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
+                and dispatch.should_dispatch
+            ):
+                assert request is not None
+                if request.quantity > available:
+                    return self._quarantine(
+                        plan,
+                        transition.exit,
+                        ["RECOVERED_STOP_EXCEEDS_CURRENT_CAPACITY"],
+                        now,
+                        broker_calls,
+                    )
+
+            ok, calls, code = self._apply_dispatch(dispatch, now)
+            broker_calls += calls
+            if not ok:
+                return self._quarantine(
+                    plan,
+                    transition.exit,
+                    [code],
+                    now,
+                    broker_calls,
+                )
+            if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+                identity = action.cancel_identity
+                assert identity is not None
+                if identity.broker_order_id in open_broker_ids:
+                    remaining = identity.quantity - identity.filled_quantity
+                    available += remaining
+                    open_sells -= remaining
+                    open_broker_ids.remove(identity.broker_order_id)
+                    open_client_ids.discard(identity.client_order_id)
+            elif action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL:
+                assert request is not None
+                expected_client_id = client_order_id_for(request.idempotency_key)
+                if expected_client_id not in open_client_ids:
+                    available -= request.quantity
+                    open_sells += request.quantity
+                    open_client_ids.add(expected_client_id)
+        return PaperExitApplicationResult(
+            transition.exit, ExitApplicationStatus.APPLIED, (), broker_calls
+        )
+
+    def _apply_dispatch(
+        self,
+        dispatch: JournaledExitDispatch,
+        now: datetime,
+    ) -> tuple[bool, int, str]:
+        if dispatch.requires_lookup:
+            return self._lookup_dispatch(dispatch, now)
+        if not self._journal.mark_dispatch_sent(
+            dispatch_id=dispatch.dispatch_id, sent_at=now
+        ):
+            return self._lookup_dispatch(dispatch, now)
+        action = dispatch.action
+        if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+            return self._cancel_then_confirm(dispatch, now)
+        assert action.request is not None
+        try:
+            order = self._broker.submit_order(action.request)
+        except AlpacaPaperAmbiguousSubmission:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            ok, calls, code = self._lookup_dispatch(dispatch, now)
+            return ok, calls + 1, code
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.REJECTED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, 1, "EXIT_SUBMISSION_REJECTED"
+        if not _submitted_order_matches(action, order):
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, 1, "EXIT_SUBMISSION_RESPONSE_MISMATCH"
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=ExitDispatchOutcome.ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        return True, 1, ""
+
+    def _cancel_then_confirm(
+        self,
+        dispatch: JournaledExitDispatch,
+        now: datetime,
+    ) -> tuple[bool, int, str]:
+        identity = dispatch.action.cancel_identity
+        assert identity is not None
+        try:
+            self._broker.cancel_order(identity.broker_order_id)
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return self._confirm_cancel(dispatch, now, prior_calls=1)
+        return self._confirm_cancel(dispatch, now, prior_calls=1)
+
+    def _confirm_cancel(
+        self,
+        dispatch: JournaledExitDispatch,
+        now: datetime,
+        *,
+        prior_calls: int,
+    ) -> tuple[bool, int, str]:
+        identity = dispatch.action.cancel_identity
+        assert identity is not None
+        try:
+            order = self._broker.get_order(identity.broker_order_id)
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_UNRESOLVED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, prior_calls + 1, "EXIT_CANCEL_CONFIRMATION_UNKNOWN"
+        if not _order_matches_identity(order, identity):
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_UNRESOLVED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, prior_calls + 1, "EXIT_CANCEL_IDENTITY_MISMATCH"
+        status = _status(order.status)
+        if status not in {
+            AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+            AlpacaOrderStatusClass.REPLACED,
+        }:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_UNRESOLVED,
+                broker_order=order,
+                recorded_at=now,
+            )
+            return False, prior_calls + 1, "EXIT_CANCEL_NOT_TERMINAL"
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=ExitDispatchOutcome.LOOKUP_ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        return True, prior_calls + 1, ""
+
+    def _lookup_dispatch(
+        self,
+        dispatch: JournaledExitDispatch,
+        now: datetime,
+    ) -> tuple[bool, int, str]:
+        action = dispatch.action
+        if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+            return self._confirm_cancel(dispatch, now, prior_calls=0)
+        assert action.request is not None
+        expected_client_id = client_order_id_for(action.request.idempotency_key)
+        try:
+            order = self._broker.get_order_by_client_order_id(expected_client_id)
+        except AlpacaPaperError:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_UNRESOLVED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, 1, "EXIT_SUBMISSION_LOOKUP_UNKNOWN"
+        if not _submitted_order_matches(action, order):
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_UNRESOLVED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, 1, "EXIT_SUBMISSION_LOOKUP_MISMATCH"
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=ExitDispatchOutcome.LOOKUP_ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        return True, 1, ""
+
+    def _quarantine(
+        self,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        codes: list[str],
+        now: datetime,
+        broker_calls: int,
+    ) -> PaperExitApplicationResult:
+        merged = tuple(dict.fromkeys((*exit.discrepancy_codes, *codes)))
+        quarantined = replace(
+            exit,
+            phase=PaperExitPhase.QUARANTINED,
+            discrepancy_codes=merged,
+        )
+        self._journal.journal_transition(
+            plan=plan,
+            transition=PaperExitTransition(quarantined, (), tuple(codes)),
+            actions=(),
+            recorded_at=now,
+        )
+        return PaperExitApplicationResult(
+            quarantined,
+            ExitApplicationStatus.QUARANTINED,
+            tuple(codes),
+            broker_calls,
+        )
+
+
+def _application_codes(
+    plan: PaperTradePlan,
+    previous_exit: PaperExit,
+    transition: PaperExitTransition,
+    snapshot: PaperExitBrokerSnapshot,
+    now: datetime,
+    *,
+    require_regular_session: bool,
+    validate_current_command_capacity: bool,
+) -> list[str]:
+    codes: list[str] = []
+    exit = transition.exit
+    codes.extend(_predecessor_codes(plan, previous_exit, transition))
+    if (
+        exit.plan_decision_hash != plan.decision_hash
+        or exit.setup_key != plan.setup_key
+        or exit.symbol != plan.symbol
+        or snapshot.symbol != plan.symbol
+    ):
+        codes.append("EXIT_APPLICATION_BINDING_MISMATCH")
+    if not snapshot.complete:
+        codes.append("EXIT_BROKER_SNAPSHOT_INCOMPLETE")
+    if not all(
+        isinstance(value, bool)
+        for value in (
+            snapshot.complete,
+            snapshot.regular_session_open,
+        )
+    ):
+        codes.append("EXIT_BROKER_SNAPSHOT_FLAG_INVALID")
+    if not snapshot.regular_session_open and require_regular_session:
+        codes.append("EXIT_REGULAR_SESSION_CLOSED")
+    snapshot_time_valid = (
+        isinstance(snapshot.observed_at, datetime)
+        and snapshot.observed_at.tzinfo is not None
+        and snapshot.observed_at.utcoffset() is not None
+    )
+    if not snapshot_time_valid or not (
+        0
+        <= (now - snapshot.observed_at).total_seconds()
+        <= _BROKER_FACT_MAX_AGE.total_seconds()
+    ):
+        codes.append("EXIT_BROKER_SNAPSHOT_STALE")
+    quantities = (
+        snapshot.position_quantity,
+        snapshot.available_long_quantity,
+        snapshot.aggregate_open_sell_quantity,
+    )
+    if any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in quantities
+    ):
+        codes.append("EXIT_BROKER_QUANTITY_INVALID")
+    elif (
+        snapshot.available_long_quantity > snapshot.position_quantity
+        or snapshot.aggregate_open_sell_quantity > snapshot.position_quantity
+        or snapshot.available_long_quantity + snapshot.aggregate_open_sell_quantity
+        > snapshot.position_quantity
+    ):
+        codes.append("EXIT_BROKER_CAPACITY_INCONSISTENT")
+    if transition.discrepancy_codes or exit.phase is PaperExitPhase.QUARANTINED:
+        codes.append("EXIT_TRANSITION_NOT_ACTIONABLE")
+    if len(transition.commands) > 1:
+        codes.append("MULTIPLE_EXIT_COMMANDS_UNSUPPORTED")
+    if transition.commands:
+        codes.extend(
+            _command_codes(
+                plan,
+                transition.exit,
+                transition.commands[0],
+                snapshot,
+                validate_current_capacity=validate_current_command_capacity,
+            )
+        )
+    return list(dict.fromkeys(codes))
+
+
+def _predecessor_codes(
+    plan: PaperTradePlan,
+    previous: PaperExit,
+    transition: PaperExitTransition,
+) -> list[str]:
+    current = transition.exit
+    expected_entry_id = client_order_id_for(f"paper-entry:{plan.decision_hash}")
+    if (
+        previous.setup_key != plan.setup_key
+        or previous.plan_decision_hash != plan.decision_hash
+        or previous.symbol != plan.symbol
+        or previous.entry_client_order_id != expected_entry_id
+        or current.entry_client_order_id != expected_entry_id
+    ):
+        return ["EXIT_PREDECESSOR_BINDING_MISMATCH"]
+    allowed = {
+        PaperExitPhase.AWAITING_ENTRY_TERMINAL: {
+            PaperExitPhase.AWAITING_ENTRY_TERMINAL,
+            PaperExitPhase.ENTRY_CANCEL_PENDING,
+            PaperExitPhase.INITIAL_PROTECTION,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.ENTRY_CANCEL_PENDING: {
+            PaperExitPhase.ENTRY_CANCEL_PENDING,
+            PaperExitPhase.INITIAL_PROTECTION,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.INITIAL_PROTECTION: {
+            PaperExitPhase.INITIAL_PROTECTION,
+            PaperExitPhase.FIRST_REDUCTION_PENDING,
+            PaperExitPhase.RUNNER,
+            PaperExitPhase.RUNNER_STOP_PENDING,
+            PaperExitPhase.FULL_EXIT_PENDING,
+            PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.FIRST_REDUCTION_PENDING: {
+            PaperExitPhase.FIRST_REDUCTION_PENDING,
+            PaperExitPhase.RUNNER,
+            PaperExitPhase.RUNNER_STOP_PENDING,
+            PaperExitPhase.FULL_EXIT_PENDING,
+            PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.RUNNER: {
+            PaperExitPhase.RUNNER,
+            PaperExitPhase.RUNNER_STOP_PENDING,
+            PaperExitPhase.FULL_EXIT_PENDING,
+            PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.RUNNER_STOP_PENDING: {
+            PaperExitPhase.RUNNER_STOP_PENDING,
+            PaperExitPhase.RUNNER,
+            PaperExitPhase.FULL_EXIT_PENDING,
+            PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.FULL_EXIT_PENDING: {
+            PaperExitPhase.FULL_EXIT_PENDING,
+            PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.PROTECTIVE_EXIT_PENDING: {
+            PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+            PaperExitPhase.CLOSED,
+            PaperExitPhase.QUARANTINED,
+        },
+        PaperExitPhase.CLOSED: {PaperExitPhase.CLOSED},
+        PaperExitPhase.QUARANTINED: {PaperExitPhase.QUARANTINED},
+    }
+    codes: list[str] = []
+    if current.phase not in allowed[previous.phase]:
+        codes.append("EXIT_PREDECESSOR_PHASE_MISMATCH")
+    if previous.frozen_entry_fills and (
+        current.frozen_entry_fills != previous.frozen_entry_fills
+    ):
+        codes.append("EXIT_PREDECESSOR_FROZEN_FILLS_CHANGED")
+    if (
+        previous.last_observed_at is not None
+        and current.last_observed_at is not None
+        and current.last_observed_at <= previous.last_observed_at
+    ):
+        codes.append("EXIT_PREDECESSOR_OBSERVATION_NOT_ADVANCED")
+    return codes
+
+
+def _recovery_chain_codes(
+    transition: PaperExitTransition,
+    dispatches: tuple[JournaledExitDispatch, ...],
+) -> list[str]:
+    exit = transition.exit
+    if not dispatches:
+        return ["RECOVERED_EXIT_ACTION_CHAIN_MISSING"]
+    if exit.pending_command_id is None:
+        return ["RECOVERED_EXIT_PENDING_COMMAND_MISSING"]
+    if len(transition.commands) != 1:
+        return ["RECOVERED_EXIT_COMMAND_CHAIN_MISSING"]
+    command = transition.commands[0]
+    codes: list[str] = []
+    actions = tuple(dispatch.action for dispatch in dispatches)
+    if len({dispatch.dispatch_id for dispatch in dispatches}) != len(dispatches):
+        codes.append("RECOVERED_EXIT_DISPATCH_ID_DUPLICATE")
+    if len({action.action_id for action in actions}) != len(actions):
+        codes.append("RECOVERED_EXIT_ACTION_ID_DUPLICATE")
+    if any(action.command_id != command.command_id for action in actions):
+        codes.append("RECOVERED_EXIT_COMMAND_ID_MISMATCH")
+
+    actionable_seen = False
+    new_dispatch_seen = False
+    lookup_count = 0
+    for dispatch in dispatches:
+        terminal = not dispatch.should_dispatch and not dispatch.requires_lookup
+        if terminal and actionable_seen:
+            codes.append("RECOVERED_EXIT_DISPATCH_SEQUENCE_INVALID")
+        elif dispatch.requires_lookup:
+            actionable_seen = True
+            lookup_count += 1
+            if new_dispatch_seen or lookup_count > 1:
+                codes.append("RECOVERED_EXIT_DISPATCH_SEQUENCE_INVALID")
+        elif dispatch.should_dispatch:
+            actionable_seen = True
+            new_dispatch_seen = True
+
+    submit_indexes = [
+        index
+        for index, action in enumerate(actions)
+        if action.kind is not ExitBrokerActionKind.CANCEL_ORDER
+    ]
+    if submit_indexes and submit_indexes != list(
+        range(submit_indexes[0], len(actions))
+    ):
+        codes.append("RECOVERED_EXIT_ACTION_ORDER_INVALID")
+    for action in actions:
+        if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+            identity = action.cancel_identity
+            if (
+                identity is None
+                or identity.symbol != exit.symbol
+                or identity.quantity <= 0
+                or not 0 <= identity.filled_quantity <= identity.quantity
+            ):
+                codes.append("RECOVERED_CANCEL_IDENTITY_INVALID")
+            elif action.action_id != client_order_id_for(
+                f"{command.idempotency_key}:cancel:{identity.client_order_id}"
+            ):
+                codes.append("RECOVERED_CANCEL_ACTION_ID_INVALID")
+            elif command.kind is not PaperExitCommandKind.CANCEL_ENTRY_REMAINDER and (
+                identity.side is not PaperOrderSide.SELL
+                or identity.order_type != PaperOrderType.STOP.value
+                or identity.time_in_force != PaperTimeInForce.GTC.value
+                or identity.filled_quantity != 0
+                or identity.stop_price is None
+            ):
+                codes.append("RECOVERED_PROTECTIVE_CANCEL_INVALID")
+            continue
+        request = action.request
+        if (
+            request is None
+            or action.action_id != client_order_id_for(request.idempotency_key)
+            or request.symbol != exit.symbol
+            or request.side is not PaperOrderSide.SELL
+            or isinstance(request.quantity, bool)
+            or not isinstance(request.quantity, int)
+            or request.quantity <= 0
+        ):
+            codes.append("RECOVERED_SUBMISSION_IDENTITY_INVALID")
+            continue
+        if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL and (
+            request.order_type is not PaperOrderType.STOP
+            or request.time_in_force is not PaperTimeInForce.GTC
+            or request.stop_price is None
+        ):
+            codes.append("RECOVERED_STOP_ACTION_INVALID")
+        if action.kind is ExitBrokerActionKind.SUBMIT_MARKET_SELL and (
+            request.order_type is not PaperOrderType.MARKET
+            or request.time_in_force is not PaperTimeInForce.DAY
+            or request.limit_price is not None
+            or request.stop_price is not None
+        ):
+            codes.append("RECOVERED_MARKET_ACTION_INVALID")
+
+    cancel_actions = tuple(
+        action
+        for action in actions
+        if action.kind is ExitBrokerActionKind.CANCEL_ORDER
+    )
+    residual_stops = tuple(
+        action
+        for action in actions[:-1]
+        if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
+    )
+    released_quantity = sum(
+        action.cancel_identity.quantity - action.cancel_identity.filled_quantity
+        for action in cancel_actions
+        if action.cancel_identity is not None
+    )
+    restored_quantity = sum(
+        action.request.quantity
+        for action in residual_stops
+        if action.request is not None
+    )
+    if command.kind is not PaperExitCommandKind.CANCEL_ENTRY_REMAINDER:
+        if released_quantity - restored_quantity != (
+            command.required_protective_release_quantity
+        ):
+            codes.append("RECOVERED_EXIT_RELEASE_QUANTITY_MISMATCH")
+        if len(residual_stops) > 1:
+            codes.append("RECOVERED_EXIT_RESIDUAL_PROTECTION_INVALID")
+
+    final = actions[-1]
+    if exit.phase is PaperExitPhase.ENTRY_CANCEL_PENDING:
+        identity = final.cancel_identity
+        if (
+            len(actions) != 1
+            or final.kind is not ExitBrokerActionKind.CANCEL_ORDER
+            or identity is None
+            or identity.client_order_id != exit.entry_client_order_id
+            or identity.side is not PaperOrderSide.BUY
+            or identity.order_type != PaperOrderType.LIMIT.value
+            or identity.time_in_force != PaperTimeInForce.DAY.value
+            or identity.quantity - identity.filled_quantity != command.quantity
+        ):
+            codes.append("RECOVERED_ENTRY_CANCEL_CHAIN_INVALID")
+    elif exit.phase is PaperExitPhase.RUNNER_STOP_PENDING:
+        request = final.request
+        if (
+            final.kind is not ExitBrokerActionKind.SUBMIT_STOP_SELL
+            or final.action_id != exit.pending_command_id
+            or request is None
+            or request.idempotency_key != command.idempotency_key
+            or request.quantity != command.quantity
+            or request.stop_price != command.stop_price
+            or residual_stops
+        ):
+            codes.append("RECOVERED_RUNNER_STOP_CHAIN_INVALID")
+    elif exit.phase in {
+        PaperExitPhase.FIRST_REDUCTION_PENDING,
+        PaperExitPhase.FULL_EXIT_PENDING,
+    }:
+        request = final.request
+        if (
+            final.kind is not ExitBrokerActionKind.SUBMIT_MARKET_SELL
+            or final.action_id != exit.pending_command_id
+            or request is None
+            or request.idempotency_key != command.idempotency_key
+            or request.quantity != command.quantity
+            or request.stop_price is not None
+        ):
+            codes.append("RECOVERED_MARKET_EXIT_CHAIN_INVALID")
+    else:
+        codes.append("RECOVERED_EXIT_PHASE_NOT_PENDING")
+    return list(dict.fromkeys(codes))
+
+
+def _command_codes(
+    plan: PaperTradePlan,
+    exit: PaperExit,
+    command: PaperExitCommand,
+    snapshot: PaperExitBrokerSnapshot,
+    *,
+    validate_current_capacity: bool,
+) -> list[str]:
+    codes: list[str] = []
+    if not isinstance(command.kind, PaperExitCommandKind):
+        return ["EXIT_COMMAND_KIND_INVALID"]
+    price = "none" if command.stop_price is None else format(command.stop_price, "f")
+    expected_key = ":".join(
+        (
+            "paper-exit",
+            exit.plan_decision_hash,
+            command.kind.value,
+            str(command.quantity),
+            str(command.required_protective_release_quantity),
+            price,
+        )
+    )
+    if command.idempotency_key != expected_key or command.command_id != client_order_id_for(
+        expected_key
+    ):
+        codes.append("EXIT_COMMAND_IDENTITY_MISMATCH")
+    if command.symbol != plan.symbol:
+        codes.append("EXIT_COMMAND_SYMBOL_MISMATCH")
+    if (
+        isinstance(command.quantity, bool)
+        or not isinstance(command.quantity, int)
+        or command.quantity <= 0
+    ):
+        codes.append("EXIT_COMMAND_QUANTITY_INVALID")
+    expected_phase = {
+        PaperExitCommandKind.CANCEL_ENTRY_REMAINDER: PaperExitPhase.ENTRY_CANCEL_PENDING,
+        PaperExitCommandKind.FIRST_REDUCTION: PaperExitPhase.FIRST_REDUCTION_PENDING,
+        PaperExitCommandKind.RAISE_RUNNER_STOP: PaperExitPhase.RUNNER_STOP_PENDING,
+        PaperExitCommandKind.EMERGENCY_EXIT: PaperExitPhase.FULL_EXIT_PENDING,
+        PaperExitCommandKind.EVENT_EXIT: PaperExitPhase.FULL_EXIT_PENDING,
+        PaperExitCommandKind.TIME_EXIT: PaperExitPhase.FULL_EXIT_PENDING,
+    }[command.kind]
+    if exit.phase is not expected_phase or exit.pending_command_id != command.command_id:
+        codes.append("EXIT_COMMAND_PHASE_MISMATCH")
+    if command.kind is PaperExitCommandKind.FIRST_REDUCTION and (
+        exit.first_reduction_quantity != command.quantity
+    ):
+        codes.append("FIRST_REDUCTION_COMMAND_MISMATCH")
+    if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP and (
+        exit.pending_runner_stop != command.stop_price
+    ):
+        codes.append("RUNNER_STOP_COMMAND_MISMATCH")
+    if command.kind in {
+        PaperExitCommandKind.EMERGENCY_EXIT,
+        PaperExitCommandKind.EVENT_EXIT,
+        PaperExitCommandKind.TIME_EXIT,
+    } and (
+        exit.pending_full_exit_kind is not command.kind
+        or exit.pending_full_exit_quantity != command.quantity
+    ):
+        codes.append("FULL_EXIT_COMMAND_MISMATCH")
+    if command.kind is PaperExitCommandKind.CANCEL_ENTRY_REMAINDER:
+        if (
+            command.reduce_only is not False
+            or command.stop_price is not None
+            or (
+                validate_current_capacity
+                and command.maximum_aggregate_sell_quantity
+                != snapshot.position_quantity
+            )
+        ):
+            codes.append("ENTRY_CANCEL_COMMAND_INVALID")
+    elif (
+        command.reduce_only is not True
+        or (
+            validate_current_capacity
+            and (
+                command.quantity > snapshot.position_quantity
+                or command.maximum_aggregate_sell_quantity
+                != snapshot.position_quantity
+            )
+        )
+    ):
+        codes.append("EXIT_REDUCE_ONLY_BOUNDARY_INVALID")
+    if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
+        if (
+            not isinstance(command.stop_price, Decimal)
+            or not command.stop_price.is_finite()
+            or command.stop_price <= 0
+        ):
+            codes.append("RUNNER_STOP_PRICE_INVALID")
+    elif command.stop_price is not None:
+        codes.append("UNEXPECTED_EXIT_STOP_PRICE")
+    return codes
+
+
+def _actions_for(
+    plan: PaperTradePlan,
+    exit: PaperExit,
+    command: PaperExitCommand,
+    snapshot: PaperExitBrokerSnapshot,
+) -> tuple[tuple[ExitBrokerAction, ...], list[str]]:
+    if command.kind is PaperExitCommandKind.CANCEL_ENTRY_REMAINDER:
+        return _entry_cancel_actions(plan, exit, command, snapshot)
+    return _sell_actions(command, snapshot)
+
+
+def _entry_cancel_actions(
+    plan: PaperTradePlan,
+    exit: PaperExit,
+    command: PaperExitCommand,
+    snapshot: PaperExitBrokerSnapshot,
+) -> tuple[tuple[ExitBrokerAction, ...], list[str]]:
+    order = snapshot.entry_order
+    if order is None:
+        return (), ["ENTRY_ORDER_FACT_MISSING"]
+    quantity = _whole(order.quantity)
+    filled = _whole(order.filled_quantity, allow_zero=True)
+    if (
+        quantity != plan.quantity
+        or filled is None
+        or quantity is None
+        or command.quantity != quantity - filled
+        or filled != snapshot.position_quantity
+        or order.client_order_id != exit.entry_client_order_id
+        or order.symbol != plan.symbol
+        or order.side is not PaperOrderSide.BUY
+        or order.order_type != PaperOrderType.LIMIT.value
+        or order.time_in_force != PaperTimeInForce.DAY.value
+        or order.limit_price != plan.maximum_entry
+        or _status(order.status)
+        not in {AlpacaOrderStatusClass.WORKING, AlpacaOrderStatusClass.PARTIALLY_FILLED}
+    ):
+        return (), ["ENTRY_CANCEL_ORDER_MISMATCH"]
+    identity = _identity(order, quantity, filled)
+    key = f"{command.idempotency_key}:cancel:{order.client_order_id}"
+    return (
+        (
+            ExitBrokerAction(
+                client_order_id_for(key),
+                ExitBrokerActionKind.CANCEL_ORDER,
+                command.command_id,
+                cancel_identity=identity,
+            ),
+        ),
+        [],
+    )
+
+
+def _sell_actions(
+    command: PaperExitCommand,
+    snapshot: PaperExitBrokerSnapshot,
+) -> tuple[tuple[ExitBrokerAction, ...], list[str]]:
+    rows: list[tuple[AlpacaPaperOrder, int]] = []
+    for order in snapshot.protective_orders:
+        quantity = _whole(order.quantity)
+        filled = _whole(order.filled_quantity, allow_zero=True)
+        if (
+            quantity is None
+            or filled is None
+            or filled != 0
+            or order.symbol != snapshot.symbol
+            or order.side is not PaperOrderSide.SELL
+            or order.order_type != PaperOrderType.STOP.value
+            or order.time_in_force != PaperTimeInForce.GTC.value
+            or order.stop_price is None
+            or not isinstance(order.stop_price, Decimal)
+            or not order.stop_price.is_finite()
+            or order.stop_price <= 0
+            or _status(order.status) is not AlpacaOrderStatusClass.WORKING
+        ):
+            return (), ["PROTECTIVE_ORDER_FACT_INVALID"]
+        rows.append((order, quantity))
+    if len({order.broker_order_id for order, _ in rows}) != len(rows) or len(
+        {order.client_order_id for order, _ in rows}
+    ) != len(rows):
+        return (), ["PROTECTIVE_ORDER_ID_DUPLICATE"]
+    total = sum(quantity for _, quantity in rows)
+    if total != snapshot.aggregate_open_sell_quantity:
+        return (), ["OPEN_SELL_FACTS_INCOMPLETE"]
+    release = command.required_protective_release_quantity
+    if (
+        isinstance(release, bool)
+        or not isinstance(release, int)
+        or release < 0
+        or release > total
+    ):
+        return (), ["PROTECTIVE_RELEASE_INVALID"]
+    if command.quantity > snapshot.available_long_quantity + release:
+        return (), ["EXIT_SELL_EXCEEDS_RELEASED_CAPACITY"]
+    if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
+        if (
+            release == 0
+            or release != total
+            or command.quantity != snapshot.position_quantity
+        ):
+            return (), ["RUNNER_STOP_REPLACEMENT_INVALID"]
+        selected = sorted(rows, key=lambda item: item[0].broker_order_id)
+    else:
+        selected = []
+        released = 0
+        if release:
+            for row in sorted(rows, key=lambda item: (item[1], item[0].broker_order_id)):
+                selected.append(row)
+                released += row[1]
+                if released >= release:
+                    break
+        if released < release:
+            return (), ["PROTECTIVE_RELEASE_INVALID"]
+
+    actions: list[ExitBrokerAction] = []
+    for order, quantity in selected:
+        key = f"{command.idempotency_key}:cancel:{order.client_order_id}"
+        actions.append(
+            ExitBrokerAction(
+                client_order_id_for(key),
+                ExitBrokerActionKind.CANCEL_ORDER,
+                command.command_id,
+                cancel_identity=_identity(order, quantity, 0),
+            )
+        )
+    released_total = sum(quantity for _, quantity in selected)
+    residual = released_total - release
+    if residual:
+        source = selected[-1][0]
+        assert source.stop_price is not None
+        key = ":".join(
+            (
+                command.idempotency_key,
+                "restore-protection",
+                source.client_order_id,
+                str(residual),
+                format(source.stop_price, "f"),
+            )
+        )
+        request = PaperOrderRequest(
+            symbol=command.symbol,
+            quantity=residual,
+            side=PaperOrderSide.SELL,
+            order_type=PaperOrderType.STOP,
+            time_in_force=PaperTimeInForce.GTC,
+            idempotency_key=key,
+            stop_price=source.stop_price,
+        )
+        actions.append(
+            ExitBrokerAction(
+                client_order_id_for(key),
+                ExitBrokerActionKind.SUBMIT_STOP_SELL,
+                command.command_id,
+                request=request,
+            )
+        )
+    if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
+        if command.stop_price is None:
+            return (), ["RUNNER_STOP_PRICE_MISSING"]
+        request = PaperOrderRequest(
+            symbol=command.symbol,
+            quantity=command.quantity,
+            side=PaperOrderSide.SELL,
+            order_type=PaperOrderType.STOP,
+            time_in_force=PaperTimeInForce.GTC,
+            idempotency_key=command.idempotency_key,
+            stop_price=command.stop_price,
+        )
+        kind = ExitBrokerActionKind.SUBMIT_STOP_SELL
+    else:
+        if command.stop_price is not None:
+            return (), ["MARKET_EXIT_HAS_STOP_PRICE"]
+        request = PaperOrderRequest(
+            symbol=command.symbol,
+            quantity=command.quantity,
+            side=PaperOrderSide.SELL,
+            order_type=PaperOrderType.MARKET,
+            time_in_force=PaperTimeInForce.DAY,
+            idempotency_key=command.idempotency_key,
+        )
+        kind = ExitBrokerActionKind.SUBMIT_MARKET_SELL
+    actions.append(
+        ExitBrokerAction(
+            command.command_id,
+            kind,
+            command.command_id,
+            request=request,
+        )
+    )
+    aggregate_after = total - release + command.quantity
+    if aggregate_after > command.maximum_aggregate_sell_quantity:
+        return (), ["EXIT_AGGREGATE_SELL_LIMIT_EXCEEDED"]
+    return tuple(actions), []
+
+
+def _identity(
+    order: AlpacaPaperOrder, quantity: int, filled_quantity: int
+) -> ExitOrderIdentity:
+    return ExitOrderIdentity(
+        order.broker_order_id,
+        order.client_order_id,
+        order.symbol,
+        quantity,
+        filled_quantity,
+        order.side,
+        order.order_type,
+        order.time_in_force,
+        order.stop_price,
+    )
+
+
+def _order_matches_identity(order: AlpacaPaperOrder, expected: ExitOrderIdentity) -> bool:
+    return (
+        order.broker_order_id == expected.broker_order_id
+        and order.client_order_id == expected.client_order_id
+        and order.symbol == expected.symbol
+        and _whole(order.quantity) == expected.quantity
+        and _whole(order.filled_quantity, allow_zero=True) == expected.filled_quantity
+        and order.side is expected.side
+        and order.order_type == expected.order_type
+        and order.time_in_force == expected.time_in_force
+        and order.stop_price == expected.stop_price
+    )
+
+
+def _submitted_order_matches(action: ExitBrokerAction, order: AlpacaPaperOrder) -> bool:
+    request = action.request
+    assert request is not None
+    status = _status(order.status)
+    if status not in {
+        AlpacaOrderStatusClass.WORKING,
+        AlpacaOrderStatusClass.PARTIALLY_FILLED,
+        AlpacaOrderStatusClass.FILLED,
+    }:
+        return False
+    filled = _whole(order.filled_quantity, allow_zero=True)
+    if filled is None or filled > request.quantity:
+        return False
+    if request.order_type is PaperOrderType.STOP and filled != 0:
+        return False
+    return (
+        order.client_order_id == client_order_id_for(request.idempotency_key)
+        and order.symbol == request.symbol
+        and _whole(order.quantity) == request.quantity
+        and order.side is request.side
+        and order.order_type == request.order_type.value
+        and order.time_in_force == request.time_in_force.value
+        and order.limit_price == request.limit_price
+        and order.stop_price == request.stop_price
+    )
+
+
+def _whole(value: Decimal, *, allow_zero: bool = False) -> int | None:
+    if (
+        not isinstance(value, Decimal)
+        or not value.is_finite()
+        or value != value.to_integral_value()
+    ):
+        return None
+    result = int(value)
+    if result < 0 or (result == 0 and not allow_zero):
+        return None
+    return result
+
+
+def _status(value: str) -> AlpacaOrderStatusClass | None:
+    try:
+        return classify_order_status(value)
+    except ValueError:
+        return None
+
+
+def _require_aware(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("now must be timezone-aware.")

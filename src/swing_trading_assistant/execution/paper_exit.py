@@ -1,0 +1,833 @@
+"""Pure Champion V1 Paper exit lifecycle.
+
+The state machine consumes complete, current facts and returns immutable state
+and commands. It performs no I/O and grants no broker authority.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from datetime import datetime, time, timedelta
+from decimal import Decimal
+from enum import StrEnum
+from zoneinfo import ZoneInfo
+
+from swing_trading_assistant.brokers import client_order_id_for
+from swing_trading_assistant.planning import CHAMPION_PORTFOLIO, PaperTradePlan
+from swing_trading_assistant.strategy.champion_v1.pricing import (
+    round_down_cent,
+    round_up_cent,
+)
+
+_NEW_YORK = ZoneInfo("America/New_York")
+_BROKER_FACT_MAX_AGE = timedelta(seconds=5)
+_LAST_TRADE_MAX_AGE = timedelta(seconds=5)
+
+
+class EntryIntentStatus(StrEnum):
+    WORKING = "WORKING"
+    FILLED = "FILLED"
+    CANCELED = "CANCELED"
+    EXPIRED = "EXPIRED"
+
+    @property
+    def terminal(self) -> bool:
+        return self is not EntryIntentStatus.WORKING
+
+
+class PaperExitPhase(StrEnum):
+    AWAITING_ENTRY_TERMINAL = "AWAITING_ENTRY_TERMINAL"
+    ENTRY_CANCEL_PENDING = "ENTRY_CANCEL_PENDING"
+    INITIAL_PROTECTION = "INITIAL_PROTECTION"
+    FIRST_REDUCTION_PENDING = "FIRST_REDUCTION_PENDING"
+    RUNNER = "RUNNER"
+    RUNNER_STOP_PENDING = "RUNNER_STOP_PENDING"
+    FULL_EXIT_PENDING = "FULL_EXIT_PENDING"
+    PROTECTIVE_EXIT_PENDING = "PROTECTIVE_EXIT_PENDING"
+    CLOSED = "CLOSED"
+    QUARANTINED = "QUARANTINED"
+
+
+class PaperExitCommandKind(StrEnum):
+    CANCEL_ENTRY_REMAINDER = "CANCEL_ENTRY_REMAINDER"
+    FIRST_REDUCTION = "FIRST_REDUCTION"
+    RAISE_RUNNER_STOP = "RAISE_RUNNER_STOP"
+    EMERGENCY_EXIT = "EMERGENCY_EXIT"
+    EVENT_EXIT = "EVENT_EXIT"
+    TIME_EXIT = "TIME_EXIT"
+
+
+@dataclass(frozen=True, slots=True)
+class EntryFillFact:
+    fill_id: str
+    quantity: int
+    price: Decimal
+    filled_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ExitObservation:
+    """Current facts from validated market, event, and broker snapshots."""
+
+    setup_key: str
+    plan_decision_hash: str
+    symbol: str
+    observed_at: datetime
+    broker_observed_at: datetime
+    broker_snapshot_complete: bool
+    event_snapshot_current: bool
+    market_snapshot_current: bool
+    regular_session_open: bool
+    entry_client_order_id: str
+    entry_intent_status: EntryIntentStatus
+    entry_fills: tuple[EntryFillFact, ...]
+    broker_position_quantity: int
+    broker_available_long_quantity: int
+    aggregate_open_sell_quantity: int
+    confirmed_protective_quantity: int
+    confirmed_stop: Decimal | None
+    protective_triggered_or_filled: bool
+    emergency_exit_required: bool
+    mandatory_event_exit_due: bool
+    holding_day: int
+    last_trade: Decimal
+    last_trade_at: datetime
+    highest_complete_close: Decimal | None
+    highest_complete_close_at: datetime | None
+    first_reduction_filled_quantity: int = 0
+    first_reduction_client_order_id: str | None = None
+    first_reduction_order_terminal: bool = False
+    runner_stop_client_order_id: str | None = None
+    runner_stop_order_terminal: bool = False
+    full_exit_client_order_id: str | None = None
+    full_exit_order_terminal: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitCommand:
+    command_id: str
+    idempotency_key: str
+    kind: PaperExitCommandKind
+    symbol: str
+    quantity: int
+    reduce_only: bool
+    stop_price: Decimal | None = None
+    required_protective_release_quantity: int = 0
+    maximum_aggregate_sell_quantity: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExit:
+    setup_key: str
+    plan_decision_hash: str
+    symbol: str
+    entry_client_order_id: str
+    phase: PaperExitPhase = PaperExitPhase.AWAITING_ENTRY_TERMINAL
+    frozen_entry_fills: tuple[EntryFillFact, ...] = ()
+    frozen_entry_quantity: int = 0
+    frozen_entry_notional: Decimal = Decimal("0")
+    actual_entry: Decimal | None = None
+    initial_risk: Decimal | None = None
+    first_target: Decimal | None = None
+    first_reduction_quantity: int | None = None
+    first_reduction_filled_quantity: int = 0
+    previous_confirmed_stop: Decimal | None = None
+    pending_runner_stop: Decimal | None = None
+    pending_command_id: str | None = None
+    pending_full_exit_kind: PaperExitCommandKind | None = None
+    pending_full_exit_quantity: int | None = None
+    last_broker_position_quantity: int | None = None
+    last_observed_at: datetime | None = None
+    discrepancy_codes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitTransition:
+    exit: PaperExit
+    commands: tuple[PaperExitCommand, ...] = ()
+    discrepancy_codes: tuple[str, ...] = ()
+
+
+def new_paper_exit(plan: PaperTradePlan) -> PaperExit:
+    """Create an inert exit lifecycle bound to one immutable Champion plan."""
+    _validate_plan_lifecycle(plan)
+    return PaperExit(
+        setup_key=plan.setup_key,
+        plan_decision_hash=plan.decision_hash,
+        symbol=plan.symbol,
+        entry_client_order_id=client_order_id_for(f"paper-entry:{plan.decision_hash}"),
+    )
+
+
+def apply_exit_observation(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    """Apply one complete observation under the documented exit precedence."""
+    if exit.phase in {PaperExitPhase.CLOSED, PaperExitPhase.QUARANTINED}:
+        return PaperExitTransition(exit)
+    codes = _observation_codes(exit, plan, observation)
+    if codes:
+        return _quarantine(exit, codes)
+
+    if exit.frozen_entry_fills and observation.entry_fills != exit.frozen_entry_fills:
+        return _quarantine(exit, ["FROZEN_ENTRY_FILLS_CHANGED"])
+    if (
+        exit.frozen_entry_fills
+        and exit.last_broker_position_quantity is not None
+        and observation.broker_position_quantity > exit.last_broker_position_quantity
+    ):
+        return _quarantine(exit, ["BROKER_POSITION_INCREASED_DURING_EXIT"])
+    exit = replace(
+        exit,
+        last_broker_position_quantity=observation.broker_position_quantity,
+    )
+
+    if exit.phase is PaperExitPhase.FULL_EXIT_PENDING:
+        assert exit.pending_full_exit_quantity is not None
+        if observation.broker_position_quantity > exit.pending_full_exit_quantity:
+            return _quarantine(exit, ["FULL_EXIT_POSITION_INCREASED"])
+        if (
+            observation.broker_position_quantity < exit.pending_full_exit_quantity
+            and observation.full_exit_client_order_id != exit.pending_command_id
+        ):
+            return _quarantine(exit, ["FULL_EXIT_ORDER_ID_MISMATCH"])
+        if observation.full_exit_order_terminal and observation.broker_position_quantity > 0:
+            return _quarantine(exit, ["FULL_EXIT_TERMINAL_WITH_POSITION"])
+
+    if (
+        observation.broker_position_quantity == 0
+        and not observation.entry_intent_status.terminal
+        and exit.phase
+        in {PaperExitPhase.AWAITING_ENTRY_TERMINAL, PaperExitPhase.ENTRY_CANCEL_PENDING}
+    ):
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if observation.broker_position_quantity == 0:
+        return PaperExitTransition(
+            replace(
+                exit,
+                phase=PaperExitPhase.CLOSED,
+                pending_command_id=None,
+                pending_full_exit_kind=None,
+                pending_full_exit_quantity=None,
+                last_observed_at=observation.observed_at,
+            )
+        )
+
+    if exit.phase is PaperExitPhase.PROTECTIVE_EXIT_PENDING:
+        if not observation.protective_triggered_or_filled:
+            return _quarantine(exit, ["PROTECTIVE_TRIGGER_REGRESSED"])
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if observation.protective_triggered_or_filled:
+        return PaperExitTransition(
+            replace(
+                exit,
+                phase=PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+                pending_command_id=None,
+                pending_full_exit_kind=None,
+                last_observed_at=observation.observed_at,
+            )
+        )
+    if observation.emergency_exit_required:
+        return _request_full_exit(exit, observation, PaperExitCommandKind.EMERGENCY_EXIT)
+    if exit.phase is PaperExitPhase.FULL_EXIT_PENDING:
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+
+    if not observation.entry_intent_status.terminal:
+        return _while_entry_working(exit, plan, observation)
+
+    current = exit
+    if not current.frozen_entry_fills:
+        frozen = _freeze_entry(current, plan, observation)
+        if isinstance(frozen, PaperExitTransition):
+            return frozen
+        current = frozen
+
+    position_codes = _position_shape_codes(current, observation)
+    if position_codes:
+        return _quarantine(current, position_codes)
+
+    if observation.mandatory_event_exit_due:
+        return _request_full_exit(current, observation, PaperExitCommandKind.EVENT_EXIT)
+    if _time_exit_due(observation):
+        return _request_full_exit(current, observation, PaperExitCommandKind.TIME_EXIT)
+
+    if current.phase is PaperExitPhase.FIRST_REDUCTION_PENDING:
+        return _observe_first_reduction(current, plan, observation)
+    if current.phase is PaperExitPhase.RUNNER_STOP_PENDING:
+        return _observe_runner_stop(current, plan, observation)
+    if current.phase is PaperExitPhase.RUNNER:
+        return _consider_runner_stop(current, plan, observation)
+
+    assert current.first_target is not None
+    if observation.regular_session_open and observation.last_trade >= current.first_target:
+        return _request_first_reduction(current, plan, observation)
+    return PaperExitTransition(replace(current, last_observed_at=observation.observed_at))
+
+
+def _while_entry_working(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    if exit.phase is PaperExitPhase.ENTRY_CANCEL_PENDING:
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if not observation.entry_fills or not observation.regular_session_open:
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    provisional_entry, _, provisional_target = _entry_metrics(plan, observation.entry_fills)
+    if provisional_entry is None or provisional_target is None:
+        return _quarantine(exit, ["ENTRY_FILL_METRICS_INVALID"])
+    if observation.last_trade < provisional_target:
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    filled = sum(fill.quantity for fill in observation.entry_fills)
+    remainder = plan.quantity - filled
+    if remainder <= 0:
+        return _quarantine(exit, ["WORKING_ENTRY_HAS_NO_REMAINDER"])
+    command = _command(
+        exit,
+        PaperExitCommandKind.CANCEL_ENTRY_REMAINDER,
+        remainder,
+        maximum_aggregate_sell_quantity=observation.broker_position_quantity,
+    )
+    return PaperExitTransition(
+        replace(
+            exit,
+            phase=PaperExitPhase.ENTRY_CANCEL_PENDING,
+            pending_command_id=command.command_id,
+            last_observed_at=observation.observed_at,
+        ),
+        (command,),
+    )
+
+
+def _freeze_entry(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExit | PaperExitTransition:
+    if not observation.entry_fills:
+        return _quarantine(exit, ["TERMINAL_ENTRY_HAS_NO_FILLS"])
+    actual_entry, initial_risk, first_target = _entry_metrics(plan, observation.entry_fills)
+    if actual_entry is None or initial_risk is None or first_target is None:
+        return _quarantine(exit, ["ENTRY_FILL_METRICS_INVALID"])
+    quantity = sum(fill.quantity for fill in observation.entry_fills)
+    if quantity != observation.broker_position_quantity:
+        return _quarantine(exit, ["TERMINAL_ENTRY_POSITION_MISMATCH"])
+    notional = sum((fill.price * fill.quantity for fill in observation.entry_fills), Decimal(0))
+    return replace(
+        exit,
+        phase=PaperExitPhase.INITIAL_PROTECTION,
+        frozen_entry_fills=observation.entry_fills,
+        frozen_entry_quantity=quantity,
+        frozen_entry_notional=notional,
+        actual_entry=actual_entry,
+        initial_risk=initial_risk,
+        first_target=first_target,
+        previous_confirmed_stop=observation.confirmed_stop,
+        pending_command_id=None,
+        last_observed_at=observation.observed_at,
+    )
+
+
+def _request_first_reduction(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    quantity = observation.broker_position_quantity // 2
+    if quantity == 0:
+        runner = replace(
+            exit,
+            phase=PaperExitPhase.RUNNER,
+            first_reduction_quantity=0,
+            first_reduction_filled_quantity=0,
+            last_observed_at=observation.observed_at,
+        )
+        return _consider_runner_stop(runner, plan, observation)
+    command = _sell_command(
+        exit,
+        observation,
+        PaperExitCommandKind.FIRST_REDUCTION,
+        quantity,
+        protective_release=quantity,
+    )
+    if isinstance(command, PaperExitTransition):
+        return command
+    return PaperExitTransition(
+        replace(
+            exit,
+            phase=PaperExitPhase.FIRST_REDUCTION_PENDING,
+            first_reduction_quantity=quantity,
+            first_reduction_filled_quantity=0,
+            pending_command_id=command.command_id,
+            last_observed_at=observation.observed_at,
+        ),
+        (command,),
+    )
+
+
+def _observe_first_reduction(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    assert exit.first_reduction_quantity is not None
+    filled = observation.first_reduction_filled_quantity
+    if observation.first_reduction_client_order_id != exit.pending_command_id:
+        return _quarantine(exit, ["FIRST_REDUCTION_ORDER_ID_MISMATCH"])
+    if not exit.first_reduction_filled_quantity <= filled <= exit.first_reduction_quantity:
+        return _quarantine(exit, ["FIRST_REDUCTION_FILL_MISMATCH"])
+    expected_position = exit.frozen_entry_quantity - filled
+    if observation.broker_position_quantity != expected_position:
+        return _quarantine(exit, ["FIRST_REDUCTION_POSITION_MISMATCH"])
+    current = replace(
+        exit,
+        first_reduction_filled_quantity=filled,
+        last_observed_at=observation.observed_at,
+    )
+    if filled < exit.first_reduction_quantity:
+        if observation.first_reduction_order_terminal:
+            return _quarantine(current, ["FIRST_REDUCTION_TERMINAL_INCOMPLETE"])
+        return PaperExitTransition(current)
+    runner = replace(
+        current,
+        phase=PaperExitPhase.RUNNER,
+        pending_command_id=None,
+    )
+    return _consider_runner_stop(runner, plan, observation)
+
+
+def _consider_runner_stop(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    if not observation.regular_session_open:
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if observation.highest_complete_close is None or observation.highest_complete_close_at is None:
+        return _quarantine(exit, ["COMPLETE_CLOSE_MISSING"])
+    if observation.highest_complete_close_at > observation.observed_at:
+        return _quarantine(exit, ["COMPLETE_CLOSE_FROM_FUTURE"])
+    if exit.actual_entry is None or observation.confirmed_stop is None:
+        return _quarantine(exit, ["RUNNER_STOP_INPUT_MISSING"])
+    if (
+        exit.previous_confirmed_stop is not None
+        and observation.confirmed_stop != exit.previous_confirmed_stop
+    ):
+        return _quarantine(exit, ["CONFIRMED_STOP_MISMATCH"])
+    fixed_atr14 = Decimal(plan.exit_lifecycle.fixed_atr14)
+    runner_stop = max(
+        observation.confirmed_stop,
+        round_down_cent(exit.actual_entry),
+        round_down_cent(
+            observation.highest_complete_close
+            - Decimal(plan.exit_lifecycle.runner_trailing_atr_multiple) * fixed_atr14
+        ),
+    )
+    if exit.previous_confirmed_stop is not None and runner_stop < exit.previous_confirmed_stop:
+        return _quarantine(exit, ["RUNNER_STOP_DECREASED"])
+    current = replace(
+        exit,
+        previous_confirmed_stop=observation.confirmed_stop,
+        last_observed_at=observation.observed_at,
+    )
+    if runner_stop <= observation.confirmed_stop:
+        return PaperExitTransition(replace(current, phase=PaperExitPhase.RUNNER))
+    command = _sell_command(
+        current,
+        observation,
+        PaperExitCommandKind.RAISE_RUNNER_STOP,
+        observation.broker_position_quantity,
+        stop_price=runner_stop,
+        protective_release=observation.confirmed_protective_quantity,
+    )
+    if isinstance(command, PaperExitTransition):
+        return command
+    return PaperExitTransition(
+        replace(
+            current,
+            phase=PaperExitPhase.RUNNER_STOP_PENDING,
+            pending_runner_stop=runner_stop,
+            pending_command_id=command.command_id,
+        ),
+        (command,),
+    )
+
+
+def _observe_runner_stop(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    if observation.runner_stop_client_order_id == exit.pending_command_id:
+        if observation.confirmed_stop != exit.pending_runner_stop:
+            return _quarantine(exit, ["RUNNER_STOP_CONFIRMATION_MISMATCH"])
+        confirmed = replace(
+            exit,
+            phase=PaperExitPhase.RUNNER,
+            previous_confirmed_stop=exit.pending_runner_stop,
+            pending_runner_stop=None,
+            pending_command_id=None,
+            last_observed_at=observation.observed_at,
+        )
+        return _consider_runner_stop(confirmed, plan, observation)
+    if observation.runner_stop_order_terminal:
+        return _quarantine(exit, ["RUNNER_STOP_TERMINAL_UNCONFIRMED"])
+    if observation.confirmed_stop != exit.previous_confirmed_stop:
+        return _quarantine(exit, ["RUNNER_STOP_ORDER_ID_MISMATCH"])
+    return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+
+
+def _request_full_exit(
+    exit: PaperExit,
+    observation: ExitObservation,
+    kind: PaperExitCommandKind,
+) -> PaperExitTransition:
+    if not observation.regular_session_open:
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if exit.phase is PaperExitPhase.FULL_EXIT_PENDING:
+        assert exit.pending_full_exit_kind is not None
+        if exit.pending_full_exit_kind is not kind:
+            priorities = {
+                PaperExitCommandKind.EMERGENCY_EXIT: 0,
+                PaperExitCommandKind.EVENT_EXIT: 1,
+                PaperExitCommandKind.TIME_EXIT: 2,
+            }
+            if priorities[kind] < priorities[exit.pending_full_exit_kind]:
+                return PaperExitTransition(
+                    replace(
+                        exit,
+                        pending_full_exit_kind=kind,
+                        last_observed_at=observation.observed_at,
+                    )
+                )
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    command = _sell_command(
+        exit,
+        observation,
+        kind,
+        observation.broker_position_quantity,
+        protective_release=observation.confirmed_protective_quantity,
+    )
+    if isinstance(command, PaperExitTransition):
+        return command
+    return PaperExitTransition(
+        replace(
+            exit,
+            phase=PaperExitPhase.FULL_EXIT_PENDING,
+            pending_command_id=command.command_id,
+            pending_full_exit_kind=kind,
+            pending_full_exit_quantity=observation.broker_position_quantity,
+            last_observed_at=observation.observed_at,
+        ),
+        (command,),
+    )
+
+
+def _sell_command(
+    exit: PaperExit,
+    observation: ExitObservation,
+    kind: PaperExitCommandKind,
+    quantity: int,
+    *,
+    stop_price: Decimal | None = None,
+    protective_release: int,
+) -> PaperExitCommand | PaperExitTransition:
+    if protective_release > observation.confirmed_protective_quantity:
+        return _quarantine(exit, ["PROTECTIVE_RELEASE_EXCEEDS_CONFIRMED"])
+    released_capacity = observation.broker_available_long_quantity + protective_release
+    aggregate_after = observation.aggregate_open_sell_quantity - protective_release + quantity
+    if quantity > released_capacity or aggregate_after > observation.broker_position_quantity:
+        return _quarantine(exit, ["AGGREGATE_SELL_EXCEEDS_AVAILABLE_LONG"])
+    return _command(
+        exit,
+        kind,
+        quantity,
+        stop_price=stop_price,
+        protective_release=protective_release,
+        maximum_aggregate_sell_quantity=observation.broker_position_quantity,
+    )
+
+
+def _command(
+    exit: PaperExit,
+    kind: PaperExitCommandKind,
+    quantity: int,
+    *,
+    stop_price: Decimal | None = None,
+    protective_release: int = 0,
+    maximum_aggregate_sell_quantity: int,
+) -> PaperExitCommand:
+    price_component = "none" if stop_price is None else format(stop_price, "f")
+    key = ":".join(
+        (
+            "paper-exit",
+            exit.plan_decision_hash,
+            kind.value,
+            str(quantity),
+            str(protective_release),
+            price_component,
+        )
+    )
+    return PaperExitCommand(
+        command_id=client_order_id_for(key),
+        idempotency_key=key,
+        kind=kind,
+        symbol=exit.symbol,
+        quantity=quantity,
+        reduce_only=kind is not PaperExitCommandKind.CANCEL_ENTRY_REMAINDER,
+        stop_price=stop_price,
+        required_protective_release_quantity=protective_release,
+        maximum_aggregate_sell_quantity=maximum_aggregate_sell_quantity,
+    )
+
+
+def _entry_metrics(
+    plan: PaperTradePlan,
+    fills: tuple[EntryFillFact, ...],
+) -> tuple[Decimal | None, Decimal | None, Decimal | None]:
+    quantity = sum(fill.quantity for fill in fills)
+    if quantity <= 0:
+        return None, None, None
+    notional = sum((fill.price * fill.quantity for fill in fills), Decimal(0))
+    actual_entry = notional / Decimal(quantity)
+    initial_risk = actual_entry - plan.initial_stop
+    if initial_risk <= 0:
+        return None, None, None
+    target = round_up_cent(actual_entry + Decimal("1.50") * initial_risk)
+    return actual_entry, initial_risk, target
+
+
+def _observation_codes(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> list[str]:
+    codes: list[str] = []
+    if (
+        exit.setup_key != plan.setup_key
+        or exit.plan_decision_hash != plan.decision_hash
+        or exit.symbol != plan.symbol
+    ):
+        codes.append("EXIT_PLAN_BINDING_MISMATCH")
+    if (
+        observation.setup_key != exit.setup_key
+        or observation.plan_decision_hash != exit.plan_decision_hash
+        or observation.symbol != exit.symbol
+    ):
+        codes.append("EXIT_OBSERVATION_BINDING_MISMATCH")
+    if observation.entry_client_order_id != exit.entry_client_order_id:
+        codes.append("ENTRY_CLIENT_ORDER_ID_MISMATCH")
+    for value in (
+        observation.observed_at,
+        observation.broker_observed_at,
+        observation.last_trade_at,
+    ):
+        if (
+            not isinstance(value, datetime)
+            or value.tzinfo is None
+            or value.utcoffset() is None
+        ):
+            codes.append("NAIVE_EXIT_TIMESTAMP")
+            break
+    flags = (
+        observation.broker_snapshot_complete,
+        observation.event_snapshot_current,
+        observation.market_snapshot_current,
+        observation.regular_session_open,
+        observation.protective_triggered_or_filled,
+        observation.emergency_exit_required,
+        observation.mandatory_event_exit_due,
+        observation.first_reduction_order_terminal,
+        observation.runner_stop_order_terminal,
+        observation.full_exit_order_terminal,
+    )
+    if any(not isinstance(value, bool) for value in flags):
+        codes.append("EXIT_OBSERVATION_FLAG_INVALID")
+    if not isinstance(observation.entry_intent_status, EntryIntentStatus):
+        codes.append("ENTRY_INTENT_STATUS_INVALID")
+    if codes:
+        return codes
+    if not observation.broker_snapshot_complete:
+        codes.append("BROKER_SNAPSHOT_INCOMPLETE")
+    if not observation.event_snapshot_current:
+        codes.append("EVENT_SNAPSHOT_STALE")
+    if not observation.market_snapshot_current:
+        codes.append("MARKET_SNAPSHOT_STALE")
+    if not 0 <= (observation.observed_at - observation.broker_observed_at).total_seconds() <= (
+        _BROKER_FACT_MAX_AGE.total_seconds()
+    ):
+        codes.append("BROKER_SNAPSHOT_STALE")
+    if not 0 <= (observation.observed_at - observation.last_trade_at).total_seconds() <= (
+        _LAST_TRADE_MAX_AGE.total_seconds()
+    ):
+        codes.append("LAST_TRADE_STALE")
+    if exit.last_observed_at is not None and observation.observed_at <= exit.last_observed_at:
+        codes.append("NON_MONOTONIC_EXIT_OBSERVATION")
+    quantities = (
+        observation.broker_position_quantity,
+        observation.broker_available_long_quantity,
+        observation.aggregate_open_sell_quantity,
+        observation.confirmed_protective_quantity,
+        observation.first_reduction_filled_quantity,
+    )
+    quantities_valid = not any(
+        isinstance(value, bool) or not isinstance(value, int) or value < 0
+        for value in quantities
+    )
+    if not quantities_valid:
+        codes.append("BROKER_QUANTITY_INVALID")
+    elif observation.broker_available_long_quantity > observation.broker_position_quantity:
+        codes.append("AVAILABLE_LONG_EXCEEDS_POSITION")
+    elif observation.aggregate_open_sell_quantity > observation.broker_position_quantity:
+        codes.append("OPEN_SELL_EXCEEDS_POSITION")
+    elif (
+        observation.broker_available_long_quantity
+        + observation.aggregate_open_sell_quantity
+        > observation.broker_position_quantity
+    ):
+        codes.append("AVAILABLE_PLUS_OPEN_SELL_EXCEEDS_POSITION")
+    elif observation.confirmed_protective_quantity > observation.aggregate_open_sell_quantity:
+        codes.append("CONFIRMED_PROTECTION_EXCEEDS_OPEN_SELL")
+    if quantities_valid and (
+        observation.broker_position_quantity > 0
+        and not observation.protective_triggered_or_filled
+        and not observation.emergency_exit_required
+        and (
+            observation.confirmed_stop is None
+            or observation.confirmed_protective_quantity
+            < observation.broker_position_quantity
+        )
+    ):
+        codes.append("UNPROTECTED_POSITION")
+    if observation.confirmed_stop is not None and (
+        not isinstance(observation.confirmed_stop, Decimal)
+        or not observation.confirmed_stop.is_finite()
+        or observation.confirmed_stop <= 0
+    ):
+        codes.append("CONFIRMED_STOP_INVALID")
+    if (
+        not isinstance(observation.last_trade, Decimal)
+        or not observation.last_trade.is_finite()
+        or observation.last_trade <= 0
+    ):
+        codes.append("LAST_TRADE_INVALID")
+    if observation.highest_complete_close is not None and (
+        not isinstance(observation.highest_complete_close, Decimal)
+        or not observation.highest_complete_close.is_finite()
+        or observation.highest_complete_close <= 0
+    ):
+        codes.append("COMPLETE_CLOSE_INVALID")
+    if observation.highest_complete_close_at is not None and (
+        not isinstance(observation.highest_complete_close_at, datetime)
+        or observation.highest_complete_close_at.tzinfo is None
+        or observation.highest_complete_close_at.utcoffset() is None
+    ):
+        codes.append("COMPLETE_CLOSE_TIMESTAMP_INVALID")
+    if (
+        isinstance(observation.holding_day, bool)
+        or not isinstance(observation.holding_day, int)
+        or (
+            quantities_valid
+            and observation.broker_position_quantity > 0
+            and observation.holding_day < 1
+        )
+    ):
+        codes.append("HOLDING_DAY_INVALID")
+    codes.extend(_entry_fill_codes(plan, observation))
+    return codes
+
+
+def _entry_fill_codes(
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> list[str]:
+    codes: list[str] = []
+    prior_at: datetime | None = None
+    ids: set[str] = set()
+    quantity = 0
+    for fill in observation.entry_fills:
+        if not fill.fill_id or fill.fill_id in ids:
+            codes.append("ENTRY_FILL_ID_INVALID")
+        ids.add(fill.fill_id)
+        if (
+            isinstance(fill.quantity, bool)
+            or not isinstance(fill.quantity, int)
+            or fill.quantity <= 0
+        ):
+            codes.append("ENTRY_FILL_QUANTITY_INVALID")
+        else:
+            quantity += fill.quantity
+        if (
+            not isinstance(fill.price, Decimal)
+            or not fill.price.is_finite()
+            or fill.price <= 0
+            or fill.price > plan.maximum_entry
+        ):
+            codes.append("ENTRY_FILL_PRICE_INVALID")
+        if (
+            not isinstance(fill.filled_at, datetime)
+            or fill.filled_at.tzinfo is None
+            or fill.filled_at.utcoffset() is None
+        ):
+            codes.append("ENTRY_FILL_TIMESTAMP_INVALID")
+        elif fill.filled_at > observation.broker_observed_at:
+            codes.append("ENTRY_FILL_FROM_FUTURE")
+        elif prior_at is not None and fill.filled_at < prior_at:
+            codes.append("ENTRY_FILLS_OUT_OF_ORDER")
+        prior_at = fill.filled_at
+    if quantity > plan.quantity:
+        codes.append("ENTRY_FILLS_EXCEED_PLAN")
+    return codes
+
+
+def _position_shape_codes(exit: PaperExit, observation: ExitObservation) -> list[str]:
+    if exit.phase is PaperExitPhase.FIRST_REDUCTION_PENDING:
+        expected = exit.frozen_entry_quantity - observation.first_reduction_filled_quantity
+    elif exit.first_reduction_quantity is not None:
+        expected = exit.frozen_entry_quantity - exit.first_reduction_filled_quantity
+    else:
+        expected = exit.frozen_entry_quantity
+    if observation.broker_position_quantity != expected:
+        return ["BROKER_POSITION_LIFECYCLE_MISMATCH"]
+    return []
+
+
+def _time_exit_due(observation: ExitObservation) -> bool:
+    if observation.holding_day < 10:
+        return False
+    if observation.holding_day > 10:
+        return True
+    return observation.observed_at.astimezone(_NEW_YORK).time() >= time(15, 45)
+
+
+def _validate_plan_lifecycle(plan: PaperTradePlan) -> None:
+    lifecycle = plan.exit_lifecycle
+    if plan.portfolio != CHAMPION_PORTFOLIO or plan.side != "BUY_LONG":
+        raise ValueError("Paper exit requires a Champion long plan.")
+    expected = (
+        lifecycle.initial_protection == "GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL"
+        and Decimal(lifecycle.initial_stop) == plan.initial_stop
+        and lifecycle.first_target_r_multiple == "1.50"
+        and lifecycle.first_reduction_fraction == "0.50_FLOOR"
+        and lifecycle.runner_floor == "ACTUAL_ENTRY"
+        and lifecycle.runner_trailing_atr_multiple == "2.00"
+        and lifecycle.time_exit_holding_day == 10
+        and lifecycle.after_hours_disabled
+    )
+    fixed_atr = Decimal(lifecycle.fixed_atr14)
+    if not expected or not fixed_atr.is_finite() or fixed_atr <= 0:
+        raise ValueError("Paper exit plan lifecycle is not Champion V1.")
+
+
+def _quarantine(exit: PaperExit, codes: list[str]) -> PaperExitTransition:
+    unique_codes = tuple(dict.fromkeys((*exit.discrepancy_codes, *codes)))
+    return PaperExitTransition(
+        replace(
+            exit,
+            phase=PaperExitPhase.QUARANTINED,
+            discrepancy_codes=unique_codes,
+        ),
+        discrepancy_codes=tuple(dict.fromkeys(codes)),
+    )

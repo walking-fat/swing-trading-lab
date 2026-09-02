@@ -1,4 +1,5 @@
-.PHONY: check-env config docker-up docker-down env health migrate test lint smoke
+.PHONY: check-env config docker-up docker-down env health migrate test test-host
+.PHONY: lint lint-host smoke plan verify-host
 
 check-env:
 	PYTHONPATH=src:. python scripts/check_local_env.py
@@ -24,11 +25,25 @@ migrate:
 	docker compose run --rm migrate
 
 test:
-	PYTHONPATH=src python -m unittest discover -s tests -v
+	docker compose run --rm test
+
+test-host:
+	PYTHONPATH=src python -m pytest -q
 
 lint:
+	docker compose run --rm lint
+
+lint-host:
 	PYTHONPATH=src python -m ruff check .
-	PYTHONPATH=src python -m mypy
+	PYTHONPATH=src python -m mypy src
+
+verify-host: test-host lint-host
+	PYTHONPATH=src python -m compileall -q src tests
+	PYTHONPATH=src python -m alembic upgrade head --sql >/dev/null
+	git diff --check
 
 smoke:
 	docker compose run --rm worker python scripts/provider_smoke.py
+
+plan:
+	docker compose run --rm worker python scripts/run_champion_v1.py

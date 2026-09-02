@@ -1,6 +1,6 @@
 """Normative V1 price rounding helpers."""
 
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
+from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
 CENT = Decimal("0.01")
 

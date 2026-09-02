@@ -1,7 +1,7 @@
 """Create the M1 audit and Paper execution foundation."""
 
-from alembic import op
 import sqlalchemy as sa
+from alembic import op
 
 revision = "0001_m1_foundation"
 down_revision = None
@@ -52,12 +52,19 @@ def upgrade() -> None:
         "signals",
         sa.Column("id", sa.Uuid(), primary_key=True),
         sa.Column("instrument_id", sa.Uuid(), sa.ForeignKey("instruments.id"), nullable=False),
-        sa.Column("strategy_version_id", sa.Uuid(), sa.ForeignKey("strategy_versions.id"), nullable=False),
+        sa.Column(
+            "strategy_version_id",
+            sa.Uuid(),
+            sa.ForeignKey("strategy_versions.id"),
+            nullable=False,
+        ),
         sa.Column("signal_session", sa.Date(), nullable=False),
         sa.Column("pivot_session", sa.Date(), nullable=False),
         sa.Column("decision_snapshot", sa.JSON(), nullable=False),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint("instrument_id", "strategy_version_id", "pivot_session", "signal_session"),
+        sa.UniqueConstraint(
+            "instrument_id", "strategy_version_id", "pivot_session", "signal_session"
+        ),
     )
     op.create_table(
         "trade_plans",
@@ -133,16 +140,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    for table in (
-        "audit_events",
-        "job_runs",
-        "fills",
-        "broker_orders",
-        "order_intents",
-        "trade_plans",
-        "signals",
-        "strategy_versions",
-        "daily_bars",
-        "instruments",
-    ):
-        op.drop_table(table)
+    raise RuntimeError(
+        "0001 is forward-only because downgrade would destroy trading and audit data."
+    )
