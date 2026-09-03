@@ -1,12 +1,17 @@
 from __future__ import annotations
 
 import unittest
+from pathlib import Path
 from unittest.mock import Mock, patch
 
+from alembic.config import Config
+from alembic.script import ScriptDirectory
 from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.readiness import ALEMBIC_HEAD, check_database
+
+ROOT = Path(__file__).resolve().parents[1]
 
 
 class _Connection:
@@ -43,7 +48,8 @@ class _Engine:
 
 class ReadinessTest(unittest.TestCase):
     def test_readiness_tracks_the_current_migration_head(self) -> None:
-        self.assertEqual(ALEMBIC_HEAD, "0014_shadow_candidate_outcomes")
+        scripts = ScriptDirectory.from_config(Config(str(ROOT / "alembic.ini")))
+        self.assertEqual(ALEMBIC_HEAD, scripts.get_current_head())
 
     def test_current_database_is_ready(self) -> None:
         with patch(
