@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from datetime import UTC, date, datetime
 from decimal import Decimal
 
@@ -148,6 +149,150 @@ def test_ps_038_ps_043_daily_bar_revisions_are_append_only_and_replayable() -> N
                     """
                 )
             )
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_shadow_candidate_outcomes_mature_once_at_exact_horizons() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresChampionRepository(factory)
+    instrument_id = uuid.uuid4()
+    strategy_version_id = uuid.uuid4()
+    evaluation_id = uuid.uuid4()
+    sessions = tuple(date(2041, 1, day) for day in range(2, 13))
+    try:
+        connection.execute(
+            text(
+                """
+                INSERT INTO instruments
+                  (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                VALUES (:id, 'SHADOW1', 'EQUITY', 'NASDAQ', 'USD', true, :created_at)
+                """
+            ),
+            {"id": instrument_id, "created_at": datetime(2041, 1, 1, tzinfo=UTC)},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status,
+                   activated_at)
+                VALUES (:id, 'shadow_test', '1.0.0', :parameter_hash, :code_hash,
+                        'ACTIVE', :activated_at)
+                """
+            ),
+            {
+                "id": strategy_version_id,
+                "parameter_hash": "a" * 64,
+                "code_hash": "b" * 64,
+                "activated_at": datetime(2041, 1, 1, tzinfo=UTC),
+            },
+        )
+        for index, session_date in enumerate(sessions):
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO market_sessions
+                      (session_date, open_at, close_at, source, calendar_version,
+                       ingested_at)
+                    VALUES (:session_date, :open_at, :close_at, 'test', 'v1',
+                            :ingested_at)
+                    """
+                ),
+                {
+                    "session_date": session_date,
+                    "open_at": datetime(2041, 1, session_date.day, 14, tzinfo=UTC),
+                    "close_at": datetime(2041, 1, session_date.day, 21, tzinfo=UTC),
+                    "ingested_at": datetime(2041, 1, 13, tzinfo=UTC),
+                },
+            )
+            close = Decimal("100") + Decimal(index)
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO daily_bars
+                      (id, instrument_id, session_date, open, high, low, close,
+                       volume, provider, adjustment_basis, provider_timestamp,
+                       ingested_at, raw_content_hash, quality_status, is_complete)
+                    VALUES (:id, :instrument_id, :session_date, :open, :high,
+                            :low, :close, 1000000, 'massive',
+                            'split-adjusted-dividend-unadjusted', :provider_timestamp,
+                            :ingested_at, :raw_content_hash, 'VALID', true)
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "instrument_id": instrument_id,
+                    "session_date": session_date,
+                    "open": close,
+                    "high": close + Decimal("2"),
+                    "low": close - Decimal("2"),
+                    "close": close,
+                    "provider_timestamp": datetime(
+                        2041, 1, session_date.day, 21, tzinfo=UTC
+                    ),
+                    "ingested_at": datetime(2041, 1, 13, tzinfo=UTC),
+                    "raw_content_hash": f"{index + 1:064x}",
+                },
+            )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_evaluations
+                  (id, instrument_id, strategy_version_id, signal_session,
+                   input_hash, decision_hash, status, selected_pivot_session,
+                   rejection_reasons, decision_snapshot, created_at)
+                VALUES (:id, :instrument_id, :strategy_version_id, :signal_session,
+                        :input_hash, :decision_hash, 'REJECTED', NULL,
+                        '[]'::jsonb, '{}'::jsonb, :created_at)
+                """
+            ),
+            {
+                "id": evaluation_id,
+                "instrument_id": instrument_id,
+                "strategy_version_id": strategy_version_id,
+                "signal_session": sessions[0],
+                "input_hash": "c" * 64,
+                "decision_hash": "d" * 64,
+                "created_at": datetime(2041, 1, 2, 22, tzinfo=UTC),
+            },
+        )
+
+        assert repository.persist_matured_shadow_outcomes(
+            recorded_at=datetime(2041, 1, 13, tzinfo=UTC)
+        ) >= 4
+        assert repository.persist_matured_shadow_outcomes(
+            recorded_at=datetime(2041, 1, 13, tzinfo=UTC)
+        ) == 0
+        outcomes = connection.execute(
+            text(
+                """
+                SELECT horizon_sessions, close_return,
+                       jsonb_array_length(source_bar_hashes)
+                FROM shadow_candidate_outcomes
+                WHERE evaluation_id = :evaluation_id
+                ORDER BY horizon_sessions
+                """
+            ),
+            {"evaluation_id": evaluation_id},
+        ).all()
+        assert [row[0] for row in outcomes] == [1, 3, 5, 10]
+        assert [row[2] for row in outcomes] == [2, 4, 6, 11]
+        assert outcomes[-1][1] == Decimal("0.100000000000")
     finally:
         outer.rollback()
         connection.close()

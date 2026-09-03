@@ -72,6 +72,8 @@ class ChampionRepository(Protocol):
         recorded_at: datetime,
     ) -> PersistedOutcome: ...
 
+    def persist_matured_shadow_outcomes(self, *, recorded_at: datetime) -> int: ...
+
 
 @dataclass(frozen=True, slots=True)
 class ChampionRunSummary:
@@ -85,6 +87,7 @@ class ChampionRunSummary:
     published_plan_symbol: str | None
     published_plan_hash: str | None
     submission_attempted: bool = False
+    shadow_outcomes_matured: int = 0
 
 
 class ChampionDailyWorkflow:
@@ -272,6 +275,9 @@ class ChampionDailyWorkflow:
             if persisted.quarantined:
                 quarantined += 1
 
+        shadow_outcomes_matured = self._repository.persist_matured_shadow_outcomes(
+            recorded_at=now
+        )
         return ChampionRunSummary(
             signal_session=signal_session,
             effective_regime=regime,
@@ -282,4 +288,5 @@ class ChampionDailyWorkflow:
             quarantined=quarantined,
             published_plan_symbol=selected_symbol,
             published_plan_hash=selected_plan.decision_hash if selected_plan else None,
+            shadow_outcomes_matured=shadow_outcomes_matured,
         )

@@ -26,6 +26,7 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
         "paper_activity": {"sample_sufficient_for_strategy_change": sufficient},
         "candidate_evaluations": [
             {"symbol": "VGT", "deterministic_status": "ACCEPTED"},
+            {"symbol": "SPY", "deterministic_status": "REJECTED"},
         ],
         "rejected_candidates": [
             {
@@ -61,6 +62,12 @@ def _report_json(*, sufficient: bool = False) -> dict[str, object]:
                 "deterministic_status": "ACCEPTED",
                 "observation": "The rules accepted this setup.",
                 "uncertainties": ["No fill evidence exists."],
+            },
+            {
+                "symbol": "SPY",
+                "deterministic_status": "REJECTED",
+                "observation": "The deterministic rules rejected this setup.",
+                "uncertainties": [],
             },
         ],
         "strategy_observations": ["One session cannot establish expectancy."],

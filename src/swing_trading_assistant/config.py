@@ -51,7 +51,7 @@ class Settings:
     openai_base_url: str = "https://api.openai.com/v1"
     openai_model: str = "gpt-5.6-sol"
     openai_reasoning_effort: str = "medium"
-    openai_max_output_tokens: int = 2000
+    openai_max_output_tokens: int = 12000
     advisor_analysis_enabled: bool = False
     advisor_poll_seconds: int = 300
     provider_connectivity_enabled: bool = False
@@ -86,7 +86,7 @@ class Settings:
             openai_reasoning_effort=source.get("OPENAI_REASONING_EFFORT", "medium"),
             openai_max_output_tokens=_as_positive_int(
                 source.get("OPENAI_MAX_OUTPUT_TOKENS"),
-                default=2000,
+                default=12000,
                 name="OPENAI_MAX_OUTPUT_TOKENS",
             ),
             advisor_analysis_enabled=_as_bool(

@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0013_cancel_pre_ps042_plans"
+ALEMBIC_HEAD = "0014_shadow_candidate_outcomes"
 
 
 @dataclass(frozen=True, slots=True)

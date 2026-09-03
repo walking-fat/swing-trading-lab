@@ -105,6 +105,9 @@ class FakeRepository:
         self.outcomes.append(values)
         return PersistedOutcome(uuid.uuid4(), None, None, True, values["plan"] is not None)
 
+    def persist_matured_shadow_outcomes(self, **_: object) -> int:
+        return 7
+
 
 class ChampionWorkflowTest(unittest.TestCase):
     def test_vertical_slice_publishes_one_plan_without_submission(self) -> None:
@@ -137,6 +140,7 @@ class ChampionWorkflowTest(unittest.TestCase):
             portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
             now=history[-1].close_at + timedelta(minutes=20),
         )
+        self.assertEqual(summary.shadow_outcomes_matured, 7)
         self.assertEqual(repository.sensors, ["SPY", "QQQ", "XLK"])
         self.assertEqual(summary.evaluated, 3)
         self.assertEqual(summary.accepted, 2)

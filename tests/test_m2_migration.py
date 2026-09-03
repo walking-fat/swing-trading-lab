@@ -24,6 +24,9 @@ ADVISOR_REPORT_MIGRATION = ROOT / "migrations" / "versions" / "0012_advisor_repo
 PRE_PS042_CANCELLATION_MIGRATION = (
     ROOT / "migrations" / "versions" / "0013_cancel_pre_ps042_plans.py"
 )
+SHADOW_OUTCOME_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0014_shadow_candidate_outcomes.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -335,6 +338,35 @@ class M2MigrationTest(unittest.TestCase):
     def test_ps_042_retirement_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "pre_ps042_cancellation_migration", PRE_PS042_CANCELLATION_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_shadow_outcomes_are_append_only_and_fill_independent(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0013_cancel_pre_ps042_plans:0014_shadow_candidate_outcomes",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE shadow_candidate_outcomes", sql)
+        self.assertIn("SIGNAL_CLOSE_MARK_TO_MARKET", sql)
+        self.assertIn("horizon_sessions IN (1, 3, 5, 10)", sql)
+        self.assertIn("source_bar_hashes JSONB NOT NULL", sql)
+        self.assertIn("shadow_candidate_outcomes_append_only", sql)
+        self.assertIn("shadow_candidate_outcomes_no_truncate", sql)
+        self.assertNotIn("order_intents", sql)
+        self.assertNotIn("fills", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_shadow_outcome_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "shadow_outcome_migration", SHADOW_OUTCOME_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

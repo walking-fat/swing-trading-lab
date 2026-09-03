@@ -16,7 +16,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.planning.champion import PaperTradePlan, plan_snapshot
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
-from swing_trading_assistant.strategy.champion_v1 import Evaluation, Regime
+from swing_trading_assistant.shadow_outcomes import (
+    SHADOW_OUTCOME_HORIZONS,
+    calculate_shadow_outcome,
+)
+from swing_trading_assistant.strategy.champion_v1 import DailyBar, Evaluation, Regime
 
 NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
 STRATEGY_ID = "champion_trend_pullback"
@@ -548,6 +552,177 @@ class PostgresChampionRepository:
                 created_evaluation,
                 created_plan,
             )
+
+    def persist_matured_shadow_outcomes(self, *, recorded_at: datetime) -> int:
+        """Append every newly matured close-to-close candidate outcome."""
+        if recorded_at.tzinfo is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        now = recorded_at.astimezone(UTC)
+        created = 0
+        with self._factory.begin() as session:
+            evaluations = session.execute(
+                text(
+                    """
+                    SELECT evaluation.id AS evaluation_id,
+                           evaluation.instrument_id,
+                           evaluation.signal_session,
+                           signal_bar.close AS signal_close,
+                           signal_bar.raw_content_hash AS signal_bar_hash
+                    FROM strategy_evaluations evaluation
+                    JOIN daily_bars signal_bar
+                      ON signal_bar.instrument_id = evaluation.instrument_id
+                     AND signal_bar.session_date = evaluation.signal_session
+                     AND signal_bar.provider = 'massive'
+                     AND signal_bar.adjustment_basis =
+                         'split-adjusted-dividend-unadjusted'
+                     AND signal_bar.quality_status = 'VALID'
+                     AND signal_bar.is_complete = true
+                    WHERE evaluation.status IN
+                          ('ACCEPTED', 'REJECTED', 'CAPACITY_SKIPPED')
+                      AND (SELECT count(*)
+                           FROM shadow_candidate_outcomes outcome
+                           WHERE outcome.evaluation_id = evaluation.id) < 4
+                    ORDER BY evaluation.signal_session, evaluation.id
+                    """
+                )
+            ).mappings().all()
+            for evaluation in evaluations:
+                future_rows = session.execute(
+                    text(
+                        """
+                        SELECT market.session_date, bar.high, bar.low, bar.close,
+                               bar.raw_content_hash
+                        FROM market_sessions market
+                        LEFT JOIN daily_bars bar
+                          ON bar.instrument_id = :instrument_id
+                         AND bar.session_date = market.session_date
+                         AND bar.provider = 'massive'
+                         AND bar.adjustment_basis =
+                             'split-adjusted-dividend-unadjusted'
+                         AND bar.quality_status = 'VALID'
+                         AND bar.is_complete = true
+                        WHERE market.session_date > :signal_session
+                        ORDER BY market.session_date
+                        LIMIT 10
+                        """
+                    ),
+                    {
+                        "instrument_id": evaluation["instrument_id"],
+                        "signal_session": evaluation["signal_session"],
+                    },
+                ).mappings().all()
+                complete_rows = []
+                for row in future_rows:
+                    if any(row[field] is None for field in ("high", "low", "close")):
+                        break
+                    complete_rows.append(row)
+                future_bars = tuple(
+                    DailyBar(
+                        row["session_date"],
+                        row["close"],
+                        row["high"],
+                        row["low"],
+                        row["close"],
+                        Decimal("0"),
+                    )
+                    for row in complete_rows
+                )
+                for horizon in SHADOW_OUTCOME_HORIZONS:
+                    if len(future_bars) < horizon:
+                        continue
+                    metrics = calculate_shadow_outcome(
+                        signal_session=evaluation["signal_session"],
+                        signal_close=evaluation["signal_close"],
+                        future_bars=future_bars,
+                        horizon_sessions=horizon,
+                    )
+                    source_bar_hashes = [
+                        str(evaluation["signal_bar_hash"]),
+                        *(str(row["raw_content_hash"]) for row in complete_rows[:horizon]),
+                    ]
+                    outcome_value = {
+                        "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
+                        "evaluation_id": str(evaluation["evaluation_id"]),
+                        "horizon_sessions": horizon,
+                        "signal_session": metrics.signal_session.isoformat(),
+                        "observed_through_session": (
+                            metrics.observed_through_session.isoformat()
+                        ),
+                        "signal_close": str(metrics.signal_close),
+                        "horizon_close": str(metrics.horizon_close),
+                        "maximum_high": str(metrics.maximum_high),
+                        "minimum_low": str(metrics.minimum_low),
+                        "close_return": str(metrics.close_return),
+                        "max_favorable_excursion": str(
+                            metrics.max_favorable_excursion
+                        ),
+                        "max_adverse_excursion": str(metrics.max_adverse_excursion),
+                        "source_bar_hashes": source_bar_hashes,
+                    }
+                    outcome_hash = _hash_json(outcome_value)
+                    outcome_id = _id(f"shadow-outcome:{outcome_hash}")
+                    inserted = session.execute(
+                        text(
+                            """
+                            INSERT INTO shadow_candidate_outcomes
+                              (id, evaluation_id, horizon_sessions, basis,
+                               signal_session, observed_through_session,
+                               signal_close, horizon_close, maximum_high,
+                               minimum_low, close_return,
+                               max_favorable_excursion, max_adverse_excursion,
+                               source_bar_hashes, outcome_hash, created_at)
+                            VALUES
+                              (:id, :evaluation_id, :horizon_sessions, :basis,
+                               :signal_session, :observed_through_session,
+                               :signal_close, :horizon_close, :maximum_high,
+                               :minimum_low, :close_return,
+                               :max_favorable_excursion, :max_adverse_excursion,
+                               CAST(:source_bar_hashes AS jsonb), :outcome_hash,
+                               :created_at)
+                            ON CONFLICT (evaluation_id, horizon_sessions) DO NOTHING
+                            RETURNING id
+                            """
+                        ),
+                        {
+                            "id": outcome_id,
+                            "evaluation_id": evaluation["evaluation_id"],
+                            "horizon_sessions": horizon,
+                            "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
+                            "signal_session": metrics.signal_session,
+                            "observed_through_session": (
+                                metrics.observed_through_session
+                            ),
+                            "signal_close": metrics.signal_close,
+                            "horizon_close": metrics.horizon_close,
+                            "maximum_high": metrics.maximum_high,
+                            "minimum_low": metrics.minimum_low,
+                            "close_return": metrics.close_return,
+                            "max_favorable_excursion": (
+                                metrics.max_favorable_excursion
+                            ),
+                            "max_adverse_excursion": metrics.max_adverse_excursion,
+                            "source_bar_hashes": _json(source_bar_hashes),
+                            "outcome_hash": outcome_hash,
+                            "created_at": now,
+                        },
+                    ).scalar_one_or_none()
+                    if inserted is None:
+                        continue
+                    created += 1
+                    _append_audit(
+                        session,
+                        action="SHADOW_CANDIDATE_OUTCOME_MATURED",
+                        entity_type="shadow_candidate_outcome",
+                        entity_id=outcome_id,
+                        idempotency_key=f"shadow-outcome:{outcome_hash}",
+                        data={
+                            "evaluation_id": str(evaluation["evaluation_id"]),
+                            "horizon_sessions": horizon,
+                            "outcome_hash": outcome_hash,
+                        },
+                        occurred_at=now,
+                    )
+        return created
 
 
 def _store_sessions(
