@@ -37,6 +37,7 @@ from swing_trading_assistant.paper_worker_runtime import (
     PostgresPaperRuntimeFactory,
     PostgresPendingPlanInputSource,
     PostgresTriggeredClaimAdapter,
+    ProviderPaperCandidateContextSource,
     VerifiedCandidateDatabaseContext,
     VerifiedCandidateProviderContext,
     VerifiedPaperCandidateContextSource,
@@ -61,6 +62,11 @@ from swing_trading_assistant.planning import (
     build_paper_trade_plan,
 )
 from swing_trading_assistant.planning.champion import plan_snapshot
+from swing_trading_assistant.providers import (
+    MassiveError,
+    MassiveTickerProfile,
+    MassiveTickerType,
+)
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
 from swing_trading_assistant.workflows import PaperBootstrapWorkflow
@@ -154,9 +160,7 @@ class FakeRepository:
         self.pending: tuple[PendingEntryPlan, ...] = ()
         self.recoverable: tuple[RecoverablePaperWork, ...] = ()
         self.recoverable_exits: tuple[RecoverablePaperExit, ...] = ()
-        self.known_orders = KnownTerminalRecentOrders(
-            (), True, KNOWN_ORDERS_HASH, ()
-        )
+        self.known_orders = KnownTerminalRecentOrders((), True, KNOWN_ORDERS_HASH, ())
         self.checkpoint = BrokerCheckpointResult(
             CHECKPOINT_ID,
             "CLEAR",
@@ -175,15 +179,11 @@ class FakeRepository:
         self.events.append("list-pending")
         return self.pending
 
-    def list_recoverable_paper_work(
-        self, *, limit: int = 100
-    ) -> tuple[RecoverablePaperWork, ...]:
+    def list_recoverable_paper_work(self, *, limit: int = 100) -> tuple[RecoverablePaperWork, ...]:
         self.events.append("list-recovery")
         return self.recoverable
 
-    def list_recoverable_exits(
-        self, *, limit: int = 100
-    ) -> tuple[RecoverablePaperExit, ...]:
+    def list_recoverable_exits(self, *, limit: int = 100) -> tuple[RecoverablePaperExit, ...]:
         self.events.append("list-exit-recovery")
         return self.recoverable_exits
 
@@ -374,8 +374,7 @@ def _candidate_database_rows() -> dict[str, object]:
     signal_id = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
     raw_payload_id = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
     bar_hashes = tuple(
-        hashlib.sha256(f"candidate-bar:{index}".encode()).hexdigest()
-        for index in range(210)
+        hashlib.sha256(f"candidate-bar:{index}".encode()).hexdigest() for index in range(210)
     )
     candidate = {
         "pivot_session": "2025-03-06",
@@ -415,9 +414,9 @@ def _candidate_database_rows() -> dict[str, object]:
             if index == len(bar_hashes) - 1
             else first_session + timedelta(days=index)
         )
-        close_at = datetime.combine(
-            session_date, datetime.min.time(), tzinfo=UTC
-        ) + timedelta(hours=20)
+        close_at = datetime.combine(session_date, datetime.min.time(), tzinfo=UTC) + timedelta(
+            hours=20
+        )
         bars_ascending.append(
             {
                 "session_date": session_date,
@@ -761,9 +760,7 @@ def test_postgres_exit_recovery_adapter_rejects_snapshot_transition_drift() -> N
             plan=plan,
             previous_exit=exit,
             exit=exit,
-            transition=PaperExitTransition(
-                replace(exit, phase=PaperExitPhase.QUARANTINED)
-            ),
+            transition=PaperExitTransition(replace(exit, phase=PaperExitPhase.QUARANTINED)),
             exit_event_version=1,
             dispatches=(),
         ),
@@ -884,9 +881,7 @@ def test_postgres_candidate_source_verifies_full_database_context() -> None:
     assert result is not None
     assert result.portfolio_id == PORTFOLIO_ID
     assert result.instrument_mapping_complete is True
-    assert result.instrument_ids == {
-        "TEST": UUID("99999999-9999-4999-8999-999999999999")
-    }
+    assert result.instrument_ids == {"TEST": UUID("99999999-9999-4999-8999-999999999999")}
     assert result.expected_positions == {}
     assert result.expected_positions_complete is True
     assert result.data_lineage_complete is True
@@ -1023,6 +1018,71 @@ def test_verified_candidate_context_preserves_sourced_negative_gates() -> None:
     assert result.research_eligible is False
     assert result.exposure_eligible is False
     assert result.kill_switch_engaged is True
+
+
+class _CandidateCalendar:
+    def calendar(self, start: date, end: date) -> list[dict[str, Any]]:
+        del start, end
+        return [
+            {"date": value.isoformat(), "open": "09:30", "close": "16:00"}
+            for value in (
+                date(2025, 3, 10),
+                date(2025, 3, 11),
+                date(2025, 3, 12),
+                date(2025, 3, 13),
+                date(2025, 3, 14),
+            )
+        ]
+
+
+class _CandidateEvents:
+    def __init__(self, ticker_type: MassiveTickerType) -> None:
+        self.ticker_type = ticker_type
+        self.earnings_calls = 0
+
+    def ticker_profile(self, symbol: str, *, as_of: date) -> MassiveTickerProfile:
+        del as_of
+        return MassiveTickerProfile(
+            symbol=symbol,
+            ticker_type=self.ticker_type,
+            active=True,
+            market="stocks",
+            locale="us",
+            currency="USD",
+        )
+
+    def earnings_events(self, symbol: str, *, start: date, end: date) -> tuple[Any, ...]:
+        del symbol, start, end
+        self.earnings_calls += 1
+        if self.ticker_type is MassiveTickerType.ETF:
+            raise MassiveError("ETF endpoint must not be called")
+        return ()
+
+
+def test_ps_039_etf_candidate_skips_corporate_earnings_endpoint() -> None:
+    events = _CandidateEvents(MassiveTickerType.ETF)
+
+    result = ProviderPaperCandidateContextSource(
+        calendar=_CandidateCalendar(),
+        events=events,
+    ).context_for_candidate(plan=_plan(), now=NOW)
+
+    assert result is not None
+    assert result.event_eligible is True
+    assert events.earnings_calls == 0
+
+
+def test_ps_039_common_stock_candidate_still_requires_earnings_endpoint() -> None:
+    events = _CandidateEvents(MassiveTickerType.COMMON_STOCK)
+
+    result = ProviderPaperCandidateContextSource(
+        calendar=_CandidateCalendar(),
+        events=events,
+    ).context_for_candidate(plan=_plan(), now=NOW)
+
+    assert result is not None
+    assert result.event_eligible is True
+    assert events.earnings_calls == 1
 
 
 def test_verified_candidate_context_fails_closed_on_incomplete_db_fact() -> None:

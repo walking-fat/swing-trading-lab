@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0010_ps038_daily_bar_revisions"
+ALEMBIC_HEAD = "0011_seed_champion_portfolio"
 
 
 @dataclass(frozen=True, slots=True)

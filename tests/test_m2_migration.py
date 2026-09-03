@@ -19,6 +19,7 @@ ORDER_SEMANTICS_MIGRATION = (
     ROOT / "migrations" / "versions" / "0009_ps026_recent_order_semantics.py"
 )
 BAR_REVISIONS_MIGRATION = ROOT / "migrations" / "versions" / "0010_ps038_daily_bar_revisions.py"
+PORTFOLIO_SEED_MIGRATION = ROOT / "migrations" / "versions" / "0011_seed_champion_portfolio.py"
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -252,6 +253,32 @@ class M2MigrationTest(unittest.TestCase):
     def test_daily_bar_revisions_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "ps038_daily_bar_revisions_migration", BAR_REVISIONS_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_champion_paper_portfolio_seed_is_idempotent_and_fail_closed(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0010_ps038_daily_bar_revisions:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("INSERT INTO portfolios", sql)
+        self.assertIn("'b0ccd734-f782-5d79-9a8e-3240561b75c8'::uuid", sql)
+        self.assertIn("'CHAMPION_PAPER', 'PAPER', 'ALPACA_PAPER', 'JOURNAL_FIRST'", sql)
+        self.assertIn("'champion-v1', CURRENT_TIMESTAMP", sql)
+        self.assertIn("ON CONFLICT (portfolio_key) DO NOTHING", sql)
+        self.assertIn("IF NOT EXISTS", sql)
+        self.assertIn("portfolio metadata conflicts with Paper policy", sql)
+        self.assertNotIn("UPDATE portfolios", sql)
+        self.assertNotIn("DELETE FROM portfolios", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_champion_paper_portfolio_seed_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "champion_paper_portfolio_seed_migration", PORTFOLIO_SEED_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

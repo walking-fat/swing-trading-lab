@@ -82,6 +82,7 @@ from swing_trading_assistant.providers import (
     MassiveCorporateEvent,
     MassiveError,
     MassiveTickerProfile,
+    MassiveTickerType,
 )
 from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
@@ -128,9 +129,7 @@ _ACTIVE_PLAN_STATES = frozenset(
         "PROTECTED",
     }
 )
-_TERMINAL_INTENT_STATES = frozenset(
-    {"CLOSED", "REJECTED", "EXPIRED", "CANCELED", "QUARANTINED"}
-)
+_TERMINAL_INTENT_STATES = frozenset({"CLOSED", "REJECTED", "EXPIRED", "CANCELED", "QUARANTINED"})
 _PLAN_SNAPSHOT_FIELDS = frozenset(
     {
         "strategy_id",
@@ -341,9 +340,7 @@ class PaperWorkerRepository(Protocol):
 class PaperExitRecoveryRepository(Protocol):
     """Read-only durable exit recovery boundary used before any new claim."""
 
-    def list_recoverable_exits(
-        self, *, limit: int = 100
-    ) -> tuple[RecoverablePaperExit, ...]: ...
+    def list_recoverable_exits(self, *, limit: int = 100) -> tuple[RecoverablePaperExit, ...]: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -432,9 +429,7 @@ class VerifiedCandidateDatabaseContext:
             len(normalized_symbols) != len(set(normalized_symbols))
             or any(
                 symbol != normalized
-                for symbol, normalized in zip(
-                    self.instrument_ids, normalized_symbols, strict=True
-                )
+                for symbol, normalized in zip(self.instrument_ids, normalized_symbols, strict=True)
             )
             or any(
                 not isinstance(value, UUID) or value.int == 0
@@ -473,9 +468,7 @@ class PostgresCandidateDatabaseContextSource:
             return None
         try:
             with self._factory.begin() as session:
-                session.execute(
-                    text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-                )
+                session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
                 plan_rows = tuple(
                     session.execute(
                         text(CANDIDATE_PLAN_CONTEXT_SQL),
@@ -488,9 +481,7 @@ class PostgresCandidateDatabaseContextSource:
                     return None
                 plan_row = plan_rows[0]
                 instrument_rows = tuple(
-                    session.execute(text(CANDIDATE_ACTIVE_INSTRUMENTS_SQL))
-                    .mappings()
-                    .all()
+                    session.execute(text(CANDIDATE_ACTIVE_INSTRUMENTS_SQL)).mappings().all()
                 )
                 bar_rows = tuple(
                     session.execute(
@@ -512,9 +503,7 @@ class PostgresCandidateDatabaseContextSource:
                     .all()
                 )
                 breaker_rows = tuple(
-                    session.execute(text(CANDIDATE_BREAKER_CHAIN_SQL))
-                    .mappings()
-                    .all()
+                    session.execute(text(CANDIDATE_BREAKER_CHAIN_SQL)).mappings().all()
                 )
         except Exception:
             return None
@@ -554,9 +543,7 @@ class CandidateCalendarSource(Protocol):
 
 
 class CandidateEventSource(Protocol):
-    def ticker_profile(
-        self, symbol: str, *, as_of: date
-    ) -> MassiveTickerProfile: ...
+    def ticker_profile(self, symbol: str, *, as_of: date) -> MassiveTickerProfile: ...
 
     def earnings_events(
         self, symbol: str, *, start: date, end: date
@@ -566,9 +553,7 @@ class CandidateEventSource(Protocol):
 class ProviderPaperCandidateContextSource:
     """Derive session and event gates only from typed provider responses."""
 
-    def __init__(
-        self, *, calendar: CandidateCalendarSource, events: CandidateEventSource
-    ) -> None:
+    def __init__(self, *, calendar: CandidateCalendarSource, events: CandidateEventSource) -> None:
         self._calendar = calendar
         self._events = events
 
@@ -587,21 +572,24 @@ class ProviderPaperCandidateContextSource:
             upcoming = tuple(session for session in sessions if session.close_at >= now)
             if len(upcoming) < 5:
                 return None
+            provider_profile = self._events.ticker_profile(
+                symbol, as_of=now.astimezone(_NEW_YORK).date()
+            )
             profile = instrument_event_profile_from_massive(
-                self._events.ticker_profile(
-                    symbol, as_of=now.astimezone(_NEW_YORK).date()
-                ),
+                provider_profile,
                 observed_at=now,
             )
-            earnings = earnings_calendar_from_massive(
-                symbol,
-                self._events.earnings_events(
+            earnings = None
+            if provider_profile.ticker_type is not MassiveTickerType.ETF:
+                earnings = earnings_calendar_from_massive(
                     symbol,
-                    start=upcoming[0].session_date,
-                    end=upcoming[4].session_date,
-                ),
-                observed_at=now,
-            )
+                    self._events.earnings_events(
+                        symbol,
+                        start=upcoming[0].session_date,
+                        end=upcoming[4].session_date,
+                    ),
+                    observed_at=now,
+                )
             event = evaluate_event_eligibility(
                 symbol=symbol,
                 profile=profile,
@@ -770,9 +758,7 @@ class PostgresPaperRecoveryAdapter:
 class PostgresPaperExitRecoveryAdapter:
     """Project verified Postgres exit rows onto the supervisor's narrow work type."""
 
-    def __init__(
-        self, repository: PaperExitRecoveryRepository, *, limit: int = 100
-    ) -> None:
+    def __init__(self, repository: PaperExitRecoveryRepository, *, limit: int = 100) -> None:
         if not 1 <= limit <= 1000:
             raise ValueError("Exit recovery limit must be between 1 and 1000.")
         self._repository = repository
@@ -782,10 +768,7 @@ class PostgresPaperExitRecoveryAdapter:
         _require_aware(now)
         recovered = self._repository.list_recoverable_exits(limit=self._limit)
         return PaperExitRecoveryBatch(
-            work_items=tuple(
-                _paper_exit_recovery_work(item)
-                for item in recovered
-            )
+            work_items=tuple(_paper_exit_recovery_work(item) for item in recovered)
         )
 
 
@@ -951,8 +934,7 @@ class PostgresPaperPreflightAdapter:
                 broker_observed_at=report.snapshot.observed_at,
                 recorded_at=now,
                 idempotency_key=(
-                    f"paper-pre-entry:{plan.decision_hash}:"
-                    f"{now.astimezone(UTC).isoformat()}"
+                    f"paper-pre-entry:{plan.decision_hash}:{now.astimezone(UTC).isoformat()}"
                 ),
             ),
             freshness_seconds=self._freshness_seconds,
@@ -961,8 +943,7 @@ class PostgresPaperPreflightAdapter:
             report.status is PaperBootstrapStatus.CLEAR
             and report.clean
             and checkpoint.status == "CLEAR"
-            and checkpoint.known_terminal_recent_orders_snapshot_hash
-            == known_orders.snapshot_hash
+            and checkpoint.known_terminal_recent_orders_snapshot_hash == known_orders.snapshot_hash
             and checkpoint.recent_order_semantic_snapshot_hash == recent_semantic_hash
         )
         cash_eligible = (
@@ -1051,9 +1032,7 @@ class PostgresTriggeredClaimAdapter:
         claimed = self._repository.claim_triggered_entry_intent(
             decision_hash=candidate_plan.decision_hash,
             checkpoint_id=checkpoint_id,
-            known_terminal_recent_orders_snapshot_hash=(
-                known_terminal_recent_orders_snapshot_hash
-            ),
+            known_terminal_recent_orders_snapshot_hash=(known_terminal_recent_orders_snapshot_hash),
             recent_order_semantic_snapshot_hash=recent_order_semantic_snapshot_hash,
             activation_evidence_hash=evidence_hash,
             initial_execution=execution,
@@ -1076,9 +1055,7 @@ class PaperRuntimeUnavailable(RuntimeError):
 
 
 class CandidateDatabaseContextBuilder(Protocol):
-    def __call__(
-        self, factory: sessionmaker[Session]
-    ) -> CandidateDatabaseContextSource: ...
+    def __call__(self, factory: sessionmaker[Session]) -> CandidateDatabaseContextSource: ...
 
 
 class ExitObservationSourceBuilder(Protocol):
@@ -1194,9 +1171,7 @@ class PostgresPaperRuntimeFactory:
                 settings.alpaca_market_data_base_url,
                 feed=settings.alpaca_market_data_feed,
             )
-            massive = self._massive_builder(
-                settings.massive_api_key, settings.massive_base_url
-            )
+            massive = self._massive_builder(settings.massive_api_key, settings.massive_base_url)
             repository = PostgresPaperExecutionRepository(factory)
             entry_journal = PostgresPaperExecutionJournal(factory)
             exit_journal = PostgresPaperExitJournal(factory)
@@ -1317,9 +1292,7 @@ def _candidate_context_from_rows(
         if not _bar_lineage_is_verified(plan, evaluation_snapshot, bars):
             return None
         lifecycle_clear = _lifecycle_proves_empty(lifecycle)
-        breaker_complete, kill_switch_engaged = _verified_breaker_state(
-            breakers, evaluated_at
-        )
+        breaker_complete, kill_switch_engaged = _verified_breaker_state(breakers, evaluated_at)
         if not breaker_complete:
             return None
 
@@ -1521,8 +1494,7 @@ def _bar_lineage_is_verified(
         close_at = _aware_datetime(row["close_at"])
         if (
             row["provider"] != "massive"
-            or row["adjustment_basis"]
-            != "split-adjusted-dividend-unadjusted"
+            or row["adjustment_basis"] != "split-adjusted-dividend-unadjusted"
             or row["quality_status"] != "VALID"
             or row["is_complete"] is not True
             or not isinstance(row["raw_payload_id"], UUID)
@@ -1581,10 +1553,14 @@ def _verified_breaker_state(
             str(row["scope_key"]),
             str(row["breaker_type"]),
         )
-        if key[:2] not in {
-            ("PORTFOLIO", _CHAMPION_PORTFOLIO),
-            ("SYSTEM", "PAPER_EXECUTION"),
-        } or not key[2]:
+        if (
+            key[:2]
+            not in {
+                ("PORTFOLIO", _CHAMPION_PORTFOLIO),
+                ("SYSTEM", "PAPER_EXECUTION"),
+            }
+            or not key[2]
+        ):
             return False, True
         version = _nonnegative_int(row["event_version"])
         if key != previous_key:
