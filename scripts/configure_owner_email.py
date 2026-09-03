@@ -85,7 +85,12 @@ def main() -> None:
     path: Path = args.env_file
     original = path.read_text() if path.exists() else ""
     rendered = update_env_text(original, values)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".env.", dir=path.parent)
+    try:
+        descriptor, temporary_name = tempfile.mkstemp(prefix=".env.", dir=path.parent)
+    except PermissionError as error:
+        raise SystemExit(
+            f"Cannot write {path.parent}; rerun this command with sudo on the cloud host."
+        ) from error
     temporary_path = Path(temporary_name)
     try:
         os.fchmod(descriptor, 0o600)
