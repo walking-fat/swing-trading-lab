@@ -52,6 +52,7 @@ class ChampionPlanOnlyInputs:
     symbols: tuple[str, ...]
     portfolio: PortfolioSnapshot
     universe_version: str = "environment-legacy"
+    universe_buckets: tuple[tuple[str, str], ...] = ()
 
 
 class ProcessLocalPlanOnlyCadence:
@@ -120,6 +121,7 @@ class ChampionWorkflowRunner(Protocol):
         *,
         symbols: tuple[str, ...],
         universe_version: str,
+        universe_buckets: Mapping[str, str],
         history_sessions: tuple[MarketSession, ...],
         activation_sessions: tuple[MarketSession, MarketSession],
         portfolio: PortfolioSnapshot,
@@ -167,7 +169,9 @@ def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
             raise ConfigurationError(
                 "Configure either CORE_UNIVERSE_MANIFEST or CORE_UNIVERSE_SYMBOLS, not both."
             )
-        symbols, universe_version = _load_universe_manifest(Path(manifest_path))
+        symbols, universe_version, universe_buckets = _load_universe_manifest(
+            Path(manifest_path)
+        )
     else:
         if not raw_symbols:
             raise ConfigurationError(
@@ -175,6 +179,7 @@ def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
             )
         symbols = tuple(part.strip().upper() for part in raw_symbols.split(","))
         universe_version = "environment-legacy"
+        universe_buckets = tuple((symbol, "legacy_unclassified") for symbol in symbols)
     if (
         not symbols
         or any(not symbol or _SYMBOL.fullmatch(symbol) is None for symbol in symbols)
@@ -192,6 +197,7 @@ def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
         symbols=symbols,
         portfolio=portfolio,
         universe_version=universe_version,
+        universe_buckets=universe_buckets,
     )
 
 
@@ -255,6 +261,7 @@ class ChampionPlanOnlyRunner:
             summary = workflow.run(
                 symbols=self._inputs.symbols,
                 universe_version=self._inputs.universe_version,
+                universe_buckets=dict(self._inputs.universe_buckets),
                 history_sessions=history,
                 activation_sessions=activation,
                 portfolio=self._inputs.portfolio,
@@ -264,6 +271,10 @@ class ChampionPlanOnlyRunner:
                 raise RuntimeError("PLAN_ONLY workflow reported an execution side effect.")
             if (summary.published_plan_symbol is None) != (summary.published_plan_hash is None):
                 raise RuntimeError("PLAN_ONLY workflow returned an incomplete plan identity.")
+            if len(summary.published_plan_symbols) != len(summary.published_plan_hashes):
+                raise RuntimeError("PLAN_ONLY workflow returned incomplete plan identities.")
+            if len(summary.published_plan_hashes) > 3:
+                raise RuntimeError("PLAN_ONLY workflow exceeded the three-plan policy.")
             if summary.signal_session != signal_session:
                 raise RuntimeError("PLAN_ONLY workflow returned the wrong signal session.")
             if (
@@ -278,7 +289,11 @@ class ChampionPlanOnlyRunner:
             self._cadence.record_success(signal_session, now)
             return PlanOnlyCycleResult(
                 evaluated=summary.evaluated,
-                published=int(summary.published_plan_hash is not None),
+                published=(
+                    len(summary.published_plan_hashes)
+                    if summary.published_plan_hashes
+                    else int(summary.published_plan_hash is not None)
+                ),
                 submission_attempted=False,
             )
         except Exception:
@@ -376,7 +391,9 @@ def _required_positive_decimal(env: Mapping[str, str], name: str) -> Decimal:
     return value
 
 
-def _load_universe_manifest(path: Path) -> tuple[tuple[str, ...], str]:
+def _load_universe_manifest(
+    path: Path,
+) -> tuple[tuple[str, ...], str, tuple[tuple[str, str], ...]]:
     try:
         raw = path.read_text(encoding="utf-8")
     except OSError as error:
@@ -416,6 +433,7 @@ def _load_universe_manifest(path: Path) -> tuple[tuple[str, ...], str]:
     if not isinstance(entries, list):
         raise ConfigurationError("CORE_UNIVERSE_MANIFEST entries must be an array.")
     symbols: list[str] = []
+    buckets: list[tuple[str, str]] = []
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"symbol", "bucket"}:
             raise ConfigurationError("CORE_UNIVERSE_MANIFEST entry is invalid.")
@@ -430,6 +448,7 @@ def _load_universe_manifest(path: Path) -> tuple[tuple[str, ...], str]:
         ):
             raise ConfigurationError("CORE_UNIVERSE_MANIFEST entry is invalid.")
         symbols.append(symbol)
+        buckets.append((symbol, bucket))
     if (
         not _MIN_MANIFEST_CORE_UNIVERSE <= len(symbols) <= _MAX_CORE_UNIVERSE
         or len(symbols) != len(set(symbols))
@@ -437,7 +456,7 @@ def _load_universe_manifest(path: Path) -> tuple[tuple[str, ...], str]:
         raise ConfigurationError(
             "CORE_UNIVERSE_MANIFEST must contain 50-80 unique valid symbols."
         )
-    return tuple(symbols), universe_version
+    return tuple(symbols), universe_version, tuple(buckets)
 
 
 def _require_plan_only_settings(settings: Settings) -> None:

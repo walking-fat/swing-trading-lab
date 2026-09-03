@@ -150,6 +150,8 @@ def _preflight(**changes: object) -> PaperCyclePreflight:
         "checkpoint_id": CHECKPOINT_ID,
         "known_terminal_recent_orders_snapshot_hash": "a" * 64,
         "recent_order_semantic_snapshot_hash": "b" * 64,
+        "known_open_orders_snapshot_hash": "c" * 64,
+        "portfolio_commitment_snapshot_hash": "d" * 64,
         "data_eligible": True,
         "event_eligible": True,
         "research_eligible": True,
@@ -172,6 +174,7 @@ SAFE_RUNTIME = PaperRuntimeSafety(
     entry_exit_initialized_before_mutation=True,
     atomic_bootstrap_checkpoint=True,
     trigger_evaluated_before_claim=True,
+    portfolio_claim_is_atomic=True,
 )
 
 
@@ -516,6 +519,8 @@ class FakeClaims:
         self.account: AlpacaPaperAccount | None = None
         self.checkpoint_id: UUID | None = None
         self.known_orders_hash: str | None = None
+        self.known_open_orders_hash: str | None = None
+        self.portfolio_commitment_hash: str | None = None
         self.candidate_plan: PaperTradePlan | None = None
         self.submission_enabled: bool | None = None
 
@@ -528,6 +533,8 @@ class FakeClaims:
         checkpoint_id: UUID,
         known_terminal_recent_orders_snapshot_hash: str,
         recent_order_semantic_snapshot_hash: str,
+        known_open_orders_snapshot_hash: str,
+        portfolio_commitment_snapshot_hash: str,
         candidate_plan: PaperTradePlan,
         gates: object,
         approval: object,
@@ -537,6 +544,8 @@ class FakeClaims:
         self.account = account
         self.checkpoint_id = checkpoint_id
         self.known_orders_hash = known_terminal_recent_orders_snapshot_hash
+        self.known_open_orders_hash = known_open_orders_snapshot_hash
+        self.portfolio_commitment_hash = portfolio_commitment_snapshot_hash
         self.candidate_plan = candidate_plan
         self.submission_enabled = submission_enabled
         return self.claimed

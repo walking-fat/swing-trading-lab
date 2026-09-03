@@ -42,6 +42,8 @@ class PaperBootstrapWorkflowTest(unittest.TestCase):
         self,
         responses: dict[str, tuple[int, object]],
         *,
+        expected_positions: dict[str, Decimal] | None = None,
+        known_open_orders: tuple[PaperOrderSemanticIdentity, ...] = (),
         known_terminal_recent_orders: tuple[PaperOrderSemanticIdentity, ...] = (),
     ) -> tuple[PaperBootstrapReport, list[httpx.Request]]:
         seen: list[httpx.Request] = []
@@ -66,6 +68,8 @@ class PaperBootstrapWorkflowTest(unittest.TestCase):
         try:
             report = PaperBootstrapWorkflow(client).inspect(
                 observed_at=NOW,
+                expected_positions=expected_positions,
+                known_open_orders=known_open_orders,
                 known_terminal_recent_orders=known_terminal_recent_orders,
             )
         finally:
@@ -146,6 +150,105 @@ class PaperBootstrapWorkflowTest(unittest.TestCase):
                 "PRE_ENTRY_OPEN_ORDER_PRESENT",
                 "PRE_ENTRY_RECENT_ORDER_PRESENT",
             ),
+        )
+
+    def test_verified_position_and_protective_order_allow_another_candidate(self) -> None:
+        position = {
+            "asset_id": "22222222-2222-4222-8222-222222222222",
+            "symbol": "AAPL",
+            "qty": "2",
+            "qty_available": "2",
+            "side": "long",
+            "avg_entry_price": "100",
+            "current_price": "101",
+            "market_value": "202",
+        }
+        protective_order = {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "client_order_id": "sta-v1-known-stop",
+            "symbol": "AAPL",
+            "qty": "2",
+            "filled_qty": "0",
+            "side": "sell",
+            "type": "stop",
+            "time_in_force": "gtc",
+            "status": "new",
+            "limit_price": None,
+            "stop_price": "94.50",
+            "submitted_at": "2026-09-02T16:00:00Z",
+            "filled_at": None,
+            "canceled_at": None,
+        }
+        known = PaperOrderSemanticIdentity(
+            broker_order_id="11111111-1111-4111-8111-111111111111",
+            client_order_id="sta-v1-known-stop",
+            symbol="AAPL",
+            quantity=Decimal("2"),
+            filled_quantity=Decimal("0"),
+            side=PaperOrderSide.SELL,
+            order_type="stop",
+            time_in_force="gtc",
+            status="new",
+            limit_price=None,
+            stop_price=Decimal("94.50"),
+        )
+
+        report, _ = self._run(
+            {
+                "/v2/account": (200, account_payload()),
+                "/v2/positions": (200, [position]),
+                "/v2/orders": (200, [protective_order]),
+            },
+            expected_positions={"AAPL": Decimal("2")},
+            known_open_orders=(known,),
+        )
+
+        self.assertIs(report.status, PaperBootstrapStatus.CLEAR)
+        self.assertTrue(report.clean)
+
+    def test_changed_protective_order_semantics_fail_closed(self) -> None:
+        protective_order = {
+            "id": "11111111-1111-4111-8111-111111111111",
+            "client_order_id": "sta-v1-known-stop",
+            "symbol": "AAPL",
+            "qty": "2",
+            "filled_qty": "0",
+            "side": "sell",
+            "type": "stop",
+            "time_in_force": "gtc",
+            "status": "new",
+            "limit_price": None,
+            "stop_price": "90.00",
+            "submitted_at": "2026-09-02T16:00:00Z",
+            "filled_at": None,
+            "canceled_at": None,
+        }
+        known = PaperOrderSemanticIdentity(
+            broker_order_id="11111111-1111-4111-8111-111111111111",
+            client_order_id="sta-v1-known-stop",
+            symbol="AAPL",
+            quantity=Decimal("2"),
+            filled_quantity=Decimal("0"),
+            side=PaperOrderSide.SELL,
+            order_type="stop",
+            time_in_force="gtc",
+            status="new",
+            limit_price=None,
+            stop_price=Decimal("94.50"),
+        )
+
+        report, _ = self._run(
+            {
+                "/v2/account": (200, account_payload()),
+                "/v2/positions": (200, []),
+                "/v2/orders": (200, [protective_order]),
+            },
+            known_open_orders=(known,),
+        )
+
+        self.assertIs(report.status, PaperBootstrapStatus.MISMATCH)
+        self.assertIn(
+            "PRE_ENTRY_OPEN_ORDER_IDENTITY_MISMATCH", report.discrepancy_codes
         )
 
     def test_ps_008_account_read_failure_or_saturated_order_page_is_incomplete(self) -> None:

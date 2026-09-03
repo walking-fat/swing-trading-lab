@@ -256,6 +256,7 @@ class PostgresPaperExitJournal:
         if exit != new_paper_exit(plan):
             raise PersistenceConflict("Initial Paper exit is not pristine for this plan.")
         with self._factory.begin() as session:
+            _lock(session, "portfolio-entry-claim:CHAMPION_PAPER")
             plan_id = _verified_exit_plan(session, plan, require_active=False)
             _lock(session, f"paper-exit:{plan_id}")
             first = (
@@ -316,6 +317,7 @@ class PostgresPaperExitJournal:
         action_hashes = tuple(canonical_hash(_action_snapshot(item)) for item in actions)
         _validate_transition_actions(transition.commands, actions)
         with self._factory.begin() as session:
+            _lock(session, "portfolio-entry-claim:CHAMPION_PAPER")
             plan_id = _verified_exit_plan(session, plan, require_active=False)
             _lock(session, f"paper-exit:{plan_id}")
             replay = (

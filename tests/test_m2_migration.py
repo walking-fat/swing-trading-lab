@@ -27,6 +27,9 @@ PRE_PS042_CANCELLATION_MIGRATION = (
 SHADOW_OUTCOME_MIGRATION = (
     ROOT / "migrations" / "versions" / "0014_shadow_candidate_outcomes.py"
 )
+THREE_SLOT_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0015_three_slot_portfolio_policy.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -270,7 +273,11 @@ class M2MigrationTest(unittest.TestCase):
     def test_champion_paper_portfolio_seed_is_idempotent_and_fail_closed(self) -> None:
         output = io.StringIO()
         config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
-        command.upgrade(config, "0010_ps038_daily_bar_revisions:head", sql=True)
+        command.upgrade(
+            config,
+            "0010_ps038_daily_bar_revisions:0011_seed_champion_portfolio",
+            sql=True,
+        )
         sql = output.getvalue()
         self.assertIn("INSERT INTO portfolios", sql)
         self.assertIn("'b0ccd734-f782-5d79-9a8e-3240561b75c8'::uuid", sql)
@@ -367,6 +374,35 @@ class M2MigrationTest(unittest.TestCase):
     def test_shadow_outcome_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "shadow_outcome_migration", SHADOW_OUTCOME_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_ps_044_three_slot_checkpoint_commitments_are_forward_only(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0014_shadow_candidate_outcomes:0015_three_slot_policy",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("known_open_order_semantic_snapshot JSONB", sql)
+        self.assertIn("known_open_orders_complete BOOLEAN", sql)
+        self.assertIn("known_open_orders_snapshot_hash VARCHAR(64)", sql)
+        self.assertIn("portfolio_commitment_snapshot_hash VARCHAR(64)", sql)
+        self.assertIn("ck_paper_checkpoint_three_slot_commitments", sql)
+        self.assertIn("PAPER_TRADE_PLAN_CANCELED_PRE_THREE_SLOT_POLICY", sql)
+        self.assertIn("champion-paper-3slot-v1", sql)
+        self.assertNotIn("DELETE FROM", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_three_slot_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "three_slot_migration", THREE_SLOT_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

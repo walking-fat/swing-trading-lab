@@ -36,6 +36,12 @@ from swing_trading_assistant.execution import (
     PaperExecutionState,
 )
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
+from swing_trading_assistant.portfolio_policy import (
+    CHAMPION_PORTFOLIO_POLICY_VERSION,
+    MAX_ACTIVE_OR_PENDING_POSITIONS,
+    MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
+    MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+)
 from swing_trading_assistant.strategy.champion_v1 import Regime
 
 NAMESPACE = uuid.UUID("2a5ff87c-4f3f-40e2-a249-f2bcdd2ae676")
@@ -191,10 +197,54 @@ ORDER BY COALESCE(observation.observed_at, intent.created_at), intent.id
 LIMIT :row_limit
 """
 
+KNOWN_OPEN_ORDERS_SQL = KNOWN_TERMINAL_RECENT_ORDERS_SQL.replace(
+    "  AND intent.created_at <= :observed_through\n",
+    "  AND intent.created_at <= :observed_through\n"
+    "  AND (\n"
+    "    (intent.purpose = 'ENTRY' AND COALESCE(intent_event.state, intent.state) "
+    "NOT IN ('FILLED', 'PROTECTED', 'CLOSED', 'REJECTED', 'EXPIRED', "
+    "'CANCELED', 'QUARANTINED'))\n"
+    "    OR (intent.purpose <> 'ENTRY' AND COALESCE(intent_event.state, intent.state) "
+    "NOT IN ('CLOSED', 'REJECTED', 'EXPIRED', 'CANCELED', 'QUARANTINED'))\n"
+    "  )\n",
+)
+
+KNOWN_TERMINAL_RECENT_ORDERS_SQL = KNOWN_TERMINAL_RECENT_ORDERS_SQL.replace(
+    "  AND intent.created_at <= :observed_through\n",
+    "  AND intent.created_at <= :observed_through\n"
+    "  AND COALESCE(intent_event.state, intent.state) IN ("
+    "'CLOSED', 'FILLED', 'PROTECTED', 'REJECTED', 'EXPIRED', 'CANCELED')\n",
+)
+
+PORTFOLIO_COMMITMENT_SQL = """
+SELECT plan.id, plan.decision_hash, plan.quantity, plan.entry_trigger,
+       plan.maximum_entry, plan.initial_stop, plan.valid_from, plan.expires_at,
+       plan.published_at, plan.decision_snapshot, plan.state, plan.planned_risk,
+       plan.maximum_notional, instrument.id AS instrument_id, instrument.symbol,
+       signal.signal_session,
+       latest.phase AS exit_phase, latest.exit_hash, latest.exit_snapshot,
+       latest.event_version AS exit_event_version
+FROM trade_plans plan
+JOIN signals signal ON signal.id = plan.signal_id
+JOIN instruments instrument ON instrument.id = signal.instrument_id
+LEFT JOIN LATERAL (
+  SELECT event.phase, event.exit_hash, event.exit_snapshot, event.event_version
+  FROM paper_exit_events event
+  WHERE event.trade_plan_id = plan.id
+  ORDER BY event.event_version DESC
+  LIMIT 1
+) latest ON true
+WHERE plan.portfolio = 'CHAMPION_PAPER'
+  AND plan.state = 'ACTIVE'
+ORDER BY plan.published_at, plan.id
+LIMIT 4
+"""
+
 LIST_CLAIMABLE_ENTRY_PLANS_SQL = """
 SELECT plan.id, plan.decision_hash, plan.quantity, plan.entry_trigger,
        plan.maximum_entry, plan.initial_stop, plan.valid_from, plan.expires_at,
-       plan.published_at, plan.decision_snapshot, instrument.symbol,
+       plan.published_at, plan.decision_snapshot, plan.planned_risk,
+       plan.maximum_notional, instrument.symbol, signal.signal_session,
        checkpoint.id AS checkpoint_id,
        portfolio.id AS checkpoint_portfolio_id,
        checkpoint.broker AS checkpoint_broker,
@@ -205,7 +255,14 @@ SELECT plan.id, plan.decision_hash, plan.quantity, plan.entry_trigger,
        checkpoint.known_terminal_recent_orders_observed_after,
        checkpoint.known_terminal_recent_orders_observed_through,
        checkpoint.recent_order_semantic_snapshot,
-       checkpoint.recent_order_semantic_snapshot_hash
+       checkpoint.recent_order_semantic_snapshot_hash,
+       checkpoint.known_open_order_semantic_snapshot,
+       checkpoint.known_open_orders_complete,
+       checkpoint.known_open_orders_snapshot_hash,
+       checkpoint.portfolio_commitment_snapshot_hash,
+       account.cash AS checkpoint_cash,
+       account.equity AS checkpoint_equity,
+       account.non_marginable_buying_power AS checkpoint_buying_power
 FROM trade_plans plan
 JOIN signals signal ON signal.id = plan.signal_id
 JOIN instruments instrument ON instrument.id = signal.instrument_id
@@ -221,7 +278,11 @@ JOIN LATERAL (
          candidate.known_terminal_recent_orders_observed_after,
          candidate.known_terminal_recent_orders_observed_through,
          candidate.recent_order_semantic_snapshot,
-         candidate.recent_order_semantic_snapshot_hash
+         candidate.recent_order_semantic_snapshot_hash,
+         candidate.known_open_order_semantic_snapshot,
+         candidate.known_open_orders_complete,
+         candidate.known_open_orders_snapshot_hash,
+         candidate.portfolio_commitment_snapshot_hash
   FROM paper_broker_checkpoints candidate
   WHERE candidate.portfolio_id = portfolio.id
   ORDER BY candidate.broker_observed_at DESC, candidate.id DESC
@@ -234,6 +295,10 @@ JOIN paper_position_snapshots snapshot
   ON snapshot.id = checkpoint.position_snapshot_id
  AND snapshot.portfolio_id = checkpoint.portfolio_id
 WHERE plan.portfolio = 'CHAMPION_PAPER'
+  AND portfolio.environment = 'PAPER'
+  AND portfolio.broker = 'ALPACA_PAPER'
+  AND portfolio.execution_mode = 'JOURNAL_FIRST'
+  AND portfolio.policy_version = 'champion-paper-3slot-v1'
   AND plan.state = 'PUBLISHED_NO_SUBMISSION'
   AND plan.decision_hash IS NOT NULL
   AND plan.quantity >= 2
@@ -258,6 +323,9 @@ WHERE plan.portfolio = 'CHAMPION_PAPER'
   AND checkpoint.known_terminal_recent_orders_observed_through
       = checkpoint.broker_observed_at
   AND checkpoint.recent_order_semantic_snapshot_hash IS NOT NULL
+  AND checkpoint.known_open_orders_complete = true
+  AND checkpoint.known_open_orders_snapshot_hash IS NOT NULL
+  AND checkpoint.portfolio_commitment_snapshot_hash IS NOT NULL
   AND checkpoint.required_notional >= plan.maximum_notional
   AND account.broker = 'ALPACA_PAPER'
   AND account.is_complete = true
@@ -309,15 +377,6 @@ WHERE plan.portfolio = 'CHAMPION_PAPER'
     WHERE intent.trade_plan_id = plan.id AND intent.purpose = 'ENTRY'
   )
   AND NOT EXISTS (
-    SELECT 1 FROM trade_plans competing
-    WHERE competing.portfolio = 'CHAMPION_PAPER'
-      AND competing.id <> plan.id
-      AND competing.state IN (
-        'PUBLISHED_NO_SUBMISSION', 'ACTIVE', 'SUBMITTING', 'ACKNOWLEDGED',
-        'PARTIALLY_FILLED', 'FILLED', 'PROTECTED'
-      )
-  )
-  AND NOT EXISTS (
     SELECT 1
     FROM circuit_breaker_events breaker
     WHERE (
@@ -349,6 +408,10 @@ CLAIM_TRIGGERED_ENTRY_PLAN_SQL = LIST_CLAIMABLE_ENTRY_PLANS_SQL.replace(
     "= :known_terminal_recent_orders_snapshot_hash "
     "AND checkpoint.recent_order_semantic_snapshot_hash "
     "= :recent_order_semantic_snapshot_hash "
+    "AND checkpoint.known_open_orders_snapshot_hash "
+    "= :known_open_orders_snapshot_hash "
+    "AND checkpoint.portfolio_commitment_snapshot_hash "
+    "= :portfolio_commitment_snapshot_hash "
     "AND plan.portfolio = 'CHAMPION_PAPER'",
 ).replace("LIMIT :limit\n", "LIMIT 1\nFOR UPDATE OF plan\n")
 
@@ -629,6 +692,93 @@ class KnownTerminalRecentOrders:
 
 
 @dataclass(frozen=True, slots=True)
+class KnownOpenOrders:
+    """Current open identities proven by immutable journal and broker facts."""
+
+    client_order_ids: tuple[str, ...]
+    complete: bool
+    snapshot_hash: str
+    discrepancy_codes: tuple[str, ...]
+    identities: tuple[PaperOrderSemanticIdentity, ...] = ()
+
+    def __post_init__(self) -> None:
+        _strict_bool(self.complete)
+        if len(self.client_order_ids) != len(set(self.client_order_ids)):
+            raise ValueError("Known open Paper order identities must be unique.")
+        if any(not value or len(value) > 48 for value in self.client_order_ids):
+            raise ValueError("Known open Paper order identity is invalid.")
+        _decision_hash(self.snapshot_hash)
+        if any(not value for value in self.discrepancy_codes):
+            raise ValueError("Known open Paper order discrepancy code is invalid.")
+        if self.complete != (not self.discrepancy_codes):
+            raise ValueError("Known open Paper order completeness conflicts with discrepancies.")
+        identity_ids = tuple(sorted(item.client_order_id for item in self.identities))
+        if identity_ids != self.client_order_ids:
+            raise ValueError("Known open Paper order identities are incomplete.")
+        if len({item.broker_order_id for item in self.identities}) != len(self.identities):
+            raise ValueError("Known open Paper broker order identities must be unique.")
+        terminal_classes = {
+            AlpacaOrderStatusClass.FILLED,
+            AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+            AlpacaOrderStatusClass.REPLACED,
+        }
+        if any(classify_order_status(item.status) in terminal_classes for item in self.identities):
+            raise ValueError("Known open Paper order identity is terminal.")
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioCommitment:
+    """Hash-bound expected holdings and reserved risk for active Paper plans."""
+
+    portfolio_id: uuid.UUID
+    positions: Mapping[uuid.UUID, Decimal]
+    active_plan_count: int
+    decision_hashes: tuple[str, ...]
+    symbols: tuple[str, ...]
+    signal_sessions: tuple[str, ...]
+    planned_risk: Decimal
+    maximum_notional: Decimal
+    complete: bool
+    snapshot_hash: str
+    discrepancy_codes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.portfolio_id.int == 0:
+            raise ValueError("Portfolio commitment requires a non-zero portfolio UUID.")
+        if self.active_plan_count < 0 or self.active_plan_count != len(self.decision_hashes):
+            raise ValueError("Portfolio commitment active-plan count is invalid.")
+        if not (len(self.decision_hashes) == len(self.symbols) == len(self.signal_sessions)):
+            raise ValueError("Portfolio commitment identities are incomplete.")
+        if len(self.decision_hashes) != len(set(self.decision_hashes)):
+            raise ValueError("Portfolio commitment plan identities must be unique.")
+        if len(self.symbols) != len(set(self.symbols)):
+            raise ValueError("Portfolio commitment symbols must be unique.")
+        for value in self.decision_hashes:
+            _decision_hash(value)
+        if any(not value for value in (*self.symbols, *self.signal_sessions)):
+            raise ValueError("Portfolio commitment identity is empty.")
+        if (
+            not self.planned_risk.is_finite()
+            or self.planned_risk < 0
+            or not self.maximum_notional.is_finite()
+            or self.maximum_notional < 0
+        ):
+            raise ValueError("Portfolio commitment totals must be finite and non-negative.")
+        for instrument_id, quantity in self.positions.items():
+            if (
+                not isinstance(instrument_id, uuid.UUID)
+                or instrument_id.int == 0
+                or not quantity.is_finite()
+                or quantity <= 0
+            ):
+                raise ValueError("Portfolio commitment position is invalid.")
+        _strict_bool(self.complete)
+        if self.complete != (not self.discrepancy_codes):
+            raise ValueError("Portfolio commitment completeness conflicts with discrepancies.")
+        _decision_hash(self.snapshot_hash)
+
+
+@dataclass(frozen=True, slots=True)
 class ClaimableEntryPlan:
     trade_plan_id: uuid.UUID
     decision_hash: str
@@ -755,6 +905,10 @@ class PreEntryBrokerCheckpointDraft:
     known_terminal_recent_orders_observed_through: datetime | None = None
     recent_order_semantic_identities: tuple[PaperOrderSemanticIdentity, ...] = ()
     recent_order_semantic_snapshot_hash: str | None = None
+    known_open_order_semantic_identities: tuple[PaperOrderSemanticIdentity, ...] = ()
+    known_open_orders_are_complete: bool = False
+    known_open_orders_snapshot_hash: str | None = None
+    portfolio_commitment_snapshot_hash: str | None = None
 
     def __post_init__(self) -> None:
         _nonempty(self.broker, "broker")
@@ -770,6 +924,7 @@ class PreEntryBrokerCheckpointDraft:
             self.open_orders_are_complete,
             self.recent_orders_are_complete,
             self.known_terminal_recent_orders_are_complete,
+            self.known_open_orders_are_complete,
         ):
             _strict_bool(flag)
         _aware(self.broker_observed_at, "broker_observed_at")
@@ -827,6 +982,21 @@ class PreEntryBrokerCheckpointDraft:
             raise ValueError("Recent-order semantic broker identities must be unique.")
         if self.recent_order_semantic_snapshot_hash is not None:
             _decision_hash(self.recent_order_semantic_snapshot_hash)
+        known_open_client_ids = tuple(
+            sorted(
+                identity.client_order_id for identity in self.known_open_order_semantic_identities
+            )
+        )
+        if known_open_client_ids != tuple(sorted(self.open_order_client_ids)):
+            raise ValueError("Known open-order semantic identities are incomplete.")
+        if len(
+            {identity.broker_order_id for identity in self.known_open_order_semantic_identities}
+        ) != len(self.known_open_order_semantic_identities):
+            raise ValueError("Known open-order broker identities must be unique.")
+        if self.known_open_orders_snapshot_hash is not None:
+            _decision_hash(self.known_open_orders_snapshot_hash)
+        if self.portfolio_commitment_snapshot_hash is not None:
+            _decision_hash(self.portfolio_commitment_snapshot_hash)
         for instrument_id, quantity in self.expected_positions.items():
             if not isinstance(instrument_id, uuid.UUID):
                 raise ValueError("Expected-position keys must be instrument UUIDs.")
@@ -842,6 +1012,8 @@ class BrokerCheckpointResult:
     created: bool
     known_terminal_recent_orders_snapshot_hash: str | None = None
     recent_order_semantic_snapshot_hash: str | None = None
+    known_open_orders_snapshot_hash: str | None = None
+    portfolio_commitment_snapshot_hash: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1145,17 +1317,21 @@ class PostgresPaperExecutionRepository:
                       (id, portfolio_key, environment, broker, execution_mode,
                        policy_version, created_at)
                     VALUES (:id, 'CHAMPION_PAPER', 'PAPER', 'ALPACA_PAPER',
-                            'JOURNAL_FIRST', 'champion-v1', :created_at)
+                            'JOURNAL_FIRST', :policy_version, :created_at)
                     ON CONFLICT (portfolio_key) DO NOTHING
                     """
                 ),
-                {"id": portfolio_id, "created_at": created_at.astimezone(UTC)},
+                {
+                    "id": portfolio_id,
+                    "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+                    "created_at": created_at.astimezone(UTC),
+                },
             )
             stored = (
                 session.execute(
                     text(
-                        "SELECT id, environment, broker, execution_mode FROM portfolios "
-                        "WHERE portfolio_key = 'CHAMPION_PAPER'"
+                        "SELECT id, environment, broker, execution_mode, policy_version "
+                        "FROM portfolios WHERE portfolio_key = 'CHAMPION_PAPER'"
                     )
                 )
                 .mappings()
@@ -1165,6 +1341,7 @@ class PostgresPaperExecutionRepository:
                 stored["environment"] != "PAPER"
                 or stored["broker"] != "ALPACA_PAPER"
                 or stored["execution_mode"] != "JOURNAL_FIRST"
+                or stored["policy_version"] != CHAMPION_PORTFOLIO_POLICY_VERSION
             ):
                 raise PersistenceConflict(
                     "CHAMPION_PAPER portfolio metadata conflicts with Paper policy."
@@ -1270,6 +1447,20 @@ class PostgresPaperExecutionRepository:
                 observed_after=known_after,
                 observed_through=known_through,
             )
+        known_open = self.list_known_open_orders(
+            portfolio_id=draft.portfolio_id,
+            observed_through=draft.broker_observed_at,
+        )
+        commitment = self.portfolio_commitment(portfolio_id=draft.portfolio_id)
+        open_semantic_identities = tuple(
+            sorted(
+                draft.known_open_order_semantic_identities,
+                key=lambda identity: identity.client_order_id,
+            )
+        )
+        open_semantic_snapshot = tuple(
+            identity.as_snapshot() for identity in open_semantic_identities
+        )
         semantic_identities = tuple(
             sorted(
                 draft.recent_order_semantic_identities,
@@ -1303,6 +1494,19 @@ class PostgresPaperExecutionRepository:
             codes.append("OPEN_ORDERS_SNAPSHOT_INCOMPLETE")
         if not draft.recent_orders_are_complete:
             codes.append("RECENT_ORDERS_SNAPSHOT_INCOMPLETE")
+        if not draft.known_open_orders_are_complete or not known_open.complete:
+            codes.append("KNOWN_OPEN_ORDERS_INCOMPLETE")
+        if (
+            draft.known_open_orders_snapshot_hash != known_open.snapshot_hash
+            or open_semantic_identities != known_open.identities
+        ):
+            codes.append("KNOWN_OPEN_ORDER_SNAPSHOT_MISMATCH")
+        if (
+            not commitment.complete
+            or draft.portfolio_commitment_snapshot_hash != commitment.snapshot_hash
+            or draft.expected_positions != commitment.positions
+        ):
+            codes.append("PORTFOLIO_COMMITMENT_SNAPSHOT_MISMATCH")
         if (
             not draft.known_terminal_recent_orders_are_complete
             or known_snapshot is None
@@ -1312,16 +1516,17 @@ class PostgresPaperExecutionRepository:
         if known_through != draft.broker_observed_at:
             codes.append("KNOWN_RECENT_ORDER_WINDOW_MISMATCH")
         if known_snapshot is not None and (
-            draft.known_terminal_recent_orders_snapshot_hash
-            != known_snapshot.snapshot_hash
+            draft.known_terminal_recent_orders_snapshot_hash != known_snapshot.snapshot_hash
             or tuple(sorted(draft.known_terminal_recent_order_client_ids))
             != known_snapshot.client_order_ids
         ):
             codes.append("KNOWN_RECENT_ORDER_SNAPSHOT_MISMATCH")
         if draft.recent_order_semantic_snapshot_hash != semantic_snapshot_hash:
             codes.append("RECENT_ORDER_SEMANTIC_SNAPSHOT_HASH_MISMATCH")
-        if known_snapshot is not None and known_snapshot.complete and (
-            semantic_identities != known_snapshot.identities
+        if (
+            known_snapshot is not None
+            and known_snapshot.complete
+            and (semantic_identities != known_snapshot.identities)
         ):
             codes.append("BROKER_JOURNAL_RECENT_ORDER_SEMANTIC_MISMATCH")
         if draft.account_status != "ACTIVE":
@@ -1338,10 +1543,8 @@ class PostgresPaperExecutionRepository:
             codes.append("INSUFFICIENT_NON_MARGINABLE_BUYING_POWER")
         if actual != expected:
             codes.append("POSITION_CONTENT_MISMATCH")
-        if actual:
-            codes.append("POSITIONS_PRESENT")
-        if draft.open_order_client_ids:
-            codes.append("OPEN_ORDERS_PRESENT")
+        if tuple(sorted(draft.open_order_client_ids)) != known_open.client_order_ids:
+            codes.append("OPEN_ORDER_CONTENT_MISMATCH")
         verified_known_ids = (
             frozenset(known_snapshot.client_order_ids)
             if known_snapshot is not None and known_snapshot.complete
@@ -1375,6 +1578,10 @@ class PostgresPaperExecutionRepository:
             "actual_positions": actual,
             "expected_positions": expected,
             "open_order_client_ids": draft.open_order_client_ids,
+            "known_open_order_semantic_snapshot": open_semantic_snapshot,
+            "known_open_orders_are_complete": draft.known_open_orders_are_complete,
+            "known_open_orders_snapshot_hash": draft.known_open_orders_snapshot_hash,
+            "portfolio_commitment_snapshot_hash": (draft.portfolio_commitment_snapshot_hash),
             "recent_order_client_ids": draft.recent_order_client_ids,
             "recent_order_semantic_snapshot": semantic_snapshot,
             "recent_order_semantic_snapshot_hash": semantic_snapshot_hash,
@@ -1430,8 +1637,18 @@ class PostgresPaperExecutionRepository:
         reconciliation_id = stable_id(f"checkpoint-reconciliation:{checkpoint_hash}")
         with self._factory.begin() as session:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
+            _advisory_lock(session, "portfolio-entry-claim:CHAMPION_PAPER")
             if status == "CLEAR":
                 assert known_after is not None and known_through is not None
+                atomic_commitment = _portfolio_commitment_from_session(
+                    session, portfolio_id=draft.portfolio_id
+                )
+                atomic_open = _known_open_orders_from_session(
+                    session,
+                    portfolio_id=draft.portfolio_id,
+                    observed_through=draft.broker_observed_at,
+                    limit=500,
+                )
                 atomic_known = _known_terminal_recent_orders_from_session(
                     session,
                     portfolio_id=draft.portfolio_id,
@@ -1440,7 +1657,13 @@ class PostgresPaperExecutionRepository:
                     limit=500,
                 )
                 if (
-                    not atomic_known.complete
+                    not atomic_commitment.complete
+                    or atomic_commitment.snapshot_hash != draft.portfolio_commitment_snapshot_hash
+                    or atomic_commitment.positions != draft.expected_positions
+                    or not atomic_open.complete
+                    or atomic_open.snapshot_hash != draft.known_open_orders_snapshot_hash
+                    or atomic_open.identities != open_semantic_identities
+                    or not atomic_known.complete
                     or atomic_known.snapshot_hash
                     != draft.known_terminal_recent_orders_snapshot_hash
                     or atomic_known.client_order_ids
@@ -1452,7 +1675,7 @@ class PostgresPaperExecutionRepository:
                     )
                 ):
                     raise PersistenceConflict(
-                        "Known recent-order evidence changed before checkpoint commit."
+                        "Portfolio or order evidence changed before checkpoint commit."
                     )
             _advisory_lock(session, f"checkpoint:{draft.idempotency_key}")
             replay = (
@@ -1478,6 +1701,8 @@ class PostgresPaperExecutionRepository:
                     False,
                     draft.known_terminal_recent_orders_snapshot_hash,
                     semantic_snapshot_hash,
+                    draft.known_open_orders_snapshot_hash,
+                    draft.portfolio_commitment_snapshot_hash,
                 )
             content_replay = (
                 session.execute(
@@ -1498,11 +1723,14 @@ class PostgresPaperExecutionRepository:
                     False,
                     draft.known_terminal_recent_orders_snapshot_hash,
                     semantic_snapshot_hash,
+                    draft.known_open_orders_snapshot_hash,
+                    draft.portfolio_commitment_snapshot_hash,
                 )
             portfolio = (
                 session.execute(
                     text(
-                        "SELECT environment, broker, execution_mode FROM portfolios "
+                        "SELECT environment, broker, execution_mode, policy_version "
+                        "FROM portfolios "
                         "WHERE id = :portfolio_id AND portfolio_key = 'CHAMPION_PAPER'"
                     ),
                     {"portfolio_id": draft.portfolio_id},
@@ -1514,6 +1742,7 @@ class PostgresPaperExecutionRepository:
                 portfolio["environment"] != "PAPER"
                 or portfolio["broker"] != "ALPACA_PAPER"
                 or portfolio["execution_mode"] != "JOURNAL_FIRST"
+                or portfolio["policy_version"] != CHAMPION_PORTFOLIO_POLICY_VERSION
             ):
                 raise PersistenceConflict("Checkpoint portfolio violates Paper policy.")
             session.execute(
@@ -1639,6 +1868,10 @@ class PostgresPaperExecutionRepository:
                        known_terminal_recent_orders_observed_through,
                        recent_order_semantic_snapshot,
                        recent_order_semantic_snapshot_hash,
+                       known_open_order_semantic_snapshot,
+                       known_open_orders_complete,
+                       known_open_orders_snapshot_hash,
+                       portfolio_commitment_snapshot_hash,
                        idempotency_key,
                        broker_observed_at, recorded_at)
                     VALUES (:id, :portfolio_id, :account_id, :position_id,
@@ -1655,6 +1888,10 @@ class PostgresPaperExecutionRepository:
                             :known_recent_orders_observed_through,
                             CAST(:recent_order_semantic_snapshot AS jsonb),
                             :recent_order_semantic_snapshot_hash,
+                            CAST(:known_open_order_semantic_snapshot AS jsonb),
+                            :known_open_orders_complete,
+                            :known_open_orders_snapshot_hash,
+                            :portfolio_commitment_snapshot_hash,
                             :key, :observed_at, :recorded_at)
                     """
                 ),
@@ -1687,6 +1924,12 @@ class PostgresPaperExecutionRepository:
                     "known_recent_orders_observed_through": known_through,
                     "recent_order_semantic_snapshot": canonical_json(semantic_snapshot),
                     "recent_order_semantic_snapshot_hash": semantic_snapshot_hash,
+                    "known_open_order_semantic_snapshot": canonical_json(open_semantic_snapshot),
+                    "known_open_orders_complete": draft.known_open_orders_are_complete,
+                    "known_open_orders_snapshot_hash": draft.known_open_orders_snapshot_hash,
+                    "portfolio_commitment_snapshot_hash": (
+                        draft.portfolio_commitment_snapshot_hash
+                    ),
                     "checkpoint_hash": checkpoint_hash,
                     "key": draft.idempotency_key,
                     "observed_at": draft.broker_observed_at.astimezone(UTC),
@@ -1713,6 +1956,8 @@ class PostgresPaperExecutionRepository:
                 True,
                 draft.known_terminal_recent_orders_snapshot_hash,
                 semantic_snapshot_hash,
+                draft.known_open_orders_snapshot_hash,
+                draft.portfolio_commitment_snapshot_hash,
             )
 
     def list_known_terminal_recent_orders(
@@ -1739,6 +1984,32 @@ class PostgresPaperExecutionRepository:
                 observed_through=observed_through,
                 limit=limit,
             )
+
+    def list_known_open_orders(
+        self,
+        *,
+        portfolio_id: uuid.UUID,
+        observed_through: datetime,
+        limit: int = 500,
+    ) -> KnownOpenOrders:
+        """Return every current journal-owned broker order that must remain open."""
+        _aware(observed_through, "observed_through")
+        if not 1 <= limit <= 500:
+            raise ValueError("Open-order evidence limit must be between 1 and 500.")
+        with self._factory.begin() as session:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            return _known_open_orders_from_session(
+                session,
+                portfolio_id=portfolio_id,
+                observed_through=observed_through,
+                limit=limit,
+            )
+
+    def portfolio_commitment(self, *, portfolio_id: uuid.UUID) -> PortfolioCommitment:
+        """Return hash-verified active-plan holdings and conservative reservations."""
+        with self._factory.begin() as session:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            return _portfolio_commitment_from_session(session, portfolio_id=portfolio_id)
 
     def list_pending_entry_plans(
         self, *, now: datetime, limit: int = 25
@@ -1883,6 +2154,8 @@ class PostgresPaperExecutionRepository:
         activation_evidence_hash: str,
         known_terminal_recent_orders_snapshot_hash: str,
         recent_order_semantic_snapshot_hash: str,
+        known_open_orders_snapshot_hash: str,
+        portfolio_commitment_snapshot_hash: str,
         initial_execution: PaperExecution,
         activated_at: datetime,
         submission_enabled: bool,
@@ -1893,12 +2166,15 @@ class PostgresPaperExecutionRepository:
         _decision_hash(activation_evidence_hash)
         _decision_hash(known_terminal_recent_orders_snapshot_hash)
         _decision_hash(recent_order_semantic_snapshot_hash)
+        _decision_hash(known_open_orders_snapshot_hash)
+        _decision_hash(portfolio_commitment_snapshot_hash)
         _aware(activated_at, "activated_at")
         _reconciliation_age(reconciliation_max_age_seconds)
         if not submission_enabled:
             return None
         recorded_at = activated_at.astimezone(UTC)
         with self._factory.begin() as session:
+            _advisory_lock(session, "portfolio-entry-claim:CHAMPION_PAPER")
             replay = (
                 session.execute(text(CLAIMED_ENTRY_REPLAY_SQL), {"decision_hash": decision_hash})
                 .mappings()
@@ -1917,6 +2193,10 @@ class PostgresPaperExecutionRepository:
                     != known_terminal_recent_orders_snapshot_hash
                     or stored_request.get("recent_order_semantic_snapshot_hash")
                     != recent_order_semantic_snapshot_hash
+                    or stored_request.get("known_open_orders_snapshot_hash")
+                    != known_open_orders_snapshot_hash
+                    or stored_request.get("portfolio_commitment_snapshot_hash")
+                    != portfolio_commitment_snapshot_hash
                 ):
                     raise PersistenceConflict(
                         "Triggered ENTRY replay changed its checkpoint or activation evidence."
@@ -1950,6 +2230,8 @@ class PostgresPaperExecutionRepository:
                         "recent_order_semantic_snapshot_hash": (
                             recent_order_semantic_snapshot_hash
                         ),
+                        "known_open_orders_snapshot_hash": known_open_orders_snapshot_hash,
+                        "portfolio_commitment_snapshot_hash": (portfolio_commitment_snapshot_hash),
                         "now": recorded_at,
                         "reconciliation_fresh_after": recorded_at
                         - timedelta(seconds=reconciliation_max_age_seconds),
@@ -1972,11 +2254,14 @@ class PostgresPaperExecutionRepository:
                 raise PersistenceConflict(
                     "Triggered ENTRY checkpoint semantic snapshot is corrupt."
                 )
+            current_open_identities = _checkpoint_open_order_semantics(row)
+            if current_open_identities is None:
+                raise PersistenceConflict(
+                    "Triggered ENTRY checkpoint open-order snapshot is corrupt."
+                )
             known_after = row["known_terminal_recent_orders_observed_after"]
             known_through = row["known_terminal_recent_orders_observed_through"]
-            if not isinstance(known_after, datetime) or not isinstance(
-                known_through, datetime
-            ):
+            if not isinstance(known_after, datetime) or not isinstance(known_through, datetime):
                 raise PersistenceConflict(
                     "Triggered ENTRY checkpoint journal evidence window is corrupt."
                 )
@@ -1987,21 +2272,38 @@ class PostgresPaperExecutionRepository:
                 observed_through=known_through,
                 limit=500,
             )
+            atomic_open = _known_open_orders_from_session(
+                session,
+                portfolio_id=cast(uuid.UUID, row["checkpoint_portfolio_id"]),
+                observed_through=cast(datetime, row["checkpoint_broker_observed_at"]),
+                limit=500,
+            )
+            atomic_commitment = _portfolio_commitment_from_session(
+                session,
+                portfolio_id=cast(uuid.UUID, row["checkpoint_portfolio_id"]),
+            )
             if (
                 not bool(row["known_terminal_recent_orders_complete"])
                 or not atomic_known.complete
-                or atomic_known.snapshot_hash
-                != known_terminal_recent_orders_snapshot_hash
-                or atomic_known.snapshot_hash
-                != row["known_terminal_recent_orders_snapshot_hash"]
+                or atomic_known.snapshot_hash != known_terminal_recent_orders_snapshot_hash
+                or atomic_known.snapshot_hash != row["known_terminal_recent_orders_snapshot_hash"]
                 or atomic_known.client_order_ids
                 != tuple(row["known_terminal_recent_order_client_ids"])
                 or atomic_known.identities != current_identities
+                or not bool(row["known_open_orders_complete"])
+                or not atomic_open.complete
+                or atomic_open.snapshot_hash != known_open_orders_snapshot_hash
+                or atomic_open.snapshot_hash != row["known_open_orders_snapshot_hash"]
+                or atomic_open.identities != current_open_identities
+                or not atomic_commitment.complete
+                or atomic_commitment.snapshot_hash != portfolio_commitment_snapshot_hash
+                or atomic_commitment.snapshot_hash != row["portfolio_commitment_snapshot_hash"]
             ):
                 raise PersistenceConflict(
-                    "Triggered ENTRY journal evidence changed before claim."
+                    "Triggered ENTRY portfolio or order evidence changed before claim."
                 )
             _validate_initial_execution(plan.paper_trade_plan, initial_execution)
+            _validate_portfolio_claim(row, plan.paper_trade_plan, atomic_commitment)
             session.execute(
                 text(
                     "UPDATE trade_plans SET state = 'ACTIVE' "
@@ -2030,6 +2332,8 @@ class PostgresPaperExecutionRepository:
                     known_terminal_recent_orders_snapshot_hash
                 ),
                 "recent_order_semantic_snapshot_hash": recent_order_semantic_snapshot_hash,
+                "known_open_orders_snapshot_hash": known_open_orders_snapshot_hash,
+                "portfolio_commitment_snapshot_hash": portfolio_commitment_snapshot_hash,
             }
             request_hash = _intent_request_hash(
                 trade_plan_id=plan.trade_plan_id,
@@ -3232,13 +3536,16 @@ def _checkpoint_recent_order_semantics(
         or stored_hash != expected_hash
     ):
         return None
-    if canonical_hash(
-        {
-            "broker": "ALPACA_PAPER",
-            "broker_observed_at": observed_at,
-            "orders": tuple(snapshot),
-        }
-    ) != expected_hash:
+    if (
+        canonical_hash(
+            {
+                "broker": "ALPACA_PAPER",
+                "broker_observed_at": observed_at,
+                "orders": tuple(snapshot),
+            }
+        )
+        != expected_hash
+    ):
         return None
     required_fields = {
         "broker_order_id",
@@ -3298,6 +3605,106 @@ def _checkpoint_recent_order_semantics(
     except ValueError:
         return None
     return identities
+
+
+def _checkpoint_open_order_semantics(
+    row: Mapping[Any, Any],
+) -> tuple[PaperOrderSemanticIdentity, ...] | None:
+    snapshot = row.get("known_open_order_semantic_snapshot")
+    if row.get("checkpoint_broker") != "ALPACA_PAPER" or not isinstance(snapshot, list):
+        return None
+    identities = _semantic_identities_from_snapshot(snapshot)
+    if identities is None:
+        return None
+    terminal_classes = {
+        AlpacaOrderStatusClass.FILLED,
+        AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+        AlpacaOrderStatusClass.REPLACED,
+    }
+    try:
+        if any(classify_order_status(item.status) in terminal_classes for item in identities):
+            return None
+    except ValueError:
+        return None
+    return identities
+
+
+def _semantic_identities_from_snapshot(
+    snapshot: list[object],
+) -> tuple[PaperOrderSemanticIdentity, ...] | None:
+    required_fields = {
+        "broker_order_id",
+        "client_order_id",
+        "symbol",
+        "quantity",
+        "filled_quantity",
+        "side",
+        "order_type",
+        "time_in_force",
+        "status",
+        "limit_price",
+        "stop_price",
+    }
+    try:
+        identities = tuple(
+            sorted(
+                (
+                    PaperOrderSemanticIdentity(
+                        broker_order_id=str(item["broker_order_id"]),
+                        client_order_id=str(item["client_order_id"]),
+                        symbol=str(item["symbol"]),
+                        quantity=Decimal(str(item["quantity"])),
+                        filled_quantity=Decimal(str(item["filled_quantity"])),
+                        side=PaperOrderSide(str(item["side"])),
+                        order_type=str(item["order_type"]),
+                        time_in_force=str(item["time_in_force"]),
+                        status=str(item["status"]),
+                        limit_price=_optional_decimal(item["limit_price"]),
+                        stop_price=_optional_decimal(item["stop_price"]),
+                    )
+                    for item in snapshot
+                    if isinstance(item, dict) and set(item) == required_fields
+                ),
+                key=lambda identity: identity.client_order_id,
+            )
+        )
+    except (ArithmeticError, TypeError, ValueError):
+        return None
+    if (
+        len(identities) != len(snapshot)
+        or len({item.client_order_id for item in identities}) != len(identities)
+        or len({item.broker_order_id for item in identities}) != len(identities)
+    ):
+        return None
+    return identities
+
+
+def _validate_portfolio_claim(
+    row: RowMapping,
+    plan: PaperTradePlan,
+    commitment: PortfolioCommitment,
+) -> None:
+    try:
+        equity = Decimal(row["checkpoint_equity"])
+        cash = Decimal(row["checkpoint_cash"])
+        buying_power = Decimal(row["checkpoint_buying_power"])
+        signal_session = str(row["signal_session"])
+    except (ArithmeticError, KeyError, TypeError, ValueError) as error:
+        raise PersistenceConflict("Portfolio claim account facts are invalid.") from error
+    if (
+        plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+        or commitment.active_plan_count >= MAX_ACTIVE_OR_PENDING_POSITIONS
+        or plan.symbol in commitment.symbols
+        or commitment.signal_sessions
+        and any(value != signal_session for value in commitment.signal_sessions)
+        or commitment.planned_risk + plan.planned_risk
+        > equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION
+        or commitment.maximum_notional + plan.maximum_notional
+        > equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION
+        or cash < plan.maximum_notional
+        or buying_power < plan.maximum_notional
+    ):
+        raise PersistenceConflict("Triggered ENTRY violates the three-slot portfolio policy.")
 
 
 def stable_id(name: str) -> uuid.UUID:
@@ -3386,6 +3793,7 @@ def _hydrate_paper_trade_plan(row: RowMapping) -> PaperTradePlan:
     required = {
         "strategy_id",
         "strategy_version",
+        "portfolio_policy_version",
         "portfolio",
         "symbol",
         "side",
@@ -3438,6 +3846,7 @@ def _hydrate_paper_trade_plan(row: RowMapping) -> PaperTradePlan:
     plan = PaperTradePlan(
         strategy_id=str(raw["strategy_id"]),
         strategy_version=str(raw["strategy_version"]),
+        portfolio_policy_version=str(raw["portfolio_policy_version"]),
         portfolio=str(raw["portfolio"]),
         symbol=str(raw["symbol"]),
         side=str(raw["side"]),
@@ -3466,6 +3875,7 @@ def _hydrate_paper_trade_plan(row: RowMapping) -> PaperTradePlan:
     _aware(plan.expires_at, "expires_at")
     if (
         plan.portfolio != "CHAMPION_PAPER"
+        or plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
         or plan.side != "BUY_LONG"
         or plan.entry_order_type != "BOUNDED_MARKETABLE_LIMIT"
         or plan.state != "PUBLISHED_NO_SUBMISSION"
@@ -3750,8 +4160,7 @@ def _append_terminal_observation_intent_fact(
         return
     path = (
         ("ACKNOWLEDGED", target)
-        if current in {"SUBMITTING", "UNKNOWN"}
-        and target in {"FILLED", "CANCELED", "EXPIRED"}
+        if current in {"SUBMITTING", "UNKNOWN"} and target in {"FILLED", "CANCELED", "EXPIRED"}
         else (target,)
     )
     for state in path:
@@ -3911,6 +4320,237 @@ def _known_terminal_recent_orders_from_session(
     )
 
 
+def _portfolio_commitment_from_session(
+    session: Session, *, portfolio_id: uuid.UUID
+) -> PortfolioCommitment:
+    """Verify the latest immutable exit state for every active Champion plan."""
+    codes: list[str] = []
+    portfolio = (
+        session.execute(
+            text(
+                "SELECT portfolio_key, environment, broker, execution_mode, policy_version "
+                "FROM portfolios WHERE id = :portfolio_id"
+            ),
+            {"portfolio_id": portfolio_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if portfolio is None or (
+        str(portfolio["portfolio_key"]) != "CHAMPION_PAPER"
+        or str(portfolio["environment"]) != "PAPER"
+        or str(portfolio["broker"]) != "ALPACA_PAPER"
+        or str(portfolio["execution_mode"]) != "JOURNAL_FIRST"
+        or str(portfolio["policy_version"]) != CHAMPION_PORTFOLIO_POLICY_VERSION
+    ):
+        codes.append("PAPER_PORTFOLIO_POLICY_INVALID")
+        rows: list[RowMapping] = []
+    else:
+        rows = list(session.execute(text(PORTFOLIO_COMMITMENT_SQL)).mappings().all())
+    if len(rows) > 3:
+        codes.append("PORTFOLIO_ACTIVE_PLAN_LIMIT_EXCEEDED")
+
+    positions: dict[uuid.UUID, Decimal] = {}
+    identities: list[tuple[str, str, str]] = []
+    planned_risk = Decimal("0")
+    maximum_notional = Decimal("0")
+    evidence: list[dict[str, object]] = []
+    required_exit_fields = {
+        "setup_key",
+        "plan_decision_hash",
+        "symbol",
+        "entry_client_order_id",
+        "phase",
+        "frozen_entry_fills",
+        "frozen_entry_quantity",
+        "frozen_entry_notional",
+        "actual_entry",
+        "initial_risk",
+        "first_target",
+        "first_reduction_quantity",
+        "first_reduction_filled_quantity",
+        "previous_confirmed_stop",
+        "pending_runner_stop",
+        "pending_command_id",
+        "pending_full_exit_kind",
+        "pending_full_exit_quantity",
+        "last_broker_position_quantity",
+        "last_observed_at",
+        "discrepancy_codes",
+    }
+    for row in rows:
+        try:
+            plan = _hydrate_paper_trade_plan(row)
+            _validate_hydrated_plan_columns(row, plan)
+            exit_snapshot = row["exit_snapshot"]
+            if (
+                plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+                or str(row["state"]) != "ACTIVE"
+                or not isinstance(exit_snapshot, dict)
+                or set(exit_snapshot) != required_exit_fields
+                or canonical_hash(exit_snapshot) != str(row["exit_hash"])
+                or str(exit_snapshot["plan_decision_hash"]) != plan.decision_hash
+                or str(exit_snapshot["symbol"]) != plan.symbol
+                or str(exit_snapshot["phase"]) != str(row["exit_phase"])
+                or str(row["exit_phase"]) in {"CLOSED", "QUARANTINED"}
+                or int(row["exit_event_version"]) <= 0
+            ):
+                raise ValueError("active plan or exit snapshot does not verify")
+            quantity_raw = exit_snapshot["last_broker_position_quantity"]
+            observed_raw = exit_snapshot["last_observed_at"]
+            if quantity_raw is None or observed_raw is None:
+                raise ValueError("active exit lacks a broker position observation")
+            quantity = Decimal(str(quantity_raw))
+            if not quantity.is_finite() or quantity < 0 or quantity != quantity.to_integral_value():
+                raise ValueError("active exit position quantity is invalid")
+            observed_at = datetime.fromisoformat(str(observed_raw))
+            _aware(observed_at, "last_observed_at")
+            instrument_id = cast(uuid.UUID, row["instrument_id"])
+            if instrument_id.int == 0:
+                raise ValueError("active plan instrument is invalid")
+            if quantity > 0:
+                if instrument_id in positions:
+                    raise ValueError("active positions contain a duplicate instrument")
+                positions[instrument_id] = quantity
+            signal_session = str(row["signal_session"])
+            identities.append((plan.decision_hash, plan.symbol, signal_session))
+            planned_risk += plan.planned_risk
+            maximum_notional += plan.maximum_notional
+            evidence.append(
+                {
+                    "decision_hash": plan.decision_hash,
+                    "symbol": plan.symbol,
+                    "signal_session": signal_session,
+                    "instrument_id": instrument_id,
+                    "planned_risk": plan.planned_risk,
+                    "maximum_notional": plan.maximum_notional,
+                    "exit_hash": row["exit_hash"],
+                    "exit_phase": row["exit_phase"],
+                    "last_broker_position_quantity": quantity,
+                    "last_observed_at": observed_at,
+                }
+            )
+        except (ArithmeticError, KeyError, TypeError, ValueError, PersistenceConflict):
+            codes.append("PORTFOLIO_ACTIVE_PLAN_EVIDENCE_INVALID")
+
+    if len(identities) != len(rows):
+        codes.append("PORTFOLIO_ACTIVE_PLAN_SET_INCOMPLETE")
+    decision_hashes = tuple(item[0] for item in identities)
+    symbols = tuple(item[1] for item in identities)
+    signal_sessions = tuple(item[2] for item in identities)
+    if len(symbols) != len(set(symbols)):
+        codes.append("PORTFOLIO_ACTIVE_SYMBOL_DUPLICATE")
+    unique_codes = tuple(dict.fromkeys(codes))
+    complete = not unique_codes
+    snapshot_hash = canonical_hash(
+        {
+            "portfolio_id": portfolio_id,
+            "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+            "positions": positions,
+            "active_plans": tuple(evidence),
+            "complete": complete,
+            "discrepancy_codes": unique_codes,
+        }
+    )
+    return PortfolioCommitment(
+        portfolio_id=portfolio_id,
+        positions=positions,
+        active_plan_count=len(identities),
+        decision_hashes=decision_hashes,
+        symbols=symbols,
+        signal_sessions=signal_sessions,
+        planned_risk=planned_risk,
+        maximum_notional=maximum_notional,
+        complete=complete,
+        snapshot_hash=snapshot_hash,
+        discrepancy_codes=unique_codes,
+    )
+
+
+def _known_open_orders_from_session(
+    session: Session,
+    *,
+    portfolio_id: uuid.UUID,
+    observed_through: datetime,
+    limit: int,
+) -> KnownOpenOrders:
+    codes: list[str] = []
+    portfolio = (
+        session.execute(
+            text(
+                "SELECT portfolio_key, environment, broker, execution_mode, policy_version "
+                "FROM portfolios WHERE id = :portfolio_id"
+            ),
+            {"portfolio_id": portfolio_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if portfolio is None or (
+        str(portfolio["portfolio_key"]) != "CHAMPION_PAPER"
+        or str(portfolio["environment"]) != "PAPER"
+        or str(portfolio["broker"]) != "ALPACA_PAPER"
+        or str(portfolio["execution_mode"]) != "JOURNAL_FIRST"
+        or str(portfolio["policy_version"]) != CHAMPION_PORTFOLIO_POLICY_VERSION
+    ):
+        codes.append("PAPER_PORTFOLIO_POLICY_INVALID")
+        rows: list[RowMapping] = []
+    else:
+        rows = list(
+            session.execute(
+                text(KNOWN_OPEN_ORDERS_SQL),
+                {
+                    "portfolio_id": portfolio_id,
+                    "observed_after": datetime(1970, 1, 1, tzinfo=UTC),
+                    "observed_through": observed_through.astimezone(UTC),
+                    "row_limit": limit + 1,
+                },
+            )
+            .mappings()
+            .all()
+        )
+    verified_ids: list[str] = []
+    verified_identities: list[PaperOrderSemanticIdentity] = []
+    evidence_commitments: list[tuple[str, str]] = []
+    if len(rows) > limit:
+        codes.append("OPEN_ORDER_JOURNAL_SATURATED")
+        rows = rows[:limit]
+    for row in rows:
+        row_codes = _known_open_order_codes(row)
+        codes.extend(row_codes)
+        if not row_codes:
+            client_order_id = str(row["client_order_id"])
+            verified_ids.append(client_order_id)
+            verified_identities.append(_known_terminal_order_identity(row))
+            evidence_commitments.append((client_order_id, _known_terminal_order_evidence_hash(row)))
+    if len(verified_ids) != len(set(verified_ids)):
+        codes.append("OPEN_ORDER_CLIENT_ID_DUPLICATE")
+    ordered_ids = tuple(sorted(set(verified_ids)))
+    unique_codes = tuple(dict.fromkeys(codes))
+    complete = not unique_codes
+    snapshot_hash = canonical_hash(
+        {
+            "portfolio_id": portfolio_id,
+            "broker": "ALPACA_PAPER",
+            "observed_through": observed_through,
+            "limit": limit,
+            "client_order_ids": ordered_ids,
+            "evidence_commitments": tuple(sorted(evidence_commitments)),
+            "complete": complete,
+            "discrepancy_codes": unique_codes,
+        }
+    )
+    return KnownOpenOrders(
+        client_order_ids=ordered_ids,
+        complete=complete,
+        snapshot_hash=snapshot_hash,
+        discrepancy_codes=unique_codes,
+        identities=tuple(
+            sorted(verified_identities, key=lambda identity: identity.client_order_id)
+        ),
+    )
+
+
 def _known_terminal_recent_orders_from_rows(
     *,
     portfolio_id: uuid.UUID,
@@ -4006,6 +4646,14 @@ def _known_terminal_order_evidence_hash(row: RowMapping) -> str:
 
 
 def _known_terminal_order_codes(row: RowMapping) -> tuple[str, ...]:
+    return _known_order_codes(row, terminal=True)
+
+
+def _known_open_order_codes(row: RowMapping) -> tuple[str, ...]:
+    return _known_order_codes(row, terminal=False)
+
+
+def _known_order_codes(row: RowMapping, *, terminal: bool) -> tuple[str, ...]:
     codes: list[str] = []
     client_order_id = row["client_order_id"]
     request_snapshot = row["intent_request_snapshot"]
@@ -4038,14 +4686,19 @@ def _known_terminal_order_codes(row: RowMapping) -> tuple[str, ...]:
         or not _intent_event_hash_matches(row)
     ):
         codes.append("RECENT_ORDER_INTENT_HISTORY_INCOMPLETE")
-    if str(row["latest_intent_state"]) not in {
+    terminal_intent_states = {
         "CLOSED",
         "FILLED",
+        "PROTECTED",
         "REJECTED",
         "EXPIRED",
         "CANCELED",
-    }:
-        codes.append("RECENT_ORDER_INTENT_NOT_TERMINAL")
+    }
+    intent_is_terminal = str(row["latest_intent_state"]) in terminal_intent_states
+    if intent_is_terminal is not terminal:
+        codes.append(
+            "RECENT_ORDER_INTENT_NOT_TERMINAL" if terminal else "OPEN_ORDER_INTENT_NOT_OPEN"
+        )
 
     attempt_id = row["attempt_id"]
     attempt_snapshot = row["attempt_request_snapshot"]
@@ -4088,12 +4741,17 @@ def _known_terminal_order_codes(row: RowMapping) -> tuple[str, ...]:
         status_class = classify_order_status(str(row["broker_status"]))
     except ValueError:
         status_class = AlpacaOrderStatusClass.SPECIAL_REVIEW
-    if status_class not in {
+    terminal_status_classes = {
         AlpacaOrderStatusClass.FILLED,
         AlpacaOrderStatusClass.TERMINAL_UNFILLED,
         AlpacaOrderStatusClass.REPLACED,
-    }:
-        codes.append("RECENT_ORDER_BROKER_STATUS_NOT_TERMINAL")
+    }
+    if (status_class in terminal_status_classes) is not terminal:
+        codes.append(
+            "RECENT_ORDER_BROKER_STATUS_NOT_TERMINAL"
+            if terminal
+            else "OPEN_ORDER_BROKER_STATUS_NOT_OPEN"
+        )
     return tuple(dict.fromkeys(codes))
 
 
@@ -4114,9 +4772,7 @@ def _intent_event_hash_matches(row: RowMapping) -> bool:
         {"intent_id": intent_id, "state": state, "data": data},
         {"intent_id": intent_id, "state": state, "reason_code": reason},
     )
-    return str(row["latest_intent_hash"]) in {
-        canonical_hash(candidate) for candidate in candidates
-    }
+    return str(row["latest_intent_hash"]) in {canonical_hash(candidate) for candidate in candidates}
 
 
 def _attempt_event_hash_matches(row: RowMapping) -> bool:
@@ -4164,16 +4820,13 @@ def _recent_order_observation_matches(
             and raw["client_order_id"] == client_order_id
             and raw["symbol"] == row["plan_symbol"]
             and Decimal(str(raw["quantity"])) == Decimal(row["requested_quantity"])
-            and Decimal(str(raw["filled_quantity"]))
-            == Decimal(row["cumulative_filled_quantity"])
+            and Decimal(str(raw["filled_quantity"])) == Decimal(row["cumulative_filled_quantity"])
             and str(raw["side"]).upper() == str(row["broker_side"]).upper()
             and raw["order_type"] == row["broker_order_type"]
             and str(raw["status"]).upper() == str(row["broker_status"]).upper()
             and str(raw["time_in_force"]).lower() == expected_time_in_force
-            and _optional_decimal(raw["limit_price"])
-            == _optional_decimal(row["limit_price"])
-            and _optional_decimal(raw["stop_price"])
-            == _optional_decimal(row["stop_price"])
+            and _optional_decimal(raw["limit_price"]) == _optional_decimal(row["limit_price"])
+            and _optional_decimal(raw["stop_price"]) == _optional_decimal(row["stop_price"])
         )
     except (ArithmeticError, TypeError, ValueError):
         return False
@@ -4253,12 +4906,9 @@ def _recent_order_request_semantics_match(
                 set(attempt) != command_fields
                 or set(intent) != intent_fields
                 or attempt.get("kind") != "SUBMIT_ENTRY"
-                or client_order_id
-                != client_order_id_for(str(attempt.get("idempotency_key")))
-                or attempt.get("idempotency_key")
-                != f"paper-entry:{row['plan_decision_hash']}"
-                or Decimal(str(attempt.get("quantity")))
-                != Decimal(str(raw["quantity"]))
+                or client_order_id != client_order_id_for(str(attempt.get("idempotency_key")))
+                or attempt.get("idempotency_key") != f"paper-entry:{row['plan_decision_hash']}"
+                or Decimal(str(attempt.get("quantity"))) != Decimal(str(raw["quantity"]))
                 or attempt.get("broker_order_id") is not None
                 or attempt.get("order_type") != "LIMIT"
                 or attempt.get("time_in_force") != "DAY"
@@ -4280,8 +4930,7 @@ def _recent_order_request_semantics_match(
                 and str(intent.get("trade_plan_id")) == str(row["trade_plan_id"])
                 and intent.get("plan_decision_hash") == row["plan_decision_hash"]
                 and intent.get("client_order_id") == client_order_id
-                and Decimal(str(intent.get("quantity")))
-                == Decimal(str(raw["quantity"]))
+                and Decimal(str(intent.get("quantity"))) == Decimal(str(raw["quantity"]))
                 and Decimal(str(raw["quantity"])) == Decimal(row["plan_quantity"])
                 and _optional_decimal(intent.get("maximum_entry"))
                 == _optional_decimal(raw["limit_price"])
@@ -4306,8 +4955,7 @@ def _recent_order_request_semantics_match(
                     "lookup_client_order_id",
                 }
                 and attempt.get("kind") == "ENSURE_PROTECTIVE_STOP"
-                and client_order_id
-                == client_order_id_for(str(attempt.get("idempotency_key")))
+                and client_order_id == client_order_id_for(str(attempt.get("idempotency_key")))
                 and isinstance(attempt.get("broker_order_id"), str)
                 and bool(str(attempt["broker_order_id"]).strip())
                 and attempt.get("maximum_limit_price") is None
@@ -4315,8 +4963,7 @@ def _recent_order_request_semantics_match(
                 and attempt.get("time_in_force") == "GTC"
                 and attempt.get("order_class") is None
                 and attempt.get("lookup_client_order_id") is None
-                and Decimal(str(attempt.get("quantity")))
-                == Decimal(str(raw["quantity"]))
+                and Decimal(str(attempt.get("quantity"))) == Decimal(str(raw["quantity"]))
                 and str(raw["side"]).upper() == "SELL"
                 and str(raw["order_type"]).lower() == "stop"
                 and str(raw["time_in_force"]).lower() == "gtc"
@@ -4335,8 +4982,7 @@ def _recent_order_request_semantics_match(
         if exit_expected_kind is None or not isinstance(request, dict):
             return False
         return (
-            set(attempt)
-            == {"action_id", "kind", "command_id", "cancel_identity", "request"}
+            set(attempt) == {"action_id", "kind", "command_id", "cancel_identity", "request"}
             and set(request)
             == {
                 "symbol",
@@ -4353,19 +4999,15 @@ def _recent_order_request_semantics_match(
             and isinstance(attempt.get("command_id"), str)
             and bool(str(attempt["command_id"]).strip())
             and attempt.get("cancel_identity") is None
-            and client_order_id
-            == client_order_id_for(str(request.get("idempotency_key")))
+            and client_order_id == client_order_id_for(str(request.get("idempotency_key")))
             and request.get("symbol") == row["plan_symbol"] == raw["symbol"]
             and str(request.get("side")).upper() == str(raw["side"]).upper() == "SELL"
             and Decimal(str(request.get("quantity"))) == Decimal(str(raw["quantity"]))
-            and str(request.get("order_type")).lower()
-            == str(raw["order_type"]).lower()
-            and str(request.get("time_in_force")).lower()
-            == str(raw["time_in_force"]).lower()
+            and str(request.get("order_type")).lower() == str(raw["order_type"]).lower()
+            and str(request.get("time_in_force")).lower() == str(raw["time_in_force"]).lower()
             and _optional_decimal(request.get("limit_price"))
             == _optional_decimal(raw["limit_price"])
-            and _optional_decimal(request.get("stop_price"))
-            == _optional_decimal(raw["stop_price"])
+            and _optional_decimal(request.get("stop_price")) == _optional_decimal(raw["stop_price"])
             and (
                 purpose == "EXIT_SUBMIT_MARKET_SELL"
                 and str(request.get("order_type")).lower() == "market"

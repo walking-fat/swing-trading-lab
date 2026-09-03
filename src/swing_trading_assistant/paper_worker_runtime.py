@@ -48,8 +48,10 @@ from swing_trading_assistant.paper_exit_observation import (
 from swing_trading_assistant.persistence import (
     BrokerCheckpointResult,
     ClaimedEntryIntent,
+    KnownOpenOrders,
     KnownTerminalRecentOrders,
     PendingEntryPlan,
+    PortfolioCommitment,
     PositionLine,
     PostgresPaperExecutionJournal,
     PostgresPaperExecutionRepository,
@@ -75,6 +77,16 @@ from swing_trading_assistant.persistence.paper_execution import (
     validate_circuit_transition,
 )
 from swing_trading_assistant.planning import PaperTradePlan
+from swing_trading_assistant.portfolio_policy import (
+    CHAMPION_PORTFOLIO_POLICY_VERSION,
+    CORRELATION_LOOKBACK_RETURNS,
+    MAX_ACTIVE_OR_PENDING_POSITIONS,
+    MAX_PAIRWISE_CORRELATION,
+    MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
+    MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+    MAX_POSITIONS_PER_BUCKET,
+    MAX_TECHNOLOGY_ETFS,
+)
 from swing_trading_assistant.providers import (
     MassiveClient,
     MassiveCorporateEvent,
@@ -115,7 +127,7 @@ _RECENT_ORDER_LOOKBACK = timedelta(days=7)
 _EVENT_CALENDAR_LOOKAHEAD = timedelta(days=14)
 _NEW_YORK = ZoneInfo("America/New_York")
 _CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
-_CHAMPION_POLICY_VERSION = "champion-v1"
+_CHAMPION_POLICY_VERSION = CHAMPION_PORTFOLIO_POLICY_VERSION
 _CHAMPION_BAR_COUNT = 210
 _ACTIVE_PLAN_STATES = frozenset(
     {
@@ -132,6 +144,7 @@ _PLAN_SNAPSHOT_FIELDS = frozenset(
     {
         "strategy_id",
         "strategy_version",
+        "portfolio_policy_version",
         "portfolio",
         "symbol",
         "side",
@@ -171,6 +184,7 @@ _EVALUATION_SNAPSHOT_FIELDS = frozenset(
         "features",
         "candidate",
         "rejection_reasons",
+        "portfolio_selection",
     }
 )
 
@@ -243,46 +257,30 @@ LIMIT 210
 
 CANDIDATE_LIFECYCLE_SQL = """
 SELECT
-  count(DISTINCT plan.id) FILTER (
-    WHERE plan.decision_hash <> :decision_hash
-      AND plan.state IN (
-        'PUBLISHED_NO_SUBMISSION', 'ACTIVE', 'SUBMITTING', 'ACKNOWLEDGED',
-        'PARTIALLY_FILLED', 'FILLED', 'PROTECTED'
-      )
-  ) AS competing_plan_count,
-  count(DISTINCT intent.id) FILTER (
-    WHERE COALESCE(latest_intent.state, intent.state) NOT IN (
-      'CLOSED', 'REJECTED', 'EXPIRED', 'CANCELED', 'QUARANTINED'
-    )
-  ) AS nonterminal_intent_count,
-  count(DISTINCT exit_event.trade_plan_id) FILTER (
-    WHERE exit_event.phase <> 'CLOSED'
-  ) AS nonterminal_exit_count,
-  count(DISTINCT intent.id) FILTER (
-    WHERE plan.decision_hash = :decision_hash
-  ) AS candidate_intent_count,
-  count(DISTINCT position.id) FILTER (
-    WHERE position.quantity <> 0
-  ) AS nonzero_internal_position_count
-FROM portfolios portfolio
-LEFT JOIN trade_plans plan ON plan.portfolio = portfolio.portfolio_key
-LEFT JOIN order_intents intent ON intent.trade_plan_id = plan.id
-LEFT JOIN LATERAL (
-  SELECT event.state
-  FROM order_intent_events event
-  WHERE event.order_intent_id = intent.id
-  ORDER BY event.event_version DESC
-  LIMIT 1
-) latest_intent ON true
-LEFT JOIN LATERAL (
-  SELECT event.trade_plan_id, event.phase
-  FROM paper_exit_events event
-  WHERE event.trade_plan_id = plan.id
-  ORDER BY event.event_version DESC
-  LIMIT 1
-) exit_event ON true
-LEFT JOIN positions position ON position.portfolio_id = portfolio.id
-WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
+  count(*) FILTER (WHERE active.id IS NOT NULL) AS active_plan_count,
+  count(*) FILTER (
+    WHERE active.id IS NOT NULL AND active_instrument.symbol = candidate_instrument.symbol
+  ) AS active_same_symbol_count,
+  count(*) FILTER (
+    WHERE active.id IS NOT NULL AND active_signal.signal_session <> candidate_signal.signal_session
+  ) AS active_other_session_count,
+  COALESCE(sum(active.planned_risk), 0) AS active_planned_risk,
+  COALESCE(sum(active.maximum_notional), 0) AS active_maximum_notional,
+  (SELECT count(*) FROM order_intents candidate_intent
+   WHERE candidate_intent.trade_plan_id = candidate.id
+     AND candidate_intent.purpose = 'ENTRY') AS candidate_intent_count
+FROM trade_plans candidate
+JOIN signals candidate_signal ON candidate_signal.id = candidate.signal_id
+JOIN instruments candidate_instrument
+  ON candidate_instrument.id = candidate_signal.instrument_id
+LEFT JOIN trade_plans active
+  ON active.portfolio = 'CHAMPION_PAPER' AND active.state = 'ACTIVE'
+LEFT JOIN signals active_signal ON active_signal.id = active.signal_id
+LEFT JOIN instruments active_instrument
+  ON active_instrument.id = active_signal.instrument_id
+WHERE candidate.decision_hash = :decision_hash
+  AND candidate.portfolio = 'CHAMPION_PAPER'
+GROUP BY candidate.id, candidate_signal.signal_session, candidate_instrument.symbol
 """
 
 CANDIDATE_BREAKER_CHAIN_SQL = """
@@ -313,6 +311,16 @@ class PaperWorkerRepository(Protocol):
         limit: int = 500,
     ) -> KnownTerminalRecentOrders: ...
 
+    def list_known_open_orders(
+        self,
+        *,
+        portfolio_id: UUID,
+        observed_through: datetime,
+        limit: int = 500,
+    ) -> KnownOpenOrders: ...
+
+    def portfolio_commitment(self, *, portfolio_id: UUID) -> PortfolioCommitment: ...
+
     def record_pre_entry_checkpoint(
         self,
         draft: PreEntryBrokerCheckpointDraft,
@@ -327,6 +335,8 @@ class PaperWorkerRepository(Protocol):
         checkpoint_id: UUID,
         known_terminal_recent_orders_snapshot_hash: str,
         recent_order_semantic_snapshot_hash: str,
+        known_open_orders_snapshot_hash: str,
+        portfolio_commitment_snapshot_hash: str,
         activation_evidence_hash: str,
         initial_execution: PaperExecution,
         activated_at: datetime,
@@ -359,6 +369,7 @@ class PaperBootstrapInputs:
     candidate_plan: PaperTradePlan | None = None
     instrument_ids: Mapping[str, UUID] | None = None
     expected_positions: Mapping[UUID, Decimal] | None = None
+    portfolio_commitment_snapshot_hash: str | None = None
     market_session_open: bool | None = None
     data_eligible: bool | None = None
     event_eligible: bool | None = None
@@ -372,6 +383,7 @@ class PaperBootstrapInputs:
             self.candidate_plan,
             self.instrument_ids,
             self.expected_positions,
+            self.portfolio_commitment_snapshot_hash,
             self.market_session_open,
             self.data_eligible,
             self.event_eligible,
@@ -460,6 +472,10 @@ class CandidateDatabaseContextSource(Protocol):
     def candidate_context(
         self, *, decision_hash: str, symbol: str, evaluated_at: datetime
     ) -> VerifiedCandidateDatabaseContext | None: ...
+
+
+class PortfolioCommitmentSource(Protocol):
+    def portfolio_commitment(self, *, portfolio_id: UUID) -> PortfolioCommitment: ...
 
 
 class PostgresCandidateDatabaseContextSource:
@@ -626,9 +642,11 @@ class VerifiedPaperCandidateContextSource:
         *,
         database: CandidateDatabaseContextSource,
         provider: ProviderPaperCandidateContextSource,
+        commitments: PortfolioCommitmentSource,
     ) -> None:
         self._database = database
         self._provider = provider
+        self._commitments = commitments
 
     def inputs_for_candidate(
         self, *, plan: PaperTradePlan, now: datetime
@@ -642,6 +660,7 @@ class VerifiedPaperCandidateContextSource:
         provider = self._provider.context_for_candidate(plan=plan, now=now)
         if database is None or provider is None:
             return None
+        commitment = self._commitments.portfolio_commitment(portfolio_id=database.portfolio_id)
         if (
             database.decision_hash != plan.decision_hash
             or database.symbol != plan.symbol
@@ -650,18 +669,24 @@ class VerifiedPaperCandidateContextSource:
             or provider.observed_at != now
             or not provider.complete
             or not database.instrument_mapping_complete
-            or not database.expected_positions_complete
             or not database.data_lineage_complete
             or not database.research_policy_complete
             or not database.exposure_snapshot_complete
             or not database.aggregate_breaker_state_complete
+            or not commitment.complete
+            or commitment.portfolio_id != database.portfolio_id
+            or any(
+                instrument_id not in set(database.instrument_ids.values())
+                for instrument_id in commitment.positions
+            )
         ):
             return None
         return PaperBootstrapInputs(
             portfolio_id=database.portfolio_id,
             candidate_plan=plan,
             instrument_ids=database.instrument_ids,
-            expected_positions=database.expected_positions,
+            expected_positions=commitment.positions,
+            portfolio_commitment_snapshot_hash=commitment.snapshot_hash,
             market_session_open=provider.market_session_open,
             data_eligible=database.data_lineage_fresh,
             event_eligible=provider.event_eligible,
@@ -692,11 +717,12 @@ class PostgresPendingPlanInputSource:
         pending = self._repository.list_pending_entry_plans(now=now, limit=self._limit)
         if not pending:
             return None
-        plan = pending[0].paper_trade_plan
-        inputs = self._context.inputs_for_candidate(plan=plan, now=now)
-        if inputs is None or inputs.candidate_plan != plan:
-            return None
-        return inputs
+        for candidate in pending:
+            plan = candidate.paper_trade_plan
+            inputs = self._context.inputs_for_candidate(plan=plan, now=now)
+            if inputs is not None and inputs.candidate_plan == plan:
+                return inputs
+        return None
 
 
 class PostgresPaperRecoveryAdapter:
@@ -853,8 +879,36 @@ class PostgresPaperPreflightAdapter:
                 exposure_eligible=inputs.exposure_eligible,
                 kill_switch_engaged=inputs.kill_switch_engaged,
             )
+        known_open_orders = self._repository.list_known_open_orders(
+            portfolio_id=inputs.portfolio_id,
+            observed_through=now,
+            limit=500,
+        )
+        if not known_open_orders.complete:
+            return PaperCyclePreflight(
+                candidate_plan=plan,
+                market_session_open=inputs.market_session_open,
+                data_eligible=inputs.data_eligible,
+                event_eligible=inputs.event_eligible,
+                research_eligible=inputs.research_eligible,
+                exposure_eligible=inputs.exposure_eligible,
+                kill_switch_engaged=inputs.kill_switch_engaged,
+            )
+        inverse_instruments = {
+            instrument_id: symbol for symbol, instrument_id in instrument_ids.items()
+        }
+        if len(inverse_instruments) != len(instrument_ids) or any(
+            instrument_id not in inverse_instruments for instrument_id in expected_positions
+        ):
+            return PaperCyclePreflight(candidate_plan=plan)
+        expected_symbols = {
+            inverse_instruments[instrument_id]: quantity
+            for instrument_id, quantity in expected_positions.items()
+        }
         report = self._bootstrap.inspect(
             observed_at=now,
+            expected_positions=expected_symbols,
+            known_open_orders=known_open_orders.identities,
             known_terminal_recent_orders=known_orders.identities,
         )
         recent_identities = tuple(
@@ -862,6 +916,7 @@ class PostgresPaperPreflightAdapter:
                 (
                     PaperOrderSemanticIdentity.from_order(order)
                     for order in report.snapshot.recent_orders
+                    if order.client_order_id not in frozenset(known_open_orders.client_order_ids)
                 ),
                 key=lambda identity: identity.client_order_id,
             )
@@ -929,7 +984,7 @@ class PostgresPaperPreflightAdapter:
                     order.client_order_id for order in report.snapshot.open_orders
                 ),
                 recent_order_client_ids=tuple(
-                    order.client_order_id for order in report.snapshot.recent_orders
+                    identity.client_order_id for identity in recent_identities
                 ),
                 known_terminal_recent_order_client_ids=known_orders.client_order_ids,
                 known_terminal_recent_orders_are_complete=known_orders.complete,
@@ -938,11 +993,25 @@ class PostgresPaperPreflightAdapter:
                 known_terminal_recent_orders_observed_through=now,
                 recent_order_semantic_identities=recent_identities,
                 recent_order_semantic_snapshot_hash=recent_semantic_hash,
+                known_open_order_semantic_identities=known_open_orders.identities,
+                known_open_orders_are_complete=known_open_orders.complete,
+                known_open_orders_snapshot_hash=known_open_orders.snapshot_hash,
+                portfolio_commitment_snapshot_hash=(inputs.portfolio_commitment_snapshot_hash),
                 required_notional=plan.maximum_notional,
                 broker_observed_at=report.snapshot.observed_at,
                 recorded_at=now,
                 idempotency_key=(
-                    f"paper-pre-entry:{plan.decision_hash}:{now.astimezone(UTC).isoformat()}"
+                    "paper-pre-entry:"
+                    + canonical_hash(
+                        {
+                            "decision_hash": plan.decision_hash,
+                            "observed_at": now,
+                            "known_open_orders_snapshot_hash": (known_open_orders.snapshot_hash),
+                            "portfolio_commitment_snapshot_hash": (
+                                inputs.portfolio_commitment_snapshot_hash
+                            ),
+                        }
+                    )
                 ),
             ),
             freshness_seconds=self._freshness_seconds,
@@ -953,6 +1022,9 @@ class PostgresPaperPreflightAdapter:
             and checkpoint.status == "CLEAR"
             and checkpoint.known_terminal_recent_orders_snapshot_hash == known_orders.snapshot_hash
             and checkpoint.recent_order_semantic_snapshot_hash == recent_semantic_hash
+            and checkpoint.known_open_orders_snapshot_hash == known_open_orders.snapshot_hash
+            and checkpoint.portfolio_commitment_snapshot_hash
+            == inputs.portfolio_commitment_snapshot_hash
         )
         cash_eligible = (
             account.cash >= plan.maximum_notional
@@ -970,12 +1042,17 @@ class PostgresPaperPreflightAdapter:
                 and checkpoint.known_terminal_recent_orders_snapshot_hash
                 == known_orders.snapshot_hash
                 and checkpoint.recent_order_semantic_snapshot_hash == recent_semantic_hash
+                and checkpoint.known_open_orders_snapshot_hash == known_open_orders.snapshot_hash
+                and checkpoint.portfolio_commitment_snapshot_hash
+                == inputs.portfolio_commitment_snapshot_hash
             ),
             bootstrap_clear=checkpoint_clear,
             broker_observed_at=report.snapshot.observed_at,
             checkpoint_id=checkpoint.checkpoint_id,
             known_terminal_recent_orders_snapshot_hash=known_orders.snapshot_hash,
             recent_order_semantic_snapshot_hash=recent_semantic_hash,
+            known_open_orders_snapshot_hash=known_open_orders.snapshot_hash,
+            portfolio_commitment_snapshot_hash=(inputs.portfolio_commitment_snapshot_hash),
             data_eligible=inputs.data_eligible,
             event_eligible=inputs.event_eligible,
             research_eligible=inputs.research_eligible,
@@ -1011,6 +1088,8 @@ class PostgresTriggeredClaimAdapter:
         checkpoint_id: UUID,
         known_terminal_recent_orders_snapshot_hash: str,
         recent_order_semantic_snapshot_hash: str,
+        known_open_orders_snapshot_hash: str,
+        portfolio_commitment_snapshot_hash: str,
         candidate_plan: PaperTradePlan,
         gates: PaperExecutionGates,
         approval: ExecutionApproval,
@@ -1052,6 +1131,8 @@ class PostgresTriggeredClaimAdapter:
             checkpoint_id=checkpoint_id,
             known_terminal_recent_orders_snapshot_hash=(known_terminal_recent_orders_snapshot_hash),
             recent_order_semantic_snapshot_hash=recent_order_semantic_snapshot_hash,
+            known_open_orders_snapshot_hash=known_open_orders_snapshot_hash,
+            portfolio_commitment_snapshot_hash=portfolio_commitment_snapshot_hash,
             activation_evidence_hash=evidence_hash,
             initial_execution=execution,
             activated_at=now,
@@ -1200,6 +1281,7 @@ class PostgresPaperRuntimeFactory:
             context = VerifiedPaperCandidateContextSource(
                 database=candidate_database,
                 provider=provider_context,
+                commitments=repository,
             )
             pending = PostgresPendingPlanInputSource(
                 repository=repository,
@@ -1269,6 +1351,7 @@ POSTGRES_SUPERVISOR_SAFETY = PaperRuntimeSafety(
     entry_exit_initialized_before_mutation=True,
     atomic_bootstrap_checkpoint=True,
     trigger_evaluated_before_claim=True,
+    portfolio_claim_is_atomic=True,
 )
 
 
@@ -1309,7 +1392,7 @@ def _candidate_context_from_rows(
             return None
         if not _bar_lineage_is_verified(plan, evaluation_snapshot, bars):
             return None
-        lifecycle_clear = _lifecycle_proves_empty(lifecycle)
+        lifecycle_clear = _lifecycle_allows_candidate(lifecycle, plan_snapshot)
         breaker_complete, kill_switch_engaged = _verified_breaker_state(breakers, evaluated_at)
         if not breaker_complete:
             return None
@@ -1329,7 +1412,7 @@ def _candidate_context_from_rows(
             instrument_ids=instrument_ids,
             instrument_mapping_complete=True,
             expected_positions={},
-            expected_positions_complete=lifecycle_clear,
+            expected_positions_complete=True,
             data_lineage_complete=True,
             data_lineage_fresh=data_fresh,
             research_policy_complete=research_complete,
@@ -1424,6 +1507,9 @@ def _evaluation_identity_is_verified(
     evaluation_hash = row["evaluation_decision_hash"]
     signal_snapshot = _object_mapping(row["signal_snapshot"])
     candidate = _object_mapping(evaluation["candidate"])
+    selection = _object_mapping(evaluation["portfolio_selection"])
+    limits = _object_mapping(selection["limits"])
+    correlations = _object_mapping(selection["pairwise_correlations"])
     if (
         not _valid_hash(evaluation_hash)
         or canonical_hash(evaluation) != evaluation_hash
@@ -1450,6 +1536,37 @@ def _evaluation_identity_is_verified(
         or row["selected_pivot_session"] != row["pivot_session"]
         or row["feature_input_hash"] != row["evaluation_input_hash"]
         or row["feature_snapshot"] != evaluation["features"]
+        or set(selection)
+        != {
+            "policy_version",
+            "bucket",
+            "selected",
+            "reason_codes",
+            "pairwise_correlations",
+            "limits",
+        }
+        or selection.get("policy_version") != CHAMPION_PORTFOLIO_POLICY_VERSION
+        or selection.get("selected") is not True
+        or selection.get("reason_codes") != []
+        or not isinstance(selection.get("bucket"), str)
+        or not selection["bucket"]
+        or any(
+            not isinstance(symbol, str)
+            or symbol != symbol.strip().upper()
+            or not isinstance(value, str)
+            or not value
+            for symbol, value in correlations.items()
+        )
+        or limits
+        != {
+            "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
+            "portfolio_planned_risk_fraction": str(MAX_PORTFOLIO_PLANNED_RISK_FRACTION),
+            "portfolio_gross_notional_fraction": str(MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION),
+            "positions_per_bucket": MAX_POSITIONS_PER_BUCKET,
+            "technology_etfs": MAX_TECHNOLOGY_ETFS,
+            "correlation_lookback_returns": CORRELATION_LOOKBACK_RETURNS,
+            "maximum_pairwise_correlation": str(MAX_PAIRWISE_CORRELATION),
+        }
     ):
         return False
     feature_created = _aware_datetime(row["feature_created_at"])
@@ -1544,18 +1661,32 @@ def _bar_lineage_is_verified(
     return bool(input_hash == plan["evaluation_input_hash"])
 
 
-def _lifecycle_proves_empty(row: RowMapping) -> bool:
-    values = tuple(
-        _nonnegative_int(row[field])
-        for field in (
-            "competing_plan_count",
-            "nonterminal_intent_count",
-            "nonterminal_exit_count",
-            "candidate_intent_count",
-            "nonzero_internal_position_count",
+def _lifecycle_allows_candidate(row: RowMapping, plan_snapshot: Mapping[str, object]) -> bool:
+    try:
+        active_count = _nonnegative_int(row["active_plan_count"])
+        same_symbol = _nonnegative_int(row["active_same_symbol_count"])
+        other_session = _nonnegative_int(row["active_other_session_count"])
+        candidate_intents = _nonnegative_int(row["candidate_intent_count"])
+        active_risk = Decimal(str(row["active_planned_risk"]))
+        active_notional = Decimal(str(row["active_maximum_notional"]))
+        candidate_risk = Decimal(str(plan_snapshot["planned_risk"]))
+        candidate_notional = Decimal(str(plan_snapshot["maximum_notional"]))
+        equity = Decimal(str(plan_snapshot["portfolio_equity"]))
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return False
+    values = (active_risk, active_notional, candidate_risk, candidate_notional, equity)
+    if any(not value.is_finite() or value < 0 for value in values) or equity <= 0:
+        return False
+    return all(
+        (
+            active_count < MAX_ACTIVE_OR_PENDING_POSITIONS,
+            same_symbol == 0,
+            other_session == 0,
+            candidate_intents == 0,
+            active_risk + candidate_risk <= equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+            active_notional + candidate_notional <= equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
         )
     )
-    return not any(values)
 
 
 def _verified_breaker_state(

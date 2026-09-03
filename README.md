@@ -24,10 +24,14 @@ remainder cancellation, and journal-first application and recovery of Champion
 exit actions. A pure, deterministic Champion exit state machine covers the
 `+1.5R` reduction, runner stop, earnings exit, and holding-day-10 rules. The
 default unattended Paper worker now composes verified database candidate context
-and a bounded typed exit-observation source. All execution gates remain disabled
-by default. A supervised no-plan Paper dry canary reached the expected fail-closed
-boundary, but no order-bearing canary has occurred, so this must not be described
-as full Champion Paper validation.
+and a bounded typed exit-observation source. The accepted
+`champion-paper-3slot-v1` policy can publish and supervise at most three
+same-session Champion plans while enforcing exact broker/journal position and
+open-order commitments, aggregate risk/notional limits, and atomic claim/exit
+serialization. All execution gates remain disabled by default. A supervised
+no-plan Paper dry canary reached the expected fail-closed boundary, but no
+order-bearing canary has occurred, so this must not be described as full
+Champion Paper validation.
 
 Offline and containerized tests, static Alembic SQL generation, Docker startup,
 PostgreSQL health, repeatable online migrations, and API/worker readiness pass

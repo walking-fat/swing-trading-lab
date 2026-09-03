@@ -98,6 +98,8 @@ class PaperCyclePreflight:
     checkpoint_id: UUID | None = None
     known_terminal_recent_orders_snapshot_hash: str | None = None
     recent_order_semantic_snapshot_hash: str | None = None
+    known_open_orders_snapshot_hash: str | None = None
+    portfolio_commitment_snapshot_hash: str | None = None
     data_eligible: bool = False
     event_eligible: bool = False
     research_eligible: bool = False
@@ -136,9 +138,7 @@ class PaperExecutionWork:
     recovery_dispatches: tuple[JournaledDispatch, ...] = ()
 
     def __post_init__(self) -> None:
-        expected_client_order_id = client_order_id_for(
-            f"paper-entry:{self.plan.decision_hash}"
-        )
+        expected_client_order_id = client_order_id_for(f"paper-entry:{self.plan.decision_hash}")
         if (
             self.execution.plan_decision_hash != self.plan.decision_hash
             or self.execution.setup_key != self.plan.setup_key
@@ -171,9 +171,7 @@ class PaperRecoveryBatch:
         if any(value < 0 for value in counts):
             raise ValueError("Recovery dispatch counts cannot be negative.")
         if (
-            self.requires_lookup_count
-            + self.pending_dispatch_count
-            + self.blocked_dispatch_count
+            self.requires_lookup_count + self.pending_dispatch_count + self.blocked_dispatch_count
             != self.outstanding_dispatch_count
         ):
             raise ValueError("Recovery dispatch classification is incomplete.")
@@ -191,9 +189,7 @@ class PaperExitRecoveryWork:
 
     def __post_init__(self) -> None:
         current = self.transition.exit
-        expected_entry_id = client_order_id_for(
-            f"paper-entry:{self.plan.decision_hash}"
-        )
+        expected_entry_id = client_order_id_for(f"paper-entry:{self.plan.decision_hash}")
         if (
             isinstance(self.exit_event_version, bool)
             or not isinstance(self.exit_event_version, int)
@@ -239,10 +235,8 @@ class PaperExitCycleFacts:
             or observation.broker_snapshot_complete != snapshot.complete
             or observation.regular_session_open != snapshot.regular_session_open
             or observation.broker_position_quantity != snapshot.position_quantity
-            or observation.broker_available_long_quantity
-            != snapshot.available_long_quantity
-            or observation.aggregate_open_sell_quantity
-            != snapshot.aggregate_open_sell_quantity
+            or observation.broker_available_long_quantity != snapshot.available_long_quantity
+            or observation.aggregate_open_sell_quantity != snapshot.aggregate_open_sell_quantity
         ):
             raise ValueError("Paper exit observation and broker snapshot conflict.")
 
@@ -276,6 +270,7 @@ class PaperRuntimeSafety:
     entry_exit_initialized_before_mutation: bool = False
     atomic_bootstrap_checkpoint: bool = False
     trigger_evaluated_before_claim: bool = False
+    portfolio_claim_is_atomic: bool = False
 
     @property
     def safe_for_recovery(self) -> bool:
@@ -295,6 +290,7 @@ class PaperRuntimeSafety:
                 self.safe_for_exit_recovery,
                 self.atomic_bootstrap_checkpoint,
                 self.trigger_evaluated_before_claim,
+                self.portfolio_claim_is_atomic,
             )
         )
 
@@ -415,6 +411,8 @@ class PaperClaimSource(Protocol):
         checkpoint_id: UUID,
         known_terminal_recent_orders_snapshot_hash: str,
         recent_order_semantic_snapshot_hash: str,
+        known_open_orders_snapshot_hash: str,
+        portfolio_commitment_snapshot_hash: str,
         candidate_plan: PaperTradePlan,
         gates: PaperExecutionGates,
         approval: ExecutionApproval,
@@ -522,9 +520,7 @@ def run_worker_cycle(
         )
 
 
-def _run_plan_only(
-    runner: PlanOnlyRunner, mode: WorkerMode, now: datetime
-) -> WorkerCycleReport:
+def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> WorkerCycleReport:
     result = runner.run_cycle(now=now)
     if result.submission_attempted:
         return _report(
@@ -598,11 +594,7 @@ def _run_paper_cycle(
             _report(
                 WorkerMode.PAPER,
                 WorkerCycleStatus.FAILED_CLOSED,
-                tuple(
-                    dict.fromkeys(
-                        ("ENTRY_PREFLIGHT_FAILED", *exit_result.reason_codes)
-                    )
-                ),
+                tuple(dict.fromkeys(("ENTRY_PREFLIGHT_FAILED", *exit_result.reason_codes))),
             ),
             exit_result,
         )
@@ -619,20 +611,21 @@ def _run_paper_cycle(
         )
     exit_owned_plans = frozenset(exit_result.owned_plan_decision_hashes)
     work_items = tuple(
-        work
-        for work in recovered_entry_items
-        if work.plan.decision_hash not in exit_owned_plans
+        work for work in recovered_entry_items if work.plan.decision_hash not in exit_owned_plans
     )
     if recovery.blocked_dispatch_count:
-        return _with_exit_result(WorkerCycleReport(
-            mode=WorkerMode.PAPER.value,
-            status=WorkerCycleStatus.BLOCKED.value,
-            reason_codes=("UNSUPPORTED_OUTSTANDING_DISPATCH_BLOCKED",),
-            recovered_intents=len(work_items),
-            claimed_new_intent=False,
-            submission_attempted=False,
-            review_states=tuple(item.execution.state.value for item in work_items),
-        ), exit_result)
+        return _with_exit_result(
+            WorkerCycleReport(
+                mode=WorkerMode.PAPER.value,
+                status=WorkerCycleStatus.BLOCKED.value,
+                reason_codes=("UNSUPPORTED_OUTSTANDING_DISPATCH_BLOCKED",),
+                recovered_intents=len(work_items),
+                claimed_new_intent=False,
+                submission_attempted=False,
+                review_states=tuple(item.execution.state.value for item in work_items),
+            ),
+            exit_result,
+        )
     recovery_results: list[PaperExecutionWorkflowResult] = []
     for work in work_items:
         if work.recovery_dispatches:
@@ -661,32 +654,61 @@ def _run_paper_cycle(
     if work_items:
         recovery_safe = all(_recovery_is_stable(result) for result in recovery_results)
         combined_safe = recovery_safe and exit_result.stable
-        return _with_exit_result(WorkerCycleReport(
-            mode=WorkerMode.PAPER.value,
-            status=(
-                WorkerCycleStatus.RECOVERY_COMPLETE.value
-                if combined_safe
-                else WorkerCycleStatus.BLOCKED.value
-            ),
-            reason_codes=(
-                ("EXISTING_INTENTS_RECOVERED",)
-                if combined_safe
-                else tuple(
-                    dict.fromkeys(
-                        (
-                            *(() if recovery_safe else ("EXISTING_INTENT_REQUIRES_ATTENTION",)),
-                            *exit_result.reason_codes,
+        protected_and_observational = combined_safe and all(
+            _execution_is_fully_protected(result.execution)
+            and not result.entry_submission_attempted
+            for result in recovery_results
+        )
+        if not protected_and_observational:
+            return _with_exit_result(
+                WorkerCycleReport(
+                    mode=WorkerMode.PAPER.value,
+                    status=(
+                        WorkerCycleStatus.RECOVERY_COMPLETE.value
+                        if combined_safe
+                        else WorkerCycleStatus.BLOCKED.value
+                    ),
+                    reason_codes=(
+                        ("EXISTING_INTENTS_RECOVERED",)
+                        if combined_safe
+                        else tuple(
+                            dict.fromkeys(
+                                (
+                                    *(
+                                        ()
+                                        if recovery_safe
+                                        else ("EXISTING_INTENT_REQUIRES_ATTENTION",)
+                                    ),
+                                    *exit_result.reason_codes,
+                                )
+                            )
                         )
-                    )
-                )
-            ),
-            recovered_intents=len(work_items),
-            claimed_new_intent=False,
-            submission_attempted=any(
-                result.entry_submission_attempted for result in recovery_results
-            ),
-            review_states=review_states,
-        ), exit_result)
+                    ),
+                    recovered_intents=len(work_items),
+                    claimed_new_intent=False,
+                    submission_attempted=any(
+                        result.entry_submission_attempted for result in recovery_results
+                    ),
+                    review_states=review_states,
+                ),
+                exit_result,
+            )
+        try:
+            preflight = runtime.preflight.run_preflight(now=now)
+        except Exception:
+            return _with_exit_result(
+                WorkerCycleReport(
+                    mode=WorkerMode.PAPER.value,
+                    status=WorkerCycleStatus.FAILED_CLOSED.value,
+                    reason_codes=("POST_RECOVERY_ENTRY_PREFLIGHT_FAILED",),
+                    recovered_intents=len(work_items),
+                    claimed_new_intent=False,
+                    submission_attempted=False,
+                    review_states=review_states,
+                ),
+                exit_result,
+            )
+        gates = _execution_gates(settings, preflight)
 
     if not exit_result.stable:
         return _with_exit_result(
@@ -699,23 +721,31 @@ def _run_paper_cycle(
         )
 
     if not runtime.safety.safe_for_new_claim:
-        return _with_exit_result(_report(
-            WorkerMode.PAPER,
-            WorkerCycleStatus.BLOCKED,
-            ("SAFE_NEW_CLAIM_NOT_INTEGRATED",),
-        ), exit_result)
+        return _with_exit_result(
+            _report(
+                WorkerMode.PAPER,
+                WorkerCycleStatus.BLOCKED,
+                ("SAFE_NEW_CLAIM_NOT_INTEGRATED",),
+            ),
+            exit_result,
+        )
 
     if not preflight.safe_for_new_entry or not _preflight_snapshot_fresh(preflight, now):
-        return _with_exit_result(_report(
-            WorkerMode.PAPER,
-            WorkerCycleStatus.BLOCKED,
-            _preflight_reason_codes(preflight, now),
-        ), exit_result)
+        return _with_exit_result(
+            _report(
+                WorkerMode.PAPER,
+                WorkerCycleStatus.BLOCKED,
+                _preflight_reason_codes(preflight, now),
+            ),
+            exit_result,
+        )
 
     account = preflight.account
     checkpoint_id = preflight.checkpoint_id
     known_orders_hash = preflight.known_terminal_recent_orders_snapshot_hash
     recent_orders_hash = preflight.recent_order_semantic_snapshot_hash
+    known_open_orders_hash = preflight.known_open_orders_snapshot_hash
+    portfolio_commitment_hash = preflight.portfolio_commitment_snapshot_hash
     candidate_plan = preflight.candidate_plan
     if (
         account is None
@@ -723,12 +753,17 @@ def _run_paper_cycle(
         or candidate_plan is None
         or known_orders_hash is None
         or recent_orders_hash is None
+        or known_open_orders_hash is None
+        or portfolio_commitment_hash is None
     ):
-        return _with_exit_result(_report(
-            WorkerMode.PAPER,
-            WorkerCycleStatus.BLOCKED,
-            ("ACCOUNT_SNAPSHOT_MISSING",),
-        ), exit_result)
+        return _with_exit_result(
+            _report(
+                WorkerMode.PAPER,
+                WorkerCycleStatus.BLOCKED,
+                ("ACCOUNT_SNAPSHOT_MISSING",),
+            ),
+            exit_result,
+        )
     claimed = runtime.claims.claim_next(
         now=now,
         submission_enabled=settings.paper_order_submission_enabled,
@@ -736,53 +771,67 @@ def _run_paper_cycle(
         checkpoint_id=checkpoint_id,
         known_terminal_recent_orders_snapshot_hash=known_orders_hash,
         recent_order_semantic_snapshot_hash=recent_orders_hash,
+        known_open_orders_snapshot_hash=known_open_orders_hash,
+        portfolio_commitment_snapshot_hash=portfolio_commitment_hash,
         candidate_plan=candidate_plan,
         gates=gates,
         approval=approval,
         regular_session_open=preflight.market_session_open,
     )
     if claimed is None:
-        return _with_exit_result(_report(
-            WorkerMode.PAPER,
-            WorkerCycleStatus.IDLE,
-            ("NO_TRIGGERED_PLAN",),
-        ), exit_result)
+        return _with_exit_result(
+            _report(
+                WorkerMode.PAPER,
+                WorkerCycleStatus.IDLE,
+                ("NO_TRIGGERED_PLAN",),
+            ),
+            exit_result,
+        )
     runtime.exit_initializer.initialize_exit(
         plan=claimed.plan,
         exit=new_paper_exit(claimed.plan),
         recorded_at=now,
     )
     if claimed.plan.decision_hash in exit_owned_plans:
-        return _with_exit_result(WorkerCycleReport(
-            mode=WorkerMode.PAPER.value,
-            status=WorkerCycleStatus.FAILED_CLOSED.value,
-            reason_codes=("CLAIM_SOURCE_EXIT_OWNERSHIP_VIOLATION",),
-            recovered_intents=0,
-            claimed_new_intent=True,
-            submission_attempted=False,
-            review_states=(claimed.execution.state.value,),
-        ), exit_result)
+        return _with_exit_result(
+            WorkerCycleReport(
+                mode=WorkerMode.PAPER.value,
+                status=WorkerCycleStatus.FAILED_CLOSED.value,
+                reason_codes=("CLAIM_SOURCE_EXIT_OWNERSHIP_VIOLATION",),
+                recovered_intents=0,
+                claimed_new_intent=True,
+                submission_attempted=False,
+                review_states=(claimed.execution.state.value,),
+            ),
+            exit_result,
+        )
     if not _account_allows_plan(account, claimed.plan):
-        return _with_exit_result(WorkerCycleReport(
-            mode=WorkerMode.PAPER.value,
-            status=WorkerCycleStatus.FAILED_CLOSED.value,
-            reason_codes=("CLAIM_SOURCE_ACCOUNT_POLICY_VIOLATION",),
-            recovered_intents=0,
-            claimed_new_intent=True,
-            submission_attempted=False,
-            review_states=(claimed.execution.state.value,),
-        ), exit_result)
+        return _with_exit_result(
+            WorkerCycleReport(
+                mode=WorkerMode.PAPER.value,
+                status=WorkerCycleStatus.FAILED_CLOSED.value,
+                reason_codes=("CLAIM_SOURCE_ACCOUNT_POLICY_VIOLATION",),
+                recovered_intents=0,
+                claimed_new_intent=True,
+                submission_attempted=False,
+                review_states=(claimed.execution.state.value,),
+            ),
+            exit_result,
+        )
     observation = claimed.activation_observation
     if observation is None:
-        return _with_exit_result(WorkerCycleReport(
-            mode=WorkerMode.PAPER.value,
-            status=WorkerCycleStatus.FAILED_CLOSED.value,
-            reason_codes=("CLAIMED_ACTIVATION_EVIDENCE_MISSING",),
-            recovered_intents=0,
-            claimed_new_intent=True,
-            submission_attempted=False,
-            review_states=(claimed.execution.state.value,),
-        ), exit_result)
+        return _with_exit_result(
+            WorkerCycleReport(
+                mode=WorkerMode.PAPER.value,
+                status=WorkerCycleStatus.FAILED_CLOSED.value,
+                reason_codes=("CLAIMED_ACTIVATION_EVIDENCE_MISSING",),
+                recovered_intents=0,
+                claimed_new_intent=True,
+                submission_attempted=False,
+                review_states=(claimed.execution.state.value,),
+            ),
+            exit_result,
+        )
     result = runtime.execution_workflow.activate(
         plan=claimed.plan,
         execution=claimed.execution,
@@ -792,19 +841,20 @@ def _run_paper_cycle(
         regular_session_open=preflight.market_session_open,
         activation_observation=observation,
     )
-    return _with_exit_result(WorkerCycleReport(
-        mode=WorkerMode.PAPER.value,
-        status=WorkerCycleStatus.PAPER_CYCLE_COMPLETE.value,
-        reason_codes=(
-            ()
-            if not result.review.eligibility_reasons
-            else ("ENTRY_WORKFLOW_REVIEW_REQUIRED",)
+    return _with_exit_result(
+        WorkerCycleReport(
+            mode=WorkerMode.PAPER.value,
+            status=WorkerCycleStatus.PAPER_CYCLE_COMPLETE.value,
+            reason_codes=(
+                () if not result.review.eligibility_reasons else ("ENTRY_WORKFLOW_REVIEW_REQUIRED",)
+            ),
+            recovered_intents=0,
+            claimed_new_intent=True,
+            submission_attempted=result.entry_submission_attempted,
+            review_states=(result.execution.state.value,),
         ),
-        recovered_intents=0,
-        claimed_new_intent=True,
-        submission_attempted=result.entry_submission_attempted,
-        review_states=(result.execution.state.value,),
-    ), exit_result)
+        exit_result,
+    )
 
 
 def _run_exit_supervision(
@@ -994,9 +1044,7 @@ def _with_exit_result(
     )
 
 
-def _execution_gates(
-    settings: Settings, preflight: PaperCyclePreflight
-) -> PaperExecutionGates:
+def _execution_gates(settings: Settings, preflight: PaperCyclePreflight) -> PaperExecutionGates:
     return PaperExecutionGates(
         provider_connectivity_enabled=settings.provider_connectivity_enabled,
         paper_order_submission_enabled=settings.paper_order_submission_enabled,
@@ -1019,13 +1067,17 @@ def _execution_gates(
 
 
 def _recovery_is_stable(result: PaperExecutionWorkflowResult) -> bool:
-    return (
-        result.reconciliation.clean
-        and result.execution.state
-        not in {
-            PaperExecutionState.SUBMISSION_UNCERTAIN,
-            PaperExecutionState.QUARANTINED,
-        }
+    return result.reconciliation.clean and result.execution.state not in {
+        PaperExecutionState.SUBMISSION_UNCERTAIN,
+        PaperExecutionState.QUARANTINED,
+    }
+
+
+def _execution_is_fully_protected(execution: PaperExecution) -> bool:
+    return bool(
+        execution.filled_quantity > 0
+        and execution.protected_quantity == execution.filled_quantity
+        and execution.state in {PaperExecutionState.FILLED, PaperExecutionState.CANCELED}
     )
 
 
@@ -1065,9 +1117,7 @@ def _preflight_snapshot_fresh(preflight: PaperCyclePreflight, now: datetime) -> 
     return timedelta(0) <= age <= MAX_PREFLIGHT_AGE
 
 
-def _preflight_reason_codes(
-    preflight: PaperCyclePreflight, now: datetime
-) -> tuple[str, ...]:
+def _preflight_reason_codes(preflight: PaperCyclePreflight, now: datetime) -> tuple[str, ...]:
     reasons: list[str] = []
     if not preflight.account_complete:
         reasons.append("ACCOUNT_SNAPSHOT_INCOMPLETE")

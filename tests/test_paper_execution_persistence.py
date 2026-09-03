@@ -24,6 +24,8 @@ from swing_trading_assistant.persistence.paper_execution import (
     OrderAttemptDraft,
     OrderIntentDraft,
     OrderObservation,
+    PersistenceConflict,
+    PortfolioCommitment,
     PositionLine,
     PositionReconciliation,
     PositionSnapshotDraft,
@@ -36,6 +38,7 @@ from swing_trading_assistant.persistence.paper_execution import (
     _known_terminal_recent_orders_from_rows,
     _outstanding_dispatch,
     _pending_plan,
+    _validate_portfolio_claim,
     canonical_hash,
     entry_client_order_id,
     entry_intent_idempotency_key,
@@ -70,6 +73,7 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         decision = {
             "strategy_id": "champion_trend_pullback",
             "strategy_version": "1.0.0",
+            "portfolio_policy_version": "champion-paper-3slot-v1",
             "portfolio": "CHAMPION_PAPER",
             "symbol": "TEST",
             "side": "BUY_LONG",
@@ -408,11 +412,69 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         self.assertIn("plan.valid_from <= :now", LIST_PENDING_ENTRY_PLANS_SQL)
         self.assertIn("plan.expires_at > :now", LIST_PENDING_ENTRY_PLANS_SQL)
         self.assertIn("intent.purpose = 'ENTRY'", LIST_PENDING_ENTRY_PLANS_SQL)
-        self.assertIn("competing.state IN", LIST_PENDING_ENTRY_PLANS_SQL)
+        self.assertNotIn("competing.state IN", LIST_PENDING_ENTRY_PLANS_SQL)
         self.assertIn("breaker.state IN ('OPEN', 'HALF_OPEN')", LIST_PENDING_ENTRY_PLANS_SQL)
         self.assertNotIn("paper_broker_checkpoints", LIST_PENDING_ENTRY_PLANS_SQL)
         self.assertNotIn("paper_account_observations", LIST_PENDING_ENTRY_PLANS_SQL)
         self.assertNotIn("FOR UPDATE", LIST_PENDING_ENTRY_PLANS_SQL)
+
+    def test_atomic_portfolio_claim_accepts_capacity_and_rejects_policy_conflicts(self) -> None:
+        row = self._claimable_row()
+        row.update(
+            {
+                "signal_session": datetime(2026, 9, 1, tzinfo=UTC).date(),
+                "checkpoint_equity": Decimal("20000"),
+                "checkpoint_cash": Decimal("20000"),
+                "checkpoint_buying_power": Decimal("20000"),
+            }
+        )
+        plan = _claimable_plan(row).paper_trade_plan
+        empty = PortfolioCommitment(
+            portfolio_id=uuid.uuid4(),
+            positions={},
+            active_plan_count=0,
+            decision_hashes=(),
+            symbols=(),
+            signal_sessions=(),
+            planned_risk=Decimal("0"),
+            maximum_notional=Decimal("0"),
+            complete=True,
+            snapshot_hash="a" * 64,
+        )
+
+        _validate_portfolio_claim(row, plan, empty)
+
+        conflicting = (
+            PortfolioCommitment(
+                portfolio_id=empty.portfolio_id,
+                positions={},
+                active_plan_count=1,
+                decision_hashes=("b" * 64,),
+                symbols=(plan.symbol,),
+                signal_sessions=("2026-09-01",),
+                planned_risk=Decimal("44"),
+                maximum_notional=Decimal("800"),
+                complete=True,
+                snapshot_hash="c" * 64,
+            ),
+            PortfolioCommitment(
+                portfolio_id=empty.portfolio_id,
+                positions={},
+                active_plan_count=1,
+                decision_hashes=("d" * 64,),
+                symbols=("OTHER",),
+                signal_sessions=("2026-08-31",),
+                planned_risk=Decimal("44"),
+                maximum_notional=Decimal("800"),
+                complete=True,
+                snapshot_hash="e" * 64,
+            ),
+        )
+        for commitment in conflicting:
+            with self.subTest(commitment=commitment.symbols), self.assertRaises(
+                PersistenceConflict
+            ):
+                _validate_portfolio_claim(row, plan, commitment)
 
     def test_repository_exposes_read_only_pending_plan_boundary(self) -> None:
         self.assertIn("list_pending_entry_plans", dir(PostgresPaperExecutionRepository))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
@@ -18,6 +19,18 @@ from swing_trading_assistant.planning import (
     PaperTradePlan,
     PortfolioSnapshot,
     build_paper_trade_plan,
+)
+from swing_trading_assistant.portfolio_policy import (
+    CHAMPION_PORTFOLIO_POLICY_VERSION,
+    CORRELATION_LOOKBACK_RETURNS,
+    MAX_ACTIVE_OR_PENDING_POSITIONS,
+    MAX_PAIRWISE_CORRELATION,
+    MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
+    MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+    MAX_POSITIONS_PER_BUCKET,
+    MAX_TECHNOLOGY_ETFS,
+    PortfolioCandidate,
+    select_portfolio_candidates,
 )
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.champion_v1 import (
@@ -88,6 +101,8 @@ class ChampionRunSummary:
     published_plan_hash: str | None
     submission_attempted: bool = False
     shadow_outcomes_matured: int = 0
+    published_plan_symbols: tuple[str, ...] = ()
+    published_plan_hashes: tuple[str, ...] = ()
 
 
 class ChampionDailyWorkflow:
@@ -102,6 +117,7 @@ class ChampionDailyWorkflow:
         *,
         symbols: tuple[str, ...],
         universe_version: str = "environment-legacy",
+        universe_buckets: Mapping[str, str] | None = None,
         history_sessions: tuple[MarketSession, ...],
         activation_sessions: tuple[MarketSession, MarketSession],
         portfolio: PortfolioSnapshot,
@@ -118,6 +134,18 @@ class ChampionDailyWorkflow:
         normalized_symbols = tuple(dict.fromkeys(symbol.strip().upper() for symbol in symbols))
         if not normalized_symbols or any(not symbol for symbol in normalized_symbols):
             raise ValueError("At least one non-empty Core Universe symbol is required.")
+        buckets = (
+            {symbol: "legacy_unclassified" for symbol in normalized_symbols}
+            if universe_buckets is None
+            else dict(universe_buckets)
+        )
+        if set(buckets) != set(normalized_symbols) or any(
+            symbol != symbol.strip().upper()
+            or not bucket
+            or bucket != bucket.strip().lower()
+            for symbol, bucket in buckets.items()
+        ):
+            raise ValueError("Core Universe buckets must exactly cover normalized symbols.")
         if activation_sessions[0].session_date <= signal_session:
             raise ValueError("Activation sessions must follow the signal session.")
         if activation_sessions[1].session_date <= activation_sessions[0].session_date:
@@ -197,6 +225,7 @@ class ChampionDailyWorkflow:
                 **result.decision_snapshot,
                 "universe": {
                     "version": universe_version,
+                    "bucket": buckets[symbol],
                     "listing_sessions": len(symbol_bars),
                     "minimum_listing_sessions": MIN_LISTING_SESSIONS,
                     "latest_close": str(latest_close),
@@ -230,8 +259,8 @@ class ChampionDailyWorkflow:
             )
         ranked.sort(key=lambda item: item[0])
 
-        selected_symbol: str | None = None
-        selected_plan: PaperTradePlan | None = None
+        candidate_plans: list[PortfolioCandidate] = []
+        plans_by_symbol: dict[str, PaperTradePlan] = {}
         for _, symbol in ranked:
             candidate = evaluated[symbol].candidate
             assert candidate is not None
@@ -243,14 +272,59 @@ class ChampionDailyWorkflow:
                 activation_sessions=activation_sessions,
             )
             if plan is not None:
-                selected_symbol = symbol
-                selected_plan = plan
-                break
+                plans_by_symbol[symbol] = plan
+                candidate_plans.append(
+                    PortfolioCandidate(
+                        symbol=symbol,
+                        bucket=buckets[symbol],
+                        planned_risk=plan.planned_risk,
+                        maximum_notional=plan.maximum_notional,
+                        closes=tuple(value.bar.close for value in bars_by_symbol[symbol]),
+                    )
+                )
+        selection = select_portfolio_candidates(
+            tuple(candidate_plans),
+            portfolio_equity=portfolio.equity,
+            settled_unreserved_cash=portfolio.settled_unreserved_cash,
+        )
+        selected_plans = {
+            symbol: plans_by_symbol[symbol] for symbol in selection.selected_symbols
+        }
+
+        for symbol, result in tuple(evaluated.items()):
+            if result.candidate is None:
+                continue
+            snapshot = dict(result.decision_snapshot)
+            snapshot["portfolio_selection"] = {
+                "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+                "bucket": buckets[symbol],
+                "selected": symbol in selected_plans,
+                "reason_codes": list(selection.skipped_reasons.get(symbol, ())),
+                "pairwise_correlations": selection.pairwise_correlations.get(symbol, {}),
+                "limits": {
+                    "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
+                    "portfolio_planned_risk_fraction": str(
+                        MAX_PORTFOLIO_PLANNED_RISK_FRACTION
+                    ),
+                    "portfolio_gross_notional_fraction": str(
+                        MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION
+                    ),
+                    "positions_per_bucket": MAX_POSITIONS_PER_BUCKET,
+                    "technology_etfs": MAX_TECHNOLOGY_ETFS,
+                    "correlation_lookback_returns": CORRELATION_LOOKBACK_RETURNS,
+                    "maximum_pairwise_correlation": str(MAX_PAIRWISE_CORRELATION),
+                },
+            }
+            evaluated[symbol] = Evaluation(
+                result.candidate,
+                result.rejection_reasons,
+                snapshot,
+            )
 
         accepted = rejected = capacity_skipped = quarantined = 0
         for symbol in normalized_symbols:
             result = evaluated[symbol]
-            plan = selected_plan if symbol == selected_symbol else None
+            plan = selected_plans.get(symbol)
             if result.candidate is None:
                 status = "REJECTED"
                 rejected += 1
@@ -286,7 +360,15 @@ class ChampionDailyWorkflow:
             rejected=rejected,
             capacity_skipped=capacity_skipped,
             quarantined=quarantined,
-            published_plan_symbol=selected_symbol,
-            published_plan_hash=selected_plan.decision_hash if selected_plan else None,
+            published_plan_symbol=(selection.selected_symbols[0] if selected_plans else None),
+            published_plan_hash=(
+                selected_plans[selection.selected_symbols[0]].decision_hash
+                if selected_plans
+                else None
+            ),
             shadow_outcomes_matured=shadow_outcomes_matured,
+            published_plan_symbols=selection.selected_symbols,
+            published_plan_hashes=tuple(
+                selected_plans[symbol].decision_hash for symbol in selection.selected_symbols
+            ),
         )

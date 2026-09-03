@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
 
@@ -72,7 +74,7 @@ class PaperBootstrapReport:
 
 
 class PaperBootstrapWorkflow:
-    """Prove an isolated Paper account has no positions, open, or recent orders."""
+    """Prove broker positions and orders exactly match durable Paper ownership."""
 
     def __init__(self, broker: PaperBootstrapBroker) -> None:
         self._broker = broker
@@ -81,9 +83,22 @@ class PaperBootstrapWorkflow:
         self,
         *,
         observed_at: datetime,
+        expected_positions: Mapping[str, Decimal] | None = None,
+        known_open_orders: tuple[PaperOrderSemanticIdentity, ...] = (),
         known_terminal_recent_orders: tuple[PaperOrderSemanticIdentity, ...] = (),
     ) -> PaperBootstrapReport:
         _require_aware(observed_at)
+        expected = dict(expected_positions or {})
+        if any(
+            not symbol
+            or symbol != symbol.strip().upper()
+            or not quantity.is_finite()
+            or quantity <= 0
+            for symbol, quantity in expected.items()
+        ):
+            raise ValueError("Expected Paper positions are invalid.")
+        _validate_known_order_identities(known_open_orders, terminal=False)
+        _validate_known_order_identities(known_terminal_recent_orders, terminal=True)
         known_client_ids = tuple(
             identity.client_order_id for identity in known_terminal_recent_orders
         )
@@ -96,16 +111,6 @@ class PaperBootstrapWorkflow:
             or any(not value for value in (*known_client_ids, *known_broker_ids))
         ):
             raise ValueError("Known terminal recent-order identities are invalid.")
-        if any(
-            classify_order_status(identity.status)
-            not in {
-                AlpacaOrderStatusClass.FILLED,
-                AlpacaOrderStatusClass.TERMINAL_UNFILLED,
-                AlpacaOrderStatusClass.REPLACED,
-            }
-            for identity in known_terminal_recent_orders
-        ):
-            raise ValueError("Known recent-order identity is not terminal.")
         codes: list[str] = []
 
         account: AlpacaPaperAccount | None = None
@@ -148,28 +153,59 @@ class PaperBootstrapWorkflow:
             codes.append("RECENT_ORDER_READ_FAILED")
 
         open_page_complete = open_orders_complete and len(open_orders) < _OPEN_ORDER_LIMIT
-        recent_page_complete = (
-            recent_orders_complete and len(recent_orders) < _RECENT_ORDER_LIMIT
-        )
+        recent_page_complete = recent_orders_complete and len(recent_orders) < _RECENT_ORDER_LIMIT
         if open_orders_complete and not open_page_complete:
             codes.append("OPEN_ORDER_PAGE_INCOMPLETE")
         if recent_orders_complete and not recent_page_complete:
             codes.append("RECENT_ORDER_PAGE_INCOMPLETE")
-        if positions_complete and positions:
-            codes.append("PRE_ENTRY_POSITION_PRESENT")
-        if open_orders_complete and open_orders:
-            codes.append("PRE_ENTRY_OPEN_ORDER_PRESENT")
+        if positions_complete:
+            observed_positions: dict[str, Decimal] = {}
+            for position in positions:
+                if position.symbol in observed_positions:
+                    codes.append("PRE_ENTRY_POSITION_DUPLICATE")
+                observed_positions[position.symbol] = position.quantity
+            if observed_positions != expected:
+                codes.append(
+                    "PRE_ENTRY_POSITION_PRESENT"
+                    if not expected and observed_positions
+                    else "PRE_ENTRY_POSITION_MISMATCH"
+                )
+        open_orders_match = False
+        if open_orders_complete:
+            expected_open = {identity.client_order_id: identity for identity in known_open_orders}
+            observed_open_identities = tuple(
+                PaperOrderSemanticIdentity.from_order(order) for order in open_orders
+            )
+            observed_open = {
+                identity.client_order_id: identity for identity in observed_open_identities
+            }
+            if len(observed_open) != len(observed_open_identities):
+                codes.append("OPEN_ORDER_CLIENT_ID_DUPLICATE")
+            open_orders_match = (
+                len(observed_open) == len(observed_open_identities)
+                and observed_open == expected_open
+            )
+            if not open_orders_match:
+                codes.append(
+                    "PRE_ENTRY_OPEN_ORDER_PRESENT"
+                    if not expected_open and observed_open
+                    else "PRE_ENTRY_OPEN_ORDER_IDENTITY_MISMATCH"
+                )
         if recent_orders_complete:
             known = {
-                identity.client_order_id: identity
-                for identity in known_terminal_recent_orders
+                identity.client_order_id: identity for identity in known_terminal_recent_orders
             }
             observed_identities = tuple(
                 PaperOrderSemanticIdentity.from_order(order) for order in recent_orders
             )
-            observed = {
-                identity.client_order_id: identity for identity in observed_identities
-            }
+            if open_orders_match:
+                open_ids = {identity.client_order_id for identity in known_open_orders}
+                observed_identities = tuple(
+                    identity
+                    for identity in observed_identities
+                    if identity.client_order_id not in open_ids
+                )
+            observed = {identity.client_order_id: identity for identity in observed_identities}
             if len(observed) != len(observed_identities):
                 codes.append("RECENT_ORDER_CLIENT_ID_DUPLICATE")
             terminal = {
@@ -245,3 +281,26 @@ def _account_policy_eligible(account: AlpacaPaperAccount | None) -> bool:
 def _require_aware(value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("observed_at must be timezone-aware.")
+
+
+def _validate_known_order_identities(
+    identities: tuple[PaperOrderSemanticIdentity, ...], *, terminal: bool
+) -> None:
+    client_ids = tuple(identity.client_order_id for identity in identities)
+    broker_ids = tuple(identity.broker_order_id for identity in identities)
+    if (
+        len(client_ids) != len(set(client_ids))
+        or len(broker_ids) != len(set(broker_ids))
+        or any(not value for value in (*client_ids, *broker_ids))
+    ):
+        raise ValueError("Known Paper order identities are invalid.")
+    terminal_classes = {
+        AlpacaOrderStatusClass.FILLED,
+        AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+        AlpacaOrderStatusClass.REPLACED,
+    }
+    for identity in identities:
+        is_terminal = classify_order_status(identity.status) in terminal_classes
+        if is_terminal is not terminal:
+            kind = "terminal" if terminal else "open"
+            raise ValueError(f"Known Paper order identity is not {kind}.")

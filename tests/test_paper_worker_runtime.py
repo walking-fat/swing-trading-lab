@@ -47,9 +47,11 @@ from swing_trading_assistant.persistence import (
     BrokerCheckpointResult,
     ClaimableEntryPlan,
     ClaimedEntryIntent,
+    KnownOpenOrders,
     KnownTerminalRecentOrders,
     OutstandingDispatch,
     PendingEntryPlan,
+    PortfolioCommitment,
     PreEntryBrokerCheckpointDraft,
     RecoverablePaperExit,
     RecoverablePaperWork,
@@ -62,6 +64,16 @@ from swing_trading_assistant.planning import (
     build_paper_trade_plan,
 )
 from swing_trading_assistant.planning.champion import plan_snapshot
+from swing_trading_assistant.portfolio_policy import (
+    CHAMPION_PORTFOLIO_POLICY_VERSION,
+    CORRELATION_LOOKBACK_RETURNS,
+    MAX_ACTIVE_OR_PENDING_POSITIONS,
+    MAX_PAIRWISE_CORRELATION,
+    MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
+    MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+    MAX_POSITIONS_PER_BUCKET,
+    MAX_TECHNOLOGY_ETFS,
+)
 from swing_trading_assistant.providers import (
     MassiveError,
     MassiveTickerProfile,
@@ -79,6 +91,8 @@ INTENT_ID = UUID("44444444-4444-4444-8444-444444444444")
 DISPATCH_ID = UUID("55555555-5555-4555-8555-555555555555")
 ATTEMPT_ID = UUID("66666666-6666-4666-8666-666666666666")
 KNOWN_ORDERS_HASH = "a" * 64
+KNOWN_OPEN_ORDERS_HASH = "b" * 64
+PORTFOLIO_COMMITMENT_HASH = "c" * 64
 RECENT_SEMANTIC_HASH = canonical_hash(
     {"broker": "ALPACA_PAPER", "broker_observed_at": NOW, "orders": ()}
 )
@@ -161,6 +175,19 @@ class FakeRepository:
         self.recoverable: tuple[RecoverablePaperWork, ...] = ()
         self.recoverable_exits: tuple[RecoverablePaperExit, ...] = ()
         self.known_orders = KnownTerminalRecentOrders((), True, KNOWN_ORDERS_HASH, ())
+        self.known_open_orders = KnownOpenOrders((), True, KNOWN_OPEN_ORDERS_HASH, (), ())
+        self.commitment = PortfolioCommitment(
+            PORTFOLIO_ID,
+            {},
+            0,
+            (),
+            (),
+            (),
+            Decimal("0"),
+            Decimal("0"),
+            True,
+            PORTFOLIO_COMMITMENT_HASH,
+        )
         self.checkpoint = BrokerCheckpointResult(
             CHECKPOINT_ID,
             "CLEAR",
@@ -168,6 +195,8 @@ class FakeRepository:
             True,
             KNOWN_ORDERS_HASH,
             RECENT_SEMANTIC_HASH,
+            KNOWN_OPEN_ORDERS_HASH,
+            PORTFOLIO_COMMITMENT_HASH,
         )
         self.checkpoint_draft: PreEntryBrokerCheckpointDraft | None = None
         self.claim_plan: PaperTradePlan | None = None
@@ -199,6 +228,20 @@ class FakeRepository:
         self.events.append("list-known-orders")
         return self.known_orders
 
+    def list_known_open_orders(
+        self,
+        *,
+        portfolio_id: UUID,
+        observed_through: datetime,
+        limit: int = 500,
+    ) -> KnownOpenOrders:
+        self.events.append("list-known-open-orders")
+        return self.known_open_orders
+
+    def portfolio_commitment(self, *, portfolio_id: UUID) -> PortfolioCommitment:
+        self.events.append("portfolio-commitment")
+        return self.commitment
+
     def record_pre_entry_checkpoint(
         self,
         draft: PreEntryBrokerCheckpointDraft,
@@ -216,6 +259,8 @@ class FakeRepository:
         checkpoint_id: UUID,
         known_terminal_recent_orders_snapshot_hash: str,
         recent_order_semantic_snapshot_hash: str,
+        known_open_orders_snapshot_hash: str,
+        portfolio_commitment_snapshot_hash: str,
         activation_evidence_hash: str,
         initial_execution: PaperExecution,
         activated_at: datetime,
@@ -230,6 +275,8 @@ class FakeRepository:
                 known_terminal_recent_orders_snapshot_hash
             ),
             "recent_order_semantic_snapshot_hash": recent_order_semantic_snapshot_hash,
+            "known_open_orders_snapshot_hash": known_open_orders_snapshot_hash,
+            "portfolio_commitment_snapshot_hash": portfolio_commitment_snapshot_hash,
             "activation_evidence_hash": activation_evidence_hash,
             "initial_execution": initial_execution,
             "activated_at": activated_at,
@@ -322,6 +369,15 @@ class FixedProviderContext:
         return self.value
 
 
+class FixedCommitment:
+    def __init__(self, value: PortfolioCommitment) -> None:
+        self.value = value
+
+    def portfolio_commitment(self, *, portfolio_id: UUID) -> PortfolioCommitment:
+        assert portfolio_id == self.value.portfolio_id
+        return self.value
+
+
 class ClosableProvider:
     def __init__(self, name: str, events: list[str]) -> None:
         self.name = name
@@ -362,6 +418,7 @@ def _inputs(plan: PaperTradePlan, **changes: object) -> PaperBootstrapInputs:
         "candidate_plan": plan,
         "instrument_ids": {},
         "expected_positions": {},
+        "portfolio_commitment_snapshot_hash": PORTFOLIO_COMMITMENT_HASH,
         "market_session_open": True,
         "data_eligible": True,
         "event_eligible": True,
@@ -414,6 +471,26 @@ def _candidate_database_rows() -> dict[str, object]:
         "features": features,
         "candidate": candidate,
         "rejection_reasons": [],
+        "portfolio_selection": {
+            "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+            "bucket": "broad_market_etf",
+            "selected": True,
+            "reason_codes": [],
+            "pairwise_correlations": {},
+            "limits": {
+                "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
+                "portfolio_planned_risk_fraction": str(
+                    MAX_PORTFOLIO_PLANNED_RISK_FRACTION
+                ),
+                "portfolio_gross_notional_fraction": str(
+                    MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION
+                ),
+                "positions_per_bucket": MAX_POSITIONS_PER_BUCKET,
+                "technology_etfs": MAX_TECHNOLOGY_ETFS,
+                "correlation_lookback_returns": CORRELATION_LOOKBACK_RETURNS,
+                "maximum_pairwise_correlation": str(MAX_PAIRWISE_CORRELATION),
+            },
+        },
     }
     evaluation_hash = canonical_hash(evaluation_snapshot)
     input_hash = canonical_hash(
@@ -499,7 +576,7 @@ def _candidate_database_rows() -> dict[str, object]:
         "environment": "PAPER",
         "broker": "ALPACA_PAPER",
         "execution_mode": "JOURNAL_FIRST",
-        "policy_version": "champion-v1",
+        "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
     }
     return {
         "plan": row,
@@ -514,11 +591,12 @@ def _candidate_database_rows() -> dict[str, object]:
         ),
         "bars": tuple(reversed(bars_ascending)),
         "lifecycle": {
-            "competing_plan_count": 0,
-            "nonterminal_intent_count": 0,
-            "nonterminal_exit_count": 0,
+            "active_plan_count": 0,
+            "active_same_symbol_count": 0,
+            "active_other_session_count": 0,
+            "active_planned_risk": Decimal("0"),
+            "active_maximum_notional": Decimal("0"),
             "candidate_intent_count": 0,
-            "nonzero_internal_position_count": 0,
         },
         "breakers": (),
     }
@@ -915,7 +993,7 @@ def test_postgres_candidate_source_verifies_full_database_context() -> None:
     assert session.results == []
 
 
-@pytest.mark.parametrize("corruption", ("missing", "mismatch", "corrupt"))
+@pytest.mark.parametrize("corruption", ("missing", "mismatch", "corrupt", "selection"))
 def test_candidate_context_rejects_missing_mismatched_or_corrupt_facts(
     corruption: str,
 ) -> None:
@@ -926,12 +1004,24 @@ def test_candidate_context_rejects_missing_mismatched_or_corrupt_facts(
         plan = dict(rows["plan"])  # type: ignore[arg-type]
         plan["policy_version"] = "different-policy"
         rows["plan"] = plan
-    else:
+    elif corruption == "corrupt":
         bars = list(rows["bars"])  # type: ignore[arg-type]
         broken = dict(bars[0])
         broken["raw_content_hash"] = "f" * 64
         bars[0] = broken
         rows["bars"] = tuple(bars)
+    else:
+        plan = dict(rows["plan"])  # type: ignore[arg-type]
+        evaluation = dict(plan["evaluation_snapshot"])  # type: ignore[arg-type]
+        selection = dict(evaluation["portfolio_selection"])  # type: ignore[arg-type]
+        selection["unexpected"] = True
+        evaluation["portfolio_selection"] = selection
+        evaluation_hash = canonical_hash(evaluation)
+        plan["evaluation_snapshot"] = evaluation
+        plan["signal_snapshot"] = evaluation
+        plan["evaluation_decision_hash"] = evaluation_hash
+        plan["signal_decision_hash"] = evaluation_hash
+        rows["plan"] = plan
 
     assert _context_from_candidate_rows(rows) is None
 
@@ -949,17 +1039,16 @@ def test_candidate_context_marks_expired_lineage_stale() -> None:
     assert result.data_lineage_fresh is False
 
 
-def test_candidate_context_does_not_invent_empty_exposure_with_active_lifecycle() -> None:
+def test_candidate_context_rejects_same_symbol_active_lifecycle() -> None:
     rows = _candidate_database_rows()
     lifecycle = dict(rows["lifecycle"])  # type: ignore[arg-type]
-    lifecycle["nonterminal_exit_count"] = 1
+    lifecycle["active_plan_count"] = 1
+    lifecycle["active_same_symbol_count"] = 1
     rows["lifecycle"] = lifecycle
 
     result = _context_from_candidate_rows(rows)
 
     assert result is not None
-    assert result.expected_positions == {}
-    assert result.expected_positions_complete is False
     assert result.exposure_snapshot_complete is False
     assert result.exposure_eligible is False
 
@@ -1029,6 +1118,20 @@ def test_verified_candidate_context_preserves_sourced_negative_gates() -> None:
     result = VerifiedPaperCandidateContextSource(
         database=FixedDatabaseContext(database),
         provider=FixedProviderContext(provider),  # type: ignore[arg-type]
+        commitments=FixedCommitment(
+            PortfolioCommitment(
+                PORTFOLIO_ID,
+                {},
+                0,
+                (),
+                (),
+                (),
+                Decimal("0"),
+                Decimal("0"),
+                True,
+                PORTFOLIO_COMMITMENT_HASH,
+            )
+        ),
     ).inputs_for_candidate(plan=plan, now=NOW)
 
     assert result is not None
@@ -1136,6 +1239,20 @@ def test_verified_candidate_context_fails_closed_on_incomplete_db_fact() -> None
     result = VerifiedPaperCandidateContextSource(
         database=FixedDatabaseContext(database),
         provider=FixedProviderContext(provider),  # type: ignore[arg-type]
+        commitments=FixedCommitment(
+            PortfolioCommitment(
+                PORTFOLIO_ID,
+                {},
+                0,
+                (),
+                (),
+                (),
+                Decimal("0"),
+                Decimal("0"),
+                True,
+                PORTFOLIO_COMMITMENT_HASH,
+            )
+        ),
     ).inputs_for_candidate(plan=plan, now=NOW)
 
     assert result is None
@@ -1279,7 +1396,11 @@ def test_bootstrap_persists_exact_plan_notional_and_correlated_complete_reads() 
     result = adapter.run_preflight(now=NOW)
 
     assert broker.events == ["account", "positions", "orders", "orders"]
-    assert repository.events == ["list-known-orders", "checkpoint"]
+    assert repository.events == [
+        "list-known-orders",
+        "list-known-open-orders",
+        "checkpoint",
+    ]
     assert result.safe_for_new_entry is True
     assert result.candidate_plan == plan
     assert result.checkpoint_id == CHECKPOINT_ID
@@ -1298,8 +1419,14 @@ def test_bootstrap_persists_exact_plan_notional_and_correlated_complete_reads() 
     assert draft.known_terminal_recent_orders_snapshot_hash == KNOWN_ORDERS_HASH
     assert draft.known_terminal_recent_orders_observed_after == NOW - timedelta(days=7)
     assert draft.known_terminal_recent_orders_observed_through == NOW
+    assert draft.known_open_order_semantic_identities == ()
+    assert draft.known_open_orders_are_complete is True
+    assert draft.known_open_orders_snapshot_hash == KNOWN_OPEN_ORDERS_HASH
+    assert draft.portfolio_commitment_snapshot_hash == PORTFOLIO_COMMITMENT_HASH
     assert result.known_terminal_recent_orders_snapshot_hash == KNOWN_ORDERS_HASH
     assert result.recent_order_semantic_snapshot_hash == RECENT_SEMANTIC_HASH
+    assert result.known_open_orders_snapshot_hash == KNOWN_OPEN_ORDERS_HASH
+    assert result.portfolio_commitment_snapshot_hash == PORTFOLIO_COMMITMENT_HASH
 
 
 def test_triggered_claim_uses_exact_checkpoint_and_bound_activation_evidence() -> None:
@@ -1316,6 +1443,8 @@ def test_triggered_claim_uses_exact_checkpoint_and_bound_activation_evidence() -
         checkpoint_id=CHECKPOINT_ID,
         known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
         recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        known_open_orders_snapshot_hash=KNOWN_OPEN_ORDERS_HASH,
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
         candidate_plan=plan,
         gates=_gates(),
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
@@ -1334,6 +1463,8 @@ def test_triggered_claim_uses_exact_checkpoint_and_bound_activation_evidence() -
     assert values["decision_hash"] == plan.decision_hash
     assert values["known_terminal_recent_orders_snapshot_hash"] == KNOWN_ORDERS_HASH
     assert values["recent_order_semantic_snapshot_hash"] == RECENT_SEMANTIC_HASH
+    assert values["known_open_orders_snapshot_hash"] == KNOWN_OPEN_ORDERS_HASH
+    assert values["portfolio_commitment_snapshot_hash"] == PORTFOLIO_COMMITMENT_HASH
     assert len(str(values["activation_evidence_hash"])) == 64
 
 
@@ -1353,6 +1484,8 @@ def test_untriggered_quote_never_creates_an_active_claim() -> None:
         checkpoint_id=CHECKPOINT_ID,
         known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
         recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        known_open_orders_snapshot_hash=KNOWN_OPEN_ORDERS_HASH,
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
         candidate_plan=plan,
         gates=_gates(),
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
@@ -1378,6 +1511,8 @@ def test_ps_042_permanent_quote_rejection_is_durably_canceled_with_bound_evidenc
         checkpoint_id=CHECKPOINT_ID,
         known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
         recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        known_open_orders_snapshot_hash=KNOWN_OPEN_ORDERS_HASH,
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
         candidate_plan=plan,
         gates=_gates(),
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),

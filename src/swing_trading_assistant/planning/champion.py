@@ -10,6 +10,7 @@ from decimal import ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
 from swing_trading_assistant.ingestion import MarketSession
+from swing_trading_assistant.portfolio_policy import CHAMPION_PORTFOLIO_POLICY_VERSION
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
 
 CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
@@ -64,6 +65,7 @@ class PaperTradePlan:
     exit_lifecycle: ExitLifecycle
     setup_key: str
     decision_hash: str
+    portfolio_policy_version: str = CHAMPION_PORTFOLIO_POLICY_VERSION
     state: str = "PUBLISHED_NO_SUBMISSION"
 
 
@@ -127,6 +129,7 @@ def build_paper_trade_plan(
     canonical = {
         "strategy_id": STRATEGY_ID,
         "strategy_version": STRATEGY_VERSION,
+        "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
         "portfolio": CHAMPION_PORTFOLIO,
         "symbol": symbol,
         "side": "BUY_LONG",
@@ -153,6 +156,7 @@ def build_paper_trade_plan(
     return PaperTradePlan(
         strategy_id=STRATEGY_ID,
         strategy_version=STRATEGY_VERSION,
+        portfolio_policy_version=CHAMPION_PORTFOLIO_POLICY_VERSION,
         portfolio=CHAMPION_PORTFOLIO,
         symbol=symbol,
         side="BUY_LONG",
