@@ -63,9 +63,7 @@ class FakeMassive:
     def __init__(self) -> None:
         self.closed = False
 
-    def daily_bars_response(
-        self, symbol: str, start: date, end: date
-    ) -> MassiveDailyBarsResponse:
+    def daily_bars_response(self, symbol: str, start: date, end: date) -> MassiveDailyBarsResponse:
         raise AssertionError("The fake workflow must own no hidden provider reads.")
 
     def close(self) -> None:
@@ -120,11 +118,24 @@ class FakeWorkflow:
         )
 
 
+class FakeRepository:
+    def __init__(self, *, durable_processed: bool = False) -> None:
+        self.durable_processed = durable_processed
+        self.processed_checks: list[tuple[date, tuple[str, ...]]] = []
+
+    def has_processed_signal_session(
+        self, *, signal_session: date, symbols: tuple[str, ...]
+    ) -> bool:
+        self.processed_checks.append((signal_session, symbols))
+        return self.durable_processed
+
+
 def _factory(
     *,
     env: dict[str, str] | None = None,
     workflow: FakeWorkflow | None = None,
     cadence: ProcessLocalPlanOnlyCadence | None = None,
+    durable_processed: bool = False,
 ) -> tuple[
     DefaultWorkerRuntimeFactory,
     list[FakeMassive],
@@ -158,7 +169,7 @@ def _factory(
         env=VALID_ENV if env is None else env,
         massive_builder=build_massive,
         alpaca_builder=build_alpaca,
-        repository_builder=lambda settings: object(),  # type: ignore[arg-type]
+        repository_builder=lambda settings: FakeRepository(durable_processed=durable_processed),
         workflow_builder=lambda source, repository: selected_workflow,
         cadence=cadence,
     )
@@ -248,13 +259,25 @@ def test_successful_signal_session_is_idle_without_refetching_until_probe() -> N
     assert len(massive) == len(alpaca) == 1
 
 
+def test_ps_038_restart_uses_durable_session_without_refetching_bars() -> None:
+    factory, massive, alpaca, _, workflow = _factory(durable_processed=True)
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.IDLE
+    assert report.reason_codes == ("SIGNAL_SESSION_ALREADY_PROCESSED",)
+    assert report.submission_attempted is False
+    assert workflow.run_count == 0
+    assert massive == []
+    assert len(alpaca) == 1
+    assert alpaca[0].closed is True
+
+
 def test_success_probe_reads_calendar_but_does_not_refetch_same_universe() -> None:
     factory, massive, alpaca, _, workflow = _factory()
     run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
 
-    report = run_worker_cycle(
-        settings=_settings(), factory=factory, now=NOW + timedelta(hours=4)
-    )
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW + timedelta(hours=4))
 
     assert report.status == WorkerCycleStatus.IDLE
     assert report.reason_codes == ("SIGNAL_SESSION_ALREADY_PROCESSED",)
@@ -286,9 +309,7 @@ def test_failed_cycle_retry_is_deferred_until_bounded_interval() -> None:
 
 
 def test_plan_only_rejects_a_workflow_reporting_submission() -> None:
-    factory, massive, alpaca, _, _ = _factory(
-        workflow=FakeWorkflow(submission_attempted=True)
-    )
+    factory, massive, alpaca, _, _ = _factory(workflow=FakeWorkflow(submission_attempted=True))
 
     report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
 

@@ -169,9 +169,7 @@ def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
         )
     portfolio = PortfolioSnapshot(
         equity=_required_positive_decimal(env, "CHAMPION_PAPER_EQUITY"),
-        settled_unreserved_cash=_required_positive_decimal(
-            env, "CHAMPION_PAPER_SETTLED_CASH"
-        ),
+        settled_unreserved_cash=_required_positive_decimal(env, "CHAMPION_PAPER_SETTLED_CASH"),
     )
     return ChampionPlanOnlyInputs(symbols=symbols, portfolio=portfolio)
 
@@ -222,10 +220,16 @@ class ChampionPlanOnlyRunner:
             if self._cadence.already_processed(signal_session):
                 self._cadence.record_success(signal_session, now)
                 return PlanOnlyCycleResult(already_processed=True)
+            repository = self._repository_builder(self._settings)
+            if repository.has_processed_signal_session(
+                signal_session=signal_session,
+                symbols=self._inputs.symbols,
+            ):
+                self._cadence.record_success(signal_session, now)
+                return PlanOnlyCycleResult(already_processed=True)
             massive = self._massive_builder(
                 self._settings.massive_api_key, self._settings.massive_base_url
             )
-            repository = self._repository_builder(self._settings)
             workflow = self._workflow_builder(massive, repository)
             summary = workflow.run(
                 symbols=self._inputs.symbols,
@@ -236,9 +240,7 @@ class ChampionPlanOnlyRunner:
             )
             if summary.submission_attempted:
                 raise RuntimeError("PLAN_ONLY workflow reported an execution side effect.")
-            if (summary.published_plan_symbol is None) != (
-                summary.published_plan_hash is None
-            ):
+            if (summary.published_plan_symbol is None) != (summary.published_plan_hash is None):
                 raise RuntimeError("PLAN_ONLY workflow returned an incomplete plan identity.")
             if summary.signal_session != signal_session:
                 raise RuntimeError("PLAN_ONLY workflow returned the wrong signal session.")
@@ -327,16 +329,12 @@ def _calendar_windows(
             (now + _CALENDAR_LOOKAHEAD).date(),
         )
     )
-    completed = tuple(
-        session for session in calendar if now >= session.close_at + _BAR_CLOSE_DELAY
-    )
+    completed = tuple(session for session in calendar if now >= session.close_at + _BAR_CLOSE_DELAY)
     if len(completed) < _HISTORY_SESSION_COUNT:
         raise RuntimeError("Provider calendar lacks the required completed sessions.")
     signal_session = completed[-1]
     future = tuple(
-        session
-        for session in calendar
-        if session.session_date > signal_session.session_date
+        session for session in calendar if session.session_date > signal_session.session_date
     )
     if len(future) < 2:
         raise RuntimeError("Provider calendar lacks two activation sessions.")

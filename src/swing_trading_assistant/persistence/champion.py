@@ -6,7 +6,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any
 
@@ -35,9 +35,47 @@ class PersistedOutcome:
     quarantined: bool = False
 
 
+@dataclass(frozen=True, slots=True)
+class BarStoreResult:
+    conflict_session: str | None = None
+    revised_sessions: tuple[str, ...] = ()
+
+
 class PostgresChampionRepository:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
+
+    def has_processed_signal_session(
+        self, *, signal_session: date, symbols: tuple[str, ...]
+    ) -> bool:
+        """Return whether every configured symbol has a durable evaluation."""
+        expected = {symbol.strip().upper() for symbol in symbols}
+        if not expected or any(not symbol for symbol in expected):
+            raise ValueError("At least one non-empty symbol is required.")
+        with self._factory() as session:
+            processed = set(
+                session.execute(
+                    text(
+                        """
+                        SELECT instrument.symbol
+                        FROM strategy_evaluations AS evaluation
+                        JOIN instruments AS instrument
+                          ON instrument.id = evaluation.instrument_id
+                        JOIN strategy_versions AS strategy
+                          ON strategy.id = evaluation.strategy_version_id
+                        WHERE evaluation.signal_session = :signal_session
+                          AND strategy.strategy_id = :strategy_id
+                          AND strategy.version = :strategy_version
+                        """
+                    ),
+                    {
+                        "signal_session": signal_session,
+                        "strategy_id": STRATEGY_ID,
+                        "strategy_version": STRATEGY_VERSION,
+                    },
+                ).scalars()
+            )
+        return expected.issubset(processed)
 
     def persist_sensor_data(
         self,
@@ -97,7 +135,15 @@ class PostgresChampionRepository:
                     "payload": _json(payload_envelope),
                 },
             )
-            conflict = _store_bars(session, instrument_id, payload_id, bars)
+            store_result = _store_bars(session, instrument_id, payload_id, bars)
+            _audit_bar_revisions(
+                session,
+                symbol=symbol,
+                instrument_id=instrument_id,
+                sessions=store_result.revised_sessions,
+                occurred_at=now,
+            )
+            conflict = store_result.conflict_session
             if conflict is None:
                 return True
             _append_audit(
@@ -213,7 +259,15 @@ class PostgresChampionRepository:
                 },
             )
 
-            conflict = _store_bars(session, instrument_id, payload_id, bars)
+            store_result = _store_bars(session, instrument_id, payload_id, bars)
+            _audit_bar_revisions(
+                session,
+                symbol=symbol,
+                instrument_id=instrument_id,
+                sessions=store_result.revised_sessions,
+                occurred_at=now,
+            )
+            conflict = store_result.conflict_session
             if conflict is not None:
                 _append_audit(
                     session,
@@ -224,9 +278,7 @@ class PostgresChampionRepository:
                     data={"symbol": symbol, "session": conflict},
                     occurred_at=now,
                 )
-                return PersistedOutcome(
-                    evaluation_id, None, None, False, False, quarantined=True
-                )
+                return PersistedOutcome(evaluation_id, None, None, False, False, quarantined=True)
 
             session.execute(
                 text(
@@ -295,9 +347,7 @@ class PostgresChampionRepository:
                     data={"evaluation_key": evaluation_key, "new_decision_hash": decision_hash},
                     occurred_at=now,
                 )
-                return PersistedOutcome(
-                    evaluation_id, None, None, False, False, quarantined=True
-                )
+                return PersistedOutcome(evaluation_id, None, None, False, False, quarantined=True)
 
             inserted_evaluation = session.execute(
                 text(
@@ -530,25 +580,17 @@ def _store_bars(
     instrument_id: uuid.UUID,
     payload_id: uuid.UUID,
     bars: tuple[NormalizedDailyBar, ...],
-) -> str | None:
+) -> BarStoreResult:
+    revised_sessions: list[str] = []
     for normalized in bars:
-        existing_hash = session.execute(
-            text(
-                """
-                SELECT raw_content_hash FROM daily_bars
-                WHERE instrument_id = :instrument_id AND session_date = :session_date
-                  AND provider = :provider AND adjustment_basis = :adjustment_basis
-                """
-            ),
-            {
-                "instrument_id": instrument_id,
-                "session_date": normalized.bar.session,
-                "provider": normalized.provider,
-                "adjustment_basis": normalized.adjustment_basis,
-            },
-        ).scalar_one_or_none()
-        if existing_hash is not None and existing_hash != normalized.raw_content_hash:
-            return normalized.bar.session.isoformat()
+        existing = _load_stored_bar(session, instrument_id, normalized)
+        if existing is not None:
+            outcome = _handle_existing_bar(session, instrument_id, payload_id, normalized, existing)
+            if outcome == "CONFLICT":
+                return BarStoreResult(normalized.bar.session.isoformat())
+            if outcome == "REVISED":
+                revised_sessions.append(normalized.bar.session.isoformat())
+            continue
         inserted_hash = session.execute(
             text(
                 """
@@ -584,25 +626,132 @@ def _store_bars(
                 "raw_payload_id": payload_id,
             },
         ).scalar_one_or_none()
-        if existing_hash is None and inserted_hash is None:
-            concurrent_hash = session.execute(
-                text(
-                    """
-                    SELECT raw_content_hash FROM daily_bars
-                    WHERE instrument_id = :instrument_id AND session_date = :session_date
-                      AND provider = :provider AND adjustment_basis = :adjustment_basis
-                    """
-                ),
-                {
-                    "instrument_id": instrument_id,
-                    "session_date": normalized.bar.session,
-                    "provider": normalized.provider,
-                    "adjustment_basis": normalized.adjustment_basis,
-                },
-            ).scalar_one()
-            if concurrent_hash != normalized.raw_content_hash:
-                return normalized.bar.session.isoformat()
-    return None
+        if inserted_hash is None:
+            concurrent = _load_stored_bar(session, instrument_id, normalized)
+            if concurrent is None:
+                return BarStoreResult(normalized.bar.session.isoformat())
+            outcome = _handle_existing_bar(
+                session, instrument_id, payload_id, normalized, concurrent
+            )
+            if outcome == "CONFLICT":
+                return BarStoreResult(normalized.bar.session.isoformat())
+            if outcome == "REVISED":
+                revised_sessions.append(normalized.bar.session.isoformat())
+    return BarStoreResult(revised_sessions=tuple(revised_sessions))
+
+
+def _load_stored_bar(
+    session: Session,
+    instrument_id: uuid.UUID,
+    normalized: NormalizedDailyBar,
+) -> dict[str, Any] | None:
+    row = (
+        session.execute(
+            text(
+                """
+            SELECT open, high, low, close, volume, provider_timestamp,
+                   raw_content_hash, quality_status, is_complete
+            FROM daily_bars
+            WHERE instrument_id = :instrument_id AND session_date = :session_date
+              AND provider = :provider AND adjustment_basis = :adjustment_basis
+            """
+            ),
+            {
+                "instrument_id": instrument_id,
+                "session_date": normalized.bar.session,
+                "provider": normalized.provider,
+                "adjustment_basis": normalized.adjustment_basis,
+            },
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return dict(row) if row is not None else None
+
+
+def _handle_existing_bar(
+    session: Session,
+    instrument_id: uuid.UUID,
+    payload_id: uuid.UUID,
+    normalized: NormalizedDailyBar,
+    existing: dict[str, Any],
+) -> str:
+    existing_hash = str(existing["raw_content_hash"])
+    if (
+        len(existing_hash) != 64
+        or any(character not in "0123456789abcdef" for character in existing_hash)
+        or existing["quality_status"] != "VALID"
+        or existing["is_complete"] is not True
+    ):
+        return "CONFLICT"
+    facts_match = (
+        existing["open"] == normalized.bar.open
+        and existing["high"] == normalized.bar.high
+        and existing["low"] == normalized.bar.low
+        and existing["close"] == normalized.bar.close
+        and existing["volume"] == normalized.bar.volume
+        and existing["provider_timestamp"] == normalized.provider_timestamp
+    )
+    if existing_hash == normalized.raw_content_hash:
+        return "MATCH" if facts_match else "CONFLICT"
+    inserted_revision = session.execute(
+        text(
+            """
+            INSERT INTO daily_bar_revisions
+              (id, instrument_id, session_date, open, high, low, close, volume,
+               provider, adjustment_basis, provider_timestamp, observed_at,
+               raw_content_hash, raw_payload_id)
+            VALUES (:id, :instrument_id, :session_date, :open, :high, :low, :close,
+                    :volume, :provider, :adjustment_basis, :provider_timestamp,
+                    :observed_at, :raw_content_hash, :raw_payload_id)
+            ON CONFLICT
+              (instrument_id, session_date, provider, adjustment_basis, raw_content_hash)
+            DO NOTHING
+            RETURNING id
+            """
+        ),
+        {
+            "id": _id(
+                f"bar-revision:{instrument_id}:{normalized.bar.session}:"
+                f"{normalized.provider}:{normalized.adjustment_basis}:"
+                f"{normalized.raw_content_hash}"
+            ),
+            "instrument_id": instrument_id,
+            "session_date": normalized.bar.session,
+            "open": normalized.bar.open,
+            "high": normalized.bar.high,
+            "low": normalized.bar.low,
+            "close": normalized.bar.close,
+            "volume": normalized.bar.volume,
+            "provider": normalized.provider,
+            "adjustment_basis": normalized.adjustment_basis,
+            "provider_timestamp": normalized.provider_timestamp,
+            "observed_at": normalized.ingested_at,
+            "raw_content_hash": normalized.raw_content_hash,
+            "raw_payload_id": payload_id,
+        },
+    ).scalar_one_or_none()
+    return "REVISED" if inserted_revision is not None else "MATCH"
+
+
+def _audit_bar_revisions(
+    session: Session,
+    *,
+    symbol: str,
+    instrument_id: uuid.UUID,
+    sessions: tuple[str, ...],
+    occurred_at: datetime,
+) -> None:
+    for session_date in sessions:
+        _append_audit(
+            session,
+            action="DAILY_BAR_REVISION_OBSERVED",
+            entity_type="instrument",
+            entity_id=instrument_id,
+            idempotency_key=f"bar-revision:{symbol}:{session_date}:{occurred_at.isoformat()}",
+            data={"symbol": symbol, "session": session_date},
+            occurred_at=occurred_at,
+        )
 
 
 def _append_audit(

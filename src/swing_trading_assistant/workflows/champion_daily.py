@@ -38,6 +38,10 @@ class DailyBarsSource(Protocol):
 
 
 class ChampionRepository(Protocol):
+    def has_processed_signal_session(
+        self, *, signal_session: date, symbols: tuple[str, ...]
+    ) -> bool: ...
+
     def persist_sensor_data(
         self,
         *,

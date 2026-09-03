@@ -18,6 +18,7 @@ KNOWN_ORDERS_MIGRATION = (
 ORDER_SEMANTICS_MIGRATION = (
     ROOT / "migrations" / "versions" / "0009_ps026_recent_order_semantics.py"
 )
+BAR_REVISIONS_MIGRATION = ROOT / "migrations" / "versions" / "0010_ps038_daily_bar_revisions.py"
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -206,6 +207,51 @@ class M2MigrationTest(unittest.TestCase):
     def test_current_broker_order_semantics_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "ps026_order_semantics_migration", ORDER_SEMANTICS_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_daily_bar_revisions_are_append_only_and_preserve_normalized_facts(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0009_ps026_order_semantics:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE daily_bar_revisions", sql)
+        self.assertIn("instrument_id UUID NOT NULL", sql)
+        self.assertIn("session_date DATE NOT NULL", sql)
+        self.assertIn("provider VARCHAR(32) NOT NULL", sql)
+        self.assertIn("adjustment_basis VARCHAR(64) NOT NULL", sql)
+        self.assertIn("open NUMERIC(20, 8) NOT NULL", sql)
+        self.assertIn("high NUMERIC(20, 8) NOT NULL", sql)
+        self.assertIn("low NUMERIC(20, 8) NOT NULL", sql)
+        self.assertIn("close NUMERIC(20, 8) NOT NULL", sql)
+        self.assertIn("volume NUMERIC(24, 4) NOT NULL", sql)
+        self.assertIn("provider_timestamp TIMESTAMP WITH TIME ZONE NOT NULL", sql)
+        self.assertIn("raw_content_hash VARCHAR(64) NOT NULL", sql)
+        self.assertIn("raw_payload_id UUID NOT NULL", sql)
+        self.assertIn("observed_at TIMESTAMP WITH TIME ZONE NOT NULL", sql)
+        self.assertIn("CONSTRAINT uq_daily_bar_revisions_identity_hash UNIQUE", sql)
+        self.assertIn(
+            "FOREIGN KEY(instrument_id) REFERENCES instruments (id) ON DELETE RESTRICT",
+            sql,
+        )
+        self.assertIn(
+            "FOREIGN KEY(raw_payload_id) REFERENCES raw_provider_payloads (id) ON DELETE RESTRICT",
+            sql,
+        )
+        self.assertIn("CONSTRAINT ck_daily_bar_revisions_ohlcv CHECK", sql)
+        self.assertIn("raw_content_hash ~ '^[0-9a-f]{64}$'", sql)
+        self.assertIn("CREATE INDEX ix_daily_bar_revisions_identity_observed", sql)
+        self.assertIn("CREATE TRIGGER daily_bar_revisions_append_only", sql)
+        self.assertIn("CREATE TRIGGER daily_bar_revisions_no_truncate", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_daily_bar_revisions_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "ps038_daily_bar_revisions_migration", BAR_REVISIONS_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

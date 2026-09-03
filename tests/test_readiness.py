@@ -43,7 +43,7 @@ class _Engine:
 
 class ReadinessTest(unittest.TestCase):
     def test_readiness_tracks_the_current_migration_head(self) -> None:
-        self.assertEqual(ALEMBIC_HEAD, "0009_ps026_order_semantics")
+        self.assertEqual(ALEMBIC_HEAD, "0010_ps038_daily_bar_revisions")
 
     def test_current_database_is_ready(self) -> None:
         with patch(
