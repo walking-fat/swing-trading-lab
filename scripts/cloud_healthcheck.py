@@ -17,6 +17,7 @@ CONTAINERS = {
     "planner": "swing-trading-assistant-planner-1",
     "advisor": "swing-trading-assistant-advisor-1",
     "worker": "swing-trading-assistant-worker-1",
+    "notifier": "swing-trading-assistant-notifier-1",
 }
 
 EXPECTED_GATES = {
@@ -36,6 +37,12 @@ EXPECTED_GATES = {
         "APP_ENV": "paper",
         "PROVIDER_CONNECTIVITY_ENABLED": "true",
         "PAPER_ORDER_SUBMISSION_ENABLED": "true",
+        "LIVE_EXECUTION_ENABLED": "false",
+    },
+    "notifier": {
+        "NOTIFICATION_EMAIL_ENABLED": "true",
+        "PROVIDER_CONNECTIVITY_ENABLED": "false",
+        "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",
     },
 }
@@ -129,15 +136,24 @@ def collect_health() -> dict[str, Any]:
     checks["api_ready"] = _api_ready()
     checks["backup_fresh"] = _recent_backup()
 
-    for role in ("advisor", "planner", "worker"):
+    for role in ("advisor", "notifier", "planner", "worker"):
         environment = _container_environment(CONTAINERS[role])
         checks[f"{role}_gates"] = _gates_match(role, environment)
-        report = _latest_report(CONTAINERS[role], since="7m" if role == "advisor" else "2m")
+        report = _latest_report(
+            CONTAINERS[role],
+            since="7m" if role in {"advisor", "notifier"} else "2m",
+        )
         if role == "advisor":
             checks[f"{role}_heartbeat"] = bool(
                 report is not None
                 and report.get("status") in {"IDLE", "COMPLETE"}
                 and isinstance(report.get("report_created"), bool)
+            )
+        elif role == "notifier":
+            checks[f"{role}_heartbeat"] = bool(
+                report is not None
+                and report.get("status") in {"IDLE", "COMPLETE"}
+                and isinstance(report.get("enqueued"), int)
             )
         else:
             checks[f"{role}_heartbeat"] = bool(

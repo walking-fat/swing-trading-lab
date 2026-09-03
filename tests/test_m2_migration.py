@@ -30,6 +30,9 @@ SHADOW_OUTCOME_MIGRATION = (
 THREE_SLOT_MIGRATION = (
     ROOT / "migrations" / "versions" / "0015_three_slot_portfolio_policy.py"
 )
+NOTIFICATION_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0016_notification_outbox.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -403,6 +406,35 @@ class M2MigrationTest(unittest.TestCase):
     def test_three_slot_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "three_slot_migration", THREE_SLOT_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_notification_outbox_has_append_only_delivery_evidence(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0015_three_slot_policy:0016_notification_outbox",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE notification_outbox", sql)
+        self.assertIn("CREATE TABLE notification_delivery_events", sql)
+        self.assertIn("notification_delivery_events_append_only", sql)
+        self.assertIn("notification_delivery_events_no_truncate", sql)
+        self.assertIn("SMTP_SEND_STARTED", Path(
+            ROOT / "src" / "swing_trading_assistant" / "notifier.py"
+        ).read_text())
+        self.assertNotIn("order_intents", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_notification_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "notification_migration", NOTIFICATION_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

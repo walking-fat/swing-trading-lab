@@ -6,6 +6,7 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
+from datetime import datetime
 
 
 class ConfigurationError(ValueError):
@@ -54,6 +55,15 @@ class Settings:
     openai_max_output_tokens: int = 24000
     advisor_analysis_enabled: bool = False
     advisor_poll_seconds: int = 300
+    notification_email_enabled: bool = False
+    notification_poll_seconds: int = 300
+    smtp_host: str = "smtp.gmail.com"
+    smtp_port: int = 465
+    smtp_username: str | None = None
+    smtp_password: str | None = None
+    notification_email_from: str | None = None
+    notification_email_to: str | None = None
+    notification_email_not_before: str | None = None
     provider_connectivity_enabled: bool = False
     openai_research_enabled: bool = False
     paper_order_submission_enabled: bool = False
@@ -97,6 +107,25 @@ class Settings:
                 default=300,
                 name="ADVISOR_POLL_SECONDS",
             ),
+            notification_email_enabled=_as_bool(
+                source.get("NOTIFICATION_EMAIL_ENABLED")
+            ),
+            notification_poll_seconds=_as_positive_int(
+                source.get("NOTIFICATION_POLL_SECONDS"),
+                default=300,
+                name="NOTIFICATION_POLL_SECONDS",
+            ),
+            smtp_host=source.get("SMTP_HOST", "smtp.gmail.com").lower(),
+            smtp_port=_as_positive_int(
+                source.get("SMTP_PORT"), default=465, name="SMTP_PORT"
+            ),
+            smtp_username=source.get("SMTP_USERNAME") or None,
+            smtp_password=source.get("SMTP_PASSWORD") or None,
+            notification_email_from=source.get("NOTIFICATION_EMAIL_FROM") or None,
+            notification_email_to=source.get("NOTIFICATION_EMAIL_TO") or None,
+            notification_email_not_before=(
+                source.get("NOTIFICATION_EMAIL_NOT_BEFORE") or None
+            ),
             provider_connectivity_enabled=_as_bool(
                 source.get("PROVIDER_CONNECTIVITY_ENABLED")
             ),
@@ -126,6 +155,52 @@ class Settings:
             raise ConfigurationError(
                 "Advisor analysis requires OpenAI research to be enabled."
             )
+        if self.notification_email_enabled:
+            if self.smtp_host not in {
+                "smtp.gmail.com",
+                "email-smtp.us-west-2.amazonaws.com",
+            }:
+                raise ConfigurationError("SMTP_HOST is not approved for V1 notifications.")
+            if self.smtp_port != 465:
+                raise ConfigurationError(
+                    "V1 email notifications require SMTP over TLS on port 465."
+                )
+            missing_email = [
+                name
+                for name, value in (
+                    ("SMTP_USERNAME", self.smtp_username),
+                    ("SMTP_PASSWORD", self.smtp_password),
+                    ("NOTIFICATION_EMAIL_FROM", self.notification_email_from),
+                    ("NOTIFICATION_EMAIL_TO", self.notification_email_to),
+                    (
+                        "NOTIFICATION_EMAIL_NOT_BEFORE",
+                        self.notification_email_not_before,
+                    ),
+                )
+                if not value
+            ]
+            if missing_email:
+                raise ConfigurationError(
+                    "Email notifications are enabled but configuration is missing: "
+                    + ", ".join(missing_email)
+                )
+            for value in (self.notification_email_from, self.notification_email_to):
+                assert value is not None
+                if "@" not in value or any(character in value for character in "\r\n"):
+                    raise ConfigurationError("Notification email address is invalid.")
+            assert self.notification_email_not_before is not None
+            try:
+                not_before = datetime.fromisoformat(
+                    self.notification_email_not_before.replace("Z", "+00:00")
+                )
+            except ValueError as error:
+                raise ConfigurationError(
+                    "NOTIFICATION_EMAIL_NOT_BEFORE must be an ISO-8601 timestamp."
+                ) from error
+            if not_before.tzinfo is None:
+                raise ConfigurationError(
+                    "NOTIFICATION_EMAIL_NOT_BEFORE must include a timezone."
+                )
         if self.live_execution_enabled:
             raise ConfigurationError("Live execution is not implemented and must remain disabled.")
         if self.paper_order_submission_enabled:
@@ -172,9 +247,17 @@ class Settings:
             "alpaca_paper_api_key",
             "alpaca_paper_api_secret",
             "openai_api_key",
+            "smtp_password",
         ):
             values[key] = "configured" if values[key] else "missing"
         values["database_url"] = "configured"
+        values["smtp_username"] = "configured" if self.smtp_username else "missing"
+        values["notification_email_from"] = (
+            "configured" if self.notification_email_from else "missing"
+        )
+        values["notification_email_to"] = (
+            "configured" if self.notification_email_to else "missing"
+        )
         return values
 
 

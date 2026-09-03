@@ -92,7 +92,7 @@ release requirements for every strategy or execution change.
 3. Massive market-data ingestion and normalized market calendar
 4. Strategy evaluation and audited, plan-only Alpaca Paper vertical slice
 5. Reviewed Paper order lifecycle and autonomous submission gate
-6. Reconciliation, evaluation, notifications, and circuit breakers
+6. Reconciliation, evaluation, durable owner notifications, and circuit breakers
 7. Read-only dashboard for Today, Research, Paper Lab, and Reviews
 8. Robinhood read-only reconciliation and manual decision support
 9. Reconsider any Live automation only through a separate future decision

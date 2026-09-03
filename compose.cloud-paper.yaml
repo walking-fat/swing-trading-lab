@@ -36,3 +36,11 @@ services:
       PROVIDER_CONNECTIVITY_ENABLED: "false"
       PAPER_ORDER_SUBMISSION_ENABLED: "false"
       LIVE_EXECUTION_ENABLED: "false"
+
+  notifier:
+    environment:
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      LIVE_EXECUTION_ENABLED: "false"

@@ -118,6 +118,31 @@ services:
         condition: service_completed_successfully
     restart: unless-stopped
 
+  notifier:
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - path: .env.notification
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      APP_ENV: development
+      MASSIVE_API_KEY: ""
+      ALPACA_PAPER_API_KEY: ""
+      ALPACA_PAPER_API_SECRET: ""
+      OPENAI_API_KEY: ""
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      LIVE_EXECUTION_ENABLED: "false"
+    command: ["python", "-m", "swing_trading_assistant.notifier"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
   test:
     build:
       context: .

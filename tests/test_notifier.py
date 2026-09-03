@@ -1,0 +1,151 @@
+from __future__ import annotations
+
+import smtplib
+import uuid
+from datetime import UTC, date, datetime
+from typing import Any
+
+from swing_trading_assistant.config import Settings
+from swing_trading_assistant.notifier import (
+    PendingNotification,
+    render_advisor_email,
+    run_notification_cycle,
+)
+
+
+class _Repository:
+    def __init__(self, pending: PendingNotification | None) -> None:
+        self.pending = pending
+        self.enqueued = False
+        self.sent = False
+        self.failed: str | None = None
+
+    def enqueue_advisor_reports(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        assert len(recipient_hash) == 64
+        assert not_before.tzinfo is not None
+        assert now.tzinfo is not None
+        self.enqueued = True
+        return 1
+
+    def claim(self, *, now: datetime) -> PendingNotification | None:
+        assert now.tzinfo is not None
+        return self.pending
+
+    def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None:
+        assert notification is self.pending
+        assert now.tzinfo is not None
+        self.sent = True
+
+    def mark_failed(
+        self,
+        *,
+        notification: PendingNotification,
+        error_class: str,
+        now: datetime,
+    ) -> None:
+        assert notification is self.pending
+        assert now.tzinfo is not None
+        self.failed = error_class
+
+
+class _Sender:
+    def __init__(self, *, fail: bool = False) -> None:
+        self.fail = fail
+        self.messages: list[tuple[str, str]] = []
+
+    def send(self, *, subject: str, body: str) -> None:
+        if self.fail:
+            raise smtplib.SMTPException("provider details must not escape")
+        self.messages.append((subject, body))
+
+
+def _settings(**overrides: str) -> Settings:
+    values = {
+        "NOTIFICATION_EMAIL_ENABLED": "true",
+        "SMTP_USERNAME": "owner@example.com",
+        "SMTP_PASSWORD": "application-specific-secret",
+        "NOTIFICATION_EMAIL_FROM": "owner@example.com",
+        "NOTIFICATION_EMAIL_TO": "owner@example.com",
+        "NOTIFICATION_EMAIL_NOT_BEFORE": "2042-01-01T00:00:00Z",
+    }
+    values.update(overrides)
+    return Settings.from_env(values)
+
+
+def test_disabled_notifier_has_no_side_effects() -> None:
+    repository = _Repository(None)
+    result = run_notification_cycle(
+        settings=Settings.from_env({}),
+        repository=repository,
+        sender=None,
+        now=datetime(2042, 1, 2, tzinfo=UTC),
+    )
+    assert result.status == "IDLE"
+    assert result.reason_codes == ("EMAIL_NOTIFICATIONS_DISABLED",)
+    assert not repository.enqueued
+
+
+def test_notification_cycle_enqueues_and_sends_one_claim() -> None:
+    pending = PendingNotification(uuid.uuid4(), "subject", "body", 1)
+    repository = _Repository(pending)
+    sender = _Sender()
+    result = run_notification_cycle(
+        settings=_settings(),
+        repository=repository,
+        sender=sender,
+        now=datetime(2042, 1, 2, tzinfo=UTC),
+    )
+    assert result.status == "COMPLETE"
+    assert result.enqueued == 1
+    assert result.notification_id == str(pending.id)
+    assert repository.sent
+    assert repository.failed is None
+    assert sender.messages == [("subject", "body")]
+
+
+def test_smtp_failure_is_bounded_and_journaled_for_retry() -> None:
+    pending = PendingNotification(uuid.uuid4(), "subject", "body", 2)
+    repository = _Repository(pending)
+    result = run_notification_cycle(
+        settings=_settings(),
+        repository=repository,
+        sender=_Sender(fail=True),
+        now=datetime(2042, 1, 2, tzinfo=UTC),
+    )
+    assert result.status == "FAILED_CLOSED"
+    assert result.reason_codes == ("SMTP_DELIVERY_FAILED",)
+    assert repository.failed == "SMTP_DELIVERY_FAILED"
+    assert not repository.sent
+
+
+def test_advisor_email_is_a_bounded_digest_not_an_execution_instruction() -> None:
+    row: dict[str, Any] = {
+        "signal_session": date(2042, 1, 2),
+        "strategy_id": "champion-v1",
+        "strategy_version": "1.1.0",
+        "model": "test-model",
+        "prompt_version": "prompt-v1",
+        "input_tokens": 123,
+        "output_tokens": 456,
+        "report": {
+            "executive_summary": "Evidence remains incomplete.",
+            "paper_activity_summary": "No fills.",
+            "sample_sufficient_for_strategy_change": False,
+            "candidate_notes": [
+                {"symbol": "AAA", "deterministic_status": "ACCEPTED"},
+                {"symbol": "BBB", "deterministic_status": "REJECTED"},
+            ],
+            "strategy_observations": ["Observe more sessions."],
+            "risk_observations": [],
+            "data_quality_observations": ["No conflict."],
+            "next_review_actions": ["Wait for evidence."],
+        },
+    }
+    subject, body = render_advisor_email(row)
+    assert subject == "[Swing Paper] Daily evidence — 2042-01-02"
+    assert "ACCEPTED=1, REJECTED=1" in body
+    assert "Sample sufficient for strategy change: False" in body
+    assert "analysis, not an order instruction" in body
+    assert "AAA" not in body

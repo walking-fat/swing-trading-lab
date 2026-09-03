@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.notifier import PostgresNotificationRepository
 from swing_trading_assistant.persistence.champion import PostgresChampionRepository
 from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJournal
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
@@ -293,6 +294,110 @@ def test_shadow_candidate_outcomes_mature_once_at_exact_horizons() -> None:
         assert [row[0] for row in outcomes] == [1, 3, 5, 10]
         assert [row[2] for row in outcomes] == [2, 4, 6, 11]
         assert outcomes[-1][1] == Decimal("0.100000000000")
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresNotificationRepository(factory)
+    report_id = uuid.uuid4()
+    observed_at = datetime(2042, 1, 3, tzinfo=UTC)
+    try:
+        connection.execute(
+            text(
+                """
+                INSERT INTO advisor_reports
+                  (id, signal_session, as_of, strategy_id, strategy_version,
+                   model, reasoning_effort, prompt_version, source_set_hash,
+                   report_hash, response_id, report, input_tokens, output_tokens,
+                   created_at)
+                VALUES
+                  (:id, '2042-01-02', :as_of, 'champion-v1', '1.1.0',
+                   'test-model', 'medium', 'notification-test-v1', :source_hash,
+                   :report_hash, :response_id, CAST(:report AS jsonb), 10, 20,
+                   :created_at)
+                """
+            ),
+            {
+                "id": report_id,
+                "as_of": observed_at,
+                "source_hash": "e" * 64,
+                "report_hash": "f" * 64,
+                "response_id": f"response-{report_id}",
+                "report": """{
+                  "executive_summary": "test",
+                  "paper_activity_summary": "no fills",
+                  "candidate_notes": [],
+                  "strategy_observations": [],
+                  "risk_observations": [],
+                  "data_quality_observations": [],
+                  "next_review_actions": [],
+                  "sample_sufficient_for_strategy_change": false
+                }""",
+                "created_at": observed_at,
+            },
+        )
+        assert repository.enqueue_advisor_reports(
+            recipient_hash="a" * 64,
+            not_before=observed_at,
+            now=observed_at,
+        ) == 1
+        assert repository.enqueue_advisor_reports(
+            recipient_hash="a" * 64,
+            not_before=observed_at,
+            now=observed_at,
+        ) == 0
+        pending = repository.claim(now=observed_at)
+        assert pending is not None
+        assert pending.attempt == 1
+        repository.mark_sent(notification=pending, now=observed_at)
+        assert repository.claim(now=observed_at) is None
+        state, attempts, delivered_at = connection.execute(
+            text(
+                """
+                SELECT state, attempt_count, delivered_at
+                FROM notification_outbox WHERE source_id = :source_id
+                """
+            ),
+            {"source_id": report_id},
+        ).one()
+        assert (state, attempts) == ("SENT", 1)
+        assert delivered_at == observed_at
+        phases = connection.execute(
+            text(
+                """
+                SELECT phase FROM notification_delivery_events
+                WHERE notification_id = :notification_id ORDER BY phase
+                """
+            ),
+            {"notification_id": pending.id},
+        ).scalars().all()
+        assert phases == ["STARTED", "SUCCEEDED"]
+        with pytest.raises(DBAPIError):
+            connection.execute(
+                text(
+                    """
+                    UPDATE notification_delivery_events SET outcome_code = 'changed'
+                    WHERE notification_id = :notification_id
+                    """
+                ),
+                {"notification_id": pending.id},
+            )
     finally:
         outer.rollback()
         connection.close()

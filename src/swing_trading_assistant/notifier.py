@@ -1,0 +1,444 @@
+"""Durable, email-only owner notifications over stored advisor evidence."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import smtplib
+import ssl
+import time
+import uuid
+from collections import Counter
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from email.message import EmailMessage
+from typing import Any, Protocol
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
+
+from swing_trading_assistant.config import Settings
+from swing_trading_assistant.database import build_session_factory
+
+CLAIM_TTL = timedelta(minutes=10)
+MAX_BODY_CHARACTERS = 24_000
+
+
+@dataclass(frozen=True, slots=True)
+class PendingNotification:
+    id: uuid.UUID
+    subject: str
+    body: str
+    attempt: int
+
+
+@dataclass(frozen=True, slots=True)
+class NotificationCycleResult:
+    status: str
+    reason_codes: tuple[str, ...]
+    enqueued: int = 0
+    notification_id: str | None = None
+
+
+class NotificationRepository(Protocol):
+    def enqueue_advisor_reports(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
+    def claim(self, *, now: datetime) -> PendingNotification | None: ...
+
+    def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None: ...
+
+    def mark_failed(
+        self,
+        *,
+        notification: PendingNotification,
+        error_class: str,
+        now: datetime,
+    ) -> None: ...
+
+
+class EmailSender(Protocol):
+    def send(self, *, subject: str, body: str) -> None: ...
+
+
+class PostgresNotificationRepository:
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        self._factory = factory
+
+    def enqueue_advisor_reports(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        created = 0
+        with self._factory.begin() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT id, signal_session, strategy_id, strategy_version, model,
+                           prompt_version, report_hash, report, input_tokens,
+                           output_tokens, created_at
+                    FROM advisor_reports
+                    WHERE created_at >= :not_before
+                    ORDER BY signal_session DESC, created_at DESC
+                    """
+                ),
+                {"not_before": not_before.astimezone(UTC)},
+            ).mappings()
+            for row in rows:
+                report = row["report"]
+                if not isinstance(report, dict):
+                    continue
+                subject, body = render_advisor_email(dict(row))
+                dedupe_key = f"advisor:{row['report_hash']}:email:{recipient_hash}"
+                inserted = session.execute(
+                    text(
+                        """
+                        INSERT INTO notification_outbox
+                          (id, dedupe_key, source_type, source_id, priority, channel,
+                           recipient_hash, subject, body, state, attempt_count,
+                           next_attempt_at, created_at, updated_at)
+                        VALUES
+                          (:id, :dedupe_key, 'ADVISOR_REPORT', :source_id, 'P3',
+                           'EMAIL', :recipient_hash, :subject, :body, 'PENDING', 0,
+                           :now, :now, :now)
+                        ON CONFLICT (dedupe_key) DO NOTHING
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "dedupe_key": dedupe_key,
+                        "source_id": row["id"],
+                        "recipient_hash": recipient_hash,
+                        "subject": subject,
+                        "body": body,
+                        "now": now.astimezone(UTC),
+                    },
+                ).scalar_one_or_none()
+                created += int(inserted is not None)
+        return created
+
+    def claim(self, *, now: datetime) -> PendingNotification | None:
+        observed_at = now.astimezone(UTC)
+        claim_expires_at = observed_at + CLAIM_TTL
+        with self._factory.begin() as session:
+            row = session.execute(
+                text(
+                    """
+                    WITH candidate AS (
+                      SELECT id
+                      FROM notification_outbox
+                      WHERE attempt_count < 50
+                        AND (
+                          (state IN ('PENDING', 'RETRY') AND next_attempt_at <= :now)
+                          OR (state = 'SENDING' AND claim_expires_at <= :now)
+                        )
+                      ORDER BY priority, created_at, id
+                      FOR UPDATE SKIP LOCKED
+                      LIMIT 1
+                    )
+                    UPDATE notification_outbox AS notification
+                    SET state = 'SENDING',
+                        attempt_count = notification.attempt_count + 1,
+                        claim_expires_at = :claim_expires_at,
+                        updated_at = :now,
+                        last_error_class = NULL
+                    FROM candidate
+                    WHERE notification.id = candidate.id
+                    RETURNING notification.id, notification.subject, notification.body,
+                              notification.attempt_count
+                    """
+                ),
+                {"now": observed_at, "claim_expires_at": claim_expires_at},
+            ).mappings().one_or_none()
+            if row is None:
+                return None
+            session.execute(
+                text(
+                    """
+                    INSERT INTO notification_delivery_events
+                      (id, notification_id, attempt, phase, outcome_code, occurred_at)
+                    VALUES (:id, :notification_id, :attempt, 'STARTED',
+                            'SMTP_SEND_STARTED', :now)
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "notification_id": row["id"],
+                    "attempt": row["attempt_count"],
+                    "now": observed_at,
+                },
+            )
+            return PendingNotification(
+                id=row["id"],
+                subject=str(row["subject"]),
+                body=str(row["body"]),
+                attempt=int(row["attempt_count"]),
+            )
+
+    def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None:
+        observed_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            updated = session.execute(
+                text(
+                    """
+                    UPDATE notification_outbox
+                    SET state = 'SENT', delivered_at = :now, claim_expires_at = NULL,
+                        updated_at = :now, last_error_class = NULL
+                    WHERE id = :id AND state = 'SENDING' AND attempt_count = :attempt
+                    RETURNING id
+                    """
+                ),
+                {"id": notification.id, "attempt": notification.attempt, "now": observed_at},
+            ).scalar_one_or_none()
+            if updated is None:
+                raise RuntimeError("Notification claim no longer matches.")
+            self._append_event(
+                session,
+                notification=notification,
+                phase="SUCCEEDED",
+                outcome_code="SMTP_ACCEPTED",
+                now=observed_at,
+            )
+
+    def mark_failed(
+        self,
+        *,
+        notification: PendingNotification,
+        error_class: str,
+        now: datetime,
+    ) -> None:
+        observed_at = now.astimezone(UTC)
+        delay_minutes = min(60, 2 ** min(notification.attempt, 5))
+        with self._factory.begin() as session:
+            updated = session.execute(
+                text(
+                    """
+                    UPDATE notification_outbox
+                    SET state = 'RETRY', next_attempt_at = :next_attempt_at,
+                        claim_expires_at = NULL, updated_at = :now,
+                        last_error_class = :error_class
+                    WHERE id = :id AND state = 'SENDING' AND attempt_count = :attempt
+                    RETURNING id
+                    """
+                ),
+                {
+                    "id": notification.id,
+                    "attempt": notification.attempt,
+                    "error_class": error_class,
+                    "now": observed_at,
+                    "next_attempt_at": observed_at + timedelta(minutes=delay_minutes),
+                },
+            ).scalar_one_or_none()
+            if updated is None:
+                raise RuntimeError("Notification claim no longer matches.")
+            self._append_event(
+                session,
+                notification=notification,
+                phase="FAILED",
+                outcome_code=error_class,
+                now=observed_at,
+            )
+
+    @staticmethod
+    def _append_event(
+        session: Session,
+        *,
+        notification: PendingNotification,
+        phase: str,
+        outcome_code: str,
+        now: datetime,
+    ) -> None:
+        session.execute(
+            text(
+                """
+                INSERT INTO notification_delivery_events
+                  (id, notification_id, attempt, phase, outcome_code, occurred_at)
+                VALUES (:id, :notification_id, :attempt, :phase, :outcome_code, :now)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "notification_id": notification.id,
+                "attempt": notification.attempt,
+                "phase": phase,
+                "outcome_code": outcome_code,
+                "now": now,
+            },
+        )
+
+
+class SmtpEmailSender:
+    def __init__(self, settings: Settings) -> None:
+        assert settings.smtp_username
+        assert settings.smtp_password
+        assert settings.notification_email_from
+        assert settings.notification_email_to
+        self._host = settings.smtp_host
+        self._port = settings.smtp_port
+        self._username = settings.smtp_username
+        self._password = settings.smtp_password
+        self._sender = settings.notification_email_from
+        self._recipient = settings.notification_email_to
+
+    def send(self, *, subject: str, body: str) -> None:
+        message = EmailMessage()
+        message["Subject"] = subject
+        message["From"] = self._sender
+        message["To"] = self._recipient
+        message.set_content(body)
+        with smtplib.SMTP_SSL(
+            self._host,
+            self._port,
+            timeout=20,
+            context=ssl.create_default_context(),
+        ) as smtp:
+            smtp.login(self._username, self._password)
+            smtp.send_message(message)
+
+
+def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
+    report = row["report"]
+    if not isinstance(report, dict):
+        raise ValueError("Advisor report must be an object.")
+    signal_session = str(row["signal_session"])
+    notes = report.get("candidate_notes", [])
+    statuses = Counter(
+        str(note.get("deterministic_status", "UNKNOWN"))
+        for note in notes
+        if isinstance(note, dict)
+    )
+    lines = [
+        f"Swing Trading Assistant — daily Paper evidence report ({signal_session})",
+        "",
+        f"Strategy: {row['strategy_id']} {row['strategy_version']}",
+        f"Model/prompt: {row['model']} / {row['prompt_version']}",
+        f"Candidate coverage: {len(notes)}; statuses: {_format_counts(statuses)}",
+        "Sample sufficient for strategy change: "
+        f"{bool(report.get('sample_sufficient_for_strategy_change', False))}",
+        f"API tokens: {row['input_tokens']} input / {row['output_tokens']} output",
+        "",
+        "Executive summary",
+        _bounded_text(report.get("executive_summary")),
+        "",
+        "Paper activity",
+        _bounded_text(report.get("paper_activity_summary")),
+    ]
+    for heading, key in (
+        ("Strategy observations", "strategy_observations"),
+        ("Risk observations", "risk_observations"),
+        ("Data quality", "data_quality_observations"),
+        ("Next review actions", "next_review_actions"),
+    ):
+        lines.extend(("", heading))
+        lines.extend(_format_items(report.get(key)))
+    lines.extend(
+        (
+            "",
+            "The complete candidate-level report remains in the private PostgreSQL "
+            "evidence store and local-only API. This email is analysis, not an order "
+            "instruction. Real-account execution remains manual.",
+        )
+    )
+    body = "\n".join(lines)
+    return f"[Swing Paper] Daily evidence — {signal_session}", body[:MAX_BODY_CHARACTERS]
+
+
+def run_notification_cycle(
+    *,
+    settings: Settings,
+    repository: NotificationRepository,
+    sender: EmailSender | None,
+    now: datetime,
+) -> NotificationCycleResult:
+    if not settings.notification_email_enabled:
+        return NotificationCycleResult("IDLE", ("EMAIL_NOTIFICATIONS_DISABLED",))
+    if sender is None:
+        return NotificationCycleResult("FAILED_CLOSED", ("EMAIL_SENDER_UNAVAILABLE",))
+    assert settings.notification_email_to is not None
+    assert settings.notification_email_not_before is not None
+    recipient_hash = hashlib.sha256(
+        settings.notification_email_to.strip().lower().encode()
+    ).hexdigest()
+    not_before = datetime.fromisoformat(
+        settings.notification_email_not_before.replace("Z", "+00:00")
+    )
+    try:
+        enqueued = repository.enqueue_advisor_reports(
+            recipient_hash=recipient_hash,
+            not_before=not_before,
+            now=now,
+        )
+        notification = repository.claim(now=now)
+        if notification is None:
+            return NotificationCycleResult("IDLE", ("NO_PENDING_NOTIFICATION",), enqueued)
+        try:
+            sender.send(subject=notification.subject, body=notification.body)
+        except (OSError, smtplib.SMTPException):
+            repository.mark_failed(
+                notification=notification,
+                error_class="SMTP_DELIVERY_FAILED",
+                now=now,
+            )
+            return NotificationCycleResult(
+                "FAILED_CLOSED",
+                ("SMTP_DELIVERY_FAILED",),
+                enqueued,
+                str(notification.id),
+            )
+        repository.mark_sent(notification=notification, now=now)
+        return NotificationCycleResult(
+            "COMPLETE", (), enqueued, str(notification.id)
+        )
+    except Exception:
+        return NotificationCycleResult("FAILED_CLOSED", ("NOTIFICATION_CYCLE_FAILED",))
+
+
+def run_notification_loop(
+    *,
+    settings: Settings,
+    repository: NotificationRepository,
+    sender: EmailSender | None,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    sleep: Callable[[float], None] = time.sleep,
+    emit: Callable[[str], None] = print,
+    max_cycles: int | None = None,
+) -> None:
+    completed = 0
+    while max_cycles is None or completed < max_cycles:
+        result = run_notification_cycle(
+            settings=settings,
+            repository=repository,
+            sender=sender,
+            now=clock(),
+        )
+        emit(json.dumps(asdict(result), sort_keys=True))
+        completed += 1
+        if max_cycles is None or completed < max_cycles:
+            sleep(float(settings.notification_poll_seconds))
+
+
+def main() -> None:
+    settings = Settings.from_env()
+    repository = PostgresNotificationRepository(build_session_factory(settings))
+    sender = SmtpEmailSender(settings) if settings.notification_email_enabled else None
+    run_notification_loop(settings=settings, repository=repository, sender=sender)
+
+
+def _bounded_text(value: object, limit: int = 4_000) -> str:
+    return str(value or "Not available.")[:limit]
+
+
+def _format_items(value: object) -> list[str]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return ["- Not available."]
+    return [f"- {_bounded_text(item, 2_000)}" for item in value] or ["- None recorded."]
+
+
+def _format_counts(counts: Counter[str]) -> str:
+    return ", ".join(f"{key}={counts[key]}" for key in sorted(counts)) or "none"
+
+
+if __name__ == "__main__":
+    main()

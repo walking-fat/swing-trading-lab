@@ -10,6 +10,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.openai_reasoning_effort, "medium")
         self.assertFalse(settings.provider_connectivity_enabled)
         self.assertFalse(settings.advisor_analysis_enabled)
+        self.assertFalse(settings.notification_email_enabled)
         self.assertFalse(settings.paper_order_submission_enabled)
         self.assertFalse(settings.live_execution_enabled)
 
@@ -95,6 +96,52 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(settings.paper_order_submission_enabled)
 
     def test_safe_summary_never_returns_secret_values(self) -> None:
-        settings = Settings.from_env({"MASSIVE_API_KEY": "super-secret"})
+        settings = Settings.from_env(
+            {"MASSIVE_API_KEY": "super-secret", "SMTP_PASSWORD": "mail-secret"}
+        )
         self.assertEqual(settings.safe_summary()["massive_api_key"], "configured")
         self.assertNotIn("super-secret", str(settings.safe_summary()))
+        self.assertNotIn("mail-secret", str(settings.safe_summary()))
+
+    def test_email_notifications_require_tls_and_complete_configuration(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "configuration is missing"):
+            Settings.from_env({"NOTIFICATION_EMAIL_ENABLED": "true"})
+        with self.assertRaisesRegex(ConfigurationError, "SMTP_HOST"):
+            Settings.from_env(
+                {
+                    "NOTIFICATION_EMAIL_ENABLED": "true",
+                    "SMTP_HOST": "example.invalid",
+                    "SMTP_USERNAME": "owner@example.com",
+                    "SMTP_PASSWORD": "secret",
+                    "NOTIFICATION_EMAIL_FROM": "owner@example.com",
+                    "NOTIFICATION_EMAIL_TO": "owner@example.com",
+                    "NOTIFICATION_EMAIL_NOT_BEFORE": "2042-01-01T00:00:00Z",
+                }
+            )
+        with self.assertRaisesRegex(ConfigurationError, "port 465"):
+            Settings.from_env(
+                {
+                    "NOTIFICATION_EMAIL_ENABLED": "true",
+                    "SMTP_PORT": "587",
+                    "SMTP_USERNAME": "owner@example.com",
+                    "SMTP_PASSWORD": "secret",
+                    "NOTIFICATION_EMAIL_FROM": "owner@example.com",
+                    "NOTIFICATION_EMAIL_TO": "owner@example.com",
+                    "NOTIFICATION_EMAIL_NOT_BEFORE": "2042-01-01T00:00:00Z",
+                }
+            )
+
+    def test_notifier_can_be_enabled_without_broker_or_openai_credentials(self) -> None:
+        settings = Settings.from_env(
+            {
+                "NOTIFICATION_EMAIL_ENABLED": "true",
+                "SMTP_USERNAME": "owner@example.com",
+                "SMTP_PASSWORD": "secret",
+                "NOTIFICATION_EMAIL_FROM": "owner@example.com",
+                "NOTIFICATION_EMAIL_TO": "owner@example.com",
+                "NOTIFICATION_EMAIL_NOT_BEFORE": "2042-01-01T00:00:00Z",
+            }
+        )
+        self.assertTrue(settings.notification_email_enabled)
+        self.assertFalse(settings.provider_connectivity_enabled)
+        self.assertFalse(settings.openai_research_enabled)
