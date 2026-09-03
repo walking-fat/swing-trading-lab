@@ -12,3 +12,5 @@ data
 postgres-data
 node_modules
 .next
+._*
+**/._*

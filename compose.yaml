@@ -3,6 +3,7 @@ name: swing-trading-assistant
 services:
   postgres:
     image: postgres:16-bookworm
+    restart: unless-stopped
     environment:
       POSTGRES_DB: swing
       POSTGRES_USER: swing
@@ -41,6 +42,15 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      MASSIVE_API_KEY: ""
+      ALPACA_PAPER_API_KEY: ""
+      ALPACA_PAPER_API_SECRET: ""
+      OPENAI_API_KEY: ""
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      LIVE_EXECUTION_ENABLED: "false"
     ports:
       - "127.0.0.1:8000:8000"
     depends_on:
@@ -58,6 +68,51 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
     command: ["python", "-m", "swing_trading_assistant.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  planner:
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      APP_ENV: development
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      LIVE_EXECUTION_ENABLED: "false"
+    command: ["python", "-m", "swing_trading_assistant.worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+  advisor:
+    build:
+      context: .
+      target: runtime
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      APP_ENV: development
+      MASSIVE_API_KEY: ""
+      ALPACA_PAPER_API_KEY: ""
+      ALPACA_PAPER_API_SECRET: ""
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      LIVE_EXECUTION_ENABLED: "false"
+    command: ["python", "-m", "swing_trading_assistant.advisor"]
     depends_on:
       migrate:
         condition: service_completed_successfully

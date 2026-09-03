@@ -1,0 +1,10 @@
+[Unit]
+Description=Swing Trading Assistant independent health check
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/swing-trading-assistant
+ExecStart=/usr/bin/python3 /opt/swing-trading-assistant/scripts/cloud_healthcheck.py

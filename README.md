@@ -76,6 +76,7 @@ release requirements for every strategy or execution change.
 - [M1 Low-Level Design](docs/08-m1-low-level-design.md)
 - [Paper Safety Scenario Catalog](docs/10-paper-safety-scenario-catalog.md)
 - [Offline Verification Report](docs/11-offline-verification-report.md)
+- [Cloud Operations Runbook](docs/setup/cloud-operations.md)
 - [External Account Setup](docs/setup/external-account-checklist.md)
 - [Local Development Setup](docs/setup/local-development.md)
 - [Architecture Decision Records](docs/decisions/README.md)

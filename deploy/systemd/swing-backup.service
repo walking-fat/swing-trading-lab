@@ -1,0 +1,11 @@
+[Unit]
+Description=Swing Trading Assistant validated PostgreSQL backup
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/swing-trading-assistant
+UMask=0077
+ExecStart=/usr/bin/python3 /opt/swing-trading-assistant/scripts/cloud_backup.py

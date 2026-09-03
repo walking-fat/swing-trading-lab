@@ -20,6 +20,7 @@ ORDER_SEMANTICS_MIGRATION = (
 )
 BAR_REVISIONS_MIGRATION = ROOT / "migrations" / "versions" / "0010_ps038_daily_bar_revisions.py"
 PORTFOLIO_SEED_MIGRATION = ROOT / "migrations" / "versions" / "0011_seed_champion_portfolio.py"
+ADVISOR_REPORT_MIGRATION = ROOT / "migrations" / "versions" / "0012_advisor_reports.py"
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -279,6 +280,29 @@ class M2MigrationTest(unittest.TestCase):
     def test_champion_paper_portfolio_seed_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "champion_paper_portfolio_seed_migration", PORTFOLIO_SEED_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_advisor_reports_are_append_only_and_execution_independent(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0011_seed_champion_portfolio:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE advisor_reports", sql)
+        self.assertIn("uq_advisor_reports_session_model_prompt", sql)
+        self.assertIn("CREATE TRIGGER advisor_reports_append_only", sql)
+        self.assertIn("CREATE TRIGGER advisor_reports_no_truncate", sql)
+        self.assertNotIn("order_intents", sql)
+        self.assertNotIn("broker_orders", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_advisor_report_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "advisor_report_migration", ADVISOR_REPORT_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

@@ -9,6 +9,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.openai_model, "gpt-5.6-sol")
         self.assertEqual(settings.openai_reasoning_effort, "medium")
         self.assertFalse(settings.provider_connectivity_enabled)
+        self.assertFalse(settings.advisor_analysis_enabled)
         self.assertFalse(settings.paper_order_submission_enabled)
         self.assertFalse(settings.live_execution_enabled)
 
@@ -78,6 +79,20 @@ class SettingsTest(unittest.TestCase):
     def test_enabled_connectivity_requires_credentials(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "credentials are missing"):
             Settings.from_env({"PROVIDER_CONNECTIVITY_ENABLED": "true"})
+
+    def test_advisor_requires_openai_but_not_broker_connectivity(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "requires OpenAI"):
+            Settings.from_env({"ADVISOR_ANALYSIS_ENABLED": "true"})
+        settings = Settings.from_env(
+            {
+                "ADVISOR_ANALYSIS_ENABLED": "true",
+                "OPENAI_RESEARCH_ENABLED": "true",
+                "OPENAI_API_KEY": "configured",
+            }
+        )
+        self.assertTrue(settings.advisor_analysis_enabled)
+        self.assertFalse(settings.provider_connectivity_enabled)
+        self.assertFalse(settings.paper_order_submission_enabled)
 
     def test_safe_summary_never_returns_secret_values(self) -> None:
         settings = Settings.from_env({"MASSIVE_API_KEY": "super-secret"})

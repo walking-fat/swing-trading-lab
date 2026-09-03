@@ -208,10 +208,12 @@ class ChampionDailyWorkflow:
                 status = "REJECTED"
                 rejected += 1
             else:
-                status = "ACCEPTED"
                 accepted += 1
-            if result.candidate is not None and plan is None:
-                capacity_skipped += 1
+                if plan is None:
+                    status = "CAPACITY_SKIPPED"
+                    capacity_skipped += 1
+                else:
+                    status = "ACCEPTED"
             persisted = self._repository.persist_outcome(
                 symbol=symbol,
                 sessions=sessions,

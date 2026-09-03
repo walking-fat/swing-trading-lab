@@ -52,6 +52,8 @@ class Settings:
     openai_model: str = "gpt-5.6-sol"
     openai_reasoning_effort: str = "medium"
     openai_max_output_tokens: int = 2000
+    advisor_analysis_enabled: bool = False
+    advisor_poll_seconds: int = 300
     provider_connectivity_enabled: bool = False
     openai_research_enabled: bool = False
     paper_order_submission_enabled: bool = False
@@ -87,6 +89,14 @@ class Settings:
                 default=2000,
                 name="OPENAI_MAX_OUTPUT_TOKENS",
             ),
+            advisor_analysis_enabled=_as_bool(
+                source.get("ADVISOR_ANALYSIS_ENABLED")
+            ),
+            advisor_poll_seconds=_as_positive_int(
+                source.get("ADVISOR_POLL_SECONDS"),
+                default=300,
+                name="ADVISOR_POLL_SECONDS",
+            ),
             provider_connectivity_enabled=_as_bool(
                 source.get("PROVIDER_CONNECTIVITY_ENABLED")
             ),
@@ -108,15 +118,14 @@ class Settings:
             )
         if self.openai_base_url.rstrip("/") != "https://api.openai.com/v1":
             raise ConfigurationError("V1 OpenAI requests must use the official API endpoint.")
-        if self.openai_research_enabled:
-            if not self.provider_connectivity_enabled:
-                raise ConfigurationError(
-                    "OpenAI research requires provider connectivity to be enabled."
-                )
-            if not self.openai_api_key:
-                raise ConfigurationError(
-                    "OpenAI research is enabled but OPENAI_API_KEY is missing."
-                )
+        if self.openai_research_enabled and not self.openai_api_key:
+            raise ConfigurationError(
+                "OpenAI research is enabled but OPENAI_API_KEY is missing."
+            )
+        if self.advisor_analysis_enabled and not self.openai_research_enabled:
+            raise ConfigurationError(
+                "Advisor analysis requires OpenAI research to be enabled."
+            )
         if self.live_execution_enabled:
             raise ConfigurationError("Live execution is not implemented and must remain disabled.")
         if self.paper_order_submission_enabled:

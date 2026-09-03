@@ -3,6 +3,7 @@
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 
+from swing_trading_assistant.advisor import latest_advisor_report
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.readiness import check_database, provider_configuration
 
@@ -28,3 +29,11 @@ def ready() -> JSONResponse:
         "live_execution_enabled": settings.live_execution_enabled,
     }
     return JSONResponse(body, status_code=200 if database.status == "ready" else 503)
+
+
+@app.get("/advisor/latest", response_model=None)
+def advisor_latest() -> JSONResponse:
+    report = latest_advisor_report(settings)
+    if report is None:
+        return JSONResponse({"status": "not_available"}, status_code=404)
+    return JSONResponse({"status": "available", "advisor_report": report})

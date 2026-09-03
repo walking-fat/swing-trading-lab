@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily Swing Trading Assistant PostgreSQL backup
+
+[Timer]
+OnCalendar=*-*-* 08:30:00 UTC
+Persistent=true
+RandomizedDelaySec=120
+Unit=swing-backup.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,35 @@
+services:
+  api:
+    environment:
+      ALPACA_TRADING_BASE_URL: https://paper-api.alpaca.markets
+      LIVE_EXECUTION_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+
+  worker:
+    environment:
+      ALPACA_TRADING_BASE_URL: https://paper-api.alpaca.markets
+      APP_ENV: paper
+      LIVE_EXECUTION_ENABLED: "false"
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "true"
+      PROVIDER_CONNECTIVITY_ENABLED: "true"
+
+  planner:
+    environment:
+      ALPACA_TRADING_BASE_URL: https://paper-api.alpaca.markets
+      APP_ENV: development
+      LIVE_EXECUTION_ENABLED: "false"
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      PROVIDER_CONNECTIVITY_ENABLED: "true"
+
+  advisor:
+    environment:
+      ADVISOR_ANALYSIS_ENABLED: "true"
+      OPENAI_RESEARCH_ENABLED: "true"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      LIVE_EXECUTION_ENABLED: "false"

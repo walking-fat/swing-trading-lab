@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0011_seed_champion_portfolio"
+ALEMBIC_HEAD = "0012_advisor_reports"
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,7 +41,15 @@ def check_database(settings: Settings) -> DatabaseReadiness:
 
 def provider_configuration(settings: Settings) -> dict[str, str]:
     if not settings.provider_connectivity_enabled:
-        return {"massive": "disabled", "alpaca_paper": "disabled", "openai": "disabled"}
+        return {
+            "massive": "disabled",
+            "alpaca_paper": "disabled",
+            "openai": (
+                "configured"
+                if settings.openai_research_enabled and settings.openai_api_key
+                else "disabled"
+            ),
+        }
     return {
         "massive": "configured" if settings.massive_api_key else "missing",
         "alpaca_paper": (

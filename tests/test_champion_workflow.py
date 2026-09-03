@@ -148,4 +148,7 @@ class ChampionWorkflowTest(unittest.TestCase):
             for outcome in repository.outcomes
             if outcome["symbol"] != "FLAT"
         }
-        self.assertEqual(candidate_statuses, {"TEST": "ACCEPTED", "TWIN": "ACCEPTED"})
+        self.assertEqual(
+            candidate_statuses,
+            {"TEST": "ACCEPTED", "TWIN": "CAPACITY_SKIPPED"},
+        )

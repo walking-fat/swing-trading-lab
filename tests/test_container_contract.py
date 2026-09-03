@@ -22,3 +22,53 @@ def test_ps_041_worker_has_a_process_restart_contract() -> None:
 
     assert 'command: ["python", "-m", "swing_trading_assistant.worker"]' in worker
     assert "restart: unless-stopped" in worker
+
+
+def test_ps_041_postgres_has_a_process_restart_contract() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    postgres = compose.split("  postgres:\n", maxsplit=1)[1].split(
+        "\n  migrate:\n", maxsplit=1
+    )[0]
+
+    assert "restart: unless-stopped" in postgres
+
+
+def test_planner_is_restartable_and_cannot_submit_orders_by_default() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    planner = compose.split("  planner:\n", maxsplit=1)[1].split(
+        "\n  test:\n", maxsplit=1
+    )[0]
+
+    assert '["python", "-m", "swing_trading_assistant.worker"]' in planner
+    assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in planner
+    assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in planner
+    assert 'LIVE_EXECUTION_ENABLED: "false"' in planner
+    assert "restart: unless-stopped" in planner
+
+
+def test_cloud_planner_has_reads_enabled_but_every_execution_gate_disabled() -> None:
+    override = (ROOT / "compose.cloud-paper.yaml").read_text()
+    planner = override.split("  planner:\n", maxsplit=1)[1]
+
+    assert 'PROVIDER_CONNECTIVITY_ENABLED: "true"' in planner
+    assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in planner
+    assert 'LIVE_EXECUTION_ENABLED: "false"' in planner
+
+
+def test_cloud_advisor_has_openai_only_and_no_execution_authority() -> None:
+    base = (ROOT / "compose.yaml").read_text()
+    advisor = base.split("  advisor:\n", maxsplit=1)[1].split(
+        "\n  test:\n", maxsplit=1
+    )[0]
+    override = (ROOT / "compose.cloud-paper.yaml").read_text()
+    cloud_advisor = override.split("  advisor:\n", maxsplit=1)[1]
+
+    assert '["python", "-m", "swing_trading_assistant.advisor"]' in advisor
+    assert 'ADVISOR_ANALYSIS_ENABLED: "false"' in advisor
+    assert 'ALPACA_PAPER_API_KEY: ""' in advisor
+    assert 'ALPACA_PAPER_API_SECRET: ""' in advisor
+    assert 'ADVISOR_ANALYSIS_ENABLED: "true"' in cloud_advisor
+    assert 'OPENAI_RESEARCH_ENABLED: "true"' in cloud_advisor
+    assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in cloud_advisor
+    assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in cloud_advisor
+    assert 'LIVE_EXECUTION_ENABLED: "false"' in cloud_advisor

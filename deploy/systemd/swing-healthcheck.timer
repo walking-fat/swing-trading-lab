@@ -1,0 +1,12 @@
+[Unit]
+Description=Run Swing Trading Assistant health check every minute
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Persistent=true
+Unit=swing-healthcheck.service
+
+[Install]
+WantedBy=timers.target
