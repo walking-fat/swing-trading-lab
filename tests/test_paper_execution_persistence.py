@@ -417,6 +417,9 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
     def test_repository_exposes_read_only_pending_plan_boundary(self) -> None:
         self.assertIn("list_pending_entry_plans", dir(PostgresPaperExecutionRepository))
 
+    def test_ps_042_repository_exposes_durable_pre_submission_cancellation(self) -> None:
+        self.assertIn("cancel_pending_entry_plan", dir(PostgresPaperExecutionRepository))
+
     def test_known_recent_order_query_is_portfolio_scoped_bounded_and_evidence_based(
         self,
     ) -> None:

@@ -7,8 +7,6 @@ strictly gated by the explicit Paper safety settings.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -335,6 +333,16 @@ class PaperWorkerRepository(Protocol):
         submission_enabled: bool,
         reconciliation_max_age_seconds: int = 60,
     ) -> ClaimedEntryIntent | None: ...
+
+    def cancel_pending_entry_plan(
+        self,
+        *,
+        decision_hash: str,
+        reason_codes: tuple[str, ...],
+        activation_evidence: Mapping[str, object],
+        activation_evidence_hash: str,
+        canceled_at: datetime,
+    ) -> bool: ...
 
 
 class PaperExitRecoveryRepository(Protocol):
@@ -1026,9 +1034,19 @@ class PostgresTriggeredClaimAdapter:
             observation=observation,
             now=now,
         )
+        evidence = _activation_evidence(candidate_plan, snapshot, now)
+        evidence_hash = canonical_hash(evidence)
+        if eligibility.outcome is EligibilityOutcome.CANCEL_PERMANENTLY:
+            self._repository.cancel_pending_entry_plan(
+                decision_hash=candidate_plan.decision_hash,
+                reason_codes=eligibility.reasons,
+                activation_evidence=evidence,
+                activation_evidence_hash=evidence_hash,
+                canceled_at=now,
+            )
+            return None
         if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
             return None
-        evidence_hash = _activation_evidence_hash(candidate_plan, snapshot, now)
         claimed = self._repository.claim_triggered_entry_intent(
             decision_hash=candidate_plan.decision_hash,
             checkpoint_id=checkpoint_id,
@@ -1709,7 +1727,13 @@ def _account_allows_plan(account: AlpacaPaperAccount, plan: PaperTradePlan) -> b
 def _activation_evidence_hash(
     plan: PaperTradePlan, snapshot: AlpacaActivationSnapshot, observed_at: datetime
 ) -> str:
-    evidence = {
+    return canonical_hash(_activation_evidence(plan, snapshot, observed_at))
+
+
+def _activation_evidence(
+    plan: PaperTradePlan, snapshot: AlpacaActivationSnapshot, observed_at: datetime
+) -> dict[str, object]:
+    return {
         "plan_decision_hash": plan.decision_hash,
         "source": "ALPACA_MARKET_DATA",
         "symbol": snapshot.symbol,
@@ -1723,8 +1747,6 @@ def _activation_evidence_hash(
         "quote_conditions": snapshot.quote_conditions,
         "trade_conditions": snapshot.trade_conditions,
     }
-    canonical = json.dumps(evidence, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def _validate_claim(

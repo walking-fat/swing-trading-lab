@@ -21,6 +21,9 @@ ORDER_SEMANTICS_MIGRATION = (
 BAR_REVISIONS_MIGRATION = ROOT / "migrations" / "versions" / "0010_ps038_daily_bar_revisions.py"
 PORTFOLIO_SEED_MIGRATION = ROOT / "migrations" / "versions" / "0011_seed_champion_portfolio.py"
 ADVISOR_REPORT_MIGRATION = ROOT / "migrations" / "versions" / "0012_advisor_reports.py"
+PRE_PS042_CANCELLATION_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0013_cancel_pre_ps042_plans.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -290,7 +293,11 @@ class M2MigrationTest(unittest.TestCase):
     def test_advisor_reports_are_append_only_and_execution_independent(self) -> None:
         output = io.StringIO()
         config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
-        command.upgrade(config, "0011_seed_champion_portfolio:head", sql=True)
+        command.upgrade(
+            config,
+            "0011_seed_champion_portfolio:0012_advisor_reports",
+            sql=True,
+        )
         sql = output.getvalue()
         self.assertIn("CREATE TABLE advisor_reports", sql)
         self.assertIn("uq_advisor_reports_session_model_prompt", sql)
@@ -303,6 +310,31 @@ class M2MigrationTest(unittest.TestCase):
     def test_advisor_report_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "advisor_report_migration", ADVISOR_REPORT_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_ps_042_existing_unsubmitted_plans_are_audited_then_retired(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(config, "0012_advisor_reports:head", sql=True)
+        sql = output.getvalue()
+        self.assertIn("PAPER_TRADE_PLAN_CANCELED_PRE_PS042", sql)
+        self.assertIn("PRE_PS042_EVIDENCE_NOT_DURABLE", sql)
+        self.assertIn("INSERT INTO audit_events", sql)
+        self.assertIn("UPDATE trade_plans plan", sql)
+        self.assertIn("SET state = 'CANCELED'", sql)
+        self.assertIn("plan.state = 'PUBLISHED_NO_SUBMISSION'", sql)
+        self.assertIn("intent.purpose = 'ENTRY'", sql)
+        self.assertNotIn("DELETE FROM", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_ps_042_retirement_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "pre_ps042_cancellation_migration", PRE_PS042_CANCELLATION_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

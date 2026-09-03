@@ -1757,6 +1757,76 @@ class PostgresPaperExecutionRepository:
             )
         return tuple(_pending_plan(row) for row in rows)
 
+    def cancel_pending_entry_plan(
+        self,
+        *,
+        decision_hash: str,
+        reason_codes: tuple[str, ...],
+        activation_evidence: Mapping[str, object],
+        activation_evidence_hash: str,
+        canceled_at: datetime,
+    ) -> bool:
+        """Irreversibly cancel one unsubmitted plan from bound activation evidence."""
+        _decision_hash(decision_hash)
+        _decision_hash(activation_evidence_hash)
+        _aware(canceled_at, "canceled_at")
+        if not reason_codes or any(
+            not code or len(code) > 96 or not code.isascii() for code in reason_codes
+        ):
+            raise ValueError("Permanent cancellation requires bounded ASCII reason codes.")
+        evidence = dict(activation_evidence)
+        if canonical_hash(evidence) != activation_evidence_hash:
+            raise ValueError("Permanent cancellation evidence hash does not match its payload.")
+        recorded_at = canceled_at.astimezone(UTC)
+        with self._factory.begin() as session:
+            canceled_id = session.execute(
+                text(
+                    """
+                    UPDATE trade_plans plan
+                    SET state = 'CANCELED'
+                    WHERE plan.decision_hash = :decision_hash
+                      AND plan.portfolio = 'CHAMPION_PAPER'
+                      AND plan.state = 'PUBLISHED_NO_SUBMISSION'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM order_intents intent
+                        WHERE intent.trade_plan_id = plan.id
+                          AND intent.purpose = 'ENTRY'
+                      )
+                    RETURNING plan.id
+                    """
+                ),
+                {"decision_hash": decision_hash},
+            ).scalar_one_or_none()
+            if canceled_id is None:
+                state = session.execute(
+                    text(
+                        "SELECT state FROM trade_plans "
+                        "WHERE decision_hash = :decision_hash "
+                        "AND portfolio = 'CHAMPION_PAPER'"
+                    ),
+                    {"decision_hash": decision_hash},
+                ).scalar_one_or_none()
+                if state == "CANCELED":
+                    return False
+                raise PersistenceConflict(
+                    "Only an unsubmitted published Champion plan may be canceled."
+                )
+            _append_audit(
+                session,
+                entity_type="trade_plan",
+                entity_id=cast(uuid.UUID, canceled_id),
+                action="PAPER_TRADE_PLAN_CANCELED_BEFORE_SUBMISSION",
+                idempotency_key=f"paper-plan-permanent-cancel:{canceled_id}",
+                data={
+                    "decision_hash": decision_hash,
+                    "reason_codes": reason_codes,
+                    "activation_evidence_hash": activation_evidence_hash,
+                    "activation_evidence": evidence,
+                },
+                occurred_at=recorded_at,
+            )
+            return True
+
     def list_claimable_entry_plans(
         self, *, now: datetime, limit: int = 25, reconciliation_max_age_seconds: int = 60
     ) -> tuple[ClaimableEntryPlan, ...]:

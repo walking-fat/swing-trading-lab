@@ -172,6 +172,7 @@ class FakeRepository:
         self.checkpoint_draft: PreEntryBrokerCheckpointDraft | None = None
         self.claim_plan: PaperTradePlan | None = None
         self.claim_values: dict[str, object] | None = None
+        self.cancellation_values: dict[str, object] | None = None
 
     def list_pending_entry_plans(
         self, *, now: datetime, limit: int = 25
@@ -243,6 +244,25 @@ class FakeRepository:
             initial_execution.client_order_id,
             True,
         )
+
+    def cancel_pending_entry_plan(
+        self,
+        *,
+        decision_hash: str,
+        reason_codes: tuple[str, ...],
+        activation_evidence: dict[str, object],
+        activation_evidence_hash: str,
+        canceled_at: datetime,
+    ) -> bool:
+        self.events.append("cancel-pending")
+        self.cancellation_values = {
+            "decision_hash": decision_hash,
+            "reason_codes": reason_codes,
+            "activation_evidence": activation_evidence,
+            "activation_evidence_hash": activation_evidence_hash,
+            "canceled_at": canceled_at,
+        }
+        return True
 
 
 class FakeBootstrapBroker:
@@ -1341,6 +1361,39 @@ def test_untriggered_quote_never_creates_an_active_claim() -> None:
 
     assert work is None
     assert repository.events == []
+
+
+def test_ps_042_permanent_quote_rejection_is_durably_canceled_with_bound_evidence() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    adapter = PostgresTriggeredClaimAdapter(
+        repository=repository,
+        quote_source=FixedQuoteSource(last_trade=Decimal("101.00")),
+    )
+
+    work = adapter.claim_next(
+        now=NOW,
+        submission_enabled=True,
+        account=_account(),
+        checkpoint_id=CHECKPOINT_ID,
+        known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
+        recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        candidate_plan=plan,
+        gates=_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        regular_session_open=True,
+    )
+
+    assert work is None
+    assert repository.events == ["cancel-pending"]
+    values = repository.cancellation_values
+    assert values is not None
+    assert values["decision_hash"] == plan.decision_hash
+    assert values["reason_codes"] == ("MAXIMUM_ENTRY_EXCEEDED",)
+    evidence = values["activation_evidence"]
+    assert isinstance(evidence, dict)
+    assert evidence["last_trade"] == "101.00"
+    assert canonical_hash(evidence) == values["activation_evidence_hash"]
 
 
 def test_adapter_capabilities_do_not_arm_the_default_runtime() -> None:

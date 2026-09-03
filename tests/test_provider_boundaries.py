@@ -1,5 +1,5 @@
 import unittest
-from datetime import date
+from datetime import UTC, date, datetime
 
 import httpx
 
@@ -13,6 +13,84 @@ from swing_trading_assistant.providers import (
 
 
 class ProviderBoundaryTest(unittest.TestCase):
+    def test_massive_retries_rate_limits_using_bounded_retry_after(self) -> None:
+        attempts = 0
+        delays: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts < 3:
+                return httpx.Response(429, headers={"Retry-After": "90"})
+            return httpx.Response(200, json={"status": "OK", "results": []})
+
+        client = MassiveClient(
+            "unused",
+            transport=httpx.MockTransport(handler),
+            max_attempts=3,
+            retry_delay_cap_seconds=5,
+            sleep=delays.append,
+        )
+        try:
+            client.daily_bars("SPY", date(2025, 1, 1), date(2025, 1, 2))
+        finally:
+            client.close()
+        self.assertEqual(attempts, 3)
+        self.assertEqual(delays, [5.0, 5.0])
+
+    def test_massive_retries_retry_after_http_date_and_transport_errors(self) -> None:
+        attempts = 0
+        delays: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ConnectError("provider unavailable", request=request)
+            if attempts == 2:
+                return httpx.Response(
+                    503,
+                    headers={"Retry-After": "Thu, 03 Sep 2026 20:00:07 GMT"},
+                )
+            return httpx.Response(200, json={"status": "OK", "results": []})
+
+        client = MassiveClient(
+            "unused",
+            transport=httpx.MockTransport(handler),
+            max_attempts=3,
+            sleep=delays.append,
+            now=lambda: datetime(2026, 9, 3, 20, tzinfo=UTC),
+        )
+        try:
+            client.daily_bars("SPY", date(2025, 1, 1), date(2025, 1, 2))
+        finally:
+            client.close()
+        self.assertEqual(attempts, 3)
+        self.assertEqual(delays, [1.0, 7.0])
+
+    def test_massive_does_not_retry_nontransient_client_errors(self) -> None:
+        attempts = 0
+        delays: list[float] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            nonlocal attempts
+            attempts += 1
+            return httpx.Response(401, json={"secret": "must-not-appear"})
+
+        client = MassiveClient(
+            "unused",
+            transport=httpx.MockTransport(handler),
+            sleep=delays.append,
+        )
+        try:
+            with self.assertRaisesRegex(MassiveError, "HTTP 401") as raised:
+                client.daily_bars("SPY", date(2025, 1, 1), date(2025, 1, 2))
+        finally:
+            client.close()
+        self.assertEqual(attempts, 1)
+        self.assertEqual(delays, [])
+        self.assertNotIn("must-not-appear", str(raised.exception))
+
     def test_massive_uses_only_official_endpoint_and_read_only_get(self) -> None:
         seen: list[tuple[str, str]] = []
 
