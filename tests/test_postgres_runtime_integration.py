@@ -35,7 +35,7 @@ def test_ps_037_empty_exit_recovery_query_is_typed_for_postgresql() -> None:
     os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
     reason="requires the migrated local PostgreSQL integration service",
 )
-def test_ps_038_daily_bar_revisions_are_append_only() -> None:
+def test_ps_038_ps_043_daily_bar_revisions_are_append_only_and_replayable() -> None:
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     connection = engine.connect()
     outer = connection.begin()
@@ -74,7 +74,22 @@ def test_ps_038_daily_bar_revisions_are_append_only() -> None:
         assert repository.persist_sensor_data(
             symbol="PS038",
             sessions=(market_session,),
-            bars=(normalized("1000", "a" * 64),),
+            bars=(normalized("1000.123456", "a" * 64),),
+            provider_response=MassiveDailyBarsResponse(
+                symbol="PS038",
+                status="OK",
+                results=(),
+                raw_payload={"version": 1},
+            ),
+            recorded_at=recorded_at,
+        )
+        # PostgreSQL's declared NUMERIC scale may round a provider fact. An
+        # identical raw hash must compare against the canonical stored scale,
+        # not quarantine a healthy replay forever.
+        assert repository.persist_sensor_data(
+            symbol="PS038",
+            sessions=(market_session,),
+            bars=(normalized("1000.123456", "a" * 64),),
             provider_response=MassiveDailyBarsResponse(
                 symbol="PS038",
                 status="OK",
@@ -119,7 +134,7 @@ def test_ps_038_daily_bar_revisions_are_append_only() -> None:
             ),
             {"session_date": session_date},
         ).one()
-        assert base_volume == Decimal("1000")
+        assert base_volume == Decimal("1000.1235")
         assert revisions == (Decimal("1001"), "b" * 64)
 
         with pytest.raises(DBAPIError):

@@ -8,12 +8,13 @@ from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.strategy.champion_v1 import Evaluation
 from swing_trading_assistant.workflows import ChampionDailyWorkflow
 
 NEW_YORK = ZoneInfo("America/New_York")
 
 
-def _sessions(count: int = 212) -> tuple[MarketSession, ...]:
+def _sessions(count: int = 254) -> tuple[MarketSession, ...]:
     result = []
     start = date(2025, 1, 2)
     for index in range(count):
@@ -34,6 +35,7 @@ def _raw(
     high: Decimal,
     low: Decimal,
     close: Decimal,
+    volume: Decimal = Decimal("10000000"),
 ) -> dict[str, object]:
     provider_time = datetime.combine(session.session_date, time(0), NEW_YORK).astimezone(UTC)
     return {
@@ -42,7 +44,7 @@ def _raw(
         "h": str(high),
         "l": str(low),
         "c": str(close),
-        "v": "10000000",
+        "v": str(volume),
     }
 
 
@@ -58,7 +60,7 @@ def _candidate_response(
     symbol: str, sessions: tuple[MarketSession, ...]
 ) -> MassiveDailyBarsResponse:
     rows = []
-    for index, session in enumerate(sessions[:204]):
+    for index, session in enumerate(sessions[:-6]):
         close = Decimal("100") + Decimal(index) * Decimal("0.5")
         rows.append(
             _raw(
@@ -77,7 +79,7 @@ def _candidate_response(
         ("211", "215", "210", "213"),
         ("212", "217", "211", "216"),
     )
-    for session, values in zip(sessions[204:], fixtures, strict=True):
+    for session, values in zip(sessions[-6:], fixtures, strict=True):
         rows.append(_raw(session, *(Decimal(value) for value in values)))
     return MassiveDailyBarsResponse(symbol, "OK", tuple(rows), {"status": "OK", "results": rows})
 
@@ -107,7 +109,7 @@ class FakeRepository:
 class ChampionWorkflowTest(unittest.TestCase):
     def test_vertical_slice_publishes_one_plan_without_submission(self) -> None:
         all_sessions = _sessions()
-        history = all_sessions[:210]
+        history = all_sessions[:252]
         source = FakeSource(
             {
                 "SPY": _sensor_response("SPY", history),
@@ -129,8 +131,9 @@ class ChampionWorkflowTest(unittest.TestCase):
         repository = FakeRepository()
         summary = ChampionDailyWorkflow(source, repository).run(
             symbols=("TWIN", "TEST", "FLAT"),
+            universe_version="core-test-v1",
             history_sessions=history,
-            activation_sessions=(all_sessions[210], all_sessions[211]),
+            activation_sessions=(all_sessions[252], all_sessions[253]),
             portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
             now=history[-1].close_at + timedelta(minutes=20),
         )
@@ -152,3 +155,57 @@ class ChampionWorkflowTest(unittest.TestCase):
             candidate_statuses,
             {"TEST": "ACCEPTED", "TWIN": "CAPACITY_SKIPPED"},
         )
+        for outcome in repository.outcomes:
+            evaluation = outcome["evaluation"]
+            self.assertIsInstance(evaluation, Evaluation)
+            self.assertEqual(
+                evaluation.decision_snapshot["universe"]["listing_sessions"], 252
+            )
+            self.assertEqual(
+                evaluation.decision_snapshot["universe"]["version"], "core-test-v1"
+            )
+
+    def test_core_universe_price_and_liquidity_admission_fail_closed(self) -> None:
+        all_sessions = _sessions()
+        history = all_sessions[:252]
+
+        def flat_response(
+            symbol: str, close: Decimal, volume: Decimal
+        ) -> MassiveDailyBarsResponse:
+            rows = tuple(
+                _raw(session, close, close, close, close, volume) for session in history
+            )
+            return MassiveDailyBarsResponse(
+                symbol,
+                "OK",
+                rows,
+                {"status": "OK", "results": list(rows)},
+            )
+
+        source = FakeSource(
+            {
+                "SPY": _sensor_response("SPY", history),
+                "QQQ": _sensor_response("QQQ", history),
+                "XLK": _sensor_response("XLK", history),
+                "LOW": flat_response("LOW", Decimal("5"), Decimal("10000000")),
+                "THIN": flat_response("THIN", Decimal("100"), Decimal("100000")),
+            }
+        )
+        repository = FakeRepository()
+
+        summary = ChampionDailyWorkflow(source, repository).run(
+            symbols=("LOW", "THIN"),
+            universe_version="core-test-v1",
+            history_sessions=history,
+            activation_sessions=(all_sessions[252], all_sessions[253]),
+            portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+            now=history[-1].close_at + timedelta(minutes=20),
+        )
+
+        self.assertEqual(summary.rejected, 2)
+        reasons = {
+            str(outcome["symbol"]): outcome["evaluation"].rejection_reasons
+            for outcome in repository.outcomes
+        }
+        self.assertEqual(reasons["LOW"], ("CORE_PRICE_BELOW_MINIMUM",))
+        self.assertEqual(reasons["THIN"], ("CORE_LIQUIDITY_BELOW_MINIMUM",))

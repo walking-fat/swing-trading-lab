@@ -7,7 +7,7 @@ import json
 import uuid
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
 from sqlalchemy import text
@@ -20,9 +20,13 @@ from swing_trading_assistant.strategy.champion_v1 import Evaluation, Regime
 
 NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
 STRATEGY_ID = "champion_trend_pullback"
-STRATEGY_VERSION = "1.0.0"
-PARAMETER_HASH = hashlib.sha256(b"champion_trend_pullback:1.0.0:docs/07").hexdigest()
-CODE_HASH = hashlib.sha256(b"champion_v1:canonical-210-session-window:v1").hexdigest()
+STRATEGY_VERSION = "1.1.0"
+PARAMETER_HASH = hashlib.sha256(b"champion_trend_pullback:1.1.0:docs/07").hexdigest()
+CODE_HASH = hashlib.sha256(
+    b"champion_v1:core-admission-252:canonical-signal-210:v2"
+).hexdigest()
+PRICE_STORAGE_QUANTUM = Decimal("0.00000001")
+VOLUME_STORAGE_QUANTUM = Decimal("0.0001")
 
 
 @dataclass(frozen=True, slots=True)
@@ -685,11 +689,16 @@ def _handle_existing_bar(
     ):
         return "CONFLICT"
     facts_match = (
-        existing["open"] == normalized.bar.open
-        and existing["high"] == normalized.bar.high
-        and existing["low"] == normalized.bar.low
-        and existing["close"] == normalized.bar.close
-        and existing["volume"] == normalized.bar.volume
+        existing["open"]
+        == normalized.bar.open.quantize(PRICE_STORAGE_QUANTUM, rounding=ROUND_HALF_UP)
+        and existing["high"]
+        == normalized.bar.high.quantize(PRICE_STORAGE_QUANTUM, rounding=ROUND_HALF_UP)
+        and existing["low"]
+        == normalized.bar.low.quantize(PRICE_STORAGE_QUANTUM, rounding=ROUND_HALF_UP)
+        and existing["close"]
+        == normalized.bar.close.quantize(PRICE_STORAGE_QUANTUM, rounding=ROUND_HALF_UP)
+        and existing["volume"]
+        == normalized.bar.volume.quantize(VOLUME_STORAGE_QUANTUM, rounding=ROUND_HALF_UP)
         and existing["provider_timestamp"] == normalized.provider_timestamp
     )
     if existing_hash == normalized.raw_content_hash:

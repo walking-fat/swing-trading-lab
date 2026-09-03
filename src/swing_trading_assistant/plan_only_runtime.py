@@ -6,12 +6,14 @@ Alpaca client for order submission and deliberately has no Paper runtime.
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
+from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
 
@@ -34,8 +36,10 @@ from swing_trading_assistant.workflows.champion_daily import (
 )
 
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}\Z")
+_UNIVERSE_VERSION = re.compile(r"[a-z0-9][a-z0-9-]{0,63}\Z")
 _MAX_CORE_UNIVERSE = 80
-_HISTORY_SESSION_COUNT = 210
+_MIN_MANIFEST_CORE_UNIVERSE = 50
+_HISTORY_SESSION_COUNT = 252
 _CALENDAR_LOOKBACK = timedelta(days=500)
 _CALENDAR_LOOKAHEAD = timedelta(days=14)
 _BAR_CLOSE_DELAY = timedelta(minutes=20)
@@ -47,6 +51,7 @@ _FAILURE_RETRY_INTERVAL = timedelta(minutes=15)
 class ChampionPlanOnlyInputs:
     symbols: tuple[str, ...]
     portfolio: PortfolioSnapshot
+    universe_version: str = "environment-legacy"
 
 
 class ProcessLocalPlanOnlyCadence:
@@ -114,6 +119,7 @@ class ChampionWorkflowRunner(Protocol):
         self,
         *,
         symbols: tuple[str, ...],
+        universe_version: str,
         history_sessions: tuple[MarketSession, ...],
         activation_sessions: tuple[MarketSession, MarketSession],
         portfolio: PortfolioSnapshot,
@@ -154,10 +160,21 @@ class PaperRuntimeFactory(Protocol):
 
 def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
     """Parse reviewed universe and capital facts without permissive defaults."""
-    raw_symbols = env.get("CORE_UNIVERSE_SYMBOLS")
-    if raw_symbols is None:
-        raise ConfigurationError("CORE_UNIVERSE_SYMBOLS is required for PLAN_ONLY mode.")
-    symbols = tuple(part.strip().upper() for part in raw_symbols.split(","))
+    manifest_path = env.get("CORE_UNIVERSE_MANIFEST", "").strip()
+    raw_symbols = env.get("CORE_UNIVERSE_SYMBOLS", "").strip()
+    if manifest_path:
+        if raw_symbols:
+            raise ConfigurationError(
+                "Configure either CORE_UNIVERSE_MANIFEST or CORE_UNIVERSE_SYMBOLS, not both."
+            )
+        symbols, universe_version = _load_universe_manifest(Path(manifest_path))
+    else:
+        if not raw_symbols:
+            raise ConfigurationError(
+                "CORE_UNIVERSE_MANIFEST or CORE_UNIVERSE_SYMBOLS is required for PLAN_ONLY mode."
+            )
+        symbols = tuple(part.strip().upper() for part in raw_symbols.split(","))
+        universe_version = "environment-legacy"
     if (
         not symbols
         or any(not symbol or _SYMBOL.fullmatch(symbol) is None for symbol in symbols)
@@ -171,7 +188,11 @@ def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
         equity=_required_positive_decimal(env, "CHAMPION_PAPER_EQUITY"),
         settled_unreserved_cash=_required_positive_decimal(env, "CHAMPION_PAPER_SETTLED_CASH"),
     )
-    return ChampionPlanOnlyInputs(symbols=symbols, portfolio=portfolio)
+    return ChampionPlanOnlyInputs(
+        symbols=symbols,
+        portfolio=portfolio,
+        universe_version=universe_version,
+    )
 
 
 class ChampionPlanOnlyRunner:
@@ -233,6 +254,7 @@ class ChampionPlanOnlyRunner:
             workflow = self._workflow_builder(massive, repository)
             summary = workflow.run(
                 symbols=self._inputs.symbols,
+                universe_version=self._inputs.universe_version,
                 history_sessions=history,
                 activation_sessions=activation,
                 portfolio=self._inputs.portfolio,
@@ -352,6 +374,70 @@ def _required_positive_decimal(env: Mapping[str, str], name: str) -> Decimal:
     if not value.is_finite() or value <= 0:
         raise ConfigurationError(f"{name} must be a positive decimal number.")
     return value
+
+
+def _load_universe_manifest(path: Path) -> tuple[tuple[str, ...], str]:
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST cannot be read.") from error
+    if len(raw.encode("utf-8")) > 64 * 1024:
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST exceeds the 64 KiB limit.")
+    try:
+        payload = json.loads(raw)
+    except (TypeError, ValueError) as error:
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST is not valid JSON.") from error
+    try:
+        schema_version = payload["schema_version"]
+        universe_version = payload["universe_version"]
+        reviewed_on = payload["reviewed_on"]
+        policy_reference = payload["policy_reference"]
+        entries = payload["entries"]
+    except (KeyError, TypeError) as error:
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST is incomplete.") from error
+    if (
+        schema_version != 1
+        or not isinstance(universe_version, str)
+        or _UNIVERSE_VERSION.fullmatch(universe_version) is None
+        or not isinstance(policy_reference, str)
+        or policy_reference != "docs/02-trading-and-risk-policy.md#11-core-universe"
+    ):
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST identity is invalid.")
+    try:
+        date.fromisoformat(reviewed_on)
+    except (TypeError, ValueError) as error:
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST review date is invalid.") from error
+    allowed_buckets = {
+        "core_technology",
+        "supply_chain",
+        "adjacent_infrastructure",
+        "technology_etf",
+    }
+    if not isinstance(entries, list):
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST entries must be an array.")
+    symbols: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, dict) or set(entry) != {"symbol", "bucket"}:
+            raise ConfigurationError("CORE_UNIVERSE_MANIFEST entry is invalid.")
+        symbol = entry["symbol"]
+        bucket = entry["bucket"]
+        if (
+            not isinstance(symbol, str)
+            or symbol != symbol.strip().upper()
+            or _SYMBOL.fullmatch(symbol) is None
+            or not isinstance(bucket, str)
+            or bucket not in allowed_buckets
+        ):
+            raise ConfigurationError("CORE_UNIVERSE_MANIFEST entry is invalid.")
+        symbols.append(symbol)
+    if (
+        not _MIN_MANIFEST_CORE_UNIVERSE <= len(symbols) <= _MAX_CORE_UNIVERSE
+        or len(symbols) != len(set(symbols))
+    ):
+        raise ConfigurationError(
+            "CORE_UNIVERSE_MANIFEST must contain 50-80 unique valid symbols."
+        )
+    return tuple(symbols), universe_version
 
 
 def _require_plan_only_settings(settings: Settings) -> None:

@@ -25,6 +25,8 @@ services:
       OPENAI_RESEARCH_ENABLED: "false"
       PAPER_ORDER_SUBMISSION_ENABLED: "false"
       PROVIDER_CONNECTIVITY_ENABLED: "true"
+      CORE_UNIVERSE_SYMBOLS: ""
+      CORE_UNIVERSE_MANIFEST: /app/config/core-universe-tech-v1.json
 
   advisor:
     environment:

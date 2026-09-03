@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -39,14 +40,14 @@ def _settings() -> Settings:
 
 
 def _calendar() -> list[dict[str, Any]]:
-    first = NOW.date() - timedelta(days=210)
+    first = NOW.date() - timedelta(days=252)
     rows = [
         {
             "date": (first + timedelta(days=index)).isoformat(),
             "open": "09:30",
             "close": "16:00",
         }
-        for index in range(210)
+        for index in range(252)
     ]
     rows.extend(
         {
@@ -102,7 +103,7 @@ class FakeWorkflow:
             raise RuntimeError("provider detail that must remain sanitized")
         history = values["history_sessions"]
         activation = values["activation_sessions"]
-        assert isinstance(history, tuple) and len(history) == 210
+        assert isinstance(history, tuple) and len(history) == 252
         assert isinstance(activation, tuple) and len(activation) == 2
         return ChampionRunSummary(
             signal_session=history[-1].session_date,
@@ -188,6 +189,35 @@ def test_plan_only_inputs_are_strict_and_normalized() -> None:
     assert inputs.symbols == ("AAPL", "MSFT")
     assert inputs.portfolio.equity == Decimal("20000")
     assert inputs.portfolio.settled_unreserved_cash == Decimal("15000.50")
+    assert inputs.universe_version == "environment-legacy"
+
+
+def test_versioned_production_universe_manifest_is_loaded() -> None:
+    root = Path(__file__).resolve().parents[1]
+    env = {
+        "CORE_UNIVERSE_SYMBOLS": "",
+        "CORE_UNIVERSE_MANIFEST": str(root / "config/core-universe-tech-v1.json"),
+        "CHAMPION_PAPER_EQUITY": "20000",
+        "CHAMPION_PAPER_SETTLED_CASH": "20000",
+    }
+
+    inputs = parse_plan_only_inputs(env)
+
+    assert len(inputs.symbols) == 54
+    assert len(inputs.symbols) == len(set(inputs.symbols))
+    assert inputs.symbols[:3] == ("AAPL", "MSFT", "NVDA")
+    assert inputs.symbols[-6:] == ("QQQ", "XLK", "SMH", "SOXX", "VGT", "IGV")
+    assert inputs.universe_version == "core-tech-supply-chain-v1"
+
+
+def test_manifest_and_inline_universe_cannot_both_be_active() -> None:
+    env = {
+        **VALID_ENV,
+        "CORE_UNIVERSE_MANIFEST": "config/core-universe-tech-v1.json",
+    }
+
+    with pytest.raises(ConfigurationError, match="either"):
+        parse_plan_only_inputs(env)
 
 
 @pytest.mark.parametrize(
@@ -230,6 +260,7 @@ def test_default_factory_runs_one_sanitized_disarmed_plan_cycle() -> None:
     assert alpaca[0].closed is True
     assert alpaca[0].calendar_calls == 1
     assert workflow.values["symbols"] == ("AAPL", "MSFT")
+    assert workflow.values["universe_version"] == "environment-legacy"
 
 
 def test_plan_only_failure_is_sanitized_and_closes_both_clients() -> None:

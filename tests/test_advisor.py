@@ -6,6 +6,7 @@ from datetime import UTC, date, datetime
 import httpx
 
 from swing_trading_assistant.advisor import (
+    AdvisorError,
     AdvisorInput,
     AdvisorReport,
     CandidateNote,
@@ -25,8 +26,14 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
         "paper_activity": {"sample_sufficient_for_strategy_change": sufficient},
         "candidate_evaluations": [
             {"symbol": "VGT", "deterministic_status": "ACCEPTED"},
-            {"symbol": "SPY", "deterministic_status": "REJECTED"},
         ],
+        "rejected_candidates": [
+            {
+                "symbol": "SPY",
+                "rejection_reasons": ["NO_SETUP"],
+            }
+        ],
+        "rejection_summary": {"total": 1, "reason_counts": {"NO_SETUP": 1}},
     }
 
 
@@ -54,12 +61,6 @@ def _report_json(*, sufficient: bool = False) -> dict[str, object]:
                 "deterministic_status": "ACCEPTED",
                 "observation": "The rules accepted this setup.",
                 "uncertainties": ["No fill evidence exists."],
-            },
-            {
-                "symbol": "SPY",
-                "deterministic_status": "REJECTED",
-                "observation": "The rules rejected this setup.",
-                "uncertainties": [],
             },
         ],
         "strategy_observations": ["One session cannot establish expectancy."],
@@ -191,6 +192,18 @@ class _Client:
         return None
 
 
+class _FailingClient:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+
+    def analyze(self, source: AdvisorInput) -> AdvisorReport:
+        del source
+        raise self.error
+
+    def close(self) -> None:
+        return None
+
+
 def test_cycle_is_idempotent_and_sanitizes_failures() -> None:
     repository = _Repository(_source())
     complete = run_advisor_cycle(
@@ -205,3 +218,22 @@ def test_cycle_is_idempotent_and_sanitizes_failures() -> None:
     )
     assert idle.status == "IDLE"
     assert idle.reason_codes == ("NO_UNANALYZED_SESSION",)
+
+    token_limited = run_advisor_cycle(
+        settings=_settings(),
+        repository=_Repository(_source()),
+        client=_FailingClient(
+            AdvisorError("OpenAI advisor response exceeded its output-token limit.")
+        ),
+        now=NOW,
+    )
+    assert token_limited.status == "FAILED_CLOSED"
+    assert token_limited.reason_codes == ("ADVISOR_RESPONSE_TOKEN_LIMIT",)
+
+    unknown = run_advisor_cycle(
+        settings=_settings(),
+        repository=_Repository(_source()),
+        client=_FailingClient(RuntimeError("sensitive internal detail")),
+        now=NOW,
+    )
+    assert unknown.reason_codes == ("ADVISOR_CYCLE_FAILED",)

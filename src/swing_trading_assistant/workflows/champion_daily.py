@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
+from statistics import median
 from typing import Protocol
 
 from swing_trading_assistant.ingestion import (
@@ -29,6 +31,10 @@ from swing_trading_assistant.strategy.champion_v1 import (
 )
 
 SENSORS = ("SPY", "QQQ", "XLK")
+MIN_LISTING_SESSIONS = 252
+STRATEGY_INPUT_SESSIONS = 210
+MIN_PRICE = Decimal("10")
+MIN_MEDIAN_DOLLAR_VOLUME_20 = Decimal("50000000")
 
 
 class DailyBarsSource(Protocol):
@@ -92,14 +98,19 @@ class ChampionDailyWorkflow:
         self,
         *,
         symbols: tuple[str, ...],
+        universe_version: str = "environment-legacy",
         history_sessions: tuple[MarketSession, ...],
         activation_sessions: tuple[MarketSession, MarketSession],
         portfolio: PortfolioSnapshot,
         now: datetime,
     ) -> ChampionRunSummary:
-        if len(history_sessions) < 210:
-            raise ValueError("Champion workflow requires at least 210 complete market sessions.")
-        sessions = history_sessions[-210:]
+        if len(history_sessions) < MIN_LISTING_SESSIONS:
+            raise ValueError(
+                "Champion workflow requires at least 252 complete market sessions."
+            )
+        if not universe_version.strip():
+            raise ValueError("A non-empty Core Universe version is required.")
+        sessions = history_sessions[-MIN_LISTING_SESSIONS:]
         signal_session = sessions[-1].session_date
         normalized_symbols = tuple(dict.fromkeys(symbol.strip().upper() for symbol in symbols))
         if not normalized_symbols or any(not symbol for symbol in normalized_symbols):
@@ -136,9 +147,9 @@ class ChampionDailyWorkflow:
         )
         if not sensor_ok:
             raise ValueError("A market-sensor conflict quarantined this Champion run.")
-        spy = [value.bar for value in bars_by_symbol["SPY"]]
-        qqq = [value.bar for value in bars_by_symbol["QQQ"]]
-        xlk = [value.bar for value in bars_by_symbol["XLK"]]
+        spy = [value.bar for value in bars_by_symbol["SPY"]][-STRATEGY_INPUT_SESSIONS:]
+        qqq = [value.bar for value in bars_by_symbol["QQQ"]][-STRATEGY_INPUT_SESSIONS:]
+        xlk = [value.bar for value in bars_by_symbol["XLK"]][-STRATEGY_INPUT_SESSIONS:]
         observations = regime_observations(spy, qqq, xlk)
         regime = effective_regime(spy, qqq, xlk)
         if regime is None:
@@ -159,8 +170,41 @@ class ChampionDailyWorkflow:
         ]
         for symbol in normalized_symbols:
             symbol_bars = [value.bar for value in bars_by_symbol[symbol]]
-            result = evaluate(symbol_bars, regime)
-            snapshot = {**result.decision_snapshot, "regime_history": regime_history}
+            latest_close = symbol_bars[-1].close
+            median_dollar_volume_20 = Decimal(
+                median(bar.close * bar.volume for bar in symbol_bars[-20:])
+            )
+            admission_reasons = tuple(
+                reason
+                for condition, reason in (
+                    (latest_close < MIN_PRICE, "CORE_PRICE_BELOW_MINIMUM"),
+                    (
+                        median_dollar_volume_20 < MIN_MEDIAN_DOLLAR_VOLUME_20,
+                        "CORE_LIQUIDITY_BELOW_MINIMUM",
+                    ),
+                )
+                if condition
+            )
+            result = (
+                Evaluation(None, admission_reasons, {})
+                if admission_reasons
+                else evaluate(symbol_bars[-STRATEGY_INPUT_SESSIONS:], regime)
+            )
+            snapshot = {
+                **result.decision_snapshot,
+                "universe": {
+                    "version": universe_version,
+                    "listing_sessions": len(symbol_bars),
+                    "minimum_listing_sessions": MIN_LISTING_SESSIONS,
+                    "latest_close": str(latest_close),
+                    "minimum_price": str(MIN_PRICE),
+                    "median_dollar_volume_20": str(median_dollar_volume_20),
+                    "minimum_median_dollar_volume_20": str(
+                        MIN_MEDIAN_DOLLAR_VOLUME_20
+                    ),
+                },
+                "regime_history": regime_history,
+            }
             if result.candidate is not None:
                 values = priority_values(
                     symbol=symbol,

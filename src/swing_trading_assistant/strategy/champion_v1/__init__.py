@@ -1,4 +1,4 @@
-"""Public contract for champion_trend_pullback version 1.0.0."""
+"""Public contract for champion_trend_pullback version 1.1.0."""
 
 from swing_trading_assistant.strategy.champion_v1.evaluator import evaluate
 from swing_trading_assistant.strategy.champion_v1.indicators import (

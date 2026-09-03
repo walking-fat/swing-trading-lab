@@ -1,4 +1,4 @@
-"""Pure setup evaluation for champion_trend_pullback 1.0.0."""
+"""Pure setup evaluation for champion_trend_pullback 1.1.0."""
 
 from decimal import Decimal
 
