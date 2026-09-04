@@ -604,7 +604,6 @@ def _candidate_database_rows() -> dict[str, object]:
         "lifecycle": {
             "active_plan_count": 0,
             "active_same_symbol_count": 0,
-            "active_other_session_count": 0,
             "active_planned_risk": Decimal("0"),
             "active_maximum_notional": Decimal("0"),
             "candidate_intent_count": 0,
@@ -1109,6 +1108,26 @@ def test_candidate_context_rejects_same_symbol_active_lifecycle() -> None:
     assert result is not None
     assert result.exposure_snapshot_complete is False
     assert result.exposure_eligible is False
+
+
+def test_ps_054_candidate_context_allows_bounded_positions_from_prior_sessions() -> None:
+    rows = _candidate_database_rows()
+    lifecycle = dict(rows["lifecycle"])  # type: ignore[arg-type]
+    lifecycle.update(
+        {
+            "active_plan_count": 1,
+            "active_same_symbol_count": 0,
+            "active_planned_risk": Decimal("25"),
+            "active_maximum_notional": Decimal("500"),
+        }
+    )
+    rows["lifecycle"] = lifecycle
+
+    result = _context_from_candidate_rows(rows)
+
+    assert result is not None
+    assert result.exposure_snapshot_complete is True
+    assert result.exposure_eligible is True
 
 
 def test_candidate_context_aggregates_verified_open_breaker() -> None:

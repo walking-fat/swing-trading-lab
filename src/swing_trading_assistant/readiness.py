@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0024_dynamic_paper_universe"
+ALEMBIC_HEAD = "0025_paper_strategy_runtime"
 
 
 @dataclass(frozen=True, slots=True)

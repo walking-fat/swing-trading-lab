@@ -1,0 +1,1035 @@
+"""Deterministic Paper-only Champion/Challenger activation and rollback."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import time
+import uuid
+from collections import defaultdict
+from collections.abc import Callable, Mapping
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any, Protocol
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
+
+from swing_trading_assistant.config import Settings
+from swing_trading_assistant.paper_performance import (
+    PaperPerformanceError,
+    PaperPerformanceFill,
+    calculate_closed_paper_trade,
+)
+from swing_trading_assistant.strategy.backtest import EVALUATOR_VERSION
+from swing_trading_assistant.strategy.champion_v1.identity import CODE_HASH, STRATEGY_ID
+from swing_trading_assistant.strategy.champion_v1.models import (
+    PARAMETER_SCHEMA_VERSION,
+    TrendPullbackParameters,
+)
+
+ACTIVATION_NAMESPACE = uuid.UUID("b126d4e8-b04a-4e03-a7ac-5c48b23dfdc1")
+MINIMUM_RUNTIME_CLOSED_TRADES = 8
+MAXIMUM_ACCEPTABLE_AVERAGE_R = Decimal("-0.25")
+MAXIMUM_ACCEPTABLE_DRAWDOWN_R = Decimal("4.00")
+MAXIMUM_CONSECUTIVE_LOSSES = 5
+MAXIMUM_CHECKPOINT_AGE = timedelta(minutes=10)
+_EXIT_PURPOSES = frozenset(
+    {
+        "ENSURE_PROTECTIVE_STOP",
+        "EXIT_SUBMIT_MARKET_SELL",
+        "EXIT_SUBMIT_STOP_SELL",
+    }
+)
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyActivationCycleResult:
+    status: str
+    reason_codes: tuple[str, ...]
+    action: str | None = None
+    strategy_version: str | None = None
+    trial_hash: str | None = None
+    assessment_status: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RuntimeAssessment:
+    status: str
+    reason_codes: tuple[str, ...]
+    evidence_cutoff: datetime
+    evidence_hash: str
+    metrics: Mapping[str, object]
+
+
+class PaperStrategyGovernor(Protocol):
+    def reconcile(self, *, now: datetime) -> StrategyActivationCycleResult: ...
+
+
+class PostgresPaperStrategyGovernor:
+    """Serialize one activation decision and preserve every decision fact."""
+
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        self._factory = factory
+
+    def reconcile(self, *, now: datetime) -> StrategyActivationCycleResult:
+        _require_aware(now)
+        occurred_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            session.execute(
+                text(
+                    "SELECT pg_advisory_xact_lock("
+                    "hashtextextended('paper-strategy-activation', 0))"
+                )
+            )
+            active = _latest_activation(session)
+            if active is None:
+                return StrategyActivationCycleResult(
+                    "IDLE", ("NO_PAPER_STRATEGY_AUTHORITY",)
+                )
+            _validate_active_identity(active)
+
+            if active["action"] == "FROZEN":
+                return _rollback_if_safe(session, active=active, now=occurred_at)
+
+            assessment: RuntimeAssessment | None = None
+            if active["action"] == "PROMOTED":
+                assessment = _assess_promoted_release(
+                    session, active=active, now=occurred_at
+                )
+                _persist_assessment(
+                    session, active=active, assessment=assessment, now=occurred_at
+                )
+                if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
+                    _retire_unsubmitted_plans(
+                        session,
+                        strategy_version_id=active["strategy_version_id"],
+                        action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_FREEZE",
+                        reason_codes=assessment.reason_codes,
+                        now=occurred_at,
+                    )
+                    _append_activation(
+                        session,
+                        strategy_version_id=active["strategy_version_id"],
+                        prior_strategy_version_id=active["prior_strategy_version_id"],
+                        trial_id=active["trial_id"],
+                        action="FROZEN",
+                        reason_codes=assessment.reason_codes,
+                        paper_authority=False,
+                        now=occurred_at,
+                        identity_suffix=assessment.evidence_hash,
+                    )
+                    return StrategyActivationCycleResult(
+                        "COMPLETE",
+                        assessment.reason_codes,
+                        action="FROZEN",
+                        strategy_version=str(active["version"]),
+                        trial_hash=_optional_string(active["trial_hash"]),
+                        assessment_status=assessment.status,
+                    )
+                if assessment.status != "HEALTHY":
+                    return StrategyActivationCycleResult(
+                        "IDLE",
+                        assessment.reason_codes,
+                        strategy_version=str(active["version"]),
+                        trial_hash=_optional_string(active["trial_hash"]),
+                        assessment_status=assessment.status,
+                    )
+
+            challenger = _next_qualified_challenger(session, active=active)
+            if challenger is None:
+                reasons = (
+                    assessment.reason_codes
+                    if assessment is not None and assessment.status == "HEALTHY"
+                    else ("NO_QUALIFIED_CHALLENGER",)
+                )
+                return StrategyActivationCycleResult(
+                    "IDLE",
+                    reasons,
+                    strategy_version=str(active["version"]),
+                    assessment_status=(assessment.status if assessment else None),
+                )
+            safety_reasons = _switch_safety_reasons(session, now=occurred_at)
+            if safety_reasons:
+                return StrategyActivationCycleResult(
+                    "DEFERRED",
+                    safety_reasons,
+                    strategy_version=str(active["version"]),
+                    trial_hash=str(challenger["trial_hash"]),
+                    assessment_status=(assessment.status if assessment else None),
+                )
+            return _promote(
+                session,
+                active=active,
+                challenger=challenger,
+                now=occurred_at,
+                assessment=assessment,
+            )
+
+
+def run_strategy_activation_cycle(
+    *,
+    settings: Settings,
+    governor: PaperStrategyGovernor,
+    now: datetime,
+) -> StrategyActivationCycleResult:
+    if not settings.strategy_activation_enabled:
+        return StrategyActivationCycleResult(
+            "IDLE", ("PAPER_STRATEGY_ACTIVATION_DISABLED",)
+        )
+    try:
+        return governor.reconcile(now=now)
+    except Exception as error:
+        return StrategyActivationCycleResult(
+            "FAILED_CLOSED",
+            (f"PAPER_STRATEGY_GOVERNOR_{type(error).__name__.upper()}",),
+        )
+
+
+def _latest_activation(session: Session) -> dict[str, Any] | None:
+    row = (
+        session.execute(
+            text(
+                """
+                SELECT activation.id AS activation_event_id, activation.action,
+                       activation.strategy_version_id,
+                       activation.prior_strategy_version_id,
+                       activation.trial_id, activation.paper_authority,
+                       activation.live_authority, activation.occurred_at,
+                       strategy.strategy_id, strategy.version,
+                       strategy.parameter_hash, strategy.code_hash,
+                       parameters.schema_version, parameters.family,
+                       parameters.parameter_hash AS stored_parameter_hash,
+                       parameters.parameters,
+                       trial.trial_hash
+                FROM paper_strategy_activation_events activation
+                JOIN strategy_versions strategy
+                  ON strategy.id = activation.strategy_version_id
+                JOIN strategy_parameter_sets parameters
+                  ON parameters.strategy_version_id = strategy.id
+                LEFT JOIN strategy_trials trial ON trial.id = activation.trial_id
+                ORDER BY activation.occurred_at DESC, activation.id DESC
+                LIMIT 1
+                """
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else dict(row)
+
+
+def _validate_active_identity(active: Mapping[str, Any]) -> None:
+    values = active["parameters"]
+    if not isinstance(values, dict):
+        raise RuntimeError("Active Paper strategy parameters are unavailable.")
+    parameters = TrendPullbackParameters.from_mapping(values)
+    if (
+        active["action"] not in {"BASELINE", "PROMOTED", "ROLLED_BACK", "FROZEN"}
+        or bool(active["live_authority"])
+        or active["strategy_id"] != STRATEGY_ID
+        or active["code_hash"] != CODE_HASH
+        or active["schema_version"] != PARAMETER_SCHEMA_VERSION
+        or active["family"] != "trend_pullback_v1"
+        or active["parameter_hash"] != active["stored_parameter_hash"]
+        or active["parameter_hash"] != parameters.parameter_hash
+        or (active["action"] == "FROZEN") == bool(active["paper_authority"])
+    ):
+        raise RuntimeError("Active Paper strategy authority is inconsistent.")
+
+
+def _next_qualified_challenger(
+    session: Session, *, active: Mapping[str, Any]
+) -> dict[str, Any] | None:
+    row = (
+        session.execute(
+            text(
+                """
+                SELECT trial.id AS trial_id, trial.trial_hash,
+                       trial.evaluator_version, trial.source_set_hash,
+                       trial.status, trial.promotable, trial.complete,
+                       trial.metrics, trial.data_cutoff,
+                       hypothesis.id AS hypothesis_id,
+                       hypothesis.hypothesis_hash,
+                       hypothesis.base_strategy_id,
+                       hypothesis.base_strategy_version,
+                       hypothesis.base_parameter_hash,
+                       hypothesis.hypothesis,
+                       hypothesis.complete AS hypothesis_complete,
+                       hypothesis.executable AS hypothesis_executable
+                FROM strategy_trials trial
+                JOIN strategy_hypotheses hypothesis
+                  ON hypothesis.id = trial.hypothesis_id
+                WHERE trial.status = 'QUALIFIED'
+                  AND trial.promotable = true
+                  AND trial.complete = true
+                  AND hypothesis.complete = true
+                  AND hypothesis.executable = false
+                  AND hypothesis.base_strategy_id = :strategy_id
+                  AND hypothesis.base_strategy_version = :strategy_version
+                  AND hypothesis.base_parameter_hash = :parameter_hash
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM paper_strategy_activation_events activation
+                    WHERE activation.trial_id = trial.id
+                  )
+                ORDER BY trial.data_cutoff, trial.created_at, trial.id
+                LIMIT 1
+                """
+            ),
+            {
+                "strategy_id": active["strategy_id"],
+                "strategy_version": active["version"],
+                "parameter_hash": active["parameter_hash"],
+            },
+        )
+        .mappings()
+        .one_or_none()
+    )
+    return None if row is None else dict(row)
+
+
+def _promote(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    challenger: Mapping[str, Any],
+    now: datetime,
+    assessment: RuntimeAssessment | None,
+) -> StrategyActivationCycleResult:
+    if challenger["evaluator_version"] != EVALUATOR_VERSION:
+        raise RuntimeError("Qualified Challenger evaluator identity is unsupported.")
+    metrics = challenger["metrics"]
+    hypothesis = challenger["hypothesis"]
+    if not isinstance(metrics, dict) or not isinstance(hypothesis, dict):
+        raise RuntimeError("Qualified Challenger evidence is malformed.")
+    proposed = hypothesis.get("parameters")
+    decision = metrics.get("decision")
+    if not isinstance(proposed, dict) or not isinstance(decision, dict):
+        raise RuntimeError("Qualified Challenger evidence is incomplete.")
+    parameters = TrendPullbackParameters.from_mapping(proposed)
+    expected_hypothesis_hash = _hash_json(hypothesis)
+    evaluation_trial_hash = _hash_json(
+        {
+            "source_set_hash": challenger["source_set_hash"],
+            "metrics": metrics,
+        }
+    )
+    expected_trial_hash = _hash_json(
+        {
+            "hypothesis_hash": challenger["hypothesis_hash"],
+            "evaluation_trial_hash": evaluation_trial_hash,
+        }
+    )
+    if (
+        challenger["hypothesis_hash"] != expected_hypothesis_hash
+        or challenger["trial_hash"] != expected_trial_hash
+        or metrics.get("evaluator_version") != EVALUATOR_VERSION
+        or metrics.get("base_parameter_hash") != active["parameter_hash"]
+        or metrics.get("challenger_parameter_hash") != parameters.parameter_hash
+        or decision.get("status") != "QUALIFIED"
+        or decision.get("promotable") is not True
+        or decision.get("reason_codes") != []
+        or challenger["status"] != "QUALIFIED"
+        or challenger["promotable"] is not True
+        or challenger["complete"] is not True
+        or challenger["hypothesis_complete"] is not True
+        or challenger["hypothesis_executable"] is not False
+    ):
+        raise RuntimeError("Qualified Challenger evidence failed deterministic verification.")
+
+    trial_hash = str(challenger["trial_hash"])
+    version = f"paper-{trial_hash[:20]}"
+    strategy_version_id = uuid.uuid5(
+        ACTIVATION_NAMESPACE, f"strategy-version:{STRATEGY_ID}:{version}"
+    )
+    _retire_unsubmitted_plans(
+        session,
+        strategy_version_id=active["strategy_version_id"],
+        action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_PROMOTION",
+        reason_codes=("PAPER_STRATEGY_RELEASE_PROMOTED",),
+        now=now,
+    )
+    session.execute(
+        text(
+            """
+            INSERT INTO strategy_versions
+              (id, strategy_id, version, parameter_hash, code_hash, status, activated_at)
+            VALUES
+              (:id, :strategy_id, :version, :parameter_hash, :code_hash,
+               'ACTIVE', :activated_at)
+            ON CONFLICT (strategy_id, version) DO NOTHING
+            """
+        ),
+        {
+            "id": strategy_version_id,
+            "strategy_id": STRATEGY_ID,
+            "version": version,
+            "parameter_hash": parameters.parameter_hash,
+            "code_hash": CODE_HASH,
+            "activated_at": now,
+        },
+    )
+    session.execute(
+        text(
+            """
+            INSERT INTO strategy_parameter_sets
+              (id, strategy_version_id, source_hypothesis_id, schema_version,
+               family, parameter_hash, parameters, created_at)
+            VALUES
+              (:id, :strategy_version_id, :source_hypothesis_id, :schema_version,
+               'trend_pullback_v1', :parameter_hash,
+               CAST(:parameters AS jsonb), :created_at)
+            ON CONFLICT (strategy_version_id) DO NOTHING
+            """
+        ),
+        {
+            "id": uuid.uuid5(
+                ACTIVATION_NAMESPACE, f"strategy-parameters:{strategy_version_id}"
+            ),
+            "strategy_version_id": strategy_version_id,
+            "source_hypothesis_id": challenger["hypothesis_id"],
+            "schema_version": PARAMETER_SCHEMA_VERSION,
+            "parameter_hash": parameters.parameter_hash,
+            "parameters": _json(parameters.as_json_value()),
+            "created_at": now,
+        },
+    )
+    stored_release = (
+        session.execute(
+            text(
+                """
+                SELECT strategy.id AS strategy_version_id, strategy.strategy_id,
+                       strategy.version, strategy.parameter_hash,
+                       strategy.code_hash, strategy.status,
+                       parameters.source_hypothesis_id,
+                       parameters.schema_version, parameters.family,
+                       parameters.parameter_hash AS stored_parameter_hash,
+                       parameters.parameters
+                FROM strategy_versions strategy
+                JOIN strategy_parameter_sets parameters
+                  ON parameters.strategy_version_id = strategy.id
+                WHERE strategy.id = :strategy_version_id
+                """
+            ),
+            {"strategy_version_id": strategy_version_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if (
+        stored_release is None
+        or stored_release["version"] != version
+        or stored_release["status"] != "ACTIVE"
+        or stored_release["source_hypothesis_id"] != challenger["hypothesis_id"]
+    ):
+        raise RuntimeError("Promoted Paper strategy release is inconsistent.")
+    _validate_target_identity(dict(stored_release))
+    _append_activation(
+        session,
+        strategy_version_id=strategy_version_id,
+        prior_strategy_version_id=active["strategy_version_id"],
+        trial_id=challenger["trial_id"],
+        action="PROMOTED",
+        reason_codes=("DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED",),
+        paper_authority=True,
+        now=now,
+        identity_suffix=trial_hash,
+    )
+    return StrategyActivationCycleResult(
+        "COMPLETE",
+        ("DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED",),
+        action="PROMOTED",
+        strategy_version=version,
+        trial_hash=trial_hash,
+        assessment_status=(assessment.status if assessment else None),
+    )
+
+
+def _rollback_if_safe(
+    session: Session, *, active: Mapping[str, Any], now: datetime
+) -> StrategyActivationCycleResult:
+    prior_id = active["prior_strategy_version_id"]
+    if prior_id is None:
+        return StrategyActivationCycleResult(
+            "FAILED_CLOSED",
+            ("FROZEN_RELEASE_HAS_NO_ROLLBACK_TARGET",),
+            action="FROZEN",
+            strategy_version=str(active["version"]),
+        )
+    safety_reasons = _switch_safety_reasons(session, now=now)
+    if safety_reasons:
+        return StrategyActivationCycleResult(
+            "DEFERRED",
+            safety_reasons,
+            action="FROZEN",
+            strategy_version=str(active["version"]),
+            trial_hash=_optional_string(active["trial_hash"]),
+        )
+    target = (
+        session.execute(
+            text(
+                """
+                SELECT strategy.id AS strategy_version_id, strategy.strategy_id,
+                       strategy.version, strategy.parameter_hash, strategy.code_hash,
+                       parameters.schema_version, parameters.family,
+                       parameters.parameter_hash AS stored_parameter_hash,
+                       parameters.parameters
+                FROM strategy_versions strategy
+                JOIN strategy_parameter_sets parameters
+                  ON parameters.strategy_version_id = strategy.id
+                WHERE strategy.id = :strategy_version_id
+                """
+            ),
+            {"strategy_version_id": prior_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if target is None:
+        raise RuntimeError("Rollback target is unavailable.")
+    target_value = dict(target)
+    _validate_target_identity(target_value)
+    _append_activation(
+        session,
+        strategy_version_id=target_value["strategy_version_id"],
+        prior_strategy_version_id=active["strategy_version_id"],
+        trial_id=active["trial_id"],
+        action="ROLLED_BACK",
+        reason_codes=("AUTOMATIC_PAPER_STRATEGY_ROLLBACK",),
+        paper_authority=True,
+        now=now,
+        identity_suffix=str(active["activation_event_id"]),
+    )
+    return StrategyActivationCycleResult(
+        "COMPLETE",
+        ("AUTOMATIC_PAPER_STRATEGY_ROLLBACK",),
+        action="ROLLED_BACK",
+        strategy_version=str(target_value["version"]),
+        trial_hash=_optional_string(active["trial_hash"]),
+    )
+
+
+def _validate_target_identity(target: Mapping[str, Any]) -> None:
+    values = target["parameters"]
+    if not isinstance(values, dict):
+        raise RuntimeError("Rollback target parameters are unavailable.")
+    parameters = TrendPullbackParameters.from_mapping(values)
+    if (
+        target["strategy_id"] != STRATEGY_ID
+        or target["code_hash"] != CODE_HASH
+        or target["schema_version"] != PARAMETER_SCHEMA_VERSION
+        or target["family"] != "trend_pullback_v1"
+        or target["parameter_hash"] != target["stored_parameter_hash"]
+        or target["parameter_hash"] != parameters.parameter_hash
+    ):
+        raise RuntimeError("Rollback target identity is inconsistent.")
+
+
+def _assess_promoted_release(
+    session: Session, *, active: Mapping[str, Any], now: datetime
+) -> RuntimeAssessment:
+    raw_rows = tuple(
+        session.execute(
+            text(
+                """
+                SELECT plan.id AS trade_plan_id, plan.initial_stop,
+                       closed.closed_at AS lifecycle_closed_at,
+                       fill.id AS fill_id, fill.broker, fill.quantity,
+                       fill.price, fill.executed_at, intent.purpose
+                FROM trade_plans plan
+                JOIN signals signal ON signal.id = plan.signal_id
+                JOIN LATERAL (
+                  SELECT min(event.occurred_at) AS closed_at
+                  FROM paper_exit_events event
+                  WHERE event.trade_plan_id = plan.id
+                    AND event.phase = 'CLOSED'
+                ) closed ON closed.closed_at IS NOT NULL
+                LEFT JOIN order_intents intent ON intent.trade_plan_id = plan.id
+                LEFT JOIN paper_fill_observations fill
+                  ON fill.order_intent_id = intent.id
+                WHERE plan.portfolio = 'CHAMPION_PAPER'
+                  AND signal.strategy_version_id = :strategy_version_id
+                ORDER BY closed.closed_at, plan.id,
+                         fill.executed_at NULLS LAST, fill.id NULLS LAST
+                """
+            ),
+            {"strategy_version_id": active["strategy_version_id"]},
+        )
+        .mappings()
+    )
+    rows: tuple[dict[str, Any], ...] = tuple(dict(row) for row in raw_rows)
+    evidence_value = {
+        "activation_event_id": str(active["activation_event_id"]),
+        "strategy_version_id": str(active["strategy_version_id"]),
+        "fills": [
+            {
+                "trade_plan_id": str(row["trade_plan_id"]),
+                "fill_id": None if row["fill_id"] is None else str(row["fill_id"]),
+                "purpose": row["purpose"],
+                "quantity": None if row["quantity"] is None else str(row["quantity"]),
+                "price": None if row["price"] is None else str(row["price"]),
+                "executed_at": (
+                    None
+                    if row["executed_at"] is None
+                    else row["executed_at"].astimezone(UTC).isoformat()
+                ),
+                "closed_at": row["lifecycle_closed_at"].astimezone(UTC).isoformat(),
+            }
+            for row in rows
+        ],
+    }
+    evidence_hash = _hash_json(evidence_value)
+    cutoff_candidates = [active["occurred_at"].astimezone(UTC)]
+    cutoff_candidates.extend(
+        row["executed_at"].astimezone(UTC)
+        for row in rows
+        if row["executed_at"] is not None
+    )
+    cutoff_candidates.extend(
+        row["lifecycle_closed_at"].astimezone(UTC) for row in rows
+    )
+    evidence_cutoff = max(cutoff_candidates)
+
+    grouped: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
+    for row in rows:
+        grouped[row["trade_plan_id"]].append(row)
+    realized: list[Decimal] = []
+    incomplete_codes: list[str] = []
+    for plan_rows in grouped.values():
+        fill_rows = [row for row in plan_rows if row["fill_id"] is not None]
+        if not fill_rows:
+            continue
+        entry_fills: list[PaperPerformanceFill] = []
+        exit_fills: list[PaperPerformanceFill] = []
+        seen: set[uuid.UUID] = set()
+        for row in fill_rows:
+            fill_id = row["fill_id"]
+            if fill_id in seen:
+                incomplete_codes.append("DUPLICATE_RUNTIME_FILL_EVIDENCE")
+                continue
+            seen.add(fill_id)
+            if row["broker"] != "ALPACA_PAPER":
+                incomplete_codes.append("UNSUPPORTED_RUNTIME_FILL_BROKER")
+                continue
+            fill = PaperPerformanceFill(
+                quantity=Decimal(row["quantity"]),
+                price=Decimal(row["price"]),
+                executed_at=row["executed_at"],
+            )
+            if row["purpose"] == "ENTRY":
+                entry_fills.append(fill)
+            elif row["purpose"] in _EXIT_PURPOSES:
+                exit_fills.append(fill)
+            else:
+                incomplete_codes.append("UNSUPPORTED_RUNTIME_INTENT_PURPOSE")
+        try:
+            performance = calculate_closed_paper_trade(
+                entry_fills=tuple(entry_fills),
+                exit_fills=tuple(exit_fills),
+                initial_stop=Decimal(plan_rows[0]["initial_stop"]),
+            )
+        except PaperPerformanceError as error:
+            incomplete_codes.append(error.code)
+            continue
+        realized.append(performance.realized_r_multiple)
+
+    average_r = (
+        sum(realized, Decimal("0")) / Decimal(len(realized)) if realized else None
+    )
+    cumulative = peak = Decimal("0")
+    maximum_drawdown = Decimal("0")
+    losing_streak = maximum_losing_streak = 0
+    for value in realized:
+        cumulative += value
+        peak = max(peak, cumulative)
+        maximum_drawdown = max(maximum_drawdown, peak - cumulative)
+        losing_streak = losing_streak + 1 if value < 0 else 0
+        maximum_losing_streak = max(maximum_losing_streak, losing_streak)
+    metrics: dict[str, object] = {
+        "policy_version": "paper-runtime-rollback-v1",
+        "minimum_closed_trades": MINIMUM_RUNTIME_CLOSED_TRADES,
+        "closed_trades": len(realized),
+        "average_realized_r": None if average_r is None else str(average_r),
+        "maximum_drawdown_r": str(maximum_drawdown),
+        "maximum_consecutive_losses": maximum_losing_streak,
+        "incomplete_executed_trades": len(set(incomplete_codes)),
+    }
+    status, reasons = _classify_runtime_evidence(
+        closed_trades=len(realized),
+        average_r=average_r,
+        maximum_drawdown=maximum_drawdown,
+        maximum_losing_streak=maximum_losing_streak,
+        incomplete_codes=incomplete_codes,
+    )
+    return RuntimeAssessment(
+        status=status,
+        reason_codes=tuple(reasons),
+        evidence_cutoff=evidence_cutoff,
+        evidence_hash=evidence_hash,
+        metrics=metrics,
+    )
+
+
+def _classify_runtime_evidence(
+    *,
+    closed_trades: int,
+    average_r: Decimal | None,
+    maximum_drawdown: Decimal,
+    maximum_losing_streak: int,
+    incomplete_codes: list[str],
+) -> tuple[str, tuple[str, ...]]:
+    if incomplete_codes:
+        return "INVARIANT_FAILED", tuple(sorted(set(incomplete_codes)))
+    if maximum_losing_streak >= MAXIMUM_CONSECUTIVE_LOSSES:
+        return "DEGRADED", ("PROMOTED_CONSECUTIVE_LOSS_LIMIT_BREACHED",)
+    if closed_trades < MINIMUM_RUNTIME_CLOSED_TRADES:
+        return "INSUFFICIENT", ("PROMOTED_RUNTIME_SAMPLE_INSUFFICIENT",)
+
+    reasons: list[str] = []
+    if average_r is not None and average_r <= MAXIMUM_ACCEPTABLE_AVERAGE_R:
+        reasons.append("PROMOTED_AVERAGE_R_DEGRADED")
+    if maximum_drawdown >= MAXIMUM_ACCEPTABLE_DRAWDOWN_R:
+        reasons.append("PROMOTED_DRAWDOWN_LIMIT_BREACHED")
+    if reasons:
+        return "DEGRADED", tuple(reasons)
+    return "HEALTHY", ("PROMOTED_RUNTIME_EVIDENCE_HEALTHY",)
+
+
+def _persist_assessment(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    assessment: RuntimeAssessment,
+    now: datetime,
+) -> None:
+    assessment_id = uuid.uuid5(
+        ACTIVATION_NAMESPACE, f"runtime-assessment:{assessment.evidence_hash}"
+    )
+    inserted = session.execute(
+        text(
+            """
+            INSERT INTO paper_strategy_runtime_assessments
+              (id, strategy_version_id, activation_event_id, evidence_cutoff,
+               evidence_hash, status, reason_codes, metrics, complete,
+               paper_authority, live_authority, created_at)
+            VALUES
+              (:id, :strategy_version_id, :activation_event_id, :evidence_cutoff,
+               :evidence_hash, :status, CAST(:reason_codes AS jsonb),
+               CAST(:metrics AS jsonb), true, :paper_authority, false, :created_at)
+            ON CONFLICT (evidence_hash) DO NOTHING
+            RETURNING id
+            """
+        ),
+        {
+            "id": assessment_id,
+            "strategy_version_id": active["strategy_version_id"],
+            "activation_event_id": active["activation_event_id"],
+            "evidence_cutoff": assessment.evidence_cutoff,
+            "evidence_hash": assessment.evidence_hash,
+            "status": assessment.status,
+            "reason_codes": _json(list(assessment.reason_codes)),
+            "metrics": _json(assessment.metrics),
+            "paper_authority": assessment.status
+            not in {"DEGRADED", "INVARIANT_FAILED"},
+            "created_at": now,
+        },
+    ).scalar_one_or_none()
+    if inserted is not None:
+        _append_audit(
+            session,
+            action="PAPER_STRATEGY_RUNTIME_ASSESSED",
+            entity_type="paper_strategy_runtime_assessment",
+            entity_id=assessment_id,
+            event_data={
+                "status": assessment.status,
+                "reason_codes": list(assessment.reason_codes),
+                "evidence_hash": assessment.evidence_hash,
+                "live_authority": False,
+            },
+            idempotency_key=f"paper-strategy-runtime:{assessment.evidence_hash}",
+            now=now,
+        )
+
+
+def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...]:
+    reasons: list[str] = []
+    checkpoint = (
+        session.execute(
+            text(
+                """
+                SELECT checkpoint.status, checkpoint.broker,
+                       checkpoint.broker_observed_at, snapshot.is_complete
+                FROM paper_broker_checkpoints checkpoint
+                JOIN portfolios portfolio ON portfolio.id = checkpoint.portfolio_id
+                JOIN paper_position_snapshots snapshot
+                  ON snapshot.id = checkpoint.position_snapshot_id
+                 AND snapshot.portfolio_id = checkpoint.portfolio_id
+                WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
+                ORDER BY checkpoint.broker_observed_at DESC, checkpoint.id DESC
+                LIMIT 1
+                """
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if (
+        checkpoint is None
+        or checkpoint["status"] != "CLEAR"
+        or checkpoint["broker"] != "ALPACA_PAPER"
+        or checkpoint["is_complete"] is not True
+        or checkpoint["broker_observed_at"] < now - MAXIMUM_CHECKPOINT_AGE
+        or checkpoint["broker_observed_at"] > now
+    ):
+        reasons.append("PAPER_STRATEGY_SWITCH_REQUIRES_FRESH_CLEAR_CHECKPOINT")
+    open_positions = session.execute(
+        text(
+            """
+            SELECT count(*)
+            FROM positions position
+            JOIN portfolios portfolio ON portfolio.id = position.portfolio_id
+            WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
+              AND position.quantity <> 0
+            """
+        )
+    ).scalar_one()
+    if open_positions:
+        reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_OPEN_POSITIONS")
+    nonterminal_entries = session.execute(
+        text(
+            """
+            SELECT count(*)
+            FROM order_intents intent
+            JOIN trade_plans plan ON plan.id = intent.trade_plan_id
+            LEFT JOIN LATERAL (
+              SELECT event.state
+              FROM order_intent_events event
+              WHERE event.order_intent_id = intent.id
+              ORDER BY event.event_version DESC
+              LIMIT 1
+            ) latest ON true
+            WHERE plan.portfolio = 'CHAMPION_PAPER'
+              AND intent.purpose = 'ENTRY'
+              AND COALESCE(latest.state, intent.state) NOT IN
+                  ('CLOSED', 'REJECTED', 'EXPIRED', 'CANCELED', 'QUARANTINED')
+            """
+        )
+    ).scalar_one()
+    if nonterminal_entries:
+        reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_NONTERMINAL_ENTRY")
+    open_breakers = session.execute(
+        text(
+            """
+            WITH latest AS (
+              SELECT DISTINCT ON (scope_type, scope_key, breaker_type) state
+              FROM circuit_breaker_events
+              WHERE (scope_type = 'PORTFOLIO' AND scope_key = 'CHAMPION_PAPER')
+                 OR (scope_type = 'SYSTEM' AND scope_key = 'PAPER_EXECUTION')
+              ORDER BY scope_type, scope_key, breaker_type, event_version DESC
+            )
+            SELECT count(*) FROM latest WHERE state IN ('OPEN', 'HALF_OPEN')
+            """
+        )
+    ).scalar_one()
+    if open_breakers:
+        reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_CIRCUIT_BREAKER")
+    return tuple(reasons)
+
+
+def _retire_unsubmitted_plans(
+    session: Session,
+    *,
+    strategy_version_id: object,
+    action: str,
+    reason_codes: tuple[str, ...],
+    now: datetime,
+) -> None:
+    plans = tuple(
+        session.execute(
+            text(
+                """
+                SELECT plan.id, plan.decision_hash
+                FROM trade_plans plan
+                JOIN signals signal ON signal.id = plan.signal_id
+                WHERE plan.portfolio = 'CHAMPION_PAPER'
+                  AND plan.state = 'PUBLISHED_NO_SUBMISSION'
+                  AND signal.strategy_version_id = :strategy_version_id
+                  AND NOT EXISTS (
+                    SELECT 1 FROM order_intents intent
+                    WHERE intent.trade_plan_id = plan.id
+                      AND intent.purpose = 'ENTRY'
+                  )
+                FOR UPDATE OF plan
+                """
+            ),
+            {"strategy_version_id": strategy_version_id},
+        )
+        .mappings()
+    )
+    for plan in plans:
+        _append_audit(
+            session,
+            action=action,
+            entity_type="trade_plan",
+            entity_id=plan["id"],
+            event_data={
+                "decision_hash": plan["decision_hash"],
+                "reason_codes": list(reason_codes),
+                "paper_authority": False,
+                "live_authority": False,
+            },
+            idempotency_key=f"{action.lower()}:{plan['id']}",
+            now=now,
+        )
+    if plans:
+        session.execute(
+            text(
+                """
+                UPDATE trade_plans plan
+                SET state = 'CANCELED'
+                FROM signals signal
+                WHERE signal.id = plan.signal_id
+                  AND plan.portfolio = 'CHAMPION_PAPER'
+                  AND plan.state = 'PUBLISHED_NO_SUBMISSION'
+                  AND signal.strategy_version_id = :strategy_version_id
+                  AND NOT EXISTS (
+                    SELECT 1 FROM order_intents intent
+                    WHERE intent.trade_plan_id = plan.id
+                      AND intent.purpose = 'ENTRY'
+                  )
+                """
+            ),
+            {"strategy_version_id": strategy_version_id},
+        )
+
+
+def _append_activation(
+    session: Session,
+    *,
+    strategy_version_id: object,
+    prior_strategy_version_id: object | None,
+    trial_id: object | None,
+    action: str,
+    reason_codes: tuple[str, ...],
+    paper_authority: bool,
+    now: datetime,
+    identity_suffix: str,
+) -> None:
+    idempotency_key = f"paper-strategy-{action.lower()}:{identity_suffix}"
+    event_id = uuid.uuid5(ACTIVATION_NAMESPACE, f"activation:{idempotency_key}")
+    inserted = session.execute(
+        text(
+            """
+            INSERT INTO paper_strategy_activation_events
+              (id, strategy_version_id, prior_strategy_version_id, trial_id,
+               action, reason_codes, idempotency_key, paper_authority,
+               live_authority, occurred_at)
+            VALUES
+              (:id, :strategy_version_id, :prior_strategy_version_id, :trial_id,
+               :action, CAST(:reason_codes AS jsonb), :idempotency_key,
+               :paper_authority, false, :occurred_at)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            RETURNING id
+            """
+        ),
+        {
+            "id": event_id,
+            "strategy_version_id": strategy_version_id,
+            "prior_strategy_version_id": prior_strategy_version_id,
+            "trial_id": trial_id,
+            "action": action,
+            "reason_codes": _json(list(reason_codes)),
+            "idempotency_key": idempotency_key,
+            "paper_authority": paper_authority,
+            "occurred_at": now,
+        },
+    ).scalar_one_or_none()
+    if inserted is None:
+        raise RuntimeError("Paper strategy activation event already exists.")
+    _append_audit(
+        session,
+        action=f"PAPER_STRATEGY_{action}",
+        entity_type="paper_strategy_activation",
+        entity_id=event_id,
+        event_data={
+            "reason_codes": list(reason_codes),
+            "paper_authority": paper_authority,
+            "live_authority": False,
+        },
+        idempotency_key=f"audit:{idempotency_key}",
+        now=now,
+    )
+
+
+def _append_audit(
+    session: Session,
+    *,
+    action: str,
+    entity_type: str,
+    entity_id: object,
+    event_data: Mapping[str, object],
+    idempotency_key: str,
+    now: datetime,
+) -> None:
+    session.execute(
+        text(
+            """
+            INSERT INTO audit_events
+              (id, actor, action, entity_type, entity_id, event_data,
+               occurred_at, idempotency_key)
+            VALUES
+              (:id, 'system:deterministic-governor', :action, :entity_type,
+               :entity_id, CAST(:event_data AS jsonb), :occurred_at,
+               :idempotency_key)
+            ON CONFLICT (idempotency_key) DO NOTHING
+            """
+        ),
+        {
+            "id": uuid.uuid5(ACTIVATION_NAMESPACE, f"audit:{idempotency_key}"),
+            "action": action,
+            "entity_type": entity_type,
+            "entity_id": entity_id,
+            "event_data": _json(event_data),
+            "occurred_at": now,
+            "idempotency_key": idempotency_key,
+        },
+    )
+
+
+def _json(value: object) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _hash_json(value: object) -> str:
+    return hashlib.sha256(_json(value).encode("utf-8")).hexdigest()
+
+
+def _require_aware(value: datetime) -> None:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("now must be timezone-aware.")
+
+
+def _optional_string(value: object) -> str | None:
+    return None if value is None else str(value)
+
+
+def run_activation_loop(
+    *,
+    settings: Settings,
+    governor: PaperStrategyGovernor,
+    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    sleep: Callable[[float], None] = time.sleep,
+    emit: Callable[[str], None] = print,
+    max_cycles: int | None = None,
+) -> None:
+    completed = 0
+    while max_cycles is None or completed < max_cycles:
+        result = run_strategy_activation_cycle(
+            settings=settings, governor=governor, now=clock()
+        )
+        emit(_json(asdict(result)))
+        completed += 1
+        if max_cycles is None or completed < max_cycles:
+            sleep(float(settings.strategy_trial_poll_seconds))

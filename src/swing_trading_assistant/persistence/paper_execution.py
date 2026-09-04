@@ -3688,15 +3688,12 @@ def _validate_portfolio_claim(
         equity = Decimal(row["checkpoint_equity"])
         cash = Decimal(row["checkpoint_cash"])
         buying_power = Decimal(row["checkpoint_buying_power"])
-        signal_session = str(row["signal_session"])
     except (ArithmeticError, KeyError, TypeError, ValueError) as error:
         raise PersistenceConflict("Portfolio claim account facts are invalid.") from error
     if (
         plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
         or commitment.active_plan_count >= MAX_ACTIVE_OR_PENDING_POSITIONS
         or plan.symbol in commitment.symbols
-        or commitment.signal_sessions
-        and any(value != signal_session for value in commitment.signal_sessions)
         or commitment.planned_risk + plan.planned_risk
         > equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION
         or commitment.maximum_notional + plan.maximum_notional

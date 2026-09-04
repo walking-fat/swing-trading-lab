@@ -37,6 +37,7 @@ def test_planner_cannot_hold_order_submission_authority() -> None:
 def test_governor_has_database_only_trial_authority() -> None:
     expected = {
         "STRATEGY_TRIAL_ENABLED": "true",
+        "STRATEGY_ACTIVATION_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",
@@ -50,6 +51,22 @@ def test_governor_has_database_only_trial_authority() -> None:
     assert not _runtime_report_healthy(
         "governor",
         {"status": "FAILED_CLOSED", "trial_created": False},
+    )
+    assert _runtime_report_healthy(
+        "governor",
+        {
+            "status": "DEFERRED",
+            "trial": {"status": "IDLE", "trial_created": False},
+            "activation": {"status": "DEFERRED"},
+        },
+    )
+    assert not _runtime_report_healthy(
+        "governor",
+        {
+            "status": "FAILED_CLOSED",
+            "trial": {"status": "IDLE", "trial_created": False},
+            "activation": {"status": "FAILED_CLOSED"},
+        },
     )
 
 

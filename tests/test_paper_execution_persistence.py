@@ -444,6 +444,20 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
 
         _validate_portfolio_claim(row, plan, empty)
 
+        prior_session = PortfolioCommitment(
+            portfolio_id=empty.portfolio_id,
+            positions={},
+            active_plan_count=1,
+            decision_hashes=("d" * 64,),
+            symbols=("OTHER",),
+            signal_sessions=("2026-08-31",),
+            planned_risk=Decimal("44"),
+            maximum_notional=Decimal("800"),
+            complete=True,
+            snapshot_hash="e" * 64,
+        )
+        _validate_portfolio_claim(row, plan, prior_session)
+
         conflicting = (
             PortfolioCommitment(
                 portfolio_id=empty.portfolio_id,
@@ -456,18 +470,6 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
                 maximum_notional=Decimal("800"),
                 complete=True,
                 snapshot_hash="c" * 64,
-            ),
-            PortfolioCommitment(
-                portfolio_id=empty.portfolio_id,
-                positions={},
-                active_plan_count=1,
-                decision_hashes=("d" * 64,),
-                symbols=("OTHER",),
-                signal_sessions=("2026-08-31",),
-                planned_risk=Decimal("44"),
-                maximum_notional=Decimal("800"),
-                complete=True,
-                snapshot_hash="e" * 64,
             ),
         )
         for commitment in conflicting:

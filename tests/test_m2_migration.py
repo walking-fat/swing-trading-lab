@@ -41,6 +41,9 @@ PAPER_RESEARCH_CAPACITY_MIGRATION = (
 DYNAMIC_PAPER_UNIVERSE_MIGRATION = (
     ROOT / "migrations" / "versions" / "0024_dynamic_paper_universe.py"
 )
+PAPER_STRATEGY_RUNTIME_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0025_paper_strategy_runtime.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -656,6 +659,32 @@ class M2MigrationTest(unittest.TestCase):
             self.assertLessEqual(len(module.revision), 32)
             with self.assertRaisesRegex(RuntimeError, "forward-only"):
                 module.downgrade()
+
+    def test_paper_strategy_runtime_assessments_are_immutable_and_paper_only(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0024_dynamic_paper_universe:0025_paper_strategy_runtime",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE paper_strategy_runtime_assessments", sql)
+        self.assertIn("paper_strategy_runtime_assessments_append_only", sql)
+        self.assertIn("paper_strategy_runtime_assessments_no_truncate", sql)
+        self.assertIn("live_authority = false", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_paper_strategy_runtime_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "paper_strategy_runtime", PAPER_STRATEGY_RUNTIME_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertLessEqual(len(module.revision), 32)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
 
 
 if __name__ == "__main__":

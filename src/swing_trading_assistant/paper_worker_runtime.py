@@ -93,13 +93,11 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
     CODE_HASH as CHAMPION_CODE_HASH,
 )
 from swing_trading_assistant.strategy.champion_v1.identity import (
-    PARAMETER_HASH as CHAMPION_PARAMETER_HASH,
-)
-from swing_trading_assistant.strategy.champion_v1.identity import (
     STRATEGY_ID as CHAMPION_STRATEGY_ID,
 )
-from swing_trading_assistant.strategy.champion_v1.identity import (
-    STRATEGY_VERSION as CHAMPION_STRATEGY_VERSION,
+from swing_trading_assistant.strategy.champion_v1.models import (
+    PARAMETER_SCHEMA_VERSION,
+    TrendPullbackParameters,
 )
 from swing_trading_assistant.worker import (
     PaperCyclePreflight,
@@ -215,8 +213,16 @@ SELECT plan.id AS trade_plan_id, plan.state AS plan_state,
        feature.features AS feature_snapshot,
        feature.created_at AS feature_created_at,
        strategy.strategy_id, strategy.version AS strategy_version,
+       strategy.id AS strategy_version_id,
        strategy.parameter_hash, strategy.code_hash,
        strategy.status AS strategy_status,
+       parameters.schema_version AS parameter_schema_version,
+       parameters.family AS parameter_family,
+       parameters.parameter_hash AS stored_parameter_hash,
+       parameters.parameters AS strategy_parameters,
+       authority.action AS authority_action,
+       authority.strategy_version_id AS authority_strategy_version_id,
+       authority.paper_authority, authority.live_authority,
        instrument.id AS instrument_id, instrument.symbol,
        instrument.asset_type, instrument.currency, instrument.is_active,
        portfolio.id AS portfolio_id, portfolio.portfolio_key,
@@ -233,6 +239,15 @@ JOIN feature_snapshots feature
  AND feature.strategy_version_id = evaluation.strategy_version_id
  AND feature.signal_session = evaluation.signal_session
 JOIN strategy_versions strategy ON strategy.id = signal.strategy_version_id
+JOIN strategy_parameter_sets parameters
+  ON parameters.strategy_version_id = strategy.id
+JOIN LATERAL (
+  SELECT activation.action, activation.strategy_version_id,
+         activation.paper_authority, activation.live_authority
+  FROM paper_strategy_activation_events activation
+  ORDER BY activation.occurred_at DESC, activation.id DESC
+  LIMIT 1
+) authority ON true
 JOIN instruments instrument ON instrument.id = signal.instrument_id
 JOIN portfolios portfolio ON portfolio.portfolio_key = plan.portfolio
 WHERE plan.decision_hash = :decision_hash
@@ -291,9 +306,6 @@ SELECT
   count(*) FILTER (
     WHERE active.id IS NOT NULL AND active_instrument.symbol = candidate_instrument.symbol
   ) AS active_same_symbol_count,
-  count(*) FILTER (
-    WHERE active.id IS NOT NULL AND active_signal.signal_session <> candidate_signal.signal_session
-  ) AS active_other_session_count,
   COALESCE(sum(active.planned_risk), 0) AS active_planned_risk,
   COALESCE(sum(active.maximum_notional), 0) AS active_maximum_notional,
   (SELECT count(*) FROM order_intents candidate_intent
@@ -310,7 +322,7 @@ LEFT JOIN instruments active_instrument
   ON active_instrument.id = active_signal.instrument_id
 WHERE candidate.decision_hash = :decision_hash
   AND candidate.portfolio = 'CHAMPION_PAPER'
-GROUP BY candidate.id, candidate_signal.signal_session, candidate_instrument.symbol
+GROUP BY candidate.id, candidate_instrument.symbol
 """
 
 CANDIDATE_BREAKER_CHAIN_SQL = """
@@ -1588,6 +1600,9 @@ def _evaluation_identity_is_verified(
     selection = _object_mapping(evaluation["portfolio_selection"])
     limits = _object_mapping(selection["limits"])
     correlations = _object_mapping(selection["pairwise_correlations"])
+    parameters = TrendPullbackParameters.from_mapping(
+        _object_mapping(row["strategy_parameters"])
+    )
     if (
         not _valid_hash(evaluation_hash)
         or canonical_hash(evaluation) != evaluation_hash
@@ -1601,10 +1616,16 @@ def _evaluation_identity_is_verified(
         or evaluation["parameter_hash"] != row["parameter_hash"]
         or evaluation["code_hash"] != row["code_hash"]
         or row["strategy_id"] != CHAMPION_STRATEGY_ID
-        or row["strategy_version"] != CHAMPION_STRATEGY_VERSION
-        or row["parameter_hash"] != CHAMPION_PARAMETER_HASH
         or row["code_hash"] != CHAMPION_CODE_HASH
         or row["strategy_status"] != "ACTIVE"
+        or row["parameter_schema_version"] != PARAMETER_SCHEMA_VERSION
+        or row["parameter_family"] != "trend_pullback_v1"
+        or row["stored_parameter_hash"] != row["parameter_hash"]
+        or parameters.parameter_hash != row["parameter_hash"]
+        or row["authority_action"] not in {"BASELINE", "PROMOTED", "ROLLED_BACK"}
+        or row["authority_strategy_version_id"] != row["strategy_version_id"]
+        or row["paper_authority"] is not True
+        or row["live_authority"] is not False
         or plan_snapshot["strategy_id"] != row["strategy_id"]
         or plan_snapshot["strategy_version"] != row["strategy_version"]
         or plan_snapshot["effective_regime"] != evaluation["effective_regime"]
@@ -1755,7 +1776,6 @@ def _lifecycle_allows_candidate(row: RowMapping, plan_snapshot: Mapping[str, obj
     try:
         active_count = _nonnegative_int(row["active_plan_count"])
         same_symbol = _nonnegative_int(row["active_same_symbol_count"])
-        other_session = _nonnegative_int(row["active_other_session_count"])
         candidate_intents = _nonnegative_int(row["candidate_intent_count"])
         active_risk = Decimal(str(row["active_planned_risk"]))
         active_notional = Decimal(str(row["active_maximum_notional"]))
@@ -1771,7 +1791,6 @@ def _lifecycle_allows_candidate(row: RowMapping, plan_snapshot: Mapping[str, obj
         (
             active_count < MAX_ACTIVE_OR_PENDING_POSITIONS,
             same_symbol == 0,
-            other_session == 0,
             candidate_intents == 0,
             active_risk + candidate_risk <= equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
             active_notional + candidate_notional <= equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,

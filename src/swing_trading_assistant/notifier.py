@@ -73,6 +73,10 @@ class NotificationRepository(Protocol):
         self, *, recipient_hash: str, not_before: datetime, now: datetime
     ) -> int: ...
 
+    def enqueue_strategy_activation_events(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
     def claim(self, *, now: datetime) -> PendingNotification | None: ...
 
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None: ...
@@ -229,6 +233,48 @@ class PostgresNotificationRepository:
                     session,
                     dedupe_key=f"paper-exit:{row['id']}:email:{recipient_hash}",
                     source_type="PAPER_EXIT_EVENT",
+                    source_id=row["id"],
+                    priority=priority,
+                    recipient_hash=recipient_hash,
+                    subject=subject,
+                    body=body,
+                    now=observed_at,
+                )
+        return created
+
+    def enqueue_strategy_activation_events(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        created = 0
+        observed_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT activation.id, activation.action,
+                           activation.reason_codes, activation.paper_authority,
+                           activation.live_authority, activation.occurred_at,
+                           strategy.strategy_id, strategy.version,
+                           prior.version AS prior_version, trial.trial_hash
+                    FROM paper_strategy_activation_events activation
+                    JOIN strategy_versions strategy
+                      ON strategy.id = activation.strategy_version_id
+                    LEFT JOIN strategy_versions prior
+                      ON prior.id = activation.prior_strategy_version_id
+                    LEFT JOIN strategy_trials trial ON trial.id = activation.trial_id
+                    WHERE activation.occurred_at >= :not_before
+                      AND activation.action IN ('PROMOTED', 'FROZEN', 'ROLLED_BACK')
+                    ORDER BY activation.occurred_at, activation.id
+                    """
+                ),
+                {"not_before": not_before.astimezone(UTC)},
+            ).mappings()
+            for row in rows:
+                subject, body, priority = render_strategy_activation_email(dict(row))
+                created += self._insert_notification(
+                    session,
+                    dedupe_key=f"paper-strategy:{row['id']}:email:{recipient_hash}",
+                    source_type="PAPER_STRATEGY_ACTIVATION",
                     source_id=row["id"],
                     priority=priority,
                     recipient_hash=recipient_hash,
@@ -565,6 +611,39 @@ def render_paper_exit_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
     return subject, body, priority
 
 
+def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    action = str(row["action"])
+    if action not in {"PROMOTED", "FROZEN", "ROLLED_BACK"}:
+        raise ValueError("Unsupported Paper strategy activation action.")
+    version = str(row["version"])
+    priority = "P1" if action == "FROZEN" else "P2"
+    reasons = row.get("reason_codes")
+    reason_text = (
+        ", ".join(str(value) for value in reasons)
+        if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes))
+        else "Unavailable"
+    )
+    trial_hash = row.get("trial_hash")
+    lines = (
+        "Swing Trading Assistant — Paper strategy lifecycle",
+        "",
+        f"Action: {action}",
+        f"Active version: {version}",
+        f"Prior version: {row.get('prior_version') or 'None'}",
+        f"Reason: {reason_text or 'None'}",
+        f"Observed at: {row['occurred_at']}",
+        f"Trial evidence: {str(trial_hash)[:20] if trial_hash else 'None'}",
+        "",
+        "Paper authority: " + ("ENABLED" if bool(row["paper_authority"]) else "FROZEN"),
+        "Real-account authority: DISABLED",
+    )
+    return (
+        f"{EMAIL_SUBJECT_PREFIX} Strategy {action.lower()} — {version}",
+        "\n".join(lines),
+        priority,
+    )
+
+
 def run_notification_cycle(
     *,
     settings: Settings,
@@ -591,6 +670,11 @@ def run_notification_cycle(
             now=now,
         )
         enqueued += repository.enqueue_paper_lifecycle_events(
+            recipient_hash=recipient_hash,
+            not_before=not_before,
+            now=now,
+        )
+        enqueued += repository.enqueue_strategy_activation_events(
             recipient_hash=recipient_hash,
             not_before=not_before,
             now=now,

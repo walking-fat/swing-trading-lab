@@ -31,6 +31,7 @@ EXPECTED_GATES = {
     },
     "governor": {
         "STRATEGY_TRIAL_ENABLED": "true",
+        "STRATEGY_ACTIVATION_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",
@@ -143,6 +144,18 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
             and isinstance(report.get("report_created"), bool)
         )
     if role == "governor":
+        nested_trial = report.get("trial")
+        nested_activation = report.get("activation")
+        if isinstance(nested_trial, Mapping) and isinstance(
+            nested_activation, Mapping
+        ):
+            return bool(
+                report.get("status") in {"IDLE", "COMPLETE", "DEFERRED"}
+                and nested_trial.get("status") in {"IDLE", "COMPLETE"}
+                and isinstance(nested_trial.get("trial_created"), bool)
+                and nested_activation.get("status")
+                in {"IDLE", "COMPLETE", "DEFERRED"}
+            )
         return bool(
             report.get("status") in {"IDLE", "COMPLETE"}
             and isinstance(report.get("trial_created"), bool)

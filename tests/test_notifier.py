@@ -16,6 +16,7 @@ from swing_trading_assistant.notifier import (
     render_advisor_email,
     render_paper_exit_email,
     render_paper_intent_email,
+    render_strategy_activation_email,
     run_notification_cycle,
 )
 
@@ -49,6 +50,14 @@ class _Repository:
     def claim(self, *, now: datetime) -> PendingNotification | None:
         assert now.tzinfo is not None
         return self.pending
+
+    def enqueue_strategy_activation_events(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        assert len(recipient_hash) == 64
+        assert not_before.tzinfo is not None
+        assert now.tzinfo is not None
+        return 0
 
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None:
         assert notification is self.pending
@@ -233,3 +242,26 @@ def test_paper_lifecycle_emails_are_bounded_paper_only_updates() -> None:
         render_paper_exit_email(
             {**common, "phase": "INVENTED", "discrepancy_codes": []}
         )
+
+
+def test_strategy_activation_email_is_paper_only_and_freeze_is_urgent() -> None:
+    subject, body, priority = render_strategy_activation_email(
+        {
+            "action": "FROZEN",
+            "version": "paper-abc",
+            "prior_version": "1.3.0",
+            "reason_codes": ["PROMOTED_DRAWDOWN_LIMIT_BREACHED"],
+            "occurred_at": datetime(2042, 1, 3, tzinfo=UTC),
+            "trial_hash": "a" * 64,
+            "paper_authority": False,
+            "live_authority": False,
+        }
+    )
+    assert subject == "[Swing Paper] Strategy frozen — paper-abc"
+    assert priority == "P1"
+    assert "Paper authority: FROZEN" in body
+    assert "Real-account authority: DISABLED" in body
+    assert "PROMOTED_DRAWDOWN_LIMIT_BREACHED" in body
+
+    with pytest.raises(ValueError, match="Unsupported Paper strategy"):
+        render_strategy_activation_email({"action": "BASELINE"})

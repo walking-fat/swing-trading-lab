@@ -23,6 +23,8 @@ from swing_trading_assistant.providers import (
     MassiveFullMarketSnapshotResponse,
     MassiveTickerReferenceResponse,
 )
+from swing_trading_assistant.strategy import promotion as strategy_promotion
+from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
 from swing_trading_assistant.strategy.backtest import EVALUATOR_VERSION, evaluate_challenger
 from swing_trading_assistant.strategy.champion_v1 import (
     DEFAULT_PARAMETERS,
@@ -31,10 +33,12 @@ from swing_trading_assistant.strategy.champion_v1 import (
     Regime,
 )
 from swing_trading_assistant.strategy.champion_v1.identity import (
+    CODE_HASH,
     PARAMETER_HASH,
     STRATEGY_ID,
     STRATEGY_VERSION,
 )
+from swing_trading_assistant.strategy.promotion import PostgresPaperStrategyGovernor
 from swing_trading_assistant.strategy.trials import PostgresTrialRepository
 from swing_trading_assistant.universe_discovery import (
     DISCOVERY_VERSION,
@@ -145,6 +149,321 @@ def test_current_champion_release_binds_parameters_and_paper_activation() -> Non
         assert row.action == "BASELINE"
         assert row.paper_authority
         assert not row.live_authority
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transactional(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    baseline_id = uuid.uuid4()
+    report_id = uuid.uuid4()
+    hypothesis_id = uuid.uuid4()
+    trial_id = uuid.uuid4()
+    baseline_activation_id = uuid.uuid4()
+    now = datetime(2050, 1, 2, 16, tzinfo=UTC)
+    challenger = DEFAULT_PARAMETERS.from_mapping(
+        {**DEFAULT_PARAMETERS.as_json_value(), "pullback_depth_max": "0.12"}
+    )
+    hypothesis_value = {"parameters": challenger.as_json_value()}
+    hypothesis_hash = hashlib.sha256(
+        json.dumps(
+            hypothesis_value, sort_keys=True, separators=(",", ":"), default=str
+        ).encode()
+    ).hexdigest()
+    source_set_hash = "f" * 64
+    metrics = {
+        "evaluator_version": EVALUATOR_VERSION,
+        "base_parameter_hash": PARAMETER_HASH,
+        "challenger_parameter_hash": challenger.parameter_hash,
+        "decision": {
+            "status": "QUALIFIED",
+            "promotable": True,
+            "reason_codes": [],
+        },
+    }
+    evaluation_trial_hash = hashlib.sha256(
+        json.dumps(
+            {"source_set_hash": source_set_hash, "metrics": metrics},
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode()
+    ).hexdigest()
+    trial_hash = hashlib.sha256(
+        json.dumps(
+            {
+                "hypothesis_hash": hypothesis_hash,
+                "evaluation_trial_hash": evaluation_trial_hash,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode()
+    ).hexdigest()
+    try:
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status,
+                   activated_at)
+                VALUES
+                  (:id, :strategy_id, :version, :parameter_hash, :code_hash,
+                   'ACTIVE', :activated_at)
+                """
+            ),
+            {
+                "id": baseline_id,
+                "strategy_id": STRATEGY_ID,
+                "version": STRATEGY_VERSION,
+                "parameter_hash": PARAMETER_HASH,
+                "code_hash": CODE_HASH,
+                "activated_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_parameter_sets
+                  (id, strategy_version_id, source_hypothesis_id,
+                   schema_version, family, parameter_hash, parameters, created_at)
+                VALUES
+                  (:id, :strategy_version_id, NULL,
+                   'trend-pullback-parameters-v1', 'trend_pullback_v1',
+                   :parameter_hash, CAST(:parameters AS jsonb), :created_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "strategy_version_id": baseline_id,
+                "parameter_hash": PARAMETER_HASH,
+                "parameters": json.dumps(DEFAULT_PARAMETERS.as_json_value()),
+                "created_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_strategy_activation_events
+                  (id, strategy_version_id, prior_strategy_version_id, trial_id,
+                   action, reason_codes, idempotency_key, paper_authority,
+                   live_authority, occurred_at)
+                VALUES
+                  (:id, :strategy_version_id, NULL, NULL, 'BASELINE',
+                   '["INTEGRATION_BASELINE"]'::jsonb, :idempotency_key,
+                   true, false, :occurred_at)
+                """
+            ),
+            {
+                "id": baseline_activation_id,
+                "strategy_version_id": baseline_id,
+                "idempotency_key": f"integration-baseline:{baseline_id}",
+                "occurred_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO advisor_reports
+                  (id, signal_session, as_of, strategy_id, strategy_version,
+                   model, reasoning_effort, prompt_version, source_set_hash,
+                   report_hash, response_id, report, input_tokens, output_tokens,
+                   created_at)
+                VALUES
+                  (:id, '2050-01-02', :as_of, :strategy_id, :strategy_version,
+                   'integration-model', 'medium', :prompt_version, :source_set_hash,
+                   :report_hash, :response_id, '{}'::jsonb, 1, 1, :created_at)
+                """
+            ),
+            {
+                "id": report_id,
+                "as_of": now,
+                "strategy_id": STRATEGY_ID,
+                "strategy_version": STRATEGY_VERSION,
+                "prompt_version": "promotion-integration-v1",
+                "source_set_hash": "b" * 64,
+                "report_hash": "c" * 64,
+                "response_id": f"promotion-report-{report_id}",
+                "created_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_hypotheses
+                  (id, source_report_id, schema_version, family,
+                   base_strategy_id, base_strategy_version, base_parameter_hash,
+                   model, reasoning_effort, prompt_version, source_set_hash,
+                   hypothesis_hash, response_id, hypothesis, input_tokens,
+                   output_tokens, complete, executable, created_at)
+                VALUES
+                  (:id, :source_report_id, '1.0', 'trend_pullback_v1',
+                   :strategy_id, :strategy_version, :base_parameter_hash,
+                   'integration-model', 'medium', :prompt_version, :source_set_hash,
+                   :hypothesis_hash, :response_id, CAST(:hypothesis AS jsonb),
+                   1, 1, true, false, :created_at)
+                """
+            ),
+            {
+                "id": hypothesis_id,
+                "source_report_id": report_id,
+                "strategy_id": STRATEGY_ID,
+                "strategy_version": STRATEGY_VERSION,
+                "base_parameter_hash": PARAMETER_HASH,
+                "prompt_version": "promotion-hypothesis-v1",
+                "source_set_hash": "d" * 64,
+                "hypothesis_hash": hypothesis_hash,
+                "response_id": f"promotion-hypothesis-{hypothesis_id}",
+                "hypothesis": json.dumps(hypothesis_value),
+                "created_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_trials
+                  (id, hypothesis_id, evaluator_version, data_cutoff,
+                   source_set_hash, trial_hash, status, reason_codes, metrics,
+                   promotable, complete, created_at)
+                VALUES
+                  (:id, :hypothesis_id, :evaluator_version, '2049-12-31',
+                   :source_set_hash, :trial_hash, 'QUALIFIED', '[]'::jsonb,
+                   CAST(:metrics AS jsonb), true, true, :created_at)
+                """
+            ),
+            {
+                "id": trial_id,
+                "hypothesis_id": hypothesis_id,
+                "evaluator_version": EVALUATOR_VERSION,
+                "source_set_hash": source_set_hash,
+                "trial_hash": trial_hash,
+                "metrics": json.dumps(metrics),
+                "created_at": now,
+            },
+        )
+        monkeypatch.setattr(
+            strategy_promotion, "_switch_safety_reasons", lambda session, now: ()
+        )
+        governor = PostgresPaperStrategyGovernor(factory)
+        promoted = governor.reconcile(now=now + timedelta(minutes=1))
+        assert promoted.action == "PROMOTED"
+        assert promoted.strategy_version == f"paper-{trial_hash[:20]}"
+        assert PostgresPaperStrategyAuthority(factory).active_release().parameters == challenger
+
+        assessed = governor.reconcile(now=now + timedelta(minutes=2))
+        assert assessed.assessment_status == "INSUFFICIENT"
+        assert assessed.reason_codes == ("PROMOTED_RUNTIME_SAMPLE_INSUFFICIENT",)
+        assessment = connection.execute(
+            text(
+                """
+                SELECT status, paper_authority, live_authority
+                FROM paper_strategy_runtime_assessments
+                ORDER BY created_at DESC LIMIT 1
+                """
+            )
+        ).one()
+        assert assessment == ("INSUFFICIENT", True, False)
+
+        promoted_version_id = connection.execute(
+            text(
+                """
+                SELECT strategy_version_id
+                FROM paper_strategy_activation_events
+                WHERE action = 'PROMOTED' AND trial_id = :trial_id
+                """
+            ),
+            {"trial_id": trial_id},
+        ).scalar_one()
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_strategy_activation_events
+                  (id, strategy_version_id, prior_strategy_version_id, trial_id,
+                   action, reason_codes, idempotency_key, paper_authority,
+                   live_authority, occurred_at)
+                VALUES
+                  (:id, :strategy_version_id, :prior_strategy_version_id, :trial_id,
+                   'FROZEN', '["INTEGRATION_FORCED_FREEZE"]'::jsonb,
+                   :idempotency_key, false, false, :occurred_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "strategy_version_id": promoted_version_id,
+                "prior_strategy_version_id": baseline_id,
+                "trial_id": trial_id,
+                "idempotency_key": f"integration-freeze:{trial_id}",
+                "occurred_at": now + timedelta(minutes=3),
+            },
+        )
+        rolled_back = governor.reconcile(now=now + timedelta(minutes=4))
+        assert rolled_back.action == "ROLLED_BACK"
+        release = PostgresPaperStrategyAuthority(factory).active_release()
+        assert release.version == STRATEGY_VERSION
+        assert release.parameter_hash == PARAMETER_HASH
+        live_grants = connection.execute(
+            text(
+                "SELECT count(*) FROM paper_strategy_activation_events "
+                "WHERE live_authority = true"
+            )
+        ).scalar_one()
+        assert live_grants == 0
+
+        notifications = PostgresNotificationRepository(factory)
+        recipient_hash = hashlib.sha256(b"owner@example.com").hexdigest()
+        assert (
+            notifications.enqueue_strategy_activation_events(
+                recipient_hash=recipient_hash,
+                not_before=now,
+                now=now + timedelta(minutes=5),
+            )
+            == 3
+        )
+        assert (
+            notifications.enqueue_strategy_activation_events(
+                recipient_hash=recipient_hash,
+                not_before=now,
+                now=now + timedelta(minutes=6),
+            )
+            == 0
+        )
+        activation_emails = connection.execute(
+            text(
+                """
+                SELECT priority, subject, body
+                FROM notification_outbox
+                WHERE source_type = 'PAPER_STRATEGY_ACTIVATION'
+                ORDER BY created_at, id
+                """
+            )
+        ).all()
+        email_by_action = {
+            action: next(row for row in activation_emails if f"Strategy {action}" in row.subject)
+            for action in ("promoted", "frozen", "rolled_back")
+        }
+        assert email_by_action["promoted"].priority == "P2"
+        assert email_by_action["frozen"].priority == "P1"
+        assert email_by_action["rolled_back"].priority == "P2"
+        assert all(
+            "Real-account authority: DISABLED" in row.body
+            for row in activation_emails
+        )
     finally:
         outer.rollback()
         connection.close()
@@ -1293,7 +1612,7 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
         assert activity["current_signal_session"]["closed_plan_lifecycles"] == 1
         assert activity["current_signal_session"]["closed_trades"] == 1
         assert activity["lifetime_snapshot"]["evaluations"] >= 1
-        candidates = source.facts["candidate_evaluations"]
+        candidates = source.facts["notable_candidate_evaluations"]
         assert isinstance(candidates, list)
         assert candidates[0]["decision_diagnostics"] == {
             "sma50": "101.25",

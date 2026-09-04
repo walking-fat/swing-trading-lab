@@ -23,6 +23,7 @@ from swing_trading_assistant.providers import (
     MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE
 from swing_trading_assistant.universe_enrichment import UniverseEnrichmentWorkItem
 from swing_trading_assistant.worker import (
     WorkerCycleStatus,
@@ -46,6 +47,11 @@ def _settings() -> Settings:
         alpaca_paper_api_key="configured",
         alpaca_paper_api_secret="configured",
     )
+
+
+class _BaselineAuthority:
+    def active_release(self):  # type: ignore[no-untyped-def]
+        return BASELINE_RELEASE
 
 
 def _calendar() -> list[dict[str, Any]]:
@@ -232,7 +238,8 @@ def _factory(
         massive_builder=build_massive,
         alpaca_builder=build_alpaca,
         repository_builder=lambda settings: FakeRepository(durable_processed=durable_processed),
-        workflow_builder=lambda source, repository: selected_workflow,
+        workflow_builder=lambda source, repository, *, release: selected_workflow,
+        authority_builder=lambda settings: _BaselineAuthority(),
         cadence=cadence,
     )
     return (
@@ -457,7 +464,8 @@ def test_enabled_discovery_assesses_one_bounded_non_executable_batch() -> None:
         massive_builder=build_massive,
         alpaca_builder=lambda *args, **kwargs: FakeAlpacaCalendar(),
         repository_builder=lambda settings: repository,
-        workflow_builder=lambda source, built_repository: FakeWorkflow(),
+        workflow_builder=lambda source, built_repository, *, release: FakeWorkflow(),
+        authority_builder=lambda settings: _BaselineAuthority(),
     )
 
     report = run_worker_cycle(

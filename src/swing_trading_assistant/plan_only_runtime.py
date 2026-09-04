@@ -33,6 +33,8 @@ from swing_trading_assistant.providers import (
     MassiveFullMarketSnapshotResponse,
     MassiveTickerReferenceResponse,
 )
+from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
+from swing_trading_assistant.strategy.release import StrategyRelease
 from swing_trading_assistant.universe_discovery import (
     DISCOVERY_VERSION,
     UniverseDiscoverySummary,
@@ -237,8 +239,20 @@ class PlanOnlyRepository(ChampionRepository, Protocol):
 
 class ChampionWorkflowBuilder(Protocol):
     def __call__(
-        self, source: DailyBarsSource, repository: ChampionRepository
+        self,
+        source: DailyBarsSource,
+        repository: ChampionRepository,
+        *,
+        release: StrategyRelease,
     ) -> ChampionWorkflowRunner: ...
+
+
+class PaperStrategyAuthority(Protocol):
+    def active_release(self) -> StrategyRelease: ...
+
+
+class PaperStrategyAuthorityBuilder(Protocol):
+    def __call__(self, settings: Settings) -> PaperStrategyAuthority: ...
 
 
 class PaperRuntimeFactory(Protocol):
@@ -300,6 +314,7 @@ class ChampionPlanOnlyRunner:
         alpaca_builder: AlpacaCalendarClientBuilder,
         repository_builder: ChampionRepositoryBuilder,
         workflow_builder: ChampionWorkflowBuilder,
+        authority: PaperStrategyAuthority,
         cadence: ProcessLocalPlanOnlyCadence,
     ) -> None:
         self._settings = settings
@@ -308,11 +323,15 @@ class ChampionPlanOnlyRunner:
         self._alpaca_builder = alpaca_builder
         self._repository_builder = repository_builder
         self._workflow_builder = workflow_builder
+        self._authority = authority
         self._cadence = cadence
 
     def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult:
         _require_plan_only_settings(self._settings)
         _require_aware(now)
+        # Resolve authority before cadence shortcuts. A FROZEN event must stop
+        # planning immediately even when the signal session was already processed.
+        release = self._authority.active_release()
         deferred = self._cadence.deferred(now)
         if deferred is not None:
             return deferred
@@ -458,7 +477,9 @@ class ChampionPlanOnlyRunner:
                 )
             )
             if unprocessed_symbols:
-                workflow = self._workflow_builder(massive, repository)
+                workflow = self._workflow_builder(
+                    massive, repository, release=release
+                )
                 summary = workflow.run(
                     symbols=unprocessed_symbols,
                     universe_version=universe_version,
@@ -514,6 +535,7 @@ class DefaultWorkerRuntimeFactory:
         alpaca_builder: AlpacaCalendarClientBuilder = AlpacaPaperClient,
         repository_builder: ChampionRepositoryBuilder | None = None,
         workflow_builder: ChampionWorkflowBuilder = ChampionDailyWorkflow,
+        authority_builder: PaperStrategyAuthorityBuilder | None = None,
         cadence: ProcessLocalPlanOnlyCadence | None = None,
         paper_runtime_factory: PaperRuntimeFactory | None = None,
     ) -> None:
@@ -522,6 +544,7 @@ class DefaultWorkerRuntimeFactory:
         self._alpaca_builder = alpaca_builder
         self._repository_builder = repository_builder or _postgres_repository
         self._workflow_builder = workflow_builder
+        self._authority_builder = authority_builder or _postgres_strategy_authority
         self._cadence = cadence or ProcessLocalPlanOnlyCadence()
         if paper_runtime_factory is None:
             from swing_trading_assistant.paper_worker_runtime import (
@@ -540,6 +563,7 @@ class DefaultWorkerRuntimeFactory:
             alpaca_builder=self._alpaca_builder,
             repository_builder=self._repository_builder,
             workflow_builder=self._workflow_builder,
+            authority=self._authority_builder(settings),
             cadence=self._cadence,
         )
 
@@ -696,3 +720,7 @@ def _require_aware(value: datetime) -> None:
 
 def _postgres_repository(settings: Settings) -> PostgresChampionRepository:
     return PostgresChampionRepository(build_session_factory(settings))
+
+
+def _postgres_strategy_authority(settings: Settings) -> PostgresPaperStrategyAuthority:
+    return PostgresPaperStrategyAuthority(build_session_factory(settings))
