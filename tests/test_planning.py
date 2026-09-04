@@ -77,8 +77,8 @@ class PlanningTest(unittest.TestCase):
         self.assertEqual(plan.expires_at, datetime(2025, 3, 11, 19, 45, tzinfo=UTC))
         self.assertEqual(plan.state, "PUBLISHED_NO_SUBMISSION")
         self.assertEqual(plan.quantity, 8)
-        self.assertEqual(plan.strategy_version, "1.2.1")
-        self.assertEqual(STRATEGY_VERSION, "1.2.1")
+        self.assertEqual(plan.strategy_version, "1.2.2")
+        self.assertEqual(STRATEGY_VERSION, "1.2.2")
         self.assertEqual(len(PARAMETER_HASH), 64)
 
     def test_yellow_regime_only_reduces_size(self) -> None:

@@ -844,7 +844,11 @@ class PostgresChampionRepository:
                     "strategy_version_id": strategy_version_id,
                     "signal_session": bars[-1].bar.session,
                     "input_hash": input_hash,
-                    "features": _json(evaluation.decision_snapshot),
+                    # Portfolio selection is a decision-envelope fact, not a
+                    # market feature.  Persist only the immutable strategy
+                    # feature payload here so the execution verifier can bind
+                    # the feature row to ``decision_snapshot["features"]``.
+                    "features": _json(snapshot["features"]),
                     "created_at": now,
                 },
             )
@@ -1496,10 +1500,12 @@ def _evaluation_snapshot(
     regime: Regime,
     status: str,
 ) -> dict[str, object]:
+    features = dict(evaluation.decision_snapshot)
+    portfolio_selection = features.pop("portfolio_selection", None)
     candidate: dict[str, object] | None = None
     if evaluation.candidate is not None:
         candidate = _json_safe(asdict(evaluation.candidate))
-    return {
+    snapshot: dict[str, object] = {
         "schema_version": "1.0",
         "strategy_id": STRATEGY_ID,
         "strategy_version": STRATEGY_VERSION,
@@ -1509,10 +1515,13 @@ def _evaluation_snapshot(
         "effective_regime": regime.value,
         "research_gate": "NOT_REQUIRED_RESEARCH_DISABLED",
         "bar_content_hashes": [bar.raw_content_hash for bar in bars],
-        "features": evaluation.decision_snapshot,
+        "features": features,
         "candidate": candidate,
         "rejection_reasons": list(evaluation.rejection_reasons),
     }
+    if portfolio_selection is not None:
+        snapshot["portfolio_selection"] = portfolio_selection
+    return snapshot
 
 
 def _input_hash(bars: tuple[NormalizedDailyBar, ...], regime: Regime) -> str:

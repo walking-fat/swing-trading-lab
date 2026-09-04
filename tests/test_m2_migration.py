@@ -32,12 +32,9 @@ UNIVERSE_ENRICHMENT_MIGRATION = ROOT / "migrations" / "versions" / "0018_univers
 STRATEGY_GOVERNANCE_MIGRATION = (
     ROOT / "migrations" / "versions" / "0019_autonomous_strategy_governance.py"
 )
-THREE_SLOT_INDEX_MIGRATION = (
-    ROOT / "migrations" / "versions" / "0020_remove_single_plan_index.py"
-)
-PAPER_CAPITAL_MIGRATION = (
-    ROOT / "migrations" / "versions" / "0021_paper_capital_100k.py"
-)
+THREE_SLOT_INDEX_MIGRATION = ROOT / "migrations" / "versions" / "0020_remove_single_plan_index.py"
+PAPER_CAPITAL_MIGRATION = ROOT / "migrations" / "versions" / "0021_paper_capital_100k.py"
+EVALUATION_ENVELOPE_MIGRATION = ROOT / "migrations" / "versions" / "0022_evaluation_envelope.py"
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -577,6 +574,33 @@ class M2MigrationTest(unittest.TestCase):
     def test_paper_capital_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "paper_capital_migration", PAPER_CAPITAL_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertLessEqual(len(module.revision), 32)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_evaluation_envelope_migration_retires_only_1_2_1_unsubmitted_plans(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0021_paper_capital_100k:0022_evaluation_envelope",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("PAPER_TRADE_PLAN_CANCELED_FOR_EVALUATION_ENVELOPE_REPAIR", sql)
+        self.assertIn("PORTFOLIO_SELECTION_MISSING_FROM_SIGNED_EVALUATION_ENVELOPE", sql)
+        self.assertIn("strategy.version = '1.2.1'", sql)
+        self.assertIn("'replacement_strategy_version', '1.2.2'", sql)
+        self.assertIn("intent.purpose = 'ENTRY'", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_evaluation_envelope_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "evaluation_envelope_migration", EVALUATION_ENVELOPE_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

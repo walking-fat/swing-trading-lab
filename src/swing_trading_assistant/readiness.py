@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0021_paper_capital_100k"
+ALEMBIC_HEAD = "0022_evaluation_envelope"
 
 
 @dataclass(frozen=True, slots=True)

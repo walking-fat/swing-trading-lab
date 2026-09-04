@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -89,6 +90,22 @@ def test_trial_cycle_replays_and_persists_fail_closed_verdict() -> None:
     assert result.reason_codes
     assert repository.persisted is not None
     assert repository.persisted.base_parameter_hash == "b" * 64
+
+
+def test_trial_record_identity_binds_identical_replay_to_each_hypothesis() -> None:
+    first_source = _source()
+    second_source = replace(
+        first_source,
+        hypothesis_id=uuid.uuid4(),
+        hypothesis_hash="d" * 64,
+    )
+
+    first = run_trial_cycle(settings=_settings(), repository=_Repository(first_source), now=NOW)
+    second = run_trial_cycle(settings=_settings(), repository=_Repository(second_source), now=NOW)
+
+    assert first.trial_hash is not None
+    assert second.trial_hash is not None
+    assert first.trial_hash != second.trial_hash
 
 
 def test_trial_cycle_waits_without_pending_hypothesis() -> None:

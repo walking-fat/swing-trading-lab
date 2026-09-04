@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.persistence import PersistedOutcome
+from swing_trading_assistant.persistence.champion import _evaluation_snapshot
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.champion_v1 import Evaluation
@@ -162,23 +163,24 @@ class ChampionWorkflowTest(unittest.TestCase):
         for outcome in repository.outcomes:
             evaluation = outcome["evaluation"]
             self.assertIsInstance(evaluation, Evaluation)
-            self.assertEqual(
-                evaluation.decision_snapshot["universe"]["listing_sessions"], 252
-            )
-            self.assertEqual(
-                evaluation.decision_snapshot["universe"]["version"], "core-test-v1"
-            )
+            self.assertEqual(evaluation.decision_snapshot["universe"]["listing_sessions"], 252)
+            self.assertEqual(evaluation.decision_snapshot["universe"]["version"], "core-test-v1")
+            if evaluation.candidate is not None:
+                persisted_snapshot = _evaluation_snapshot(
+                    evaluation,
+                    outcome["bars"],
+                    outcome["regime"],
+                    str(outcome["evaluation_status"]),
+                )
+                self.assertIn("portfolio_selection", persisted_snapshot)
+                self.assertNotIn("portfolio_selection", persisted_snapshot["features"])
 
     def test_core_universe_price_and_liquidity_admission_fail_closed(self) -> None:
         all_sessions = _sessions()
         history = all_sessions[:252]
 
-        def flat_response(
-            symbol: str, close: Decimal, volume: Decimal
-        ) -> MassiveDailyBarsResponse:
-            rows = tuple(
-                _raw(session, close, close, close, close, volume) for session in history
-            )
+        def flat_response(symbol: str, close: Decimal, volume: Decimal) -> MassiveDailyBarsResponse:
+            rows = tuple(_raw(session, close, close, close, close, volume) for session in history)
             return MassiveDailyBarsResponse(
                 symbol,
                 "OK",

@@ -162,7 +162,8 @@ class PostgresTrialRepository:
             or trial.challenger_parameter_hash != source.challenger_parameters.parameter_hash
         ):
             raise ValueError("Trial identity does not match its immutable source.")
-        trial_id = uuid.uuid5(TRIAL_NAMESPACE, f"trial:{trial.trial_hash}")
+        record_hash = _trial_record_hash(source, trial)
+        trial_id = uuid.uuid5(TRIAL_NAMESPACE, f"trial:{record_hash}")
         occurred_at = created_at.astimezone(UTC)
         with self._factory.begin() as session:
             inserted = session.execute(
@@ -189,7 +190,7 @@ class PostgresTrialRepository:
                     "evaluator_version": trial.evaluator_version,
                     "data_cutoff": trial.data_cutoff,
                     "source_set_hash": trial.source_set_hash,
-                    "trial_hash": trial.trial_hash,
+                    "trial_hash": record_hash,
                     "status": trial.status,
                     "reason_codes": _json(list(trial.reason_codes)),
                     "metrics": _json(trial.metrics_value()),
@@ -199,7 +200,7 @@ class PostgresTrialRepository:
             ).scalar_one_or_none()
             if inserted is None:
                 return False
-            idempotency_key = f"strategy-trial:{trial.trial_hash}"
+            idempotency_key = f"strategy-trial:{record_hash}"
             session.execute(
                 text(
                     """
@@ -219,6 +220,7 @@ class PostgresTrialRepository:
                     "event_data": _json(
                         {
                             "hypothesis_hash": source.hypothesis_hash,
+                            "evaluation_trial_hash": trial.trial_hash,
                             "status": trial.status,
                             "promotable": trial.promotable,
                             "reason_codes": list(trial.reason_codes),
@@ -256,7 +258,7 @@ def run_trial_cycle(
             "COMPLETE" if created else "IDLE",
             trial.reason_codes if created else ("STRATEGY_TRIAL_ALREADY_PERSISTED",),
             trial_created=created,
-            trial_hash=trial.trial_hash if created else None,
+            trial_hash=_trial_record_hash(source, trial) if created else None,
             promotable=trial.promotable if created else False,
         )
     except Exception as error:
@@ -290,6 +292,23 @@ def run_trial_loop(
 
 def build_trial_runtime(settings: Settings) -> PostgresTrialRepository:
     return PostgresTrialRepository(build_session_factory(settings))
+
+
+def _trial_record_hash(source: TrialInput, trial: ChallengerTrial) -> str:
+    """Bind one deterministic replay verdict to its immutable hypothesis.
+
+    Distinct OpenAI hypotheses can legitimately propose identical parameter
+    sets.  The replay evidence hash is then identical, but each hypothesis
+    still needs its own append-only verdict row and foreign-key lineage.
+    """
+    return hashlib.sha256(
+        _json(
+            {
+                "hypothesis_hash": source.hypothesis_hash,
+                "evaluation_trial_hash": trial.trial_hash,
+            }
+        ).encode("utf-8")
+    ).hexdigest()
 
 
 def _base_parameters(row: Mapping[str, Any]) -> TrendPullbackParameters:
