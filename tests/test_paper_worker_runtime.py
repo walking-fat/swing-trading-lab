@@ -995,6 +995,42 @@ def test_preflight_reports_no_pending_plan_without_reading_broker() -> None:
     assert repository.events == []
 
 
+def test_ps_047_closed_market_is_explicit_healthy_idle_without_broker_reads() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    broker = FakeBootstrapBroker()
+    adapter = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=FixedInputs(
+            _inputs(
+                plan,
+                market_session_open=False,
+                data_eligible=False,
+                event_eligible=False,
+                research_eligible=False,
+                exposure_eligible=False,
+            )
+        ),
+    )
+
+    result = adapter.run_preflight(now=NOW)
+
+    assert result.safe_for_new_entry is False
+    assert result.reason_codes == ("MARKET_SESSION_CLOSED",)
+    assert broker.events == []
+    assert repository.events == []
+
+    blocked = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=FixedInputs(
+            _inputs(plan, market_session_open=False, kill_switch_engaged=True)
+        ),
+    ).run_preflight(now=NOW)
+    assert blocked.reason_codes == ("MARKET_SESSION_CLOSED", "KILL_SWITCH_ENGAGED")
+
+
 def test_postgres_candidate_source_verifies_full_database_context() -> None:
     rows = _candidate_database_rows()
     session = CandidateSession(

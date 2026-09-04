@@ -907,6 +907,21 @@ class PostgresPaperPreflightAdapter:
         assert inputs.research_eligible is not None
         assert inputs.exposure_eligible is not None
 
+        # Entry reconciliation is intentionally skipped outside the market
+        # session. Exit recovery/supervision has already run before preflight;
+        # reporting only the closed-session fact prevents unobserved default
+        # account/checkpoint fields from masquerading as an operational outage.
+        if not inputs.market_session_open:
+            reasons = ["MARKET_SESSION_CLOSED"]
+            if inputs.kill_switch_engaged:
+                reasons.append("KILL_SWITCH_ENGAGED")
+            return PaperCyclePreflight(
+                candidate_plan=plan,
+                market_session_open=False,
+                kill_switch_engaged=inputs.kill_switch_engaged,
+                reason_codes=tuple(reasons),
+            )
+
         if not all(
             (
                 inputs.market_session_open,
