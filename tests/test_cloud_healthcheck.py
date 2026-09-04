@@ -104,3 +104,23 @@ def test_planner_and_analysis_fail_closed_reports_are_unhealthy() -> None:
         "advisor", {"status": "FAILED_CLOSED", "report_created": False}
     )
     assert not _runtime_report_healthy("notifier", {"status": "FAILED_CLOSED", "enqueued": 0})
+
+
+def test_advisor_combined_report_and_hypothesis_heartbeat_is_healthy() -> None:
+    assert _runtime_report_healthy(
+        "advisor",
+        {
+            "report": {"status": "IDLE", "report_created": False},
+            "hypothesis": {"status": "COMPLETE", "hypothesis_created": True},
+        },
+    )
+    assert not _runtime_report_healthy(
+        "advisor",
+        {
+            "report": {"status": "IDLE", "report_created": False},
+            "hypothesis": {
+                "status": "FAILED_CLOSED",
+                "hypothesis_created": False,
+            },
+        },
+    )

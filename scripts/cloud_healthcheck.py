@@ -127,6 +127,17 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
     if report is None:
         return False
     if role == "advisor":
+        nested_report = report.get("report")
+        nested_hypothesis = report.get("hypothesis")
+        if isinstance(nested_report, Mapping) and isinstance(
+            nested_hypothesis, Mapping
+        ):
+            return bool(
+                nested_report.get("status") in {"IDLE", "COMPLETE"}
+                and isinstance(nested_report.get("report_created"), bool)
+                and nested_hypothesis.get("status") in {"IDLE", "COMPLETE"}
+                and isinstance(nested_hypothesis.get("hypothesis_created"), bool)
+            )
         return bool(
             report.get("status") in {"IDLE", "COMPLETE"}
             and isinstance(report.get("report_created"), bool)
