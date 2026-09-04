@@ -70,6 +70,9 @@ def test_worker_health_distinguishes_expected_idle_from_p1_freeze() -> None:
     assert _runtime_report_healthy(
         "worker", {**base, "reason_codes": ["NO_TRIGGERED_PLAN"]}
     )
+    assert _runtime_report_healthy(
+        "worker", {**base, "reason_codes": ["NO_PENDING_PLAN"]}
+    )
     assert not _runtime_report_healthy(
         "worker", {**base, "reason_codes": ["RECONCILIATION_NOT_CLEAR"]}
     )

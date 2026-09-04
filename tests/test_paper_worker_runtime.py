@@ -955,6 +955,36 @@ def test_pending_plan_source_selects_before_bootstrap_checkpoint() -> None:
     assert repository.events == ["list-pending"]
 
 
+def test_pending_plan_source_distinguishes_absence_from_unverified_context() -> None:
+    repository = FakeRepository()
+    context = CandidateContext(None)
+    source = PostgresPendingPlanInputSource(repository=repository, context=context)
+
+    assert source.inputs_for_cycle(now=NOW) is None
+
+    repository.pending = (_pending(_plan()),)
+    with pytest.raises(PaperRuntimeUnavailable, match="verified execution context"):
+        source.inputs_for_cycle(now=NOW)
+
+
+def test_preflight_reports_no_pending_plan_without_reading_broker() -> None:
+    repository = FakeRepository()
+    broker = FakeBootstrapBroker()
+    adapter = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=FixedInputs(None),
+    )
+
+    result = adapter.run_preflight(now=NOW)
+
+    assert result.safe_for_new_entry is False
+    assert result.reason_codes == ("NO_PENDING_PLAN",)
+    assert result.kill_switch_engaged is False
+    assert broker.events == []
+    assert repository.events == []
+
+
 def test_postgres_candidate_source_verifies_full_database_context() -> None:
     rows = _candidate_database_rows()
     session = CandidateSession(

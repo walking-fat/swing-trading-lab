@@ -722,7 +722,9 @@ class PostgresPendingPlanInputSource:
             inputs = self._context.inputs_for_candidate(plan=plan, now=now)
             if inputs is not None and inputs.candidate_plan == plan:
                 return inputs
-        return None
+        raise PaperRuntimeUnavailable(
+            "Pending Paper plans exist but none has a verified execution context."
+        )
 
 
 class PostgresPaperRecoveryAdapter:
@@ -827,8 +829,13 @@ class PostgresPaperPreflightAdapter:
     def run_preflight(self, *, now: datetime) -> PaperCyclePreflight:
         _require_aware(now)
         inputs = self._inputs.inputs_for_cycle(now=now)
-        if inputs is None or not inputs.complete:
-            return PaperCyclePreflight()
+        if inputs is None:
+            return PaperCyclePreflight(
+                kill_switch_engaged=False,
+                reason_codes=("NO_PENDING_PLAN",),
+            )
+        if not inputs.complete:
+            return PaperCyclePreflight(reason_codes=("PREFLIGHT_INPUT_INCOMPLETE",))
 
         plan = inputs.candidate_plan
         instrument_ids = inputs.instrument_ids

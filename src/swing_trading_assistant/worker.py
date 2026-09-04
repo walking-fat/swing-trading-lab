@@ -107,6 +107,14 @@ class PaperCyclePreflight:
     exposure_eligible: bool = False
     broker_policy_eligible: bool = False
     kill_switch_engaged: bool = True
+    reason_codes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if any(
+            not code or len(code) > 96 or not code.isascii()
+            for code in self.reason_codes
+        ):
+            raise ValueError("Paper preflight reason codes are invalid.")
 
     @property
     def safe_for_new_entry(self) -> bool:
@@ -1118,6 +1126,8 @@ def _preflight_snapshot_fresh(preflight: PaperCyclePreflight, now: datetime) -> 
 
 
 def _preflight_reason_codes(preflight: PaperCyclePreflight, now: datetime) -> tuple[str, ...]:
+    if preflight.reason_codes:
+        return preflight.reason_codes
     reasons: list[str] = []
     if not preflight.account_complete:
         reasons.append("ACCOUNT_SNAPSHOT_INCOMPLETE")
