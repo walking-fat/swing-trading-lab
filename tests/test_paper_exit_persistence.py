@@ -281,6 +281,7 @@ def test_journal_exposes_initialization_transition_sent_outcome_and_recovery() -
         "mark_dispatch_sent",
         "record_dispatch_outcome",
         "record_broker_observation",
+        "record_broker_fill",
         "list_recoverable_exits",
         "get_exit",
     }

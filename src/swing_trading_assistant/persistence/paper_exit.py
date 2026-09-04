@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.brokers import (
     AlpacaOrderStatusClass,
+    AlpacaPaperFill,
     AlpacaPaperOrder,
     PaperOrderRequest,
     PaperOrderSide,
@@ -38,8 +39,10 @@ from swing_trading_assistant.execution import (
     new_paper_exit,
 )
 from swing_trading_assistant.persistence.paper_execution import (
+    FillObservation,
     PersistenceConflict,
     PersistResult,
+    PostgresPaperExecutionRepository,
     _hydrate_paper_trade_plan,
     _validate_hydrated_plan_columns,
     canonical_hash,
@@ -571,6 +574,70 @@ class PostgresPaperExitJournal:
                 order=broker_order,
                 observed_at=observed_at,
             )
+
+    def record_broker_fill(
+        self,
+        *,
+        broker_fill: AlpacaPaperFill,
+        observed_at: datetime,
+    ) -> None:
+        """Persist one validated broker fill under its immutable Paper intent."""
+        _aware(observed_at, "observed_at")
+        with self._factory() as session:
+            owner = (
+                session.execute(
+                    text(
+                        """
+                        SELECT DISTINCT intent.id, intent.purpose, instrument.symbol
+                        FROM paper_order_observations observation
+                        JOIN order_intents intent
+                          ON intent.id = observation.order_intent_id
+                        JOIN trade_plans plan ON plan.id = intent.trade_plan_id
+                        JOIN signals signal ON signal.id = plan.signal_id
+                        JOIN instruments instrument ON instrument.id = signal.instrument_id
+                        WHERE observation.broker = 'ALPACA_PAPER'
+                          AND observation.broker_order_id = :broker_order_id
+                          AND plan.portfolio = 'CHAMPION_PAPER'
+                          AND intent.purpose IN (
+                            'ENTRY', 'ENSURE_PROTECTIVE_STOP',
+                            'EXIT_SUBMIT_MARKET_SELL', 'EXIT_SUBMIT_STOP_SELL'
+                          )
+                        """
+                    ),
+                    {"broker_order_id": broker_fill.broker_order_id},
+                )
+                .mappings()
+                .one_or_none()
+            )
+        expected_side = (
+            PaperOrderSide.BUY
+            if owner is not None and str(owner["purpose"]) == "ENTRY"
+            else PaperOrderSide.SELL
+        )
+        if (
+            owner is None
+            or str(owner["symbol"]) != broker_fill.symbol
+            or broker_fill.side is not expected_side
+        ):
+            raise PersistenceConflict(
+                "Exit broker fill has no matching Champion submission intent."
+            )
+        raw_snapshot = {str(key): value for key, value in asdict(broker_fill).items()}
+        result = PostgresPaperExecutionRepository(self._factory).record_fill(
+            FillObservation(
+                order_intent_id=cast(uuid.UUID, owner["id"]),
+                broker="ALPACA_PAPER",
+                broker_order_id=broker_fill.broker_order_id,
+                broker_fill_id=broker_fill.activity_id,
+                quantity=broker_fill.quantity,
+                price=broker_fill.price,
+                executed_at=broker_fill.transaction_at,
+                observed_at=observed_at,
+                raw_snapshot=raw_snapshot,
+            )
+        )
+        if result.conflict:
+            raise PersistenceConflict("Immutable Paper fill content conflicts.")
 
     def list_recoverable_exits(self, *, limit: int = 100) -> tuple[RecoverablePaperExit, ...]:
         """Return complete nonterminal state or fail closed on any corrupt fact."""

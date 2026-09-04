@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import uuid
 from datetime import UTC, date, datetime
+from decimal import Decimal
 
 import httpx
 
@@ -11,6 +13,7 @@ from swing_trading_assistant.advisor import (
     AdvisorReport,
     CandidateNote,
     OpenAIAdvisorClient,
+    _paper_performance_facts,
     run_advisor_cycle,
 )
 from swing_trading_assistant.config import Settings
@@ -147,6 +150,7 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert "never compare a current_signal_session detail count" in instructions
     assert "lifetime_snapshot total" in instructions
     assert "published_plans as the complete plan list" in instructions
+    assert "paper_performance as deterministic arithmetic" in instructions
     assert report.response_id == "resp_advisor"
     assert report.sample_sufficient_for_strategy_change is False
 
@@ -268,3 +272,80 @@ def test_cycle_is_idempotent_and_sanitizes_failures() -> None:
         now=NOW,
     )
     assert unknown.reason_codes == ("ADVISOR_CYCLE_FAILED",)
+
+
+def test_paper_performance_facts_deduplicate_lifecycle_and_fail_closed() -> None:
+    complete_plan = uuid.uuid4()
+    incomplete_plan = uuid.uuid4()
+    nonexecuted_plan = uuid.uuid4()
+    closed_at = datetime(2026, 9, 4, 20, tzinfo=UTC)
+
+    def row(
+        plan_id: uuid.UUID,
+        *,
+        fill_id: uuid.UUID | None,
+        purpose: str | None,
+        quantity: str | None,
+        price: str | None,
+        executed_at: datetime | None,
+    ) -> dict[str, object]:
+        return {
+            "trade_plan_id": plan_id,
+            "symbol": "VGT",
+            "signal_session": date(2026, 9, 3),
+            "initial_stop": Decimal("95"),
+            "lifecycle_closed_at": closed_at,
+            "fill_id": fill_id,
+            "broker": "ALPACA_PAPER" if fill_id else None,
+            "quantity": Decimal(quantity) if quantity else None,
+            "price": Decimal(price) if price else None,
+            "executed_at": executed_at,
+            "purpose": purpose,
+        }
+
+    facts = _paper_performance_facts(
+        [
+            row(
+                complete_plan,
+                fill_id=uuid.uuid4(),
+                purpose="ENTRY",
+                quantity="2",
+                price="100",
+                executed_at=closed_at.replace(hour=14),
+            ),
+            row(
+                complete_plan,
+                fill_id=uuid.uuid4(),
+                purpose="EXIT_SUBMIT_MARKET_SELL",
+                quantity="2",
+                price="106",
+                executed_at=closed_at.replace(hour=19),
+            ),
+            row(
+                incomplete_plan,
+                fill_id=uuid.uuid4(),
+                purpose="ENTRY",
+                quantity="1",
+                price="100",
+                executed_at=closed_at.replace(hour=15),
+            ),
+            row(
+                nonexecuted_plan,
+                fill_id=None,
+                purpose=None,
+                quantity=None,
+                price=None,
+                executed_at=None,
+            ),
+        ]
+    )
+
+    assert facts["closed_plan_lifecycles"] == 3
+    assert facts["complete_closed_trades"] == 1
+    assert facts["incomplete_executed_trade_count"] == 1
+    assert facts["non_executed_closed_plan_count"] == 1
+    assert facts["gross_realized_pnl"] == "12.00000000"
+    assert facts["average_realized_r_multiple"] == "1.200000000000"
+    assert facts["incomplete_executed_trades"][0]["reason_codes"] == [
+        "PAPER_PERFORMANCE_NO_EXIT_FILLS"
+    ]

@@ -383,6 +383,7 @@ def test_typed_exit_source_builds_coherent_entry_protection_market_and_calendar_
     assert facts.broker_snapshot.position_quantity == 4
     assert facts.broker_snapshot.aggregate_open_sell_quantity == 4
     assert facts.broker_snapshot.recent_orders == broker.orders
+    assert facts.broker_snapshot.recent_fills == (broker.fills[-1],)
 
 
 def test_ps_032_prior_plan_terminal_orders_do_not_block_current_exit() -> None:
@@ -449,9 +450,10 @@ def test_ps_032_prior_plan_terminal_orders_do_not_block_current_exit() -> None:
     assert facts is not None
     assert facts.observation.broker_position_quantity == 4
     assert facts.observation.entry_fills[0].fill_id == "entry-fill"
-    # Historical rows remain visible so the supervisor's journal boundary must
-    # prove their exact ownership before it can derive or apply a transition.
+    # Historical orders remain visible so the supervisor can reject unowned
+    # activity, while only current-plan fills cross the persistence boundary.
     assert facts.broker_snapshot.recent_orders == broker.orders
+    assert facts.broker_snapshot.recent_fills == (broker.fills[-1],)
 
 
 def test_ps_032_terminal_manual_order_is_retained_for_journal_rejection() -> None:

@@ -11,6 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.advisor import PostgresAdvisorRepository
+from swing_trading_assistant.brokers import AlpacaPaperFill, PaperOrderSide
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.notifier import PostgresNotificationRepository
 from swing_trading_assistant.persistence.champion import PostgresChampionRepository
@@ -321,6 +322,9 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
     evaluation_id = uuid.uuid4()
     signal_id = uuid.uuid4()
     plan_id = uuid.uuid4()
+    executed_plan_id = uuid.uuid4()
+    entry_intent_id = uuid.uuid4()
+    exit_intent_id = uuid.uuid4()
     signal_session = date(2043, 1, 2)
     created_at = datetime(2043, 1, 2, 22, tzinfo=UTC)
     try:
@@ -436,6 +440,169 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
                 "idempotency_key": f"advisor-scope-test:{plan_id}",
             },
         )
+        connection.execute(
+            text(
+                """
+                INSERT INTO trade_plans
+                  (id, signal_id, portfolio, revision, state, entry_trigger,
+                   maximum_entry, initial_stop, quantity, valid_from, expires_at,
+                   published_at, decision_hash)
+                VALUES (:id, :signal_id, 'CHAMPION_PAPER', 2, 'CLOSED', 99,
+                        100, 95, 2, :valid_from, :expires_at, :published_at,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": executed_plan_id,
+                "signal_id": signal_id,
+                "valid_from": datetime(2043, 1, 3, 15, tzinfo=UTC),
+                "expires_at": datetime(2043, 1, 4, 20, tzinfo=UTC),
+                "published_at": created_at,
+                "decision_hash": "7" * 64,
+            },
+        )
+        for intent_id, purpose, client_suffix in (
+            (entry_intent_id, "ENTRY", "entry"),
+            (exit_intent_id, "EXIT_SUBMIT_MARKET_SELL", "exit"),
+        ):
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO order_intents
+                      (id, trade_plan_id, purpose, state, idempotency_key,
+                       request_snapshot, created_at, updated_at, request_hash,
+                       client_order_id)
+                    VALUES (:id, :plan_id, :purpose, 'FILLED', :key,
+                            '{}'::jsonb, :created_at, :created_at, :request_hash,
+                            :client_order_id)
+                    """
+                ),
+                {
+                    "id": intent_id,
+                    "plan_id": executed_plan_id,
+                    "purpose": purpose,
+                    "key": f"advisor-performance:{client_suffix}:{executed_plan_id}",
+                    "created_at": created_at,
+                    "request_hash": ("8" if purpose == "ENTRY" else "9") * 64,
+                    "client_order_id": f"advisor-{client_suffix}-{str(intent_id)[:20]}",
+                },
+            )
+        for observation_id, intent_id, broker_order_id, side, order_type in (
+            (
+                uuid.uuid4(),
+                entry_intent_id,
+                "advisor-entry-order",
+                "BUY",
+                "limit",
+            ),
+            (
+                uuid.uuid4(),
+                exit_intent_id,
+                "advisor-exit-order",
+                "SELL",
+                "market",
+            ),
+        ):
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO paper_order_observations
+                      (id, order_intent_id, broker, broker_order_id, status,
+                       side, order_type, requested_quantity,
+                       cumulative_filled_quantity, limit_price, stop_price,
+                       broker_updated_at, observed_at, observation_quality,
+                       content_hash, raw_snapshot)
+                    VALUES (:id, :intent_id, 'ALPACA_PAPER', :broker_order_id,
+                            'FILLED', :side, :order_type, 2, 2, NULL, NULL,
+                            :observed_at, :observed_at, 'CURRENT', :content_hash,
+                            '{}'::jsonb)
+                    """
+                ),
+                {
+                    "id": observation_id,
+                    "intent_id": intent_id,
+                    "broker_order_id": broker_order_id,
+                    "side": side,
+                    "order_type": order_type,
+                    "observed_at": created_at,
+                    "content_hash": str(observation_id).replace("-", "") * 2,
+                },
+            )
+        exit_journal = PostgresPaperExitJournal(factory)
+        for broker_order_id, broker_fill_id, side, price, executed_at in (
+            (
+                "advisor-entry-order",
+                "advisor-entry-fill",
+                PaperOrderSide.BUY,
+                Decimal("100"),
+                datetime(2043, 1, 3, 16, tzinfo=UTC),
+            ),
+            (
+                "advisor-exit-order",
+                "advisor-exit-fill",
+                PaperOrderSide.SELL,
+                Decimal("106"),
+                datetime(2043, 1, 3, 19, tzinfo=UTC),
+            ),
+        ):
+            exit_journal.record_broker_fill(
+                broker_fill=AlpacaPaperFill(
+                    activity_id=broker_fill_id,
+                    broker_order_id=broker_order_id,
+                    symbol="SCOPE1",
+                    side=side,
+                    quantity=Decimal("2"),
+                    price=price,
+                    cumulative_quantity=Decimal("2"),
+                    leaves_quantity=Decimal("0"),
+                    transaction_at=executed_at,
+                    order_status="filled",
+                ),
+                observed_at=executed_at,
+            )
+        first_close_hash = "a" * 64
+        for version, exit_hash, transition_hash, previous_hash, occurred_at in (
+            (
+                1,
+                first_close_hash,
+                "b" * 64,
+                None,
+                datetime(2043, 1, 3, 20, tzinfo=UTC),
+            ),
+            (
+                2,
+                "c" * 64,
+                "d" * 64,
+                first_close_hash,
+                datetime(2043, 1, 3, 20, 1, tzinfo=UTC),
+            ),
+        ):
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO paper_exit_events
+                      (id, trade_plan_id, plan_decision_hash, event_version,
+                       phase, previous_exit_hash, exit_hash, transition_hash,
+                       exit_snapshot, command_hashes, action_hashes,
+                       discrepancy_codes, idempotency_key, occurred_at)
+                    VALUES (:id, :plan_id, :decision_hash, :version, 'CLOSED',
+                            :previous_hash, :exit_hash, :transition_hash,
+                            '{}'::jsonb, '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+                            :key, :occurred_at)
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "plan_id": executed_plan_id,
+                    "decision_hash": "7" * 64,
+                    "version": version,
+                    "previous_hash": previous_hash,
+                    "exit_hash": exit_hash,
+                    "transition_hash": transition_hash,
+                    "key": f"advisor-performance-close:{executed_plan_id}:{version}",
+                    "occurred_at": occurred_at,
+                },
+            )
 
         source = repository.next_input(
             model="advisor-scope-test-model",
@@ -445,12 +612,24 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
         activity = source.facts["paper_activity"]
         assert isinstance(activity, dict)
         assert activity["current_signal_session"]["evaluations"] == 1
-        assert activity["current_signal_session"]["plans"] == 1
+        assert activity["current_signal_session"]["plans"] == 2
+        assert activity["current_signal_session"]["fills"] == 2
+        assert activity["current_signal_session"]["closed_plan_lifecycles"] == 1
+        assert activity["current_signal_session"]["closed_trades"] == 1
         assert activity["lifetime_snapshot"]["evaluations"] >= 1
         plans = source.facts["published_plans"]
         assert isinstance(plans, list)
         assert plans[0]["lifecycle_reason_codes"] == ["TEST_RETIREMENT"]
         assert source.facts["detail_set_scope"]["published_plans"]["complete"] is True
+        performance = source.facts["paper_performance"]
+        assert isinstance(performance, dict)
+        assert performance["closed_plan_lifecycles"] == 1
+        assert performance["complete_closed_trades"] == 1
+        assert performance["gross_realized_pnl"] == "12.00000000"
+        assert performance["average_gross_return"] == "0.060000000000"
+        assert performance["average_realized_r_multiple"] == "1.200000000000"
+        assert performance["incomplete_executed_trade_count"] == 0
+        assert activity["sample_sufficient_for_strategy_change"] is False
     finally:
         outer.rollback()
         connection.close()

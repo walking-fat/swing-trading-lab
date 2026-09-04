@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from swing_trading_assistant.brokers import (
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperError,
+    AlpacaPaperFill,
     AlpacaPaperOrder,
     PaperOrderRequest,
     PaperOrderSide,
@@ -211,6 +212,7 @@ def _snapshot(
     *,
     protective_orders: tuple[AlpacaPaperOrder, ...] | None = None,
     recent_orders: tuple[AlpacaPaperOrder, ...] = (),
+    recent_fills: tuple[AlpacaPaperFill, ...] = (),
     open_sells: int = 5,
     available: int = 0,
     position: int = 5,
@@ -232,6 +234,22 @@ def _snapshot(
         if protective_orders is not None
         else (_protective(),),
         recent_orders=recent_orders,
+        recent_fills=recent_fills,
+    )
+
+
+def _fill(order: AlpacaPaperOrder, *, activity_id: str = "fill-1") -> AlpacaPaperFill:
+    return AlpacaPaperFill(
+        activity_id=activity_id,
+        broker_order_id=order.broker_order_id,
+        symbol=order.symbol,
+        side=order.side,
+        quantity=Decimal("1"),
+        price=Decimal("99"),
+        cumulative_quantity=Decimal("1"),
+        leaves_quantity=order.quantity - Decimal("1"),
+        transaction_at=NOW,
+        order_status="partially_filled",
     )
 
 
@@ -264,6 +282,7 @@ class FakeJournal:
         self.dispatch_modes = dispatch_modes
         self.outcomes: list[ExitDispatchOutcome] = []
         self.observations: list[AlpacaPaperOrder] = []
+        self.fill_observations: list[AlpacaPaperFill] = []
         self.last_dispatches: tuple[JournaledExitDispatch, ...] = ()
 
     def record_broker_observation(self, **values: object) -> None:
@@ -271,6 +290,12 @@ class FakeJournal:
         assert isinstance(order, AlpacaPaperOrder)
         self.observations.append(order)
         self.events.append(f"observe:{order.client_order_id}:{order.status}")
+
+    def record_broker_fill(self, **values: object) -> None:
+        fill = values["broker_fill"]
+        assert isinstance(fill, AlpacaPaperFill)
+        self.fill_observations.append(fill)
+        self.events.append(f"observe-fill:{fill.activity_id}")
 
     def journal_transition(self, **values: object) -> tuple[JournaledExitDispatch, ...]:
         actions = values["actions"]
@@ -427,6 +452,10 @@ def test_postgres_journal_runtime_contract_matches_workflow_protocol() -> None:
         "broker_order",
         "observed_at",
     )
+    assert tuple(signature(journal.record_broker_fill).parameters) == (
+        "broker_fill",
+        "observed_at",
+    )
     PaperExitApplicationWorkflow(journal=journal, broker=FakeBroker([]))
 
 
@@ -461,6 +490,53 @@ def test_ps_025_complete_typed_later_terminal_order_is_journaled_before_use() ->
 
     assert journal.observations == [_entry(plan), accepted, _entry(plan), filled]
     assert events[-1] == f"observe:{filled.client_order_id}:filled"
+
+
+def test_complete_typed_fills_are_journaled_after_their_orders() -> None:
+    plan = _plan()
+    events: list[str] = []
+    workflow, journal, _ = _workflow(events)
+    entry = _entry(plan)
+    fill = _fill(entry)
+
+    assert workflow.record_broker_observations(
+        broker_snapshot=_snapshot(
+            entry_order=entry,
+            recent_orders=(entry,),
+            recent_fills=(fill,),
+        ),
+        observed_at=NOW,
+    ) == ()
+
+    assert journal.fill_observations == [fill]
+    assert events[-1] == "observe-fill:fill-1"
+
+
+def test_unowned_or_conflicting_fill_snapshot_never_reaches_journal() -> None:
+    plan = _plan()
+    events: list[str] = []
+    workflow, journal, _ = _workflow(events)
+    entry = _entry(plan)
+    unowned = replace(_fill(entry), broker_order_id="unknown")
+    conflicting = replace(_fill(entry), price=Decimal("98"))
+
+    assert workflow.record_broker_observations(
+        broker_snapshot=_snapshot(
+            entry_order=entry,
+            recent_orders=(entry,),
+            recent_fills=(unowned,),
+        ),
+        observed_at=NOW,
+    ) == ("EXIT_BROKER_FILL_SNAPSHOT_INVALID",)
+    assert workflow.record_broker_observations(
+        broker_snapshot=_snapshot(
+            entry_order=entry,
+            recent_orders=(entry,),
+            recent_fills=(_fill(entry), conflicting),
+        ),
+        observed_at=NOW,
+    ) == ("EXIT_BROKER_FILL_IDENTITY_CONFLICT",)
+    assert journal.fill_observations == []
 
 
 def test_ps_025_incomplete_or_conflicting_observations_never_reach_journal() -> None:

@@ -19,6 +19,7 @@ from swing_trading_assistant.brokers import (
     AlpacaOrderStatusClass,
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperError,
+    AlpacaPaperFill,
     AlpacaPaperOrder,
     PaperOrderRequest,
     PaperOrderSide,
@@ -141,6 +142,7 @@ class PaperExitBrokerSnapshot:
     entry_order: AlpacaPaperOrder | None
     protective_orders: tuple[AlpacaPaperOrder, ...]
     recent_orders: tuple[AlpacaPaperOrder, ...] = ()
+    recent_fills: tuple[AlpacaPaperFill, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -179,6 +181,13 @@ class PaperExitJournal(Protocol):
         self,
         *,
         broker_order: AlpacaPaperOrder,
+        observed_at: datetime,
+    ) -> None: ...
+
+    def record_broker_fill(
+        self,
+        *,
+        broker_fill: AlpacaPaperFill,
         observed_at: datetime,
     ) -> None: ...
 
@@ -226,10 +235,30 @@ class PaperExitApplicationWorkflow:
                 return ("EXIT_BROKER_OBSERVATION_IDENTITY_CONFLICT",)
             unique[key] = order
 
+        order_ids = {order.broker_order_id for order in unique.values()}
+        unique_fills: dict[str, AlpacaPaperFill] = {}
+        for fill in broker_snapshot.recent_fills:
+            if (
+                fill.symbol != broker_snapshot.symbol
+                or fill.broker_order_id not in order_ids
+                or fill.transaction_at.tzinfo is None
+                or fill.transaction_at > observed_at
+            ):
+                return ("EXIT_BROKER_FILL_SNAPSHOT_INVALID",)
+            previous_fill = unique_fills.get(fill.activity_id)
+            if previous_fill is not None and previous_fill != fill:
+                return ("EXIT_BROKER_FILL_IDENTITY_CONFLICT",)
+            unique_fills[fill.activity_id] = fill
+
         try:
             for order in unique.values():
                 self._journal.record_broker_observation(
                     broker_order=order,
+                    observed_at=observed_at,
+                )
+            for fill in unique_fills.values():
+                self._journal.record_broker_fill(
+                    broker_fill=fill,
                     observed_at=observed_at,
                 )
         except (RuntimeError, ValueError):

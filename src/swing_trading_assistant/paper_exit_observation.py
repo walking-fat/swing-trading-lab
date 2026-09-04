@@ -273,6 +273,7 @@ class PostgresPaperExitObservationSource:
             entry_order=broker_facts.entry_order,
             protective_orders=broker_facts.open_protective_orders,
             recent_orders=broker_facts.recent_orders,
+            recent_fills=broker_facts.recent_fills,
         )
         try:
             return PaperExitCycleFacts(observation, snapshot)
@@ -390,6 +391,7 @@ class _BrokerFacts:
         self.full_exit_terminal = False
         self.open_protective_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_orders: tuple[AlpacaPaperOrder, ...] = ()
+        self.recent_fills: tuple[AlpacaPaperFill, ...] = ()
 
 
 def _broker_facts(
@@ -608,6 +610,10 @@ def _broker_facts(
     # Historical system orders are excluded only from current-plan arithmetic;
     # retaining them here proves their journal ownership and blocks manual orders.
     facts.recent_orders = orders
+    plan_order_ids = {order.broker_order_id for order in plan_orders}
+    facts.recent_fills = tuple(
+        fill for fill in fills if fill.broker_order_id in plan_order_ids
+    )
     return facts
 
 
