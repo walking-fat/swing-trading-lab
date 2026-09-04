@@ -12,6 +12,7 @@ from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.plan_only_runtime import (
     DefaultWorkerRuntimeFactory,
     ProcessLocalPlanOnlyCadence,
+    _calendar_windows,
     parse_plan_only_inputs,
 )
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
@@ -208,6 +209,43 @@ def test_versioned_production_universe_manifest_is_loaded() -> None:
     assert inputs.symbols[:3] == ("AAPL", "MSFT", "NVDA")
     assert inputs.symbols[-6:] == ("QQQ", "XLK", "SMH", "SOXX", "VGT", "IGV")
     assert inputs.universe_version == "core-tech-supply-chain-v1"
+
+
+def test_calendar_windows_skip_labor_day_for_next_paper_cohort() -> None:
+    signal_session = date(2026, 9, 4)
+    first_history_session = signal_session - timedelta(days=251)
+    calendar = [
+        {
+            "date": (first_history_session + timedelta(days=index)).isoformat(),
+            "open": "09:30",
+            "close": "16:00",
+        }
+        for index in range(252)
+    ]
+    calendar.extend(
+        (
+            {"date": "2026-09-08", "open": "09:30", "close": "16:00"},
+            {"date": "2026-09-09", "open": "09:30", "close": "16:00"},
+        )
+    )
+
+    class LaborDayCalendar:
+        def calendar(self, start: date, end: date) -> list[dict[str, Any]]:
+            return calendar
+
+        def close(self) -> None:
+            return None
+
+    history, activation = _calendar_windows(
+        LaborDayCalendar(),
+        datetime(2026, 9, 4, 20, 20, tzinfo=UTC),
+    )
+
+    assert history[-1].session_date == signal_session
+    assert tuple(session.session_date for session in activation) == (
+        date(2026, 9, 8),
+        date(2026, 9, 9),
+    )
 
 
 def test_manifest_and_inline_universe_cannot_both_be_active() -> None:
