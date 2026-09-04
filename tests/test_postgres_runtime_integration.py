@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
@@ -19,11 +19,16 @@ from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJour
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
+    MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.strategy.champion_v1 import DailyBar
 from swing_trading_assistant.universe_discovery import (
     DISCOVERY_VERSION,
     nominate_from_full_market_snapshot,
+)
+from swing_trading_assistant.universe_enrichment import (
+    ASSESSMENT_VERSION,
+    assess_nomination_profile_and_history,
 )
 
 
@@ -249,6 +254,170 @@ def test_ps_051_universe_discovery_is_idempotent_immutable_and_non_executable() 
                     """
                 ),
                 {"signal_session": signal_session},
+            )
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresChampionRepository(factory)
+    first = date(2045, 1, 2)
+    sessions = tuple(
+        MarketSession(
+            session_date=first + timedelta(days=index),
+            open_at=datetime.combine(
+                first + timedelta(days=index), datetime.min.time(), tzinfo=UTC
+            ).replace(hour=14, minute=30),
+            close_at=datetime.combine(
+                first + timedelta(days=index), datetime.min.time(), tzinfo=UTC
+            ).replace(hour=21),
+        )
+        for index in range(252)
+    )
+    signal_session = sessions[-1].session_date
+    recorded_at = sessions[-1].close_at + timedelta(hours=1)
+    updated = int(
+        datetime.combine(signal_session, datetime.min.time(), tzinfo=UTC)
+        .replace(hour=20)
+        .timestamp()
+        * 1_000_000_000
+    )
+    discovery_rows = tuple(
+        {
+            "ticker": f"E{index:04d}",
+            "updated": updated,
+            "day": {"c": 100, "v": 1_000_000 + index},
+        }
+        for index in range(1000)
+    )
+    discovery_response = MassiveFullMarketSnapshotResponse(
+        status="OK",
+        results=discovery_rows,
+        raw_payload={
+            "status": "OK",
+            "count": len(discovery_rows),
+            "tickers": list(discovery_rows),
+        },
+    )
+    summary = nominate_from_full_market_snapshot(
+        discovery_response,
+        signal_session=signal_session,
+        core_symbols=(),
+    )
+    try:
+        assert repository.persist_discovery(
+            summary=summary,
+            provider_response=discovery_response,
+            recorded_at=recorded_at,
+        )
+        pending = repository.pending_universe_enrichments(
+            signal_session=signal_session,
+            discovery_version=DISCOVERY_VERSION,
+            assessment_version=ASSESSMENT_VERSION,
+            limit=1,
+        )
+        assert len(pending) == 1
+        work = pending[0]
+        profile_result = {
+            "ticker": work.symbol,
+            "type": "CS",
+            "active": True,
+            "market": "stocks",
+            "locale": "us",
+            "currency_name": "USD",
+        }
+        profile = MassiveTickerReferenceResponse(
+            symbol=work.symbol,
+            status="OK",
+            result=profile_result,
+            raw_payload={"status": "OK", "results": profile_result},
+        )
+        bar_rows = tuple(
+            {
+                "t": int(
+                    datetime.combine(
+                        market_session.session_date,
+                        datetime.min.time(),
+                        tzinfo=UTC,
+                    ).replace(hour=20).timestamp()
+                    * 1000
+                ),
+                "o": 100,
+                "h": 102,
+                "l": 99,
+                "c": 101,
+                "v": 600_000,
+            }
+            for market_session in sessions
+        )
+        bars = MassiveDailyBarsResponse(
+            symbol=work.symbol,
+            status="OK",
+            results=bar_rows,
+            raw_payload={"status": "OK", "results": list(bar_rows)},
+        )
+        assessment = assess_nomination_profile_and_history(
+            work,
+            profile_response=profile,
+            bars_response=bars,
+            history_sessions=sessions,
+            recorded_at=recorded_at,
+        )
+        assert repository.persist_universe_assessment(
+            assessment=assessment,
+            profile_response=profile,
+            bars_response=bars,
+            history_sessions=sessions,
+            recorded_at=recorded_at,
+        )
+        assert repository.persist_universe_assessment(
+            assessment=assessment,
+            profile_response=profile,
+            bars_response=bars,
+            history_sessions=sessions,
+            recorded_at=recorded_at,
+        )
+        assert repository.count_pending_universe_enrichments(
+            signal_session=signal_session,
+            discovery_version=DISCOVERY_VERSION,
+            assessment_version=ASSESSMENT_VERSION,
+        ) == 99
+        row = connection.execute(
+            text(
+                """
+                SELECT eligible, status, complete, executable
+                FROM universe_nomination_assessments
+                WHERE nomination_id = :nomination_id
+                """
+            ),
+            {"nomination_id": work.nomination_id},
+        ).one()
+        assert row == (True, "ELIGIBLE_FOR_MANIFEST_REVIEW", True, False)
+
+        with pytest.raises(DBAPIError):
+            connection.execute(
+                text(
+                    """
+                    UPDATE universe_nomination_assessments SET executable = true
+                    WHERE nomination_id = :nomination_id
+                    """
+                ),
+                {"nomination_id": work.nomination_id},
             )
     finally:
         outer.rollback()

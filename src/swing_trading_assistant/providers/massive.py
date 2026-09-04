@@ -48,6 +48,14 @@ class MassiveFullMarketSnapshotResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class MassiveTickerReferenceResponse:
+    symbol: str
+    status: str
+    result: dict[str, Any]
+    raw_payload: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class MassiveTickerProfile:
     symbol: str
     ticker_type: MassiveTickerType
@@ -170,25 +178,10 @@ class MassiveClient:
 
     def ticker_profile(self, symbol: str, *, as_of: date) -> MassiveTickerProfile:
         """Read and validate the asset classification used by the event gate."""
-        normalized = symbol.strip().upper()
-        if not normalized or len(normalized) > 15 or not all(
-            character.isalnum() or character in {".", "-"} for character in normalized
-        ):
-            raise ValueError("symbol is invalid.")
-        response = self._get(
-            f"/v3/reference/tickers/{normalized}",
-            params={"date": as_of.isoformat()},
-            operation="ticker-profile",
-        )
-        if response.is_error:
-            raise MassiveError(
-                f"Massive ticker-profile request failed with HTTP {response.status_code}."
-            )
+        response = self.ticker_reference_response(symbol, as_of=as_of)
+        result = response.result
+        normalized = response.symbol
         try:
-            payload = response.json()
-            result = payload["results"]
-            if payload["status"] != "OK" or not isinstance(result, dict):
-                raise ValueError
             profile = MassiveTickerProfile(
                 symbol=str(result["ticker"]).strip().upper(),
                 ticker_type=MassiveTickerType(str(result["type"]).strip().upper()),
@@ -209,6 +202,42 @@ class MassiveClient:
         ):
             raise MassiveError("Massive ticker-profile response is ineligible.")
         return profile
+
+    def ticker_reference_response(
+        self, symbol: str, *, as_of: date
+    ) -> MassiveTickerReferenceResponse:
+        """Read attributable reference data without deciding universe eligibility."""
+        normalized = symbol.strip().upper()
+        if not normalized or len(normalized) > 15 or not all(
+            character.isalnum() or character in {".", "-"} for character in normalized
+        ):
+            raise ValueError("symbol is invalid.")
+        response = self._get(
+            f"/v3/reference/tickers/{normalized}",
+            params={"date": as_of.isoformat()},
+            operation="ticker-profile",
+        )
+        if response.is_error:
+            raise MassiveError(
+                f"Massive ticker-profile request failed with HTTP {response.status_code}."
+            )
+        try:
+            payload = response.json()
+            result = payload["results"]
+            if (
+                payload["status"] != "OK"
+                or not isinstance(result, dict)
+                or str(result.get("ticker", "")).strip().upper() != normalized
+            ):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise MassiveError("Massive ticker-profile response is invalid.") from None
+        return MassiveTickerReferenceResponse(
+            symbol=normalized,
+            status="OK",
+            result=dict(result),
+            raw_payload=dict(payload),
+        )
 
     def earnings_events(
         self, symbol: str, *, start: date, end: date

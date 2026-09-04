@@ -13,6 +13,7 @@ from swing_trading_assistant.providers.massive import (
     MassiveError,
     MassiveFullMarketSnapshotResponse,
     MassiveTickerProfile,
+    MassiveTickerReferenceResponse,
     MassiveTickerType,
 )
 
@@ -27,5 +28,6 @@ __all__ = [
     "MassiveError",
     "MassiveFullMarketSnapshotResponse",
     "MassiveTickerProfile",
+    "MassiveTickerReferenceResponse",
     "MassiveTickerType",
 ]

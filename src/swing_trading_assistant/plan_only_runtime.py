@@ -27,11 +27,19 @@ from swing_trading_assistant.providers import (
     MassiveClient,
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
+    MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.universe_discovery import (
     DISCOVERY_VERSION,
     UniverseDiscoverySummary,
     nominate_from_full_market_snapshot,
+)
+from swing_trading_assistant.universe_enrichment import (
+    ASSESSMENT_VERSION,
+    ENRICHMENT_BATCH_SIZE,
+    UniverseEnrichmentWorkItem,
+    UniverseNominationAssessment,
+    assess_nomination_profile_and_history,
 )
 from swing_trading_assistant.worker import (
     PaperWorkerRuntime,
@@ -54,6 +62,7 @@ _CALENDAR_LOOKAHEAD = timedelta(days=14)
 _BAR_CLOSE_DELAY = timedelta(minutes=20)
 _SUCCESS_PROBE_INTERVAL = timedelta(hours=4)
 _FAILURE_RETRY_INTERVAL = timedelta(minutes=15)
+_PROGRESS_INTERVAL = timedelta(minutes=1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -109,6 +118,12 @@ class ProcessLocalPlanOnlyCadence:
             self._last_outcome = "FAILURE"
             self._not_before = now + self._failure_retry_interval
 
+    def record_progress(self, now: datetime) -> None:
+        """Schedule the next bounded batch without marking the session complete."""
+        with self._lock:
+            self._last_outcome = "PROGRESS"
+            self._not_before = now + _PROGRESS_INTERVAL
+
 
 class ClosableDailyBarsSource(Protocol):
     def daily_bars_response(
@@ -118,6 +133,10 @@ class ClosableDailyBarsSource(Protocol):
     def close(self) -> None: ...
 
     def full_market_snapshot(self) -> MassiveFullMarketSnapshotResponse: ...
+
+    def ticker_reference_response(
+        self, symbol: str, *, as_of: date
+    ) -> MassiveTickerReferenceResponse: ...
 
 
 class ReadOnlyCalendarSource(Protocol):
@@ -169,6 +188,33 @@ class PlanOnlyRepository(ChampionRepository, Protocol):
         *,
         summary: UniverseDiscoverySummary,
         provider_response: MassiveFullMarketSnapshotResponse,
+        recorded_at: datetime,
+    ) -> bool: ...
+
+    def pending_universe_enrichments(
+        self,
+        *,
+        signal_session: date,
+        discovery_version: str,
+        assessment_version: str,
+        limit: int,
+    ) -> tuple[UniverseEnrichmentWorkItem, ...]: ...
+
+    def count_pending_universe_enrichments(
+        self,
+        *,
+        signal_session: date,
+        discovery_version: str,
+        assessment_version: str,
+    ) -> int: ...
+
+    def persist_universe_assessment(
+        self,
+        *,
+        assessment: UniverseNominationAssessment,
+        profile_response: MassiveTickerReferenceResponse,
+        bars_response: MassiveDailyBarsResponse,
+        history_sessions: tuple[MarketSession, ...],
         recorded_at: datetime,
     ) -> bool: ...
 
@@ -281,9 +327,16 @@ class ChampionPlanOnlyRunner:
                     discovery_version=DISCOVERY_VERSION,
                 )
             )
+            enrichment_pending = 0
+            if discovery_processed and self._settings.universe_discovery_enabled:
+                enrichment_pending = repository.count_pending_universe_enrichments(
+                    signal_session=signal_session,
+                    discovery_version=DISCOVERY_VERSION,
+                    assessment_version=ASSESSMENT_VERSION,
+                )
             if (
                 self._cadence.already_processed(signal_session)
-                or (core_processed and discovery_processed)
+                or (core_processed and discovery_processed and enrichment_pending == 0)
             ):
                 self._cadence.record_success(signal_session, now)
                 return PlanOnlyCycleResult(already_processed=True)
@@ -330,13 +383,59 @@ class ChampionPlanOnlyRunner:
                     raise RuntimeError("Universe discovery evidence conflicted.")
                 discovery_source_count = discovery.source_count
                 discovery_nominated = len(discovery.nominations)
-            self._cadence.record_success(signal_session, now)
+            work_items = repository.pending_universe_enrichments(
+                signal_session=signal_session,
+                discovery_version=DISCOVERY_VERSION,
+                assessment_version=ASSESSMENT_VERSION,
+                limit=ENRICHMENT_BATCH_SIZE,
+            ) if self._settings.universe_discovery_enabled else ()
+            discovery_assessed = 0
+            for work in work_items:
+                profile_response = massive.ticker_reference_response(
+                    work.symbol, as_of=signal_session
+                )
+                bars_response = massive.daily_bars_response(
+                    work.symbol,
+                    history[0].session_date,
+                    history[-1].session_date,
+                )
+                assessment = assess_nomination_profile_and_history(
+                    work,
+                    profile_response=profile_response,
+                    bars_response=bars_response,
+                    history_sessions=history,
+                    recorded_at=now,
+                )
+                if not repository.persist_universe_assessment(
+                    assessment=assessment,
+                    profile_response=profile_response,
+                    bars_response=bars_response,
+                    history_sessions=history,
+                    recorded_at=now,
+                ):
+                    raise RuntimeError("Universe assessment evidence conflicted.")
+                discovery_assessed += 1
+            enrichment_pending = (
+                repository.count_pending_universe_enrichments(
+                    signal_session=signal_session,
+                    discovery_version=DISCOVERY_VERSION,
+                    assessment_version=ASSESSMENT_VERSION,
+                )
+                if self._settings.universe_discovery_enabled
+                else 0
+            )
+            if enrichment_pending:
+                self._cadence.record_progress(now)
+            else:
+                self._cadence.record_success(signal_session, now)
             return PlanOnlyCycleResult(
                 evaluated=evaluated,
                 published=published,
                 submission_attempted=False,
                 discovery_source_count=discovery_source_count,
                 discovery_nominated=discovery_nominated,
+                discovery_assessed=discovery_assessed,
+                discovery_pending=enrichment_pending,
             )
         except Exception:
             self._cadence.record_failure(now)

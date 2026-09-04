@@ -5,6 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -18,8 +19,10 @@ from swing_trading_assistant.plan_only_runtime import (
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
+    MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.universe_enrichment import UniverseEnrichmentWorkItem
 from swing_trading_assistant.worker import (
     WorkerCycleStatus,
     run_worker_cycle,
@@ -166,6 +169,15 @@ class FakeRepository:
         return False
 
     def persist_discovery(self, **values: object) -> bool:
+        return True
+
+    def pending_universe_enrichments(self, **values: object) -> tuple[()]:
+        return ()
+
+    def count_pending_universe_enrichments(self, **values: object) -> int:
+        return 0
+
+    def persist_universe_assessment(self, **values: object) -> bool:
         return True
 
 
@@ -354,6 +366,100 @@ def test_enabled_discovery_is_read_only_bounded_and_reported_separately() -> Non
     assert massive[0].snapshot_calls == 1
     assert workflow.run_count == 1
     assert alpaca[0].closed is True
+
+
+def test_enabled_discovery_assesses_one_bounded_non_executable_batch() -> None:
+    signal_session = NOW.date() - timedelta(days=1)
+    work = UniverseEnrichmentWorkItem(uuid4(), "DISC1", signal_session)
+
+    class EnrichmentRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.persisted = False
+
+        def pending_universe_enrichments(
+            self, **values: object
+        ) -> tuple[UniverseEnrichmentWorkItem, ...]:
+            return () if self.persisted else (work,)
+
+        def count_pending_universe_enrichments(self, **values: object) -> int:
+            return int(not self.persisted)
+
+        def persist_universe_assessment(self, **values: object) -> bool:
+            assessment = values["assessment"]
+            assert assessment.executable is False
+            self.persisted = True
+            return True
+
+    class EnrichmentMassive(FakeMassive):
+        def ticker_reference_response(
+            self, symbol: str, *, as_of: date
+        ) -> MassiveTickerReferenceResponse:
+            result = {
+                "ticker": symbol,
+                "type": "CS",
+                "active": True,
+                "market": "stocks",
+                "locale": "us",
+                "currency_name": "USD",
+            }
+            return MassiveTickerReferenceResponse(
+                symbol, "OK", result, {"status": "OK", "results": result}
+            )
+
+        def daily_bars_response(
+            self, symbol: str, start: date, end: date
+        ) -> MassiveDailyBarsResponse:
+            sessions = _calendar()[:252]
+            rows = tuple(
+                {
+                    "t": int(
+                        datetime.combine(
+                            date.fromisoformat(row["date"]),
+                            datetime.min.time(),
+                            tzinfo=UTC,
+                        ).replace(hour=20).timestamp()
+                        * 1000
+                    ),
+                    "o": 100,
+                    "h": 102,
+                    "l": 99,
+                    "c": 101,
+                    "v": 600_000,
+                }
+                for row in sessions
+            )
+            return MassiveDailyBarsResponse(
+                symbol, "OK", rows, {"status": "OK", "results": list(rows)}
+            )
+
+    repository = EnrichmentRepository()
+    massive_clients: list[EnrichmentMassive] = []
+
+    def build_massive(api_key: str, base_url: str) -> EnrichmentMassive:
+        client = EnrichmentMassive()
+        massive_clients.append(client)
+        return client
+
+    factory = DefaultWorkerRuntimeFactory(
+        env=VALID_ENV,
+        massive_builder=build_massive,
+        alpaca_builder=lambda *args, **kwargs: FakeAlpacaCalendar(),
+        repository_builder=lambda settings: repository,
+        workflow_builder=lambda source, built_repository: FakeWorkflow(),
+    )
+
+    report = run_worker_cycle(
+        settings=replace(_settings(), universe_discovery_enabled=True),
+        factory=factory,
+        now=NOW,
+    )
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.discovery_assessed == 1
+    assert report.discovery_pending == 0
+    assert repository.persisted is True
+    assert massive_clients[0].closed is True
 
 
 def test_plan_only_failure_is_sanitized_and_closes_both_clients() -> None:

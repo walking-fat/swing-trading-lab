@@ -18,6 +18,7 @@ from swing_trading_assistant.planning.champion import PaperTradePlan, plan_snaps
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
+    MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.shadow_outcomes import (
     SHADOW_OUTCOME_HORIZONS,
@@ -25,6 +26,10 @@ from swing_trading_assistant.shadow_outcomes import (
 )
 from swing_trading_assistant.strategy.champion_v1 import DailyBar, Evaluation, Regime
 from swing_trading_assistant.universe_discovery import UniverseDiscoverySummary
+from swing_trading_assistant.universe_enrichment import (
+    UniverseEnrichmentWorkItem,
+    UniverseNominationAssessment,
+)
 
 NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
 STRATEGY_ID = "champion_trend_pullback"
@@ -278,6 +283,265 @@ class PostgresChampionRepository:
                     "source_count": summary.source_count,
                     "eligible_before_limit": summary.eligible_before_limit,
                     "nomination_count": len(summary.nominations),
+                    "executable": False,
+                },
+                occurred_at=now,
+            )
+        return True
+
+    def pending_universe_enrichments(
+        self,
+        *,
+        signal_session: date,
+        discovery_version: str,
+        assessment_version: str,
+        limit: int,
+    ) -> tuple[UniverseEnrichmentWorkItem, ...]:
+        """Return a bounded, deterministic batch of unassessed nominations."""
+        if not discovery_version.strip() or not assessment_version.strip():
+            raise ValueError("Discovery and assessment versions are required.")
+        if not 1 <= limit <= 100:
+            raise ValueError("Universe enrichment batch limit must be 1-100.")
+        with self._factory() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT nomination.id, nomination.symbol, run.signal_session
+                    FROM universe_nominations AS nomination
+                    JOIN universe_discovery_runs AS run
+                      ON run.id = nomination.discovery_run_id
+                    LEFT JOIN universe_nomination_assessments AS assessment
+                      ON assessment.nomination_id = nomination.id
+                     AND assessment.assessment_version = :assessment_version
+                    WHERE run.signal_session = :signal_session
+                      AND run.discovery_version = :discovery_version
+                      AND run.complete = true
+                      AND assessment.id IS NULL
+                    ORDER BY nomination.liquidity_rank, nomination.symbol
+                    LIMIT :limit
+                    """
+                ),
+                {
+                    "signal_session": signal_session,
+                    "discovery_version": discovery_version,
+                    "assessment_version": assessment_version,
+                    "limit": limit,
+                },
+            ).mappings()
+            return tuple(
+                UniverseEnrichmentWorkItem(
+                    nomination_id=row["id"],
+                    symbol=row["symbol"],
+                    signal_session=row["signal_session"],
+                )
+                for row in rows
+            )
+
+    def count_pending_universe_enrichments(
+        self,
+        *,
+        signal_session: date,
+        discovery_version: str,
+        assessment_version: str,
+    ) -> int:
+        """Count nominations without a complete assessment for this version."""
+        with self._factory() as session:
+            return int(
+                session.execute(
+                    text(
+                        """
+                        SELECT count(*)
+                        FROM universe_nominations AS nomination
+                        JOIN universe_discovery_runs AS run
+                          ON run.id = nomination.discovery_run_id
+                        LEFT JOIN universe_nomination_assessments AS assessment
+                          ON assessment.nomination_id = nomination.id
+                         AND assessment.assessment_version = :assessment_version
+                        WHERE run.signal_session = :signal_session
+                          AND run.discovery_version = :discovery_version
+                          AND run.complete = true
+                          AND assessment.id IS NULL
+                        """
+                    ),
+                    {
+                        "signal_session": signal_session,
+                        "discovery_version": discovery_version,
+                        "assessment_version": assessment_version,
+                    },
+                ).scalar_one()
+            )
+
+    def persist_universe_assessment(
+        self,
+        *,
+        assessment: UniverseNominationAssessment,
+        profile_response: MassiveTickerReferenceResponse,
+        bars_response: MassiveDailyBarsResponse,
+        history_sessions: tuple[MarketSession, ...],
+        recorded_at: datetime,
+    ) -> bool:
+        """Persist immutable evidence without granting universe or order authority."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        if assessment.executable:
+            raise ValueError("Universe assessment cannot carry execution authority.")
+        if (
+            profile_response.symbol != assessment.symbol
+            or bars_response.symbol != assessment.symbol
+            or not history_sessions
+            or history_sessions[-1].session_date != assessment.signal_session
+            or profile_response.result
+            != profile_response.raw_payload.get("results")
+        ):
+            raise ValueError("Universe assessment source identity is inconsistent.")
+
+        now = recorded_at.astimezone(UTC)
+        profile_envelope = {
+            "request": {
+                "symbol": assessment.symbol,
+                "date": assessment.signal_session,
+            },
+            "response": profile_response.raw_payload,
+        }
+        bars_envelope = {
+            "request": {
+                "symbol": assessment.symbol,
+                "start": history_sessions[0].session_date,
+                "end": history_sessions[-1].session_date,
+                "adjusted": True,
+            },
+            "response": bars_response.raw_payload,
+        }
+        profile_hash = _hash_json(profile_envelope)
+        bars_hash = _hash_json(bars_envelope)
+        profile_payload_id = _id(f"raw:massive:{profile_hash}")
+        bars_payload_id = _id(f"raw:massive:{bars_hash}")
+        assessment_id = _id(
+            "universe-assessment:"
+            f"{assessment.assessment_version}:{assessment.nomination_id}"
+        )
+        with self._factory.begin() as session:
+            nomination = session.execute(
+                text(
+                    """
+                    SELECT nomination.symbol, run.signal_session
+                    FROM universe_nominations AS nomination
+                    JOIN universe_discovery_runs AS run
+                      ON run.id = nomination.discovery_run_id
+                    WHERE nomination.id = :nomination_id
+                    """
+                ),
+                {"nomination_id": assessment.nomination_id},
+            ).mappings().one_or_none()
+            if nomination is None or (
+                nomination["symbol"], nomination["signal_session"]
+            ) != (assessment.symbol, assessment.signal_session):
+                raise ValueError("Universe assessment nomination identity is inconsistent.")
+
+            for payload_id, endpoint, content_hash, envelope in (
+                (
+                    profile_payload_id,
+                    "/v3/reference/tickers/{symbol}",
+                    profile_hash,
+                    profile_envelope,
+                ),
+                (
+                    bars_payload_id,
+                    "/v2/aggs/ticker/{symbol}/range/1/day/{start}/{end}",
+                    bars_hash,
+                    bars_envelope,
+                ),
+            ):
+                session.execute(
+                    text(
+                        """
+                        INSERT INTO raw_provider_payloads
+                          (id, provider, endpoint, content_hash, retrieved_at, payload)
+                        VALUES (:id, 'massive', :endpoint, :content_hash,
+                                :retrieved_at, CAST(:payload AS jsonb))
+                        ON CONFLICT (provider, content_hash) DO NOTHING
+                        """
+                    ),
+                    {
+                        "id": payload_id,
+                        "endpoint": endpoint,
+                        "content_hash": content_hash,
+                        "retrieved_at": now,
+                        "payload": _json(envelope),
+                    },
+                )
+
+            existing = session.execute(
+                text(
+                    """
+                    SELECT profile_payload_id, bars_payload_id, ticker_type,
+                           listing_sessions, latest_close, median_dollar_volume_20,
+                           eligible, status, reason_codes, executable
+                    FROM universe_nomination_assessments
+                    WHERE id = :id
+                    """
+                ),
+                {"id": assessment_id},
+            ).mappings().one_or_none()
+            expected = {
+                "profile_payload_id": profile_payload_id,
+                "bars_payload_id": bars_payload_id,
+                "ticker_type": assessment.ticker_type,
+                "listing_sessions": assessment.listing_sessions,
+                "latest_close": assessment.latest_close,
+                "median_dollar_volume_20": assessment.median_dollar_volume_20,
+                "eligible": assessment.eligible,
+                "status": assessment.status,
+                "reason_codes": list(assessment.reason_codes),
+                "executable": False,
+            }
+            if existing is not None:
+                return all(existing[key] == value for key, value in expected.items())
+
+            session.execute(
+                text(
+                    """
+                    INSERT INTO universe_nomination_assessments
+                      (id, nomination_id, assessment_version, profile_payload_id,
+                       bars_payload_id, ticker_type, listing_sessions, latest_close,
+                       median_dollar_volume_20, eligible, status, reason_codes,
+                       complete, executable, created_at)
+                    VALUES
+                      (:id, :nomination_id, :assessment_version, :profile_payload_id,
+                       :bars_payload_id, :ticker_type, :listing_sessions, :latest_close,
+                       :median_dollar_volume_20, :eligible, :status,
+                       CAST(:reason_codes AS jsonb), true, false, :created_at)
+                    """
+                ),
+                {
+                    "id": assessment_id,
+                    "nomination_id": assessment.nomination_id,
+                    "assessment_version": assessment.assessment_version,
+                    "profile_payload_id": profile_payload_id,
+                    "bars_payload_id": bars_payload_id,
+                    "ticker_type": assessment.ticker_type,
+                    "listing_sessions": assessment.listing_sessions,
+                    "latest_close": assessment.latest_close,
+                    "median_dollar_volume_20": assessment.median_dollar_volume_20,
+                    "eligible": assessment.eligible,
+                    "status": assessment.status,
+                    "reason_codes": _json(assessment.reason_codes),
+                    "created_at": now,
+                },
+            )
+            _append_audit(
+                session,
+                action="UNIVERSE_NOMINATION_ASSESSED",
+                entity_type="universe_nomination_assessment",
+                entity_id=assessment_id,
+                idempotency_key=(
+                    "universe-assessment:"
+                    f"{assessment.assessment_version}:{assessment.nomination_id}"
+                ),
+                data={
+                    "symbol": assessment.symbol,
+                    "status": assessment.status,
+                    "reason_codes": list(assessment.reason_codes),
                     "executable": False,
                 },
                 occurred_at=now,

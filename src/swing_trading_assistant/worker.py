@@ -72,6 +72,8 @@ class PlanOnlyCycleResult:
     retry_deferred: bool = False
     discovery_source_count: int = 0
     discovery_nominated: int = 0
+    discovery_assessed: int = 0
+    discovery_pending: int = 0
 
     def __post_init__(self) -> None:
         if self.evaluated < 0 or self.published < 0 or self.published > self.evaluated:
@@ -79,6 +81,8 @@ class PlanOnlyCycleResult:
         if (
             self.discovery_source_count < 0
             or self.discovery_nominated < 0
+            or self.discovery_assessed < 0
+            or self.discovery_pending < 0
             or self.discovery_nominated > self.discovery_source_count
         ):
             raise ValueError("Plan-only discovery counts are invalid.")
@@ -90,6 +94,8 @@ class PlanOnlyCycleResult:
             or self.submission_attempted
             or self.discovery_source_count
             or self.discovery_nominated
+            or self.discovery_assessed
+            or self.discovery_pending
         ):
             raise ValueError("An idle plan-only cycle cannot report work or submission.")
 
@@ -339,6 +345,8 @@ class WorkerCycleReport:
     plan_only_published: int = 0
     discovery_source_count: int = 0
     discovery_nominated: int = 0
+    discovery_assessed: int = 0
+    discovery_pending: int = 0
     recovered_exits: int = 0
     exit_states: tuple[str, ...] = ()
     exit_application_statuses: tuple[str, ...] = ()
@@ -574,6 +582,8 @@ def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> W
         plan_only_published=result.published,
         discovery_source_count=result.discovery_source_count,
         discovery_nominated=result.discovery_nominated,
+        discovery_assessed=result.discovery_assessed,
+        discovery_pending=result.discovery_pending,
     )
 
 

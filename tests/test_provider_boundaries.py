@@ -230,6 +230,35 @@ class ProviderBoundaryTest(unittest.TestCase):
         self.assertEqual(seen[0].url.path, "/v3/reference/tickers/QQQ")
         self.assertEqual(seen[0].url.params["date"], "2026-09-02")
 
+    def test_massive_ticker_reference_preserves_attributable_raw_response(self) -> None:
+        payload = {
+            "status": "OK",
+            "request_id": "provider-lineage",
+            "results": {
+                "ticker": "AAPL",
+                "type": "CS",
+                "active": True,
+                "market": "stocks",
+                "locale": "us",
+                "currency_name": "usd",
+            },
+        }
+        client = MassiveClient(
+            "unused",
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json=payload)
+            ),
+        )
+        try:
+            response = client.ticker_reference_response(
+                "aapl", as_of=date(2026, 9, 2)
+            )
+        finally:
+            client.close()
+        self.assertEqual(response.symbol, "AAPL")
+        self.assertEqual(response.result["type"], "CS")
+        self.assertEqual(response.raw_payload["request_id"], "provider-lineage")
+
     def test_massive_ticker_profile_fails_closed_without_echoing_payload(self) -> None:
         client = MassiveClient(
             "unused",

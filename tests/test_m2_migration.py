@@ -36,6 +36,9 @@ NOTIFICATION_MIGRATION = (
 UNIVERSE_DISCOVERY_MIGRATION = (
     ROOT / "migrations" / "versions" / "0017_universe_discovery.py"
 )
+UNIVERSE_ENRICHMENT_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0018_universe_enrichment.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -466,6 +469,33 @@ class M2MigrationTest(unittest.TestCase):
     def test_universe_discovery_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "universe_discovery_migration", UNIVERSE_DISCOVERY_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_universe_enrichment_is_immutable_and_non_executable(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0017_universe_discovery:0018_universe_enrichment",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE universe_nomination_assessments", sql)
+        self.assertIn("universe_nomination_assessments_append_only", sql)
+        self.assertIn("universe_nomination_assessments_no_truncate", sql)
+        self.assertIn("executable = false", sql)
+        self.assertNotIn("order_intents", sql)
+        self.assertNotIn("trade_plans", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_universe_enrichment_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "universe_enrichment_migration", UNIVERSE_ENRICHMENT_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
