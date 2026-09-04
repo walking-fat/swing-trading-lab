@@ -16,8 +16,15 @@ from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.notifier import PostgresNotificationRepository
 from swing_trading_assistant.persistence.champion import PostgresChampionRepository
 from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJournal
-from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.providers import (
+    MassiveDailyBarsResponse,
+    MassiveFullMarketSnapshotResponse,
+)
 from swing_trading_assistant.strategy.champion_v1 import DailyBar
+from swing_trading_assistant.universe_discovery import (
+    DISCOVERY_VERSION,
+    nominate_from_full_market_snapshot,
+)
 
 
 @pytest.mark.skipif(
@@ -151,6 +158,97 @@ def test_ps_038_ps_043_daily_bar_revisions_are_append_only_and_replayable() -> N
                     )
                     """
                 )
+            )
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_ps_051_universe_discovery_is_idempotent_immutable_and_non_executable() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresChampionRepository(factory)
+    signal_session = date(2044, 1, 4)
+    recorded_at = datetime(2044, 1, 5, 1, tzinfo=UTC)
+    updated = int(datetime(2044, 1, 4, 20, tzinfo=UTC).timestamp() * 1_000_000_000)
+    rows = tuple(
+        {
+            "ticker": f"U{index:04d}",
+            "updated": updated,
+            "day": {"c": 100, "v": 1_000_000 + index},
+        }
+        for index in range(1000)
+    )
+    response = MassiveFullMarketSnapshotResponse(
+        status="OK",
+        results=rows,
+        raw_payload={"status": "OK", "count": len(rows), "tickers": list(rows)},
+    )
+    summary = nominate_from_full_market_snapshot(
+        response,
+        signal_session=signal_session,
+        core_symbols=(),
+    )
+    try:
+        assert summary.executable is False
+        assert repository.persist_discovery(
+            summary=summary,
+            provider_response=response,
+            recorded_at=recorded_at,
+        )
+        assert repository.persist_discovery(
+            summary=summary,
+            provider_response=response,
+            recorded_at=recorded_at,
+        )
+        assert repository.has_processed_discovery(
+            signal_session=signal_session,
+            discovery_version=DISCOVERY_VERSION,
+        )
+        run_count, nomination_count, executable_audit = connection.execute(
+            text(
+                """
+                SELECT
+                  (SELECT count(*) FROM universe_discovery_runs
+                   WHERE signal_session = :signal_session),
+                  (SELECT count(*) FROM universe_nominations AS nomination
+                   JOIN universe_discovery_runs AS run
+                     ON run.id = nomination.discovery_run_id
+                   WHERE run.signal_session = :signal_session),
+                  (SELECT event_data->>'executable' FROM audit_events
+                   WHERE action = 'UNIVERSE_DISCOVERY_COMPLETED'
+                     AND event_data->>'source_count' = '1000'
+                   ORDER BY occurred_at DESC LIMIT 1)
+                """
+            ),
+            {"signal_session": signal_session},
+        ).one()
+        assert (run_count, nomination_count, executable_audit) == (1, 100, "false")
+
+        with pytest.raises(DBAPIError):
+            connection.execute(
+                text(
+                    """
+                    UPDATE universe_nominations SET status = 'MUTATED'
+                    WHERE discovery_run_id = (
+                      SELECT id FROM universe_discovery_runs
+                      WHERE signal_session = :signal_session
+                    )
+                    """
+                ),
+                {"signal_session": signal_session},
             )
     finally:
         outer.rollback()

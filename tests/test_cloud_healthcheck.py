@@ -19,6 +19,7 @@ def test_planner_cannot_hold_order_submission_authority() -> None:
     assert _gates_match(
         "planner",
         {
+            "UNIVERSE_DISCOVERY_ENABLED": "true",
             "PROVIDER_CONNECTIVITY_ENABLED": "true",
             "PAPER_ORDER_SUBMISSION_ENABLED": "false",
             "LIVE_EXECUTION_ENABLED": "false",
@@ -27,6 +28,7 @@ def test_planner_cannot_hold_order_submission_authority() -> None:
     assert not _gates_match(
         "planner",
         {
+            "UNIVERSE_DISCOVERY_ENABLED": "true",
             "PROVIDER_CONNECTIVITY_ENABLED": "true",
             "PAPER_ORDER_SUBMISSION_ENABLED": "true",
             "LIVE_EXECUTION_ENABLED": "false",

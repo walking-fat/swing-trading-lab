@@ -15,7 +15,10 @@ from swing_trading_assistant.plan_only_runtime import (
     _calendar_windows,
     parse_plan_only_inputs,
 )
-from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.providers import (
+    MassiveDailyBarsResponse,
+    MassiveFullMarketSnapshotResponse,
+)
 from swing_trading_assistant.strategy.champion_v1 import Regime
 from swing_trading_assistant.worker import (
     WorkerCycleStatus,
@@ -64,9 +67,35 @@ def _calendar() -> list[dict[str, Any]]:
 class FakeMassive:
     def __init__(self) -> None:
         self.closed = False
+        self.snapshot_calls = 0
 
     def daily_bars_response(self, symbol: str, start: date, end: date) -> MassiveDailyBarsResponse:
         raise AssertionError("The fake workflow must own no hidden provider reads.")
+
+    def full_market_snapshot(self) -> MassiveFullMarketSnapshotResponse:
+        self.snapshot_calls += 1
+        signal_session = NOW.date() - timedelta(days=1)
+        updated = int(
+            datetime.combine(
+                signal_session,
+                datetime.min.time(),
+                tzinfo=UTC,
+            ).replace(hour=20).timestamp()
+            * 1_000_000_000
+        )
+        rows = tuple(
+            {
+                "ticker": f"D{index:04d}",
+                "updated": updated,
+                "day": {"c": 100, "v": 1_000_000 + index},
+            }
+            for index in range(1000)
+        )
+        return MassiveFullMarketSnapshotResponse(
+            status="OK",
+            results=rows,
+            raw_payload={"status": "OK", "count": len(rows), "tickers": list(rows)},
+        )
 
     def close(self) -> None:
         self.closed = True
@@ -130,6 +159,14 @@ class FakeRepository:
     ) -> bool:
         self.processed_checks.append((signal_session, symbols))
         return self.durable_processed
+
+    def has_processed_discovery(
+        self, *, signal_session: date, discovery_version: str
+    ) -> bool:
+        return False
+
+    def persist_discovery(self, **values: object) -> bool:
+        return True
 
 
 def _factory(
@@ -299,6 +336,24 @@ def test_default_factory_runs_one_sanitized_disarmed_plan_cycle() -> None:
     assert alpaca[0].calendar_calls == 1
     assert workflow.values["symbols"] == ("AAPL", "MSFT")
     assert workflow.values["universe_version"] == "environment-legacy"
+
+
+def test_enabled_discovery_is_read_only_bounded_and_reported_separately() -> None:
+    factory, massive, alpaca, arms, workflow = _factory()
+    settings = replace(_settings(), universe_discovery_enabled=True)
+
+    report = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.plan_only_evaluated == 2
+    assert report.plan_only_published == 1
+    assert report.discovery_source_count == 1000
+    assert report.discovery_nominated == 100
+    assert report.submission_attempted is False
+    assert arms == [False]
+    assert massive[0].snapshot_calls == 1
+    assert workflow.run_count == 1
+    assert alpaca[0].closed is True
 
 
 def test_plan_only_failure_is_sanitized_and_closes_both_clients() -> None:

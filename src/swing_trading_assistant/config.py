@@ -64,6 +64,7 @@ class Settings:
     notification_email_from: str | None = None
     notification_email_to: str | None = None
     notification_email_not_before: str | None = None
+    universe_discovery_enabled: bool = False
     provider_connectivity_enabled: bool = False
     openai_research_enabled: bool = False
     paper_order_submission_enabled: bool = False
@@ -125,6 +126,9 @@ class Settings:
             notification_email_to=source.get("NOTIFICATION_EMAIL_TO") or None,
             notification_email_not_before=(
                 source.get("NOTIFICATION_EMAIL_NOT_BEFORE") or None
+            ),
+            universe_discovery_enabled=_as_bool(
+                source.get("UNIVERSE_DISCOVERY_ENABLED")
             ),
             provider_connectivity_enabled=_as_bool(
                 source.get("PROVIDER_CONNECTIVITY_ENABLED")
@@ -203,6 +207,15 @@ class Settings:
                 )
         if self.live_execution_enabled:
             raise ConfigurationError("Live execution is not implemented and must remain disabled.")
+        if self.universe_discovery_enabled:
+            if not self.provider_connectivity_enabled:
+                raise ConfigurationError(
+                    "Universe discovery requires provider connectivity to be enabled."
+                )
+            if self.paper_order_submission_enabled or self.live_execution_enabled:
+                raise ConfigurationError(
+                    "Universe discovery must run without Paper or Live execution authority."
+                )
         if self.paper_order_submission_enabled:
             if not self.provider_connectivity_enabled:
                 raise ConfigurationError(

@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0016_notification_outbox"
+ALEMBIC_HEAD = "0017_universe_discovery"
 
 
 @dataclass(frozen=True, slots=True)

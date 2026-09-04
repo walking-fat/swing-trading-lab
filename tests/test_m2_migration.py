@@ -33,6 +33,9 @@ THREE_SLOT_MIGRATION = (
 NOTIFICATION_MIGRATION = (
     ROOT / "migrations" / "versions" / "0016_notification_outbox.py"
 )
+UNIVERSE_DISCOVERY_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0017_universe_discovery.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -435,6 +438,34 @@ class M2MigrationTest(unittest.TestCase):
     def test_notification_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "notification_migration", NOTIFICATION_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_universe_discovery_is_immutable_and_non_executable(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0016_notification_outbox:0017_universe_discovery",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE universe_discovery_runs", sql)
+        self.assertIn("CREATE TABLE universe_nominations", sql)
+        self.assertIn("universe_discovery_runs_append_only", sql)
+        self.assertIn("universe_nominations_append_only", sql)
+        self.assertIn("NOMINATED_PROFILE_AND_HISTORY_PENDING", sql)
+        self.assertNotIn("order_intents", sql)
+        self.assertNotIn("trade_plans", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_universe_discovery_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "universe_discovery_migration", UNIVERSE_DISCOVERY_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

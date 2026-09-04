@@ -43,6 +43,7 @@ def test_planner_is_restartable_and_cannot_submit_orders_by_default() -> None:
 
     assert '["python", "-m", "swing_trading_assistant.worker"]' in planner
     assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in planner
+    assert 'UNIVERSE_DISCOVERY_ENABLED: "false"' in planner
     assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in planner
     assert 'LIVE_EXECUTION_ENABLED: "false"' in planner
     assert "restart: unless-stopped" in planner
@@ -53,6 +54,7 @@ def test_cloud_planner_has_reads_enabled_but_every_execution_gate_disabled() -> 
     planner = override.split("  planner:\n", maxsplit=1)[1]
 
     assert 'PROVIDER_CONNECTIVITY_ENABLED: "true"' in planner
+    assert 'UNIVERSE_DISCOVERY_ENABLED: "true"' in planner
     assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in planner
     assert 'LIVE_EXECUTION_ENABLED: "false"' in planner
     assert 'CORE_UNIVERSE_SYMBOLS: ""' in planner

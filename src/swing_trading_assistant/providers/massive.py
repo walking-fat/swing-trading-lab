@@ -41,6 +41,13 @@ class MassiveDailyBarsResponse:
 
 
 @dataclass(frozen=True, slots=True)
+class MassiveFullMarketSnapshotResponse:
+    status: str
+    results: tuple[dict[str, Any], ...]
+    raw_payload: dict[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
 class MassiveTickerProfile:
     symbol: str
     ticker_type: MassiveTickerType
@@ -121,6 +128,41 @@ class MassiveClient:
             raise MassiveError("Massive results must be an array of objects.")
         return MassiveDailyBarsResponse(
             symbol=normalized,
+            status=str(payload["status"]),
+            results=tuple(results),
+            raw_payload=dict(payload),
+        )
+
+    def full_market_snapshot(self) -> MassiveFullMarketSnapshotResponse:
+        """Read one non-OTC U.S. stock snapshot page for discovery only."""
+        response = self._get(
+            "/v2/snapshot/locale/us/markets/stocks/tickers",
+            params={"include_otc": "false"},
+            operation="full-market-snapshot",
+            timeout=httpx.Timeout(60.0, connect=5.0),
+        )
+        if response.is_error:
+            raise MassiveError(
+                "Massive full-market-snapshot request failed with HTTP "
+                f"{response.status_code}."
+            )
+        try:
+            payload = response.json()
+            results = payload["tickers"]
+            count = payload.get("count")
+            if (
+                payload["status"] not in {"OK", "DELAYED"}
+                or not isinstance(results, list)
+                or not all(isinstance(item, dict) for item in results)
+                or payload.get("next_url")
+                or (count is not None and (not isinstance(count, int) or count != len(results)))
+            ):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise MassiveError(
+                "Massive full-market-snapshot response is incomplete or invalid."
+            ) from None
+        return MassiveFullMarketSnapshotResponse(
             status=str(payload["status"]),
             results=tuple(results),
             raw_payload=dict(payload),
@@ -222,11 +264,15 @@ class MassiveClient:
         *,
         params: Mapping[str, str | int],
         operation: str,
+        timeout: httpx.Timeout | None = None,
     ) -> httpx.Response:
         """Retry only idempotent provider reads with a strict attempt/delay bound."""
         for attempt in range(1, self._max_attempts + 1):
             try:
-                response = self._client.get(path, params=params)
+                if timeout is None:
+                    response = self._client.get(path, params=params)
+                else:
+                    response = self._client.get(path, params=params, timeout=timeout)
             except httpx.RequestError:
                 if attempt == self._max_attempts:
                     raise MassiveError(f"Massive {operation} request failed.") from None

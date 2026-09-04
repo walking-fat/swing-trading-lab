@@ -9,6 +9,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.openai_model, "gpt-5.6-sol")
         self.assertEqual(settings.openai_reasoning_effort, "medium")
         self.assertFalse(settings.provider_connectivity_enabled)
+        self.assertFalse(settings.universe_discovery_enabled)
         self.assertFalse(settings.advisor_analysis_enabled)
         self.assertFalse(settings.notification_email_enabled)
         self.assertFalse(settings.paper_order_submission_enabled)
@@ -80,6 +81,38 @@ class SettingsTest(unittest.TestCase):
     def test_enabled_connectivity_requires_credentials(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "credentials are missing"):
             Settings.from_env({"PROVIDER_CONNECTIVITY_ENABLED": "true"})
+
+    def test_universe_discovery_requires_provider_connectivity(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "requires provider connectivity"):
+            Settings.from_env({"UNIVERSE_DISCOVERY_ENABLED": "true"})
+
+    def test_universe_discovery_isolated_from_execution_authority(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "without Paper or Live"):
+            Settings.from_env(
+                {
+                    "APP_ENV": "paper",
+                    "UNIVERSE_DISCOVERY_ENABLED": "true",
+                    "PROVIDER_CONNECTIVITY_ENABLED": "true",
+                    "PAPER_ORDER_SUBMISSION_ENABLED": "true",
+                    "MASSIVE_API_KEY": "configured",
+                    "ALPACA_PAPER_API_KEY": "configured",
+                    "ALPACA_PAPER_API_SECRET": "configured",
+                }
+            )
+
+    def test_universe_discovery_can_run_without_execution_authority(self) -> None:
+        settings = Settings.from_env(
+            {
+                "UNIVERSE_DISCOVERY_ENABLED": "true",
+                "PROVIDER_CONNECTIVITY_ENABLED": "true",
+                "MASSIVE_API_KEY": "configured",
+                "ALPACA_PAPER_API_KEY": "configured",
+                "ALPACA_PAPER_API_SECRET": "configured",
+            }
+        )
+        self.assertTrue(settings.universe_discovery_enabled)
+        self.assertFalse(settings.paper_order_submission_enabled)
+        self.assertFalse(settings.live_execution_enabled)
 
     def test_advisor_requires_openai_but_not_broker_connectivity(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "requires OpenAI"):

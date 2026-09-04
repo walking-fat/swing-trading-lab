@@ -29,6 +29,7 @@ EXPECTED_GATES = {
         "LIVE_EXECUTION_ENABLED": "false",
     },
     "planner": {
+        "UNIVERSE_DISCOVERY_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "true",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",

@@ -11,6 +11,7 @@ from swing_trading_assistant.providers.massive import (
     MassiveCorporateEventStatus,
     MassiveDailyBarsResponse,
     MassiveError,
+    MassiveFullMarketSnapshotResponse,
     MassiveTickerProfile,
     MassiveTickerType,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "MassiveCorporateEventStatus",
     "MassiveDailyBarsResponse",
     "MassiveError",
+    "MassiveFullMarketSnapshotResponse",
     "MassiveTickerProfile",
     "MassiveTickerType",
 ]

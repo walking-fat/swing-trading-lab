@@ -15,12 +15,16 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.planning.champion import PaperTradePlan, plan_snapshot
-from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.providers import (
+    MassiveDailyBarsResponse,
+    MassiveFullMarketSnapshotResponse,
+)
 from swing_trading_assistant.shadow_outcomes import (
     SHADOW_OUTCOME_HORIZONS,
     calculate_shadow_outcome,
 )
 from swing_trading_assistant.strategy.champion_v1 import DailyBar, Evaluation, Regime
+from swing_trading_assistant.universe_discovery import UniverseDiscoverySummary
 
 NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
 STRATEGY_ID = "champion_trend_pullback"
@@ -84,6 +88,201 @@ class PostgresChampionRepository:
                 ).scalars()
             )
         return expected.issubset(processed)
+
+    def has_processed_discovery(
+        self, *, signal_session: date, discovery_version: str
+    ) -> bool:
+        if not discovery_version.strip():
+            raise ValueError("A discovery version is required.")
+        with self._factory() as session:
+            return bool(
+                session.execute(
+                    text(
+                        """
+                        SELECT EXISTS (
+                          SELECT 1 FROM universe_discovery_runs
+                          WHERE signal_session = :signal_session
+                            AND discovery_version = :discovery_version
+                            AND complete = true
+                        )
+                        """
+                    ),
+                    {
+                        "signal_session": signal_session,
+                        "discovery_version": discovery_version,
+                    },
+                ).scalar_one()
+            )
+
+    def persist_discovery(
+        self,
+        *,
+        summary: UniverseDiscoverySummary,
+        provider_response: MassiveFullMarketSnapshotResponse,
+        recorded_at: datetime,
+    ) -> bool:
+        """Persist one complete, immutable, explicitly non-executable scan."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        if summary.executable:
+            raise ValueError("Universe discovery cannot carry execution authority.")
+        if (
+            summary.source_status != provider_response.status
+            or tuple(provider_response.raw_payload.get("tickers", ()))
+            != provider_response.results
+            or summary.source_content_hash != _hash_json(provider_response.results)
+            or summary.source_count != len(provider_response.results)
+        ):
+            raise ValueError("Universe discovery source identity is inconsistent.")
+        if len(summary.nominations) > summary.eligible_before_limit:
+            raise ValueError("Universe discovery counts are inconsistent.")
+
+        now = recorded_at.astimezone(UTC)
+        payload_envelope = {
+            "request": {"include_otc": False},
+            "response": provider_response.raw_payload,
+        }
+        payload_hash = _hash_json(payload_envelope)
+        payload_id = _id(f"raw:massive:{payload_hash}")
+        run_id = _id(
+            f"universe-discovery:{summary.discovery_version}:{summary.signal_session}"
+        )
+        with self._factory.begin() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO raw_provider_payloads
+                      (id, provider, endpoint, content_hash, retrieved_at, payload)
+                    VALUES (:id, 'massive',
+                            '/v2/snapshot/locale/us/markets/stocks/tickers',
+                            :content_hash, :retrieved_at, CAST(:payload AS jsonb))
+                    ON CONFLICT (provider, content_hash) DO NOTHING
+                    """
+                ),
+                {
+                    "id": payload_id,
+                    "content_hash": payload_hash,
+                    "retrieved_at": now,
+                    "payload": _json(payload_envelope),
+                },
+            )
+            existing = session.execute(
+                text(
+                    """
+                    SELECT run.source_content_hash, run.nomination_count,
+                           count(nomination.id) AS persisted_nominations
+                    FROM universe_discovery_runs AS run
+                    LEFT JOIN universe_nominations AS nomination
+                      ON nomination.discovery_run_id = run.id
+                    WHERE run.id = :id
+                    GROUP BY run.source_content_hash, run.nomination_count
+                    """
+                ),
+                {"id": run_id},
+            ).mappings().one_or_none()
+            if existing is not None:
+                matches = bool(
+                    existing["source_content_hash"] == summary.source_content_hash
+                    and existing["nomination_count"] == len(summary.nominations)
+                    and existing["persisted_nominations"] == len(summary.nominations)
+                )
+                if not matches:
+                    _append_audit(
+                        session,
+                        action="UNIVERSE_DISCOVERY_CONFLICT_QUARANTINED",
+                        entity_type="universe_discovery_run",
+                        entity_id=run_id,
+                        idempotency_key=(
+                            "universe-discovery-conflict:"
+                            f"{summary.discovery_version}:{summary.signal_session}:"
+                            f"{summary.source_content_hash}"
+                        ),
+                        data={
+                            "incoming_source_content_hash": summary.source_content_hash,
+                            "incoming_nomination_count": len(summary.nominations),
+                            "executable": False,
+                        },
+                        occurred_at=now,
+                    )
+                return matches
+
+            session.execute(
+                text(
+                    """
+                    INSERT INTO universe_discovery_runs
+                      (id, discovery_version, signal_session, source, source_status,
+                       source_count, eligible_before_limit, nomination_count,
+                       exclusion_counts, source_content_hash, source_payload_id,
+                       complete, created_at)
+                    VALUES
+                      (:id, :discovery_version, :signal_session,
+                       'MASSIVE_FULL_MARKET_SNAPSHOT', :source_status, :source_count,
+                       :eligible_before_limit, :nomination_count,
+                       CAST(:exclusion_counts AS jsonb), :source_content_hash,
+                       :source_payload_id, true, :created_at)
+                    """
+                ),
+                {
+                    "id": run_id,
+                    "discovery_version": summary.discovery_version,
+                    "signal_session": summary.signal_session,
+                    "source_status": summary.source_status,
+                    "source_count": summary.source_count,
+                    "eligible_before_limit": summary.eligible_before_limit,
+                    "nomination_count": len(summary.nominations),
+                    "exclusion_counts": _json(dict(summary.exclusion_counts)),
+                    "source_content_hash": summary.source_content_hash,
+                    "source_payload_id": payload_id,
+                    "created_at": now,
+                },
+            )
+            for nomination in summary.nominations:
+                session.execute(
+                    text(
+                        """
+                        INSERT INTO universe_nominations
+                          (id, discovery_run_id, symbol, liquidity_rank, close,
+                           volume, dollar_volume, status, created_at)
+                        VALUES
+                          (:id, :run_id, :symbol, :liquidity_rank, :close,
+                           :volume, :dollar_volume, :status, :created_at)
+                        """
+                    ),
+                    {
+                        "id": _id(
+                            "universe-nomination:"
+                            f"{summary.discovery_version}:{summary.signal_session}:"
+                            f"{nomination.symbol}"
+                        ),
+                        "run_id": run_id,
+                        "symbol": nomination.symbol,
+                        "liquidity_rank": nomination.liquidity_rank,
+                        "close": nomination.close,
+                        "volume": nomination.volume,
+                        "dollar_volume": nomination.dollar_volume,
+                        "status": nomination.status,
+                        "created_at": now,
+                    },
+                )
+            _append_audit(
+                session,
+                action="UNIVERSE_DISCOVERY_COMPLETED",
+                entity_type="universe_discovery_run",
+                entity_id=run_id,
+                idempotency_key=(
+                    "universe-discovery:"
+                    f"{summary.discovery_version}:{summary.signal_session}:"
+                    f"{summary.source_content_hash}"
+                ),
+                data={
+                    "source_count": summary.source_count,
+                    "eligible_before_limit": summary.eligible_before_limit,
+                    "nomination_count": len(summary.nominations),
+                    "executable": False,
+                },
+                occurred_at=now,
+            )
+        return True
 
     def persist_sensor_data(
         self,

@@ -23,7 +23,16 @@ from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
 from swing_trading_assistant.persistence import PostgresChampionRepository
 from swing_trading_assistant.planning import PortfolioSnapshot
-from swing_trading_assistant.providers import MassiveClient, MassiveDailyBarsResponse
+from swing_trading_assistant.providers import (
+    MassiveClient,
+    MassiveDailyBarsResponse,
+    MassiveFullMarketSnapshotResponse,
+)
+from swing_trading_assistant.universe_discovery import (
+    DISCOVERY_VERSION,
+    UniverseDiscoverySummary,
+    nominate_from_full_market_snapshot,
+)
 from swing_trading_assistant.worker import (
     PaperWorkerRuntime,
     PlanOnlyCycleResult,
@@ -108,6 +117,8 @@ class ClosableDailyBarsSource(Protocol):
 
     def close(self) -> None: ...
 
+    def full_market_snapshot(self) -> MassiveFullMarketSnapshotResponse: ...
+
 
 class ReadOnlyCalendarSource(Protocol):
     def calendar(self, start: date, end: date) -> list[dict[str, Any]]: ...
@@ -145,7 +156,21 @@ class AlpacaCalendarClientBuilder(Protocol):
 
 
 class ChampionRepositoryBuilder(Protocol):
-    def __call__(self, settings: Settings) -> ChampionRepository: ...
+    def __call__(self, settings: Settings) -> PlanOnlyRepository: ...
+
+
+class PlanOnlyRepository(ChampionRepository, Protocol):
+    def has_processed_discovery(
+        self, *, signal_session: date, discovery_version: str
+    ) -> bool: ...
+
+    def persist_discovery(
+        self,
+        *,
+        summary: UniverseDiscoverySummary,
+        provider_response: MassiveFullMarketSnapshotResponse,
+        recorded_at: datetime,
+    ) -> bool: ...
 
 
 class ChampionWorkflowBuilder(Protocol):
@@ -244,57 +269,74 @@ class ChampionPlanOnlyRunner:
             )
             history, activation = _calendar_windows(alpaca, now)
             signal_session = history[-1].session_date
-            if self._cadence.already_processed(signal_session):
-                self._cadence.record_success(signal_session, now)
-                return PlanOnlyCycleResult(already_processed=True)
             repository = self._repository_builder(self._settings)
-            if repository.has_processed_signal_session(
+            core_processed = repository.has_processed_signal_session(
                 signal_session=signal_session,
                 symbols=self._inputs.symbols,
+            )
+            discovery_processed = (
+                not self._settings.universe_discovery_enabled
+                or repository.has_processed_discovery(
+                    signal_session=signal_session,
+                    discovery_version=DISCOVERY_VERSION,
+                )
+            )
+            if (
+                self._cadence.already_processed(signal_session)
+                or (core_processed and discovery_processed)
             ):
                 self._cadence.record_success(signal_session, now)
                 return PlanOnlyCycleResult(already_processed=True)
             massive = self._massive_builder(
                 self._settings.massive_api_key, self._settings.massive_base_url
             )
-            workflow = self._workflow_builder(massive, repository)
-            summary = workflow.run(
-                symbols=self._inputs.symbols,
-                universe_version=self._inputs.universe_version,
-                universe_buckets=dict(self._inputs.universe_buckets),
-                history_sessions=history,
-                activation_sessions=activation,
-                portfolio=self._inputs.portfolio,
-                now=now,
-            )
-            if summary.submission_attempted:
-                raise RuntimeError("PLAN_ONLY workflow reported an execution side effect.")
-            if (summary.published_plan_symbol is None) != (summary.published_plan_hash is None):
-                raise RuntimeError("PLAN_ONLY workflow returned an incomplete plan identity.")
-            if len(summary.published_plan_symbols) != len(summary.published_plan_hashes):
-                raise RuntimeError("PLAN_ONLY workflow returned incomplete plan identities.")
-            if len(summary.published_plan_hashes) > 3:
-                raise RuntimeError("PLAN_ONLY workflow exceeded the three-plan policy.")
-            if summary.signal_session != signal_session:
-                raise RuntimeError("PLAN_ONLY workflow returned the wrong signal session.")
-            if (
-                summary.evaluated != len(self._inputs.symbols)
-                or summary.accepted < 0
-                or summary.rejected < 0
-                or summary.accepted + summary.rejected != summary.evaluated
-                or summary.capacity_skipped < 0
-                or summary.quarantined < 0
-            ):
-                raise RuntimeError("PLAN_ONLY workflow returned inconsistent counts.")
-            self._cadence.record_success(signal_session, now)
-            return PlanOnlyCycleResult(
-                evaluated=summary.evaluated,
-                published=(
+            evaluated = published = 0
+            if not core_processed:
+                workflow = self._workflow_builder(massive, repository)
+                summary = workflow.run(
+                    symbols=self._inputs.symbols,
+                    universe_version=self._inputs.universe_version,
+                    universe_buckets=dict(self._inputs.universe_buckets),
+                    history_sessions=history,
+                    activation_sessions=activation,
+                    portfolio=self._inputs.portfolio,
+                    now=now,
+                )
+                _validate_champion_summary(
+                    summary,
+                    signal_session=signal_session,
+                    expected_evaluations=len(self._inputs.symbols),
+                )
+                evaluated = summary.evaluated
+                published = (
                     len(summary.published_plan_hashes)
                     if summary.published_plan_hashes
                     else int(summary.published_plan_hash is not None)
-                ),
+                )
+
+            discovery_source_count = discovery_nominated = 0
+            if not discovery_processed:
+                provider_snapshot = massive.full_market_snapshot()
+                discovery = nominate_from_full_market_snapshot(
+                    provider_snapshot,
+                    signal_session=signal_session,
+                    core_symbols=self._inputs.symbols,
+                )
+                if not repository.persist_discovery(
+                    summary=discovery,
+                    provider_response=provider_snapshot,
+                    recorded_at=now,
+                ):
+                    raise RuntimeError("Universe discovery evidence conflicted.")
+                discovery_source_count = discovery.source_count
+                discovery_nominated = len(discovery.nominations)
+            self._cadence.record_success(signal_session, now)
+            return PlanOnlyCycleResult(
+                evaluated=evaluated,
+                published=published,
                 submission_attempted=False,
+                discovery_source_count=discovery_source_count,
+                discovery_nominated=discovery_nominated,
             )
         except Exception:
             self._cadence.record_failure(now)
@@ -376,6 +418,33 @@ def _calendar_windows(
     if len(future) < 2:
         raise RuntimeError("Provider calendar lacks two activation sessions.")
     return completed[-_HISTORY_SESSION_COUNT:], (future[0], future[1])
+
+
+def _validate_champion_summary(
+    summary: ChampionRunSummary,
+    *,
+    signal_session: date,
+    expected_evaluations: int,
+) -> None:
+    if summary.submission_attempted:
+        raise RuntimeError("PLAN_ONLY workflow reported an execution side effect.")
+    if (summary.published_plan_symbol is None) != (summary.published_plan_hash is None):
+        raise RuntimeError("PLAN_ONLY workflow returned an incomplete plan identity.")
+    if len(summary.published_plan_symbols) != len(summary.published_plan_hashes):
+        raise RuntimeError("PLAN_ONLY workflow returned incomplete plan identities.")
+    if len(summary.published_plan_hashes) > 3:
+        raise RuntimeError("PLAN_ONLY workflow exceeded the three-plan policy.")
+    if summary.signal_session != signal_session:
+        raise RuntimeError("PLAN_ONLY workflow returned the wrong signal session.")
+    if (
+        summary.evaluated != expected_evaluations
+        or summary.accepted < 0
+        or summary.rejected < 0
+        or summary.accepted + summary.rejected != summary.evaluated
+        or summary.capacity_skipped < 0
+        or summary.quarantined < 0
+    ):
+        raise RuntimeError("PLAN_ONLY workflow returned inconsistent counts.")
 
 
 def _required_positive_decimal(env: Mapping[str, str], name: str) -> Decimal:

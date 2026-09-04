@@ -109,6 +109,56 @@ class ProviderBoundaryTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "official"):
             MassiveClient("unused", "https://example.invalid")
 
+    def test_massive_full_market_snapshot_is_complete_read_only_and_non_otc(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "status": "DELAYED",
+                    "count": 1,
+                    "tickers": [{"ticker": "JPM", "day": {"c": 200, "v": 1000}}],
+                },
+            )
+
+        client = MassiveClient("unused", transport=httpx.MockTransport(handler))
+        try:
+            snapshot = client.full_market_snapshot()
+        finally:
+            client.close()
+        self.assertEqual(snapshot.status, "DELAYED")
+        self.assertEqual(snapshot.results[0]["ticker"], "JPM")
+        self.assertEqual(seen[0].method, "GET")
+        self.assertEqual(
+            seen[0].url.path, "/v2/snapshot/locale/us/markets/stocks/tickers"
+        )
+        self.assertEqual(seen[0].url.params["include_otc"], "false")
+
+    def test_massive_full_market_snapshot_rejects_partial_or_malformed_pages(self) -> None:
+        for payload in (
+            {"status": "OK", "count": 2, "tickers": [{"ticker": "JPM"}]},
+            {
+                "status": "OK",
+                "count": 1,
+                "tickers": [{"ticker": "JPM"}],
+                "next_url": "secret-next-page",
+            },
+        ):
+            client = MassiveClient(
+                "unused",
+                transport=httpx.MockTransport(
+                    lambda request, payload=payload: httpx.Response(200, json=payload)
+                ),
+            )
+            try:
+                with self.assertRaises(MassiveError) as raised:
+                    client.full_market_snapshot()
+            finally:
+                client.close()
+            self.assertNotIn("secret-next-page", str(raised.exception))
+
     def test_alpaca_adapter_has_only_read_calls_on_paper_endpoint(self) -> None:
         seen: list[tuple[str, str]] = []
 
