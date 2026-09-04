@@ -223,7 +223,7 @@ class OpenAIAdvisorClient:
             raise AdvisorError("OpenAI analysis is not configured.")
         return cls(
             settings.openai_api_key,
-            model=settings.openai_model,
+            model=settings.openai_advisor_model,
             reasoning_effort=settings.openai_reasoning_effort,
             max_output_tokens=settings.openai_max_output_tokens,
             base_url=settings.openai_base_url,
@@ -762,7 +762,7 @@ def run_advisor_cycle(
         if not settings.advisor_analysis_enabled:
             return AdvisorCycleResult("IDLE", ("ADVISOR_DISABLED",))
         source = repository.next_input(
-            model=settings.openai_model,
+            model=settings.openai_advisor_model,
             prompt_version=PROMPT_VERSION,
         )
         if source is None:

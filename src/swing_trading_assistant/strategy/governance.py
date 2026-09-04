@@ -389,7 +389,7 @@ def build_hypothesis_runtime(
         PostgresHypothesisRepository(build_session_factory(settings)),
         OpenAIHypothesisClient(
             settings.openai_api_key,
-            model=settings.openai_model,
+            model=settings.openai_strategy_model,
             reasoning_effort=settings.openai_reasoning_effort,
             max_output_tokens=settings.openai_max_output_tokens,
             base_url=settings.openai_base_url,

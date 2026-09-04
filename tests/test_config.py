@@ -7,14 +7,34 @@ class SettingsTest(unittest.TestCase):
     def test_defaults_keep_all_external_side_effects_disabled(self) -> None:
         settings = Settings.from_env({})
         self.assertEqual(settings.openai_model, "gpt-5.6-sol")
+        self.assertEqual(settings.openai_advisor_model, "gpt-5.6-terra")
+        self.assertEqual(settings.openai_strategy_model, "gpt-5.6-sol")
         self.assertEqual(settings.openai_reasoning_effort, "medium")
         self.assertFalse(settings.provider_connectivity_enabled)
         self.assertFalse(settings.universe_discovery_enabled)
         self.assertFalse(settings.advisor_analysis_enabled)
         self.assertFalse(settings.strategy_trial_enabled)
+        self.assertFalse(settings.strategy_activation_enabled)
         self.assertFalse(settings.notification_email_enabled)
         self.assertFalse(settings.paper_order_submission_enabled)
         self.assertFalse(settings.live_execution_enabled)
+
+    def test_daily_advisor_and_strategy_models_are_independently_configurable(self) -> None:
+        settings = Settings.from_env(
+            {
+                "OPENAI_MODEL": "legacy-research-model",
+                "OPENAI_ADVISOR_MODEL": "daily-summary-model",
+                "OPENAI_STRATEGY_MODEL": "strategy-governance-model",
+            }
+        )
+        self.assertEqual(settings.openai_model, "legacy-research-model")
+        self.assertEqual(settings.openai_advisor_model, "daily-summary-model")
+        self.assertEqual(settings.openai_strategy_model, "strategy-governance-model")
+
+        with self.assertRaisesRegex(ConfigurationError, "OPENAI_ADVISOR_MODEL"):
+            Settings.from_env({"OPENAI_ADVISOR_MODEL": " "})
+        with self.assertRaisesRegex(ConfigurationError, "OPENAI_STRATEGY_MODEL"):
+            Settings.from_env({"OPENAI_STRATEGY_MODEL": " "})
 
     def test_live_execution_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "must remain disabled"):
@@ -38,6 +58,19 @@ class SettingsTest(unittest.TestCase):
                     "ALPACA_PAPER_API_SECRET": "configured",
                 }
             )
+
+    def test_strategy_activation_requires_trials_and_has_no_order_authority(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "requires deterministic"):
+            Settings.from_env({"STRATEGY_ACTIVATION_ENABLED": "true"})
+        settings = Settings.from_env(
+            {
+                "STRATEGY_TRIAL_ENABLED": "true",
+                "STRATEGY_ACTIVATION_ENABLED": "true",
+            }
+        )
+        self.assertTrue(settings.strategy_activation_enabled)
+        self.assertFalse(settings.paper_order_submission_enabled)
+        self.assertFalse(settings.live_execution_enabled)
 
     def test_paper_order_submission_requires_connectivity(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "requires provider connectivity"):

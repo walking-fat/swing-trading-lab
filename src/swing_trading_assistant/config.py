@@ -52,12 +52,18 @@ class Settings:
     alpaca_market_data_feed: str = "iex"
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
+    # OPENAI_MODEL remains the backwards-compatible model for bounded research.
+    # Daily evidence prose and strategy-changing hypotheses deliberately use
+    # separate identities so cost tuning can never silently weaken governance.
     openai_model: str = "gpt-5.6-sol"
+    openai_advisor_model: str = "gpt-5.6-terra"
+    openai_strategy_model: str = "gpt-5.6-sol"
     openai_reasoning_effort: str = "medium"
     openai_max_output_tokens: int = 24000
     advisor_analysis_enabled: bool = False
     strategy_hypothesis_enabled: bool = False
     strategy_trial_enabled: bool = False
+    strategy_activation_enabled: bool = False
     advisor_poll_seconds: int = 300
     strategy_trial_poll_seconds: int = 900
     notification_email_enabled: bool = False
@@ -78,6 +84,7 @@ class Settings:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         source = os.environ if env is None else env
+        legacy_openai_model = source.get("OPENAI_MODEL", "gpt-5.6-sol")
         settings = cls(
             app_env=source.get("APP_ENV", "development"),
             log_level=source.get("LOG_LEVEL", "INFO"),
@@ -102,7 +109,13 @@ class Settings:
             alpaca_market_data_feed=source.get("ALPACA_MARKET_DATA_FEED", "iex").lower(),
             openai_api_key=source.get("OPENAI_API_KEY") or None,
             openai_base_url=source.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-            openai_model=source.get("OPENAI_MODEL", "gpt-5.6-sol"),
+            openai_model=legacy_openai_model,
+            openai_advisor_model=source.get(
+                "OPENAI_ADVISOR_MODEL", "gpt-5.6-terra"
+            ),
+            openai_strategy_model=source.get(
+                "OPENAI_STRATEGY_MODEL", legacy_openai_model
+            ),
             openai_reasoning_effort=source.get("OPENAI_REASONING_EFFORT", "medium"),
             openai_max_output_tokens=_as_positive_int(
                 source.get("OPENAI_MAX_OUTPUT_TOKENS"),
@@ -112,6 +125,9 @@ class Settings:
             advisor_analysis_enabled=_as_bool(source.get("ADVISOR_ANALYSIS_ENABLED")),
             strategy_hypothesis_enabled=_as_bool(source.get("STRATEGY_HYPOTHESIS_ENABLED")),
             strategy_trial_enabled=_as_bool(source.get("STRATEGY_TRIAL_ENABLED")),
+            strategy_activation_enabled=_as_bool(
+                source.get("STRATEGY_ACTIVATION_ENABLED")
+            ),
             advisor_poll_seconds=_as_positive_int(
                 source.get("ADVISOR_POLL_SECONDS"),
                 default=300,
@@ -145,8 +161,13 @@ class Settings:
         return settings
 
     def validate(self) -> None:
-        if not self.openai_model.strip():
-            raise ConfigurationError("OPENAI_MODEL must not be empty.")
+        for name, model_value in (
+            ("OPENAI_MODEL", self.openai_model),
+            ("OPENAI_ADVISOR_MODEL", self.openai_advisor_model),
+            ("OPENAI_STRATEGY_MODEL", self.openai_strategy_model),
+        ):
+            if not model_value.strip():
+                raise ConfigurationError(f"{name} must not be empty.")
         if self.openai_reasoning_effort not in {"low", "medium", "high"}:
             raise ConfigurationError("OPENAI_REASONING_EFFORT must be one of: low, medium, high.")
         if self.openai_base_url.rstrip("/") != "https://api.openai.com/v1":
@@ -162,6 +183,16 @@ class Settings:
         ):
             raise ConfigurationError(
                 "Strategy trials must run without Paper or Live execution authority."
+            )
+        if self.strategy_activation_enabled and not self.strategy_trial_enabled:
+            raise ConfigurationError(
+                "Paper strategy activation requires deterministic strategy trials."
+            )
+        if self.strategy_activation_enabled and (
+            self.paper_order_submission_enabled or self.live_execution_enabled
+        ):
+            raise ConfigurationError(
+                "Paper strategy activation must run without order submission authority."
             )
         if self.notification_email_enabled:
             if self.smtp_host not in {

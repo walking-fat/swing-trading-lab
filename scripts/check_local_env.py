@@ -32,6 +32,8 @@ def main() -> None:
                 "alpaca_paper_api_secret": summary["alpaca_paper_api_secret"],
                 "openai_api_key": summary["openai_api_key"],
                 "openai_model": summary["openai_model"],
+                "openai_advisor_model": summary["openai_advisor_model"],
+                "openai_strategy_model": summary["openai_strategy_model"],
                 "openai_reasoning_effort": summary["openai_reasoning_effort"],
                 "openai_research_enabled": summary["openai_research_enabled"],
                 "alpaca_paper_endpoint": summary["alpaca_trading_base_url"],
