@@ -35,6 +35,15 @@ def test_ps_041_postgres_has_a_process_restart_contract() -> None:
     assert "restart: unless-stopped" in postgres
 
 
+def test_long_running_container_logs_are_bounded() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+
+    assert "x-default-logging: &default-logging" in compose
+    assert 'max-size: "10m"' in compose
+    assert 'max-file: "3"' in compose
+    assert compose.count("logging: *default-logging") == 6
+
+
 def test_planner_is_restartable_and_cannot_submit_orders_by_default() -> None:
     compose = (ROOT / "compose.yaml").read_text()
     planner = compose.split("  planner:\n", maxsplit=1)[1].split(
