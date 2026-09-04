@@ -374,7 +374,11 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
                 "signal_session": signal_session,
                 "input_hash": "3" * 64,
                 "decision_hash": "4" * 64,
-                "snapshot": '{"effective_regime":"GREEN","candidate":{}}',
+                "snapshot": (
+                    '{"effective_regime":"GREEN","candidate":{},'
+                    '"features":{"sma50":"101.25","sma200":"99.50",'
+                    '"universe":{"bucket":"core_technology"}}}'
+                ),
                 "created_at": created_at,
             },
         )
@@ -617,6 +621,13 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
         assert activity["current_signal_session"]["closed_plan_lifecycles"] == 1
         assert activity["current_signal_session"]["closed_trades"] == 1
         assert activity["lifetime_snapshot"]["evaluations"] >= 1
+        candidates = source.facts["candidate_evaluations"]
+        assert isinstance(candidates, list)
+        assert candidates[0]["decision_diagnostics"] == {
+            "sma50": "101.25",
+            "sma200": "99.50",
+            "universe": {"bucket": "core_technology"},
+        }
         plans = source.facts["published_plans"]
         assert isinstance(plans, list)
         assert plans[0]["lifecycle_reason_codes"] == ["TEST_RETIREMENT"]

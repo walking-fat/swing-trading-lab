@@ -13,6 +13,7 @@ from swing_trading_assistant.advisor import (
     AdvisorReport,
     CandidateNote,
     OpenAIAdvisorClient,
+    _candidate_fact,
     _paper_performance_facts,
     run_advisor_cycle,
 )
@@ -151,8 +152,68 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert "lifetime_snapshot total" in instructions
     assert "published_plans as the complete plan list" in instructions
     assert "paper_performance as deterministic arithmetic" in instructions
+    assert "decision_diagnostics is the complete immutable" in instructions
     assert report.response_id == "resp_advisor"
     assert report.sample_sufficient_for_strategy_change is False
+
+
+def test_ps_050_rejected_candidate_retains_deterministic_diagnostics() -> None:
+    diagnostics = {
+        "sma50": Decimal("101.25"),
+        "sma200": Decimal("99.50"),
+        "pullback_depth": Decimal("0.104"),
+        "universe": {
+            "bucket": "core_technology",
+            "median_dollar_volume_20": Decimal("500000000"),
+        },
+    }
+    fact = _candidate_fact(
+        {
+            "symbol": "EXAMPLE",
+            "status": "REJECTED",
+            "rejection_reasons": ["PULLBACK_DEPTH_OUT_OF_RANGE"],
+            "decision_snapshot": {
+                "effective_regime": "GREEN",
+                "candidate": None,
+                "features": diagnostics,
+            },
+        }
+    )
+
+    assert fact == {
+        "symbol": "EXAMPLE",
+        "deterministic_status": "REJECTED",
+        "effective_regime": "GREEN",
+        "candidate": None,
+        "decision_diagnostics": {
+            "pullback_depth": "0.104",
+            "sma200": "99.50",
+            "sma50": "101.25",
+            "universe": {
+                "bucket": "core_technology",
+                "median_dollar_volume_20": "500000000",
+            },
+        },
+        "rejection_reasons": ["PULLBACK_DEPTH_OUT_OF_RANGE"],
+    }
+    assert diagnostics["pullback_depth"] == Decimal("0.104")
+
+
+def test_ps_050_candidate_fact_rejects_missing_or_malformed_diagnostics() -> None:
+    for snapshot in ({"candidate": None}, {"candidate": None, "features": []}):
+        try:
+            _candidate_fact(
+                {
+                    "symbol": "EXAMPLE",
+                    "status": "REJECTED",
+                    "rejection_reasons": ["NO_SETUP"],
+                    "decision_snapshot": snapshot,
+                }
+            )
+        except AdvisorError as error:
+            assert "decision diagnostics" in str(error)
+        else:
+            raise AssertionError("Advisor must fail closed without diagnostic evidence")
 
 
 def test_openai_advisor_cannot_widen_deterministic_sample_gate() -> None:
