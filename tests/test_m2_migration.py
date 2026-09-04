@@ -35,6 +35,9 @@ STRATEGY_GOVERNANCE_MIGRATION = (
 THREE_SLOT_INDEX_MIGRATION = (
     ROOT / "migrations" / "versions" / "0020_remove_single_plan_index.py"
 )
+PAPER_CAPITAL_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0021_paper_capital_100k.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -548,6 +551,32 @@ class M2MigrationTest(unittest.TestCase):
     def test_three_slot_index_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "three_slot_index_migration", THREE_SLOT_INDEX_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertLessEqual(len(module.revision), 32)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_paper_capital_migration_retires_only_unsubmitted_plans(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0020_three_slot_index:0021_paper_capital_100k",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("PAPER_TRADE_PLAN_CANCELED_FOR_CAPITAL_REALIGNMENT", sql)
+        self.assertIn("PAPER_CAPITAL_MANDATE_CHANGED_20000_TO_100000", sql)
+        self.assertIn("replacement_strategy_version", sql)
+        self.assertIn("intent.purpose = 'ENTRY'", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_paper_capital_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "paper_capital_migration", PAPER_CAPITAL_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)

@@ -139,7 +139,7 @@ def test_current_champion_release_binds_parameters_and_paper_activation() -> Non
                 "strategy_version": STRATEGY_VERSION,
             },
         ).one()
-        assert row.version == "1.2.0"
+        assert row.version == "1.2.1"
         assert row.parameter_hash == PARAMETER_HASH
         assert row.parameters == DEFAULT_PARAMETERS.as_json_value()
         assert row.action == "BASELINE"
