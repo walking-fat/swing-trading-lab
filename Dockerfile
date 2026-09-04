@@ -11,6 +11,7 @@ RUN groupadd --system app && useradd --system --gid app --home /app app
 COPY pyproject.toml README.md Dockerfile compose.yaml ./
 COPY compose.cloud-paper.yaml ./
 COPY docs ./docs
+COPY deploy ./deploy
 COPY config ./config
 COPY src ./src
 COPY migrations ./migrations

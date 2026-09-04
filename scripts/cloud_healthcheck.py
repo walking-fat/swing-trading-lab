@@ -47,6 +47,34 @@ EXPECTED_GATES = {
     },
 }
 
+P1_WORKER_REASON_CODES = frozenset(
+    {
+        "ACCOUNT_POLICY_BLOCKED",
+        "ACCOUNT_SNAPSHOT_INCOMPLETE",
+        "ACCOUNT_SNAPSHOT_MISSING",
+        "BOOTSTRAP_NOT_CLEAR",
+        "BROKER_POLICY_INELIGIBLE",
+        "CLAIMED_ACTIVATION_EVIDENCE_MISSING",
+        "CLAIM_SOURCE_ACCOUNT_POLICY_VIOLATION",
+        "CLAIM_SOURCE_EXIT_OWNERSHIP_VIOLATION",
+        "DURABLE_EXIT_RECOVERY_NOT_INTEGRATED",
+        "DURABLE_RECOVERY_NOT_INTEGRATED",
+        "ENTRY_PREFLIGHT_FAILED",
+        "ENTRY_WORKFLOW_REVIEW_REQUIRED",
+        "EXISTING_EXIT_REQUIRES_ATTENTION",
+        "EXISTING_INTENT_REQUIRES_ATTENTION",
+        "EXIT_RECOVERY_RUNTIME_MISSING",
+        "KILL_SWITCH_ENGAGED",
+        "PAPER_PREFLIGHT_NOT_CLEAR",
+        "POST_RECOVERY_ENTRY_PREFLIGHT_FAILED",
+        "PREFLIGHT_SNAPSHOT_NOT_FRESH",
+        "RECONCILIATION_INCOMPLETE",
+        "RECONCILIATION_NOT_CLEAR",
+        "SAFE_NEW_CLAIM_NOT_INTEGRATED",
+        "UNSUPPORTED_OUTSTANDING_DISPATCH_BLOCKED",
+    }
+)
+
 BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
 
 
@@ -84,6 +112,35 @@ def _container_environment(name: str) -> dict[str, str]:
 def _gates_match(role: str, environment: Mapping[str, str]) -> bool:
     expected = EXPECTED_GATES[role]
     return all(environment.get(key, "").lower() == value for key, value in expected.items())
+
+
+def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool:
+    if report is None:
+        return False
+    if role == "advisor":
+        return bool(
+            report.get("status") in {"IDLE", "COMPLETE"}
+            and isinstance(report.get("report_created"), bool)
+        )
+    if role == "notifier":
+        return bool(
+            report.get("status") in {"IDLE", "COMPLETE"}
+            and isinstance(report.get("enqueued"), int)
+        )
+    expected_mode = "PLAN_ONLY" if role == "planner" else "PAPER"
+    if (
+        report.get("mode") != expected_mode
+        or report.get("status") == "FAILED_CLOSED"
+        or not isinstance(report.get("submission_attempted"), bool)
+        or (role == "planner" and report.get("submission_attempted") is not False)
+    ):
+        return False
+    reason_codes = report.get("reason_codes")
+    if not isinstance(reason_codes, list) or not all(
+        isinstance(code, str) for code in reason_codes
+    ):
+        return False
+    return role != "worker" or P1_WORKER_REASON_CODES.isdisjoint(reason_codes)
 
 
 def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:
@@ -143,26 +200,7 @@ def collect_health() -> dict[str, Any]:
             CONTAINERS[role],
             since="7m" if role in {"advisor", "notifier"} else "2m",
         )
-        if role == "advisor":
-            checks[f"{role}_heartbeat"] = bool(
-                report is not None
-                and report.get("status") in {"IDLE", "COMPLETE"}
-                and isinstance(report.get("report_created"), bool)
-            )
-        elif role == "notifier":
-            checks[f"{role}_heartbeat"] = bool(
-                report is not None
-                and report.get("status") in {"IDLE", "COMPLETE"}
-                and isinstance(report.get("enqueued"), int)
-            )
-        else:
-            checks[f"{role}_heartbeat"] = bool(
-                report is not None
-                and report.get("mode") == ("PLAN_ONLY" if role == "planner" else "PAPER")
-                and report.get("status") != "FAILED_CLOSED"
-                and isinstance(report.get("submission_attempted"), bool)
-                and (role == "worker" or report.get("submission_attempted") is False)
-            )
+        checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
 
     failed = sorted(name for name, passed in checks.items() if not passed)
     return {

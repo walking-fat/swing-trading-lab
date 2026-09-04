@@ -1,4 +1,4 @@
-from scripts.cloud_healthcheck import _gates_match
+from scripts.cloud_healthcheck import _gates_match, _runtime_report_healthy
 
 
 def test_advisor_has_analysis_only_authority() -> None:
@@ -55,4 +55,42 @@ def test_notifier_has_no_market_data_or_execution_authority() -> None:
     assert _gates_match("notifier", expected)
     assert not _gates_match(
         "notifier", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"}
+    )
+
+
+def test_worker_health_distinguishes_expected_idle_from_p1_freeze() -> None:
+    base = {
+        "mode": "PAPER",
+        "status": "BLOCKED",
+        "submission_attempted": False,
+    }
+    assert _runtime_report_healthy(
+        "worker", {**base, "reason_codes": ["MARKET_SESSION_CLOSED"]}
+    )
+    assert _runtime_report_healthy(
+        "worker", {**base, "reason_codes": ["NO_TRIGGERED_PLAN"]}
+    )
+    assert not _runtime_report_healthy(
+        "worker", {**base, "reason_codes": ["RECONCILIATION_NOT_CLEAR"]}
+    )
+    assert not _runtime_report_healthy(
+        "worker", {**base, "reason_codes": ["KILL_SWITCH_ENGAGED"]}
+    )
+
+
+def test_planner_and_analysis_fail_closed_reports_are_unhealthy() -> None:
+    assert not _runtime_report_healthy(
+        "planner",
+        {
+            "mode": "PLAN_ONLY",
+            "status": "FAILED_CLOSED",
+            "reason_codes": ["PROVIDER_FAILURE"],
+            "submission_attempted": False,
+        },
+    )
+    assert not _runtime_report_healthy(
+        "advisor", {"status": "FAILED_CLOSED", "report_created": False}
+    )
+    assert not _runtime_report_healthy(
+        "notifier", {"status": "FAILED_CLOSED", "enqueued": 0}
     )

@@ -9,6 +9,7 @@ def test_ps_034_container_release_assets_and_nonroot_cache_policy() -> None:
 
     assert "COPY pyproject.toml README.md Dockerfile compose.yaml ./" in dockerfile
     assert "COPY docs ./docs" in dockerfile
+    assert "COPY deploy ./deploy" in dockerfile
     assert "COPY config ./config" in dockerfile
     assert '["python", "-m", "pytest", "-p", "no:cacheprovider"]' in compose
     assert "python -m ruff check --no-cache ." in compose
@@ -75,3 +76,11 @@ def test_cloud_advisor_has_openai_only_and_no_execution_authority() -> None:
     assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in cloud_advisor
     assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in cloud_advisor
     assert 'LIVE_EXECUTION_ENABLED: "false"' in cloud_advisor
+
+
+def test_host_healthcheck_uses_independent_root_email_alert_wrapper() -> None:
+    service = (ROOT / "deploy/systemd/swing-healthcheck.service").read_text()
+    assert "User=root" in service
+    assert "UMask=0077" in service
+    assert "ExecStart=/usr/bin/python3 -m scripts.cloud_health_alert" in service
+    assert "ReadWritePaths=/var/lib/swing-trading-assistant" in service

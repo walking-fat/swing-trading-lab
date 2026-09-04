@@ -5,6 +5,13 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-User=ubuntu
+User=root
+UMask=0077
 WorkingDirectory=/opt/swing-trading-assistant
-ExecStart=/usr/bin/python3 /opt/swing-trading-assistant/scripts/cloud_healthcheck.py
+ExecStart=/usr/bin/python3 -m scripts.cloud_health_alert
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadOnlyPaths=/opt/swing-trading-assistant
+ReadWritePaths=/var/lib/swing-trading-assistant
