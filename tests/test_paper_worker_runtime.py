@@ -80,7 +80,11 @@ from swing_trading_assistant.providers import (
     MassiveTickerType,
 )
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
-from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
+from swing_trading_assistant.strategy.champion_v1 import (
+    DEFAULT_PARAMETERS,
+    Regime,
+    SignalCandidate,
+)
 from swing_trading_assistant.workflows import PaperBootstrapWorkflow
 
 NOW = datetime(2025, 3, 10, 14, 0, tzinfo=UTC)
@@ -559,9 +563,20 @@ def _candidate_database_rows() -> dict[str, object]:
         "feature_created_at": evaluated,
         "strategy_id": plan.strategy_id,
         "strategy_version": plan.strategy_version,
+        "strategy_version_id": UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
         "parameter_hash": PARAMETER_HASH,
         "code_hash": CODE_HASH,
         "strategy_status": "ACTIVE",
+        "parameter_schema_version": "trend-pullback-parameters-v1",
+        "parameter_family": "trend_pullback_v1",
+        "stored_parameter_hash": PARAMETER_HASH,
+        "strategy_parameters": DEFAULT_PARAMETERS.as_json_value(),
+        "authority_action": "BASELINE",
+        "authority_strategy_version_id": UUID(
+            "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
+        ),
+        "paper_authority": True,
+        "live_authority": False,
         "instrument_id": instrument_id,
         "symbol": plan.symbol,
         "asset_type": "EQUITY_OR_ETF",

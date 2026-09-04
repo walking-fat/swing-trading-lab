@@ -162,11 +162,15 @@ def test_advisor_email_is_a_bounded_digest_not_an_execution_instruction() -> Non
         },
     }
     subject, body = render_advisor_email(row)
-    assert subject == "[Swing Paper] Daily evidence — 2042-01-02"
-    assert "ACCEPTED=1, REJECTED=1" in body
-    assert "Sample sufficient for strategy change: False" in body
-    assert "analysis, not an order instruction" in body
-    assert "AAA" not in body
+    assert subject == "[Swing Paper] Daily brief — 2042-01-02"
+    assert "TODAY'S DECISION" in body
+    assert "PAPER PLANS / WATCHLIST" in body
+    assert "- AAA [ACCEPTED]" in body
+    assert "CLOSEST REJECTED SETUPS" in body
+    assert "- BBB [REJECTED]" in body
+    assert "Strategy-change evidence gate: WAITING" in body
+    assert "Full candidate-level evidence remains" in body
+    assert "Paper analysis only" in body
 
 
 def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> None:

@@ -15,6 +15,7 @@ from swing_trading_assistant.advisor import (
     OpenAIAdvisorClient,
     _candidate_fact,
     _paper_performance_facts,
+    _select_notable_candidates,
     run_advisor_cycle,
 )
 from swing_trading_assistant.config import Settings
@@ -28,9 +29,14 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
         "signal_session": "2026-09-02",
         "as_of": "2026-09-03T20:00:00Z",
         "detail_set_scope": {
-            "candidate_evaluations": {
+            "candidate_population": {
                 "scope": "current_signal_session",
                 "complete": True,
+                "count": 2,
+            },
+            "notable_candidate_evaluations": {
+                "scope": "current_signal_session_selected_focus",
+                "complete_for_selection_rule": True,
                 "count": 2,
             },
             "published_plans": {
@@ -48,15 +54,13 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
             "lifetime_snapshot": {"evaluations": 14, "plans": 3},
             "sample_sufficient_for_strategy_change": sufficient,
         },
-        "candidate_evaluations": [
+        "candidate_population": {
+            "complete_count": 2,
+            "status_counts": {"ACCEPTED": 1, "REJECTED": 1},
+        },
+        "notable_candidate_evaluations": [
             {"symbol": "VGT", "deterministic_status": "ACCEPTED"},
             {"symbol": "SPY", "deterministic_status": "REJECTED"},
-        ],
-        "rejected_candidates": [
-            {
-                "symbol": "SPY",
-                "rejection_reasons": ["NO_SETUP"],
-            }
         ],
         "rejection_summary": {"total": 1, "reason_counts": {"NO_SETUP": 1}},
     }
@@ -152,7 +156,10 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert "lifetime_snapshot total" in instructions
     assert "published_plans as the complete plan list" in instructions
     assert "paper_performance as deterministic arithmetic" in instructions
-    assert "decision_diagnostics is the complete immutable" in instructions
+    assert "decision_diagnostics is the immutable feature snapshot" in instructions
+    assert "email reader needs decisions and changes" in instructions
+    assert "not an audit" in instructions
+    assert "notable_candidate_evaluations" in instructions
     assert report.response_id == "resp_advisor"
     assert report.sample_sufficient_for_strategy_change is False
 
@@ -214,6 +221,40 @@ def test_ps_050_candidate_fact_rejects_missing_or_malformed_diagnostics() -> Non
             assert "decision diagnostics" in str(error)
         else:
             raise AssertionError("Advisor must fail closed without diagnostic evidence")
+
+
+def test_daily_report_focus_keeps_actions_and_bounds_rejected_detail() -> None:
+    candidates: list[dict[str, object]] = [
+        {
+            "symbol": "ACCEPTED",
+            "deterministic_status": "ACCEPTED",
+            "rejection_reasons": [],
+        },
+        *[
+            {
+                "symbol": f"CAP{index}",
+                "deterministic_status": "CAPACITY_SKIPPED",
+                "rejection_reasons": [],
+            }
+            for index in range(8)
+        ],
+        *[
+            {
+                "symbol": f"REJ{index:02d}",
+                "deterministic_status": "REJECTED",
+                "rejection_reasons": ["A"] * (1 + (index % 3)),
+            }
+            for index in range(12)
+        ],
+    ]
+
+    selected = _select_notable_candidates(candidates)
+
+    assert selected[0]["symbol"] == "ACCEPTED"
+    assert sum(item["deterministic_status"] == "CAPACITY_SKIPPED" for item in selected) == 6
+    rejected = [item for item in selected if item["deterministic_status"] == "REJECTED"]
+    assert len(rejected) == 6
+    assert all(len(item["rejection_reasons"]) <= 2 for item in rejected)
 
 
 def test_openai_advisor_cannot_widen_deterministic_sample_gate() -> None:

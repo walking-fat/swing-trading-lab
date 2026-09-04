@@ -8,7 +8,6 @@ import smtplib
 import ssl
 import time
 import uuid
-from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -466,46 +465,67 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
         raise ValueError("Advisor report must be an object.")
     signal_session = str(row["signal_session"])
     notes = report.get("candidate_notes", [])
-    statuses = Counter(
-        str(note.get("deterministic_status", "UNKNOWN"))
+    actionable_notes = [
+        note
         for note in notes
         if isinstance(note, dict)
-    )
-    lines = [
-        f"Swing Trading Assistant — daily Paper evidence report ({signal_session})",
-        "",
-        f"Strategy: {row['strategy_id']} {row['strategy_version']}",
-        f"Model/prompt: {row['model']} / {row['prompt_version']}",
-        f"Candidate coverage: {len(notes)}; statuses: {_format_counts(statuses)}",
-        "Sample sufficient for strategy change: "
-        f"{bool(report.get('sample_sufficient_for_strategy_change', False))}",
-        f"API tokens: {row['input_tokens']} input / {row['output_tokens']} output",
-        "",
-        "Executive summary",
-        _bounded_text(report.get("executive_summary")),
-        "",
-        "Paper activity",
-        _bounded_text(report.get("paper_activity_summary")),
+        and str(note.get("deterministic_status")) != "REJECTED"
     ]
-    for heading, key in (
-        ("Strategy observations", "strategy_observations"),
-        ("Risk observations", "risk_observations"),
-        ("Data quality", "data_quality_observations"),
-        ("Next review actions", "next_review_actions"),
-    ):
-        lines.extend(("", heading))
-        lines.extend(_format_items(report.get(key)))
+    rejected_focus = [
+        note
+        for note in notes
+        if isinstance(note, dict)
+        and str(note.get("deterministic_status")) == "REJECTED"
+    ]
+    lines = [
+        f"Swing Trading Assistant — daily Paper brief ({signal_session})",
+        "",
+        "TODAY'S DECISION",
+        _bounded_text(report.get("executive_summary"), 1_500),
+        "",
+        "PAPER ACTIVITY",
+        _bounded_text(report.get("paper_activity_summary"), 1_500),
+        "",
+        "PAPER PLANS / WATCHLIST",
+    ]
+    lines.extend(_format_candidate_notes(actionable_notes))
+    if rejected_focus:
+        lines.extend(("", "CLOSEST REJECTED SETUPS"))
+        lines.extend(_format_candidate_notes(rejected_focus))
+
+    strategy_items = _format_items(report.get("strategy_observations"))
+    risk_items = _format_items(report.get("risk_observations"))
+    data_items = _format_items(report.get("data_quality_observations"))
+    next_items = _format_numbered(report.get("next_review_actions"))
+    if strategy_items:
+        lines.extend(("", "WHAT THE STRATEGY LEARNED", *strategy_items))
+    if risk_items:
+        lines.extend(("", "IMPORTANT RISKS / BLOCKERS", *risk_items))
+    if data_items:
+        lines.extend(("", "DATA ISSUES", *data_items))
+    if next_items:
+        lines.extend(("", "NEXT AUTOMATED ACTIONS", *next_items))
+
+    gate = (
+        "READY"
+        if bool(report.get("sample_sufficient_for_strategy_change", False))
+        else "WAITING FOR SUFFICIENT CLOSED-PAPER EVIDENCE"
+    )
     lines.extend(
         (
             "",
-            "The complete candidate-level report remains in the private PostgreSQL "
-            "evidence store and local-only API. This email is analysis, not an order "
-            "instruction. Real-account execution remains manual.",
+            f"Strategy-change evidence gate: {gate}",
+            f"Strategy/model: {row['strategy_id']} {row['strategy_version']} / "
+            f"{row['model']}",
+            f"API usage: {row['input_tokens']} input / {row['output_tokens']} output tokens",
+            "",
+            "Full candidate-level evidence remains in private PostgreSQL/API storage. "
+            "Paper analysis only; no real-account order was authorized.",
         )
     )
     body = "\n".join(lines)
     return (
-        f"{EMAIL_SUBJECT_PREFIX} Daily evidence — {signal_session}",
+        f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session}",
         body[:MAX_BODY_CHARACTERS],
     )
 
@@ -676,13 +696,31 @@ def _paper_lifecycle_body(
 
 def _format_items(value: object) -> list[str]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        return ["- Not available."]
-    return [f"- {_bounded_text(item, 2_000)}" for item in value] or ["- None recorded."]
+        return []
+    return [f"- {_bounded_text(item, 1_200)}" for item in value]
 
 
-def _format_counts(counts: Counter[str]) -> str:
-    return ", ".join(f"{key}={counts[key]}" for key in sorted(counts)) or "none"
+def _format_numbered(value: object) -> list[str]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return []
+    return [f"{index}. {_bounded_text(item, 1_200)}" for index, item in enumerate(value, 1)]
 
 
+def _format_candidate_notes(notes: Sequence[Mapping[str, Any]]) -> list[str]:
+    if not notes:
+        return ["- No notable candidate in this section."]
+    lines: list[str] = []
+    for note in notes:
+        symbol = _bounded_text(note.get("symbol"), 32)
+        status = _bounded_text(note.get("deterministic_status"), 64)
+        observation = _bounded_text(note.get("observation"), 1_200)
+        lines.append(f"- {symbol} [{status}] — {observation}")
+        uncertainties = note.get("uncertainties")
+        if isinstance(uncertainties, Sequence) and not isinstance(
+            uncertainties, (str, bytes)
+        ):
+            for uncertainty in uncertainties:
+                lines.append(f"  Watch: {_bounded_text(uncertainty, 600)}")
+    return lines
 if __name__ == "__main__":
     main()

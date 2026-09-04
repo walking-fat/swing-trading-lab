@@ -60,6 +60,7 @@ class Settings:
     openai_strategy_model: str = "gpt-5.6-sol"
     openai_reasoning_effort: str = "medium"
     openai_max_output_tokens: int = 24000
+    openai_advisor_max_output_tokens: int = 8000
     advisor_analysis_enabled: bool = False
     strategy_hypothesis_enabled: bool = False
     strategy_trial_enabled: bool = False
@@ -121,6 +122,11 @@ class Settings:
                 source.get("OPENAI_MAX_OUTPUT_TOKENS"),
                 default=24000,
                 name="OPENAI_MAX_OUTPUT_TOKENS",
+            ),
+            openai_advisor_max_output_tokens=_as_positive_int(
+                source.get("OPENAI_ADVISOR_MAX_OUTPUT_TOKENS"),
+                default=8000,
+                name="OPENAI_ADVISOR_MAX_OUTPUT_TOKENS",
             ),
             advisor_analysis_enabled=_as_bool(source.get("ADVISOR_ANALYSIS_ENABLED")),
             strategy_hypothesis_enabled=_as_bool(source.get("STRATEGY_HYPOTHESIS_ENABLED")),

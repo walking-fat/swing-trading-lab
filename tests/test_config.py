@@ -10,6 +10,7 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(settings.openai_advisor_model, "gpt-5.6-terra")
         self.assertEqual(settings.openai_strategy_model, "gpt-5.6-sol")
         self.assertEqual(settings.openai_reasoning_effort, "medium")
+        self.assertEqual(settings.openai_advisor_max_output_tokens, 8000)
         self.assertFalse(settings.provider_connectivity_enabled)
         self.assertFalse(settings.universe_discovery_enabled)
         self.assertFalse(settings.advisor_analysis_enabled)
@@ -25,11 +26,13 @@ class SettingsTest(unittest.TestCase):
                 "OPENAI_MODEL": "legacy-research-model",
                 "OPENAI_ADVISOR_MODEL": "daily-summary-model",
                 "OPENAI_STRATEGY_MODEL": "strategy-governance-model",
+                "OPENAI_ADVISOR_MAX_OUTPUT_TOKENS": "7000",
             }
         )
         self.assertEqual(settings.openai_model, "legacy-research-model")
         self.assertEqual(settings.openai_advisor_model, "daily-summary-model")
         self.assertEqual(settings.openai_strategy_model, "strategy-governance-model")
+        self.assertEqual(settings.openai_advisor_max_output_tokens, 7000)
 
         with self.assertRaisesRegex(ConfigurationError, "OPENAI_ADVISOR_MODEL"):
             Settings.from_env({"OPENAI_ADVISOR_MODEL": " "})
