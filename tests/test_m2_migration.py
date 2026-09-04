@@ -24,20 +24,13 @@ ADVISOR_REPORT_MIGRATION = ROOT / "migrations" / "versions" / "0012_advisor_repo
 PRE_PS042_CANCELLATION_MIGRATION = (
     ROOT / "migrations" / "versions" / "0013_cancel_pre_ps042_plans.py"
 )
-SHADOW_OUTCOME_MIGRATION = (
-    ROOT / "migrations" / "versions" / "0014_shadow_candidate_outcomes.py"
-)
-THREE_SLOT_MIGRATION = (
-    ROOT / "migrations" / "versions" / "0015_three_slot_portfolio_policy.py"
-)
-NOTIFICATION_MIGRATION = (
-    ROOT / "migrations" / "versions" / "0016_notification_outbox.py"
-)
-UNIVERSE_DISCOVERY_MIGRATION = (
-    ROOT / "migrations" / "versions" / "0017_universe_discovery.py"
-)
-UNIVERSE_ENRICHMENT_MIGRATION = (
-    ROOT / "migrations" / "versions" / "0018_universe_enrichment.py"
+SHADOW_OUTCOME_MIGRATION = ROOT / "migrations" / "versions" / "0014_shadow_candidate_outcomes.py"
+THREE_SLOT_MIGRATION = ROOT / "migrations" / "versions" / "0015_three_slot_portfolio_policy.py"
+NOTIFICATION_MIGRATION = ROOT / "migrations" / "versions" / "0016_notification_outbox.py"
+UNIVERSE_DISCOVERY_MIGRATION = ROOT / "migrations" / "versions" / "0017_universe_discovery.py"
+UNIVERSE_ENRICHMENT_MIGRATION = ROOT / "migrations" / "versions" / "0018_universe_enrichment.py"
+STRATEGY_GOVERNANCE_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0019_autonomous_strategy_governance.py"
 )
 
 
@@ -410,9 +403,7 @@ class M2MigrationTest(unittest.TestCase):
         self.assertNotIn("DROP TABLE", sql)
 
     def test_three_slot_migration_is_forward_only(self) -> None:
-        spec = importlib.util.spec_from_file_location(
-            "three_slot_migration", THREE_SLOT_MIGRATION
-        )
+        spec = importlib.util.spec_from_file_location("three_slot_migration", THREE_SLOT_MIGRATION)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
@@ -432,9 +423,10 @@ class M2MigrationTest(unittest.TestCase):
         self.assertIn("CREATE TABLE notification_delivery_events", sql)
         self.assertIn("notification_delivery_events_append_only", sql)
         self.assertIn("notification_delivery_events_no_truncate", sql)
-        self.assertIn("SMTP_SEND_STARTED", Path(
-            ROOT / "src" / "swing_trading_assistant" / "notifier.py"
-        ).read_text())
+        self.assertIn(
+            "SMTP_SEND_STARTED",
+            Path(ROOT / "src" / "swing_trading_assistant" / "notifier.py").read_text(),
+        )
         self.assertNotIn("order_intents", sql)
         self.assertNotIn("DROP TABLE", sql)
 
@@ -500,6 +492,39 @@ class M2MigrationTest(unittest.TestCase):
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_strategy_governance_is_immutable_and_paper_only(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0018_universe_enrichment:0019_strategy_governance",
+            sql=True,
+        )
+        sql = output.getvalue()
+        for table in (
+            "strategy_hypotheses",
+            "strategy_trials",
+            "strategy_parameter_sets",
+            "paper_strategy_activation_events",
+        ):
+            self.assertIn(f"CREATE TABLE {table}", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_append_only", sql)
+            self.assertIn(f"CREATE TRIGGER {table}_no_truncate", sql)
+        self.assertIn("live_authority = false", sql)
+        self.assertIn("executable = false", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_strategy_governance_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "strategy_governance_migration", STRATEGY_GOVERNANCE_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertLessEqual(len(module.revision), 32)
         with self.assertRaisesRegex(RuntimeError, "forward-only"):
             module.downgrade()
 

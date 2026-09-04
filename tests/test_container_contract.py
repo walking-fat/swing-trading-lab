@@ -18,9 +18,7 @@ def test_ps_034_container_release_assets_and_nonroot_cache_policy() -> None:
 
 def test_ps_041_worker_has_a_process_restart_contract() -> None:
     compose = (ROOT / "compose.yaml").read_text()
-    worker = compose.split("  worker:\n", maxsplit=1)[1].split(
-        "\n  test:\n", maxsplit=1
-    )[0]
+    worker = compose.split("  worker:\n", maxsplit=1)[1].split("\n  test:\n", maxsplit=1)[0]
 
     assert 'command: ["python", "-m", "swing_trading_assistant.worker"]' in worker
     assert "restart: unless-stopped" in worker
@@ -28,9 +26,7 @@ def test_ps_041_worker_has_a_process_restart_contract() -> None:
 
 def test_ps_041_postgres_has_a_process_restart_contract() -> None:
     compose = (ROOT / "compose.yaml").read_text()
-    postgres = compose.split("  postgres:\n", maxsplit=1)[1].split(
-        "\n  migrate:\n", maxsplit=1
-    )[0]
+    postgres = compose.split("  postgres:\n", maxsplit=1)[1].split("\n  migrate:\n", maxsplit=1)[0]
 
     assert "restart: unless-stopped" in postgres
 
@@ -41,14 +37,32 @@ def test_long_running_container_logs_are_bounded() -> None:
     assert "x-default-logging: &default-logging" in compose
     assert 'max-size: "10m"' in compose
     assert 'max-file: "3"' in compose
-    assert compose.count("logging: *default-logging") == 6
+    assert compose.count("logging: *default-logging") == 7
+
+
+def test_governor_is_restartable_and_has_no_external_authority() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    governor = compose.split("  governor:\n", maxsplit=1)[1].split("\n  notifier:\n", maxsplit=1)[0]
+    override = (ROOT / "compose.cloud-paper.yaml").read_text()
+    cloud_governor = override.split("  governor:\n", maxsplit=1)[1].split(
+        "\n  notifier:\n", maxsplit=1
+    )[0]
+
+    assert '["python", "-m", "swing_trading_assistant.governor"]' in governor
+    assert 'STRATEGY_TRIAL_ENABLED: "false"' in governor
+    assert 'MASSIVE_API_KEY: ""' in governor
+    assert 'ALPACA_PAPER_API_KEY: ""' in governor
+    assert 'OPENAI_API_KEY: ""' in governor
+    assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in governor
+    assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in governor
+    assert 'LIVE_EXECUTION_ENABLED: "false"' in governor
+    assert "restart: unless-stopped" in governor
+    assert 'STRATEGY_TRIAL_ENABLED: "true"' in cloud_governor
 
 
 def test_planner_is_restartable_and_cannot_submit_orders_by_default() -> None:
     compose = (ROOT / "compose.yaml").read_text()
-    planner = compose.split("  planner:\n", maxsplit=1)[1].split(
-        "\n  test:\n", maxsplit=1
-    )[0]
+    planner = compose.split("  planner:\n", maxsplit=1)[1].split("\n  test:\n", maxsplit=1)[0]
 
     assert '["python", "-m", "swing_trading_assistant.worker"]' in planner
     assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in planner
@@ -72,9 +86,7 @@ def test_cloud_planner_has_reads_enabled_but_every_execution_gate_disabled() -> 
 
 def test_cloud_advisor_has_openai_only_and_no_execution_authority() -> None:
     base = (ROOT / "compose.yaml").read_text()
-    advisor = base.split("  advisor:\n", maxsplit=1)[1].split(
-        "\n  test:\n", maxsplit=1
-    )[0]
+    advisor = base.split("  advisor:\n", maxsplit=1)[1].split("\n  test:\n", maxsplit=1)[0]
     override = (ROOT / "compose.cloud-paper.yaml").read_text()
     cloud_advisor = override.split("  advisor:\n", maxsplit=1)[1]
 

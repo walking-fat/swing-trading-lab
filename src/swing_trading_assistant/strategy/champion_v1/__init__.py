@@ -1,4 +1,4 @@
-"""Public contract for champion_trend_pullback version 1.1.0."""
+"""Public contract for the deterministic trend-pullback strategy family."""
 
 from swing_trading_assistant.strategy.champion_v1.evaluator import evaluate
 from swing_trading_assistant.strategy.champion_v1.indicators import (
@@ -10,10 +10,13 @@ from swing_trading_assistant.strategy.champion_v1.indicators import (
     wilder_atr14,
 )
 from swing_trading_assistant.strategy.champion_v1.models import (
+    DEFAULT_PARAMETERS,
+    PARAMETER_SCHEMA_VERSION,
     DailyBar,
     Evaluation,
     Regime,
     SignalCandidate,
+    TrendPullbackParameters,
 )
 from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_down_cent,
@@ -26,9 +29,12 @@ from swing_trading_assistant.strategy.champion_v1.ranking import (
 
 __all__ = [
     "DailyBar",
+    "DEFAULT_PARAMETERS",
     "Evaluation",
+    "PARAMETER_SCHEMA_VERSION",
     "Regime",
     "SignalCandidate",
+    "TrendPullbackParameters",
     "evaluate",
     "effective_regime",
     "raw_regime",

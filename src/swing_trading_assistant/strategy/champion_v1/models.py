@@ -1,9 +1,106 @@
-"""Immutable inputs and outputs for Champion V1."""
+"""Immutable inputs, bounded parameters, and outputs for Champion V1."""
 
-from dataclasses import dataclass, field
+from __future__ import annotations
+
+import hashlib
+import json
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass, field
 from datetime import date
 from decimal import Decimal
 from enum import StrEnum
+from typing import Any
+
+PARAMETER_SCHEMA_VERSION = "trend-pullback-parameters-v1"
+
+
+@dataclass(frozen=True, slots=True)
+class TrendPullbackParameters:
+    """Declarative strategy family parameters allowed to enter automated trials."""
+
+    pullback_depth_min: Decimal = Decimal("0.03")
+    pullback_depth_max: Decimal = Decimal("0.10")
+    confirmation_minimum: int = 2
+    close_location_minimum: Decimal = Decimal("0.65")
+    maximum_entry_atr_multiple: Decimal = Decimal("0.50")
+    maximum_entry_close_fraction: Decimal = Decimal("0.02")
+    stop_atr_multiple: Decimal = Decimal("0.25")
+    maximum_risk_fraction: Decimal = Decimal("0.08")
+
+    def __post_init__(self) -> None:
+        allowed: dict[str, frozenset[object]] = {
+            "pullback_depth_min": frozenset(
+                Decimal(value) for value in ("0.02", "0.03", "0.04", "0.05")
+            ),
+            "pullback_depth_max": frozenset(
+                Decimal(value) for value in ("0.08", "0.10", "0.12", "0.15")
+            ),
+            "confirmation_minimum": frozenset((2, 3)),
+            "close_location_minimum": frozenset(
+                Decimal(value) for value in ("0.55", "0.65", "0.75")
+            ),
+            "maximum_entry_atr_multiple": frozenset(
+                Decimal(value) for value in ("0.25", "0.50", "0.75")
+            ),
+            "maximum_entry_close_fraction": frozenset(Decimal(value) for value in ("0.01", "0.02")),
+            "stop_atr_multiple": frozenset(
+                Decimal(value) for value in ("0.15", "0.25", "0.35", "0.50")
+            ),
+            "maximum_risk_fraction": frozenset(
+                Decimal(value) for value in ("0.06", "0.08", "0.10")
+            ),
+        }
+        for name, values in allowed.items():
+            if getattr(self, name) not in values:
+                raise ValueError(f"{name} is outside the automated strategy envelope.")
+        if self.pullback_depth_min >= self.pullback_depth_max:
+            raise ValueError("Pullback minimum must be smaller than its maximum.")
+
+    @classmethod
+    def from_mapping(cls, value: Mapping[str, object]) -> TrendPullbackParameters:
+        expected = tuple(asdict(cls()).keys())
+        if set(value) != set(expected):
+            raise ValueError("Strategy parameters must contain the exact bounded field set.")
+        confirmation = value["confirmation_minimum"]
+        if not isinstance(confirmation, int) or isinstance(confirmation, bool):
+            raise ValueError("confirmation_minimum must be an integer.")
+        try:
+            return cls(
+                pullback_depth_min=Decimal(str(value["pullback_depth_min"])),
+                pullback_depth_max=Decimal(str(value["pullback_depth_max"])),
+                confirmation_minimum=confirmation,
+                close_location_minimum=Decimal(str(value["close_location_minimum"])),
+                maximum_entry_atr_multiple=Decimal(str(value["maximum_entry_atr_multiple"])),
+                maximum_entry_close_fraction=Decimal(str(value["maximum_entry_close_fraction"])),
+                stop_atr_multiple=Decimal(str(value["stop_atr_multiple"])),
+                maximum_risk_fraction=Decimal(str(value["maximum_risk_fraction"])),
+            )
+        except (KeyError, TypeError, ValueError, ArithmeticError) as error:
+            raise ValueError("Strategy parameters are invalid.") from error
+
+    def as_json_value(self) -> dict[str, str | int]:
+        return {
+            key: str(value) if isinstance(value, Decimal) else value
+            for key, value in asdict(self).items()
+        }
+
+    @property
+    def parameter_hash(self) -> str:
+        canonical: dict[str, Any] = {
+            "schema_version": PARAMETER_SCHEMA_VERSION,
+            "parameters": self.as_json_value(),
+        }
+        return hashlib.sha256(
+            json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+
+    def changed_fields(self, other: TrendPullbackParameters) -> tuple[str, ...]:
+        return tuple(
+            name for name in self.as_json_value() if getattr(self, name) != getattr(other, name)
+        )
+
+
+DEFAULT_PARAMETERS = TrendPullbackParameters()
 
 
 class Regime(StrEnum):

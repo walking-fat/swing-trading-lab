@@ -12,10 +12,12 @@ from zoneinfo import ZoneInfo
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.portfolio_policy import CHAMPION_PORTFOLIO_POLICY_VERSION
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    STRATEGY_ID,
+    STRATEGY_VERSION,
+)
 
 CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
-STRATEGY_ID = "champion_trend_pullback"
-STRATEGY_VERSION = "1.1.0"
 NEW_YORK = ZoneInfo("America/New_York")
 
 

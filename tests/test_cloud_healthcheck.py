@@ -10,9 +10,7 @@ def test_advisor_has_analysis_only_authority() -> None:
         "LIVE_EXECUTION_ENABLED": "false",
     }
     assert _gates_match("advisor", expected)
-    assert not _gates_match(
-        "advisor", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"}
-    )
+    assert not _gates_match("advisor", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"})
 
 
 def test_planner_cannot_hold_order_submission_authority() -> None:
@@ -36,6 +34,25 @@ def test_planner_cannot_hold_order_submission_authority() -> None:
     )
 
 
+def test_governor_has_database_only_trial_authority() -> None:
+    expected = {
+        "STRATEGY_TRIAL_ENABLED": "true",
+        "PROVIDER_CONNECTIVITY_ENABLED": "false",
+        "PAPER_ORDER_SUBMISSION_ENABLED": "false",
+        "LIVE_EXECUTION_ENABLED": "false",
+    }
+    assert _gates_match("governor", expected)
+    assert not _gates_match("governor", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"})
+    assert _runtime_report_healthy(
+        "governor",
+        {"status": "IDLE", "trial_created": False},
+    )
+    assert not _runtime_report_healthy(
+        "governor",
+        {"status": "FAILED_CLOSED", "trial_created": False},
+    )
+
+
 def test_worker_requires_exact_paper_only_authority() -> None:
     expected = {
         "APP_ENV": "paper",
@@ -55,9 +72,7 @@ def test_notifier_has_no_market_data_or_execution_authority() -> None:
         "LIVE_EXECUTION_ENABLED": "false",
     }
     assert _gates_match("notifier", expected)
-    assert not _gates_match(
-        "notifier", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"}
-    )
+    assert not _gates_match("notifier", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"})
 
 
 def test_worker_health_distinguishes_expected_idle_from_p1_freeze() -> None:
@@ -66,21 +81,13 @@ def test_worker_health_distinguishes_expected_idle_from_p1_freeze() -> None:
         "status": "BLOCKED",
         "submission_attempted": False,
     }
-    assert _runtime_report_healthy(
-        "worker", {**base, "reason_codes": ["MARKET_SESSION_CLOSED"]}
-    )
-    assert _runtime_report_healthy(
-        "worker", {**base, "reason_codes": ["NO_TRIGGERED_PLAN"]}
-    )
-    assert _runtime_report_healthy(
-        "worker", {**base, "reason_codes": ["NO_PENDING_PLAN"]}
-    )
+    assert _runtime_report_healthy("worker", {**base, "reason_codes": ["MARKET_SESSION_CLOSED"]})
+    assert _runtime_report_healthy("worker", {**base, "reason_codes": ["NO_TRIGGERED_PLAN"]})
+    assert _runtime_report_healthy("worker", {**base, "reason_codes": ["NO_PENDING_PLAN"]})
     assert not _runtime_report_healthy(
         "worker", {**base, "reason_codes": ["RECONCILIATION_NOT_CLEAR"]}
     )
-    assert not _runtime_report_healthy(
-        "worker", {**base, "reason_codes": ["KILL_SWITCH_ENGAGED"]}
-    )
+    assert not _runtime_report_healthy("worker", {**base, "reason_codes": ["KILL_SWITCH_ENGAGED"]})
 
 
 def test_planner_and_analysis_fail_closed_reports_are_unhealthy() -> None:
@@ -96,6 +103,4 @@ def test_planner_and_analysis_fail_closed_reports_are_unhealthy() -> None:
     assert not _runtime_report_healthy(
         "advisor", {"status": "FAILED_CLOSED", "report_created": False}
     )
-    assert not _runtime_report_healthy(
-        "notifier", {"status": "FAILED_CLOSED", "enqueued": 0}
-    )
+    assert not _runtime_report_healthy("notifier", {"status": "FAILED_CLOSED", "enqueued": 0})

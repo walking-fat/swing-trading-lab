@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import uuid
 from datetime import UTC, date, datetime, timedelta
@@ -21,7 +23,19 @@ from swing_trading_assistant.providers import (
     MassiveFullMarketSnapshotResponse,
     MassiveTickerReferenceResponse,
 )
-from swing_trading_assistant.strategy.champion_v1 import DailyBar
+from swing_trading_assistant.strategy.backtest import EVALUATOR_VERSION, evaluate_challenger
+from swing_trading_assistant.strategy.champion_v1 import (
+    DEFAULT_PARAMETERS,
+    DailyBar,
+    Evaluation,
+    Regime,
+)
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    PARAMETER_HASH,
+    STRATEGY_ID,
+    STRATEGY_VERSION,
+)
+from swing_trading_assistant.strategy.trials import PostgresTrialRepository
 from swing_trading_assistant.universe_discovery import (
     DISCOVERY_VERSION,
     nominate_from_full_market_snapshot,
@@ -30,6 +44,352 @@ from swing_trading_assistant.universe_enrichment import (
     ASSESSMENT_VERSION,
     assess_nomination_profile_and_history,
 )
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_current_champion_release_binds_parameters_and_paper_activation() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresChampionRepository(factory)
+    recorded_at = datetime(2046, 1, 1, tzinfo=UTC)
+    sessions = tuple(
+        MarketSession(
+            session_date=date(2045, 1, 1) + timedelta(days=index),
+            open_at=datetime(2045, 1, 1, 14, 30, tzinfo=UTC) + timedelta(days=index),
+            close_at=datetime(2045, 1, 1, 21, 0, tzinfo=UTC) + timedelta(days=index),
+            source="release-test",
+            calendar_version="release-v1",
+        )
+        for index in range(252)
+    )
+    bars = tuple(
+        NormalizedDailyBar(
+            bar=DailyBar(
+                session=session.session_date,
+                open=Decimal("99"),
+                high=Decimal("101"),
+                low=Decimal("98"),
+                close=Decimal("100"),
+                volume=Decimal("1000000"),
+            ),
+            provider_timestamp=session.close_at,
+            ingested_at=recorded_at,
+            raw_content_hash=hashlib.sha256(f"release:{session.session_date}".encode()).hexdigest(),
+        )
+        for session in sessions
+    )
+    provider_response = MassiveDailyBarsResponse(
+        symbol="RELEASE1",
+        status="OK",
+        results=(),
+        raw_payload={"status": "OK", "results": []},
+    )
+    try:
+        first = repository.persist_outcome(
+            symbol="RELEASE1",
+            sessions=sessions,
+            bars=bars,
+            provider_response=provider_response,
+            evaluation=Evaluation(None, ("NO_SETUP",), {}),
+            regime=Regime.GREEN,
+            evaluation_status="REJECTED",
+            plan=None,
+            recorded_at=recorded_at,
+        )
+        second = repository.persist_outcome(
+            symbol="RELEASE1",
+            sessions=sessions,
+            bars=bars,
+            provider_response=provider_response,
+            evaluation=Evaluation(None, ("NO_SETUP",), {}),
+            regime=Regime.GREEN,
+            evaluation_status="REJECTED",
+            plan=None,
+            recorded_at=recorded_at,
+        )
+        assert first.created_evaluation
+        assert not second.created_evaluation
+        row = connection.execute(
+            text(
+                """
+                SELECT version.version, version.parameter_hash,
+                       parameters.parameters, activation.action,
+                       activation.paper_authority, activation.live_authority
+                FROM strategy_versions version
+                JOIN strategy_parameter_sets parameters
+                  ON parameters.strategy_version_id = version.id
+                JOIN paper_strategy_activation_events activation
+                  ON activation.strategy_version_id = version.id
+                WHERE version.strategy_id = :strategy_id
+                  AND version.version = :strategy_version
+                """
+            ),
+            {
+                "strategy_id": STRATEGY_ID,
+                "strategy_version": STRATEGY_VERSION,
+            },
+        ).one()
+        assert row.version == "1.2.0"
+        assert row.parameter_hash == PARAMETER_HASH
+        assert row.parameters == DEFAULT_PARAMETERS.as_json_value()
+        assert row.action == "BASELINE"
+        assert row.paper_authority
+        assert not row.live_authority
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_strategy_trial_repository_replays_idempotently_and_append_only() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresTrialRepository(factory)
+    now = datetime(2045, 1, 1, tzinfo=UTC)
+    strategy_version_id = uuid.uuid4()
+    report_id = uuid.uuid4()
+    hypothesis_id = uuid.uuid4()
+    challenger = DEFAULT_PARAMETERS.from_mapping(
+        {**DEFAULT_PARAMETERS.as_json_value(), "pullback_depth_max": "0.12"}
+    )
+    try:
+        connection.execute(
+            text(
+                """
+                UPDATE universe_memberships SET review_status = 'INACTIVE'
+                WHERE universe = 'CORE' AND review_status = 'ACTIVE'
+                  AND effective_through IS NULL
+                """
+            )
+        )
+        instrument_ids: dict[str, uuid.UUID] = {}
+        for symbol in ("SPY", "QQQ", "XLK", "TRIAL1"):
+            instrument_id = connection.execute(
+                text("SELECT id FROM instruments WHERE symbol = :symbol"),
+                {"symbol": symbol},
+            ).scalar_one_or_none()
+            if instrument_id is None:
+                instrument_id = uuid.uuid4()
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO instruments
+                          (id, symbol, asset_type, exchange, currency, is_active,
+                           created_at)
+                        VALUES
+                          (:id, :symbol, 'EQUITY_OR_ETF', 'US', 'USD', true,
+                           :created_at)
+                        """
+                    ),
+                    {"id": instrument_id, "symbol": symbol, "created_at": now},
+                )
+            instrument_ids[symbol] = instrument_id
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO universe_memberships
+                      (id, instrument_id, universe, effective_from,
+                       effective_through, review_status, reason, created_at)
+                    VALUES
+                      (:id, :instrument_id, 'CORE', '2045-01-01', NULL,
+                       'ACTIVE', 'strategy trial integration fixture', :created_at)
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "instrument_id": instrument_id,
+                    "created_at": now,
+                },
+            )
+            rows = []
+            for index in range(252):
+                session_date = date(2045, 1, 2) + timedelta(days=index)
+                close = Decimal("100") + Decimal(index) / Decimal("10")
+                raw_hash = hashlib.sha256(f"{symbol}:{session_date}".encode()).hexdigest()
+                rows.append(
+                    {
+                        "id": uuid.uuid4(),
+                        "instrument_id": instrument_id,
+                        "session_date": session_date,
+                        "open": close - Decimal("0.2"),
+                        "high": close + Decimal("0.6"),
+                        "low": close - Decimal("0.6"),
+                        "close": close,
+                        "provider_timestamp": datetime.combine(
+                            session_date, datetime.min.time(), tzinfo=UTC
+                        ),
+                        "ingested_at": now,
+                        "raw_content_hash": raw_hash,
+                    }
+                )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO daily_bars
+                      (id, instrument_id, session_date, open, high, low, close,
+                       volume, provider, adjustment_basis, provider_timestamp,
+                       ingested_at, raw_content_hash, quality_status, is_complete)
+                    VALUES
+                      (:id, :instrument_id, :session_date, :open, :high, :low,
+                       :close, 1000000, 'trial-test', 'split-adjusted',
+                       :provider_timestamp, :ingested_at, :raw_content_hash,
+                       'VALID', true)
+                    """
+                ),
+                rows,
+            )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status,
+                   activated_at)
+                VALUES
+                  (:id, 'trial_test', '1.0.0', :parameter_hash, :code_hash,
+                   'ACTIVE', :activated_at)
+                """
+            ),
+            {
+                "id": strategy_version_id,
+                "parameter_hash": DEFAULT_PARAMETERS.parameter_hash,
+                "code_hash": "d" * 64,
+                "activated_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_parameter_sets
+                  (id, strategy_version_id, source_hypothesis_id,
+                   schema_version, family, parameter_hash, parameters,
+                   created_at)
+                VALUES
+                  (:id, :strategy_version_id, NULL,
+                   'trend-pullback-parameters-v1', 'trend_pullback_v1',
+                   :parameter_hash, CAST(:parameters AS jsonb), :created_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "strategy_version_id": strategy_version_id,
+                "parameter_hash": DEFAULT_PARAMETERS.parameter_hash,
+                "parameters": json.dumps(DEFAULT_PARAMETERS.as_json_value()),
+                "created_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO advisor_reports
+                  (id, signal_session, as_of, strategy_id, strategy_version,
+                   model, reasoning_effort, prompt_version, source_set_hash,
+                   report_hash, response_id, report, input_tokens, output_tokens,
+                   created_at)
+                VALUES
+                  (:id, '2045-09-10', :as_of, 'trial_test', '1.0.0',
+                   'test-model', 'medium', 'trial-source-v1', :source_set_hash,
+                   :report_hash, :response_id, '{}'::jsonb, 1, 1, :created_at)
+                """
+            ),
+            {
+                "id": report_id,
+                "as_of": now,
+                "source_set_hash": "e" * 64,
+                "report_hash": "f" * 64,
+                "response_id": f"response-{report_id}",
+                "created_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_hypotheses
+                  (id, source_report_id, schema_version, family,
+                   base_strategy_id, base_strategy_version,
+                   base_parameter_hash, model, reasoning_effort,
+                   prompt_version, source_set_hash, hypothesis_hash,
+                   response_id, hypothesis, input_tokens, output_tokens,
+                   complete, executable, created_at)
+                VALUES
+                  (:id, :source_report_id, '1.0', 'trend_pullback_v1',
+                   'trial_test', '1.0.0', :base_parameter_hash, 'test-model',
+                   'medium', 'trial-hypothesis-v1', :source_set_hash,
+                   :hypothesis_hash, :response_id, CAST(:hypothesis AS jsonb),
+                   1, 1, true, false, :created_at)
+                """
+            ),
+            {
+                "id": hypothesis_id,
+                "source_report_id": report_id,
+                "base_parameter_hash": DEFAULT_PARAMETERS.parameter_hash,
+                "source_set_hash": "1" * 64,
+                "hypothesis_hash": "2" * 64,
+                "response_id": f"hypothesis-{hypothesis_id}",
+                "hypothesis": json.dumps({"parameters": challenger.as_json_value()}),
+                "created_at": now,
+            },
+        )
+
+        source = repository.next_input(evaluator_version=EVALUATOR_VERSION)
+        assert source is not None
+        assert set(source.bars_by_symbol) == {"SPY", "QQQ", "XLK", "TRIAL1"}
+        trial = evaluate_challenger(
+            bars_by_symbol=source.bars_by_symbol,
+            base_parameters=source.base_parameters,
+            challenger_parameters=source.challenger_parameters,
+            source_set_hash=source.source_set_hash,
+            base_parameter_hash=source.base_parameter_hash,
+        )
+        assert repository.persist(source=source, trial=trial, created_at=now)
+        assert not repository.persist(source=source, trial=trial, created_at=now)
+        assert repository.next_input(evaluator_version=EVALUATOR_VERSION) is None
+        stored = connection.execute(
+            text(
+                """
+                SELECT status, promotable, complete,
+                       jsonb_array_length(reason_codes)
+                FROM strategy_trials WHERE hypothesis_id = :hypothesis_id
+                """
+            ),
+            {"hypothesis_id": hypothesis_id},
+        ).one()
+        assert stored[0] == "INCOMPLETE"
+        assert stored[1:3] == (False, True)
+        assert stored[3] > 0
+
+        with pytest.raises(DBAPIError):
+            connection.execute(
+                text(
+                    "UPDATE strategy_trials SET promotable = true "
+                    "WHERE hypothesis_id = :hypothesis_id"
+                ),
+                {"hypothesis_id": hypothesis_id},
+            )
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
 
 
 @pytest.mark.skipif(
@@ -354,7 +714,9 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable()
                         market_session.session_date,
                         datetime.min.time(),
                         tzinfo=UTC,
-                    ).replace(hour=20).timestamp()
+                    )
+                    .replace(hour=20)
+                    .timestamp()
                     * 1000
                 ),
                 "o": 100,
@@ -392,11 +754,14 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable()
             history_sessions=sessions,
             recorded_at=recorded_at,
         )
-        assert repository.count_pending_universe_enrichments(
-            signal_session=signal_session,
-            discovery_version=DISCOVERY_VERSION,
-            assessment_version=ASSESSMENT_VERSION,
-        ) == 99
+        assert (
+            repository.count_pending_universe_enrichments(
+                signal_session=signal_session,
+                discovery_version=DISCOVERY_VERSION,
+                assessment_version=ASSESSMENT_VERSION,
+            )
+            == 99
+        )
         row = connection.execute(
             text(
                 """
@@ -512,9 +877,7 @@ def test_shadow_candidate_outcomes_mature_once_at_exact_horizons() -> None:
                     "high": close + Decimal("2"),
                     "low": close - Decimal("2"),
                     "close": close,
-                    "provider_timestamp": datetime(
-                        2041, 1, session_date.day, 21, tzinfo=UTC
-                    ),
+                    "provider_timestamp": datetime(2041, 1, session_date.day, 21, tzinfo=UTC),
                     "ingested_at": datetime(2041, 1, 13, tzinfo=UTC),
                     "raw_content_hash": f"{index + 1:064x}",
                 },
@@ -542,12 +905,18 @@ def test_shadow_candidate_outcomes_mature_once_at_exact_horizons() -> None:
             },
         )
 
-        assert repository.persist_matured_shadow_outcomes(
-            recorded_at=datetime(2041, 1, 13, tzinfo=UTC)
-        ) >= 4
-        assert repository.persist_matured_shadow_outcomes(
-            recorded_at=datetime(2041, 1, 13, tzinfo=UTC)
-        ) == 0
+        assert (
+            repository.persist_matured_shadow_outcomes(
+                recorded_at=datetime(2041, 1, 13, tzinfo=UTC)
+            )
+            >= 4
+        )
+        assert (
+            repository.persist_matured_shadow_outcomes(
+                recorded_at=datetime(2041, 1, 13, tzinfo=UTC)
+            )
+            == 0
+        )
         outcomes = connection.execute(
             text(
                 """
@@ -973,16 +1342,22 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
                 "created_at": observed_at,
             },
         )
-        assert repository.enqueue_advisor_reports(
-            recipient_hash="a" * 64,
-            not_before=observed_at,
-            now=observed_at,
-        ) == 1
-        assert repository.enqueue_advisor_reports(
-            recipient_hash="a" * 64,
-            not_before=observed_at,
-            now=observed_at,
-        ) == 0
+        assert (
+            repository.enqueue_advisor_reports(
+                recipient_hash="a" * 64,
+                not_before=observed_at,
+                now=observed_at,
+            )
+            == 1
+        )
+        assert (
+            repository.enqueue_advisor_reports(
+                recipient_hash="a" * 64,
+                not_before=observed_at,
+                now=observed_at,
+            )
+            == 0
+        )
         pending = repository.claim(now=observed_at)
         assert pending is not None
         assert pending.attempt == 1
@@ -999,15 +1374,19 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
         ).one()
         assert (state, attempts) == ("SENT", 1)
         assert delivered_at == observed_at
-        phases = connection.execute(
-            text(
-                """
+        phases = (
+            connection.execute(
+                text(
+                    """
                 SELECT phase FROM notification_delivery_events
                 WHERE notification_id = :notification_id ORDER BY phase
                 """
-            ),
-            {"notification_id": pending.id},
-        ).scalars().all()
+                ),
+                {"notification_id": pending.id},
+            )
+            .scalars()
+            .all()
+        )
         assert phases == ["STARTED", "SUCCEEDED"]
 
         connection.execute(
@@ -1144,16 +1523,22 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
                 "occurred_at": lifecycle_at,
             },
         )
-        assert repository.enqueue_paper_lifecycle_events(
-            recipient_hash="a" * 64,
-            not_before=observed_at,
-            now=lifecycle_at,
-        ) == 2
-        assert repository.enqueue_paper_lifecycle_events(
-            recipient_hash="a" * 64,
-            not_before=observed_at,
-            now=lifecycle_at,
-        ) == 0
+        assert (
+            repository.enqueue_paper_lifecycle_events(
+                recipient_hash="a" * 64,
+                not_before=observed_at,
+                now=lifecycle_at,
+            )
+            == 2
+        )
+        assert (
+            repository.enqueue_paper_lifecycle_events(
+                recipient_hash="a" * 64,
+                not_before=observed_at,
+                now=lifecycle_at,
+            )
+            == 0
+        )
         lifecycle_rows = connection.execute(
             text(
                 """

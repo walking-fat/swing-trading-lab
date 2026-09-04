@@ -11,6 +11,7 @@ class SettingsTest(unittest.TestCase):
         self.assertFalse(settings.provider_connectivity_enabled)
         self.assertFalse(settings.universe_discovery_enabled)
         self.assertFalse(settings.advisor_analysis_enabled)
+        self.assertFalse(settings.strategy_trial_enabled)
         self.assertFalse(settings.notification_email_enabled)
         self.assertFalse(settings.paper_order_submission_enabled)
         self.assertFalse(settings.live_execution_enabled)
@@ -18,6 +19,25 @@ class SettingsTest(unittest.TestCase):
     def test_live_execution_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "must remain disabled"):
             Settings.from_env({"LIVE_EXECUTION_ENABLED": "true"})
+
+    def test_strategy_trial_service_has_no_execution_authority(self) -> None:
+        settings = Settings.from_env({"STRATEGY_TRIAL_ENABLED": "true"})
+        self.assertTrue(settings.strategy_trial_enabled)
+        self.assertFalse(settings.provider_connectivity_enabled)
+        self.assertFalse(settings.paper_order_submission_enabled)
+
+        with self.assertRaisesRegex(ConfigurationError, "without Paper or Live"):
+            Settings.from_env(
+                {
+                    "APP_ENV": "paper",
+                    "STRATEGY_TRIAL_ENABLED": "true",
+                    "PROVIDER_CONNECTIVITY_ENABLED": "true",
+                    "PAPER_ORDER_SUBMISSION_ENABLED": "true",
+                    "MASSIVE_API_KEY": "configured",
+                    "ALPACA_PAPER_API_KEY": "configured",
+                    "ALPACA_PAPER_API_SECRET": "configured",
+                }
+            )
 
     def test_paper_order_submission_requires_connectivity(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "requires provider connectivity"):

@@ -24,7 +24,19 @@ from swing_trading_assistant.shadow_outcomes import (
     SHADOW_OUTCOME_HORIZONS,
     calculate_shadow_outcome,
 )
-from swing_trading_assistant.strategy.champion_v1 import DailyBar, Evaluation, Regime
+from swing_trading_assistant.strategy.champion_v1 import (
+    DEFAULT_PARAMETERS,
+    PARAMETER_SCHEMA_VERSION,
+    DailyBar,
+    Evaluation,
+    Regime,
+)
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    CODE_HASH,
+    PARAMETER_HASH,
+    STRATEGY_ID,
+    STRATEGY_VERSION,
+)
 from swing_trading_assistant.universe_discovery import UniverseDiscoverySummary
 from swing_trading_assistant.universe_enrichment import (
     UniverseEnrichmentWorkItem,
@@ -32,12 +44,6 @@ from swing_trading_assistant.universe_enrichment import (
 )
 
 NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
-STRATEGY_ID = "champion_trend_pullback"
-STRATEGY_VERSION = "1.1.0"
-PARAMETER_HASH = hashlib.sha256(b"champion_trend_pullback:1.1.0:docs/07").hexdigest()
-CODE_HASH = hashlib.sha256(
-    b"champion_v1:core-admission-252:canonical-signal-210:v2"
-).hexdigest()
 PRICE_STORAGE_QUANTUM = Decimal("0.00000001")
 VOLUME_STORAGE_QUANTUM = Decimal("0.0001")
 
@@ -94,9 +100,7 @@ class PostgresChampionRepository:
             )
         return expected.issubset(processed)
 
-    def has_processed_discovery(
-        self, *, signal_session: date, discovery_version: str
-    ) -> bool:
+    def has_processed_discovery(self, *, signal_session: date, discovery_version: str) -> bool:
         if not discovery_version.strip():
             raise ValueError("A discovery version is required.")
         with self._factory() as session:
@@ -133,8 +137,7 @@ class PostgresChampionRepository:
             raise ValueError("Universe discovery cannot carry execution authority.")
         if (
             summary.source_status != provider_response.status
-            or tuple(provider_response.raw_payload.get("tickers", ()))
-            != provider_response.results
+            or tuple(provider_response.raw_payload.get("tickers", ())) != provider_response.results
             or summary.source_content_hash != _hash_json(provider_response.results)
             or summary.source_count != len(provider_response.results)
         ):
@@ -149,9 +152,7 @@ class PostgresChampionRepository:
         }
         payload_hash = _hash_json(payload_envelope)
         payload_id = _id(f"raw:massive:{payload_hash}")
-        run_id = _id(
-            f"universe-discovery:{summary.discovery_version}:{summary.signal_session}"
-        )
+        run_id = _id(f"universe-discovery:{summary.discovery_version}:{summary.signal_session}")
         with self._factory.begin() as session:
             session.execute(
                 text(
@@ -171,9 +172,10 @@ class PostgresChampionRepository:
                     "payload": _json(payload_envelope),
                 },
             )
-            existing = session.execute(
-                text(
-                    """
+            existing = (
+                session.execute(
+                    text(
+                        """
                     SELECT run.source_content_hash, run.nomination_count,
                            count(nomination.id) AS persisted_nominations
                     FROM universe_discovery_runs AS run
@@ -182,9 +184,12 @@ class PostgresChampionRepository:
                     WHERE run.id = :id
                     GROUP BY run.source_content_hash, run.nomination_count
                     """
-                ),
-                {"id": run_id},
-            ).mappings().one_or_none()
+                    ),
+                    {"id": run_id},
+                )
+                .mappings()
+                .one_or_none()
+            )
             if existing is not None:
                 matches = bool(
                     existing["source_content_hash"] == summary.source_content_hash
@@ -390,8 +395,7 @@ class PostgresChampionRepository:
             or bars_response.symbol != assessment.symbol
             or not history_sessions
             or history_sessions[-1].session_date != assessment.signal_session
-            or profile_response.result
-            != profile_response.raw_payload.get("results")
+            or profile_response.result != profile_response.raw_payload.get("results")
         ):
             raise ValueError("Universe assessment source identity is inconsistent.")
 
@@ -417,25 +421,29 @@ class PostgresChampionRepository:
         profile_payload_id = _id(f"raw:massive:{profile_hash}")
         bars_payload_id = _id(f"raw:massive:{bars_hash}")
         assessment_id = _id(
-            "universe-assessment:"
-            f"{assessment.assessment_version}:{assessment.nomination_id}"
+            f"universe-assessment:{assessment.assessment_version}:{assessment.nomination_id}"
         )
         with self._factory.begin() as session:
-            nomination = session.execute(
-                text(
-                    """
+            nomination = (
+                session.execute(
+                    text(
+                        """
                     SELECT nomination.symbol, run.signal_session
                     FROM universe_nominations AS nomination
                     JOIN universe_discovery_runs AS run
                       ON run.id = nomination.discovery_run_id
                     WHERE nomination.id = :nomination_id
                     """
-                ),
-                {"nomination_id": assessment.nomination_id},
-            ).mappings().one_or_none()
-            if nomination is None or (
-                nomination["symbol"], nomination["signal_session"]
-            ) != (assessment.symbol, assessment.signal_session):
+                    ),
+                    {"nomination_id": assessment.nomination_id},
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if nomination is None or (nomination["symbol"], nomination["signal_session"]) != (
+                assessment.symbol,
+                assessment.signal_session,
+            ):
                 raise ValueError("Universe assessment nomination identity is inconsistent.")
 
             for payload_id, endpoint, content_hash, envelope in (
@@ -471,18 +479,22 @@ class PostgresChampionRepository:
                     },
                 )
 
-            existing = session.execute(
-                text(
-                    """
+            existing = (
+                session.execute(
+                    text(
+                        """
                     SELECT profile_payload_id, bars_payload_id, ticker_type,
                            listing_sessions, latest_close, median_dollar_volume_20,
                            eligible, status, reason_codes, executable
                     FROM universe_nomination_assessments
                     WHERE id = :id
                     """
-                ),
-                {"id": assessment_id},
-            ).mappings().one_or_none()
+                    ),
+                    {"id": assessment_id},
+                )
+                .mappings()
+                .one_or_none()
+            )
             expected = {
                 "profile_payload_id": profile_payload_id,
                 "bars_payload_id": bars_payload_id,
@@ -770,6 +782,50 @@ class PostgresChampionRepository:
                     "activated_at": now,
                 },
             )
+            session.execute(
+                text(
+                    """
+                    INSERT INTO strategy_parameter_sets
+                      (id, strategy_version_id, source_hypothesis_id, schema_version,
+                       family, parameter_hash, parameters, created_at)
+                    VALUES
+                      (:id, :strategy_version_id, NULL, :schema_version,
+                       'trend_pullback_v1', :parameter_hash,
+                       CAST(:parameters AS jsonb), :created_at)
+                    ON CONFLICT (strategy_version_id) DO NOTHING
+                    """
+                ),
+                {
+                    "id": _id(f"strategy-parameters:{STRATEGY_ID}:{STRATEGY_VERSION}"),
+                    "strategy_version_id": strategy_version_id,
+                    "schema_version": PARAMETER_SCHEMA_VERSION,
+                    "parameter_hash": PARAMETER_HASH,
+                    "parameters": _json(DEFAULT_PARAMETERS.as_json_value()),
+                    "created_at": now,
+                },
+            )
+            session.execute(
+                text(
+                    """
+                    INSERT INTO paper_strategy_activation_events
+                      (id, strategy_version_id, prior_strategy_version_id, trial_id,
+                       action, reason_codes, idempotency_key, paper_authority,
+                       live_authority, occurred_at)
+                    VALUES
+                      (:id, :strategy_version_id, NULL, NULL, 'BASELINE',
+                       CAST(:reason_codes AS jsonb), :idempotency_key,
+                       true, false, :occurred_at)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    """
+                ),
+                {
+                    "id": _id(f"strategy-activation:{STRATEGY_ID}:{STRATEGY_VERSION}"),
+                    "strategy_version_id": strategy_version_id,
+                    "reason_codes": _json(["THREE_SLOT_POLICY_BOUND_BASELINE_RELEASE"]),
+                    "idempotency_key": (f"strategy-baseline:{STRATEGY_ID}:{STRATEGY_VERSION}"),
+                    "occurred_at": now,
+                },
+            )
             feature_id = _id(f"features:{evaluation_key}:{input_hash}")
             session.execute(
                 text(
@@ -1023,9 +1079,10 @@ class PostgresChampionRepository:
         now = recorded_at.astimezone(UTC)
         created = 0
         with self._factory.begin() as session:
-            evaluations = session.execute(
-                text(
-                    """
+            evaluations = (
+                session.execute(
+                    text(
+                        """
                     SELECT evaluation.id AS evaluation_id,
                            evaluation.instrument_id,
                            evaluation.signal_session,
@@ -1047,12 +1104,16 @@ class PostgresChampionRepository:
                            WHERE outcome.evaluation_id = evaluation.id) < 4
                     ORDER BY evaluation.signal_session, evaluation.id
                     """
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
             for evaluation in evaluations:
-                future_rows = session.execute(
-                    text(
-                        """
+                future_rows = (
+                    session.execute(
+                        text(
+                            """
                         SELECT market.session_date, bar.high, bar.low, bar.close,
                                bar.raw_content_hash
                         FROM market_sessions market
@@ -1068,12 +1129,15 @@ class PostgresChampionRepository:
                         ORDER BY market.session_date
                         LIMIT 10
                         """
-                    ),
-                    {
-                        "instrument_id": evaluation["instrument_id"],
-                        "signal_session": evaluation["signal_session"],
-                    },
-                ).mappings().all()
+                        ),
+                        {
+                            "instrument_id": evaluation["instrument_id"],
+                            "signal_session": evaluation["signal_session"],
+                        },
+                    )
+                    .mappings()
+                    .all()
+                )
                 complete_rows = []
                 for row in future_rows:
                     if any(row[field] is None for field in ("high", "low", "close")):
@@ -1108,17 +1172,13 @@ class PostgresChampionRepository:
                         "evaluation_id": str(evaluation["evaluation_id"]),
                         "horizon_sessions": horizon,
                         "signal_session": metrics.signal_session.isoformat(),
-                        "observed_through_session": (
-                            metrics.observed_through_session.isoformat()
-                        ),
+                        "observed_through_session": (metrics.observed_through_session.isoformat()),
                         "signal_close": str(metrics.signal_close),
                         "horizon_close": str(metrics.horizon_close),
                         "maximum_high": str(metrics.maximum_high),
                         "minimum_low": str(metrics.minimum_low),
                         "close_return": str(metrics.close_return),
-                        "max_favorable_excursion": str(
-                            metrics.max_favorable_excursion
-                        ),
+                        "max_favorable_excursion": str(metrics.max_favorable_excursion),
                         "max_adverse_excursion": str(metrics.max_adverse_excursion),
                         "source_bar_hashes": source_bar_hashes,
                     }
@@ -1152,17 +1212,13 @@ class PostgresChampionRepository:
                             "horizon_sessions": horizon,
                             "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
                             "signal_session": metrics.signal_session,
-                            "observed_through_session": (
-                                metrics.observed_through_session
-                            ),
+                            "observed_through_session": (metrics.observed_through_session),
                             "signal_close": metrics.signal_close,
                             "horizon_close": metrics.horizon_close,
                             "maximum_high": metrics.maximum_high,
                             "minimum_low": metrics.minimum_low,
                             "close_return": metrics.close_return,
-                            "max_favorable_excursion": (
-                                metrics.max_favorable_excursion
-                            ),
+                            "max_favorable_excursion": (metrics.max_favorable_excursion),
                             "max_adverse_excursion": metrics.max_adverse_excursion,
                             "source_bar_hashes": _json(source_bar_hashes),
                             "outcome_hash": outcome_hash,

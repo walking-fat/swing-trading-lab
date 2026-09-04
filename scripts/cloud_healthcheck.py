@@ -16,6 +16,7 @@ CONTAINERS = {
     "api": "swing-trading-assistant-api-1",
     "planner": "swing-trading-assistant-planner-1",
     "advisor": "swing-trading-assistant-advisor-1",
+    "governor": "swing-trading-assistant-governor-1",
     "worker": "swing-trading-assistant-worker-1",
     "notifier": "swing-trading-assistant-notifier-1",
 }
@@ -24,6 +25,12 @@ EXPECTED_GATES = {
     "advisor": {
         "ADVISOR_ANALYSIS_ENABLED": "true",
         "OPENAI_RESEARCH_ENABLED": "true",
+        "PROVIDER_CONNECTIVITY_ENABLED": "false",
+        "PAPER_ORDER_SUBMISSION_ENABLED": "false",
+        "LIVE_EXECUTION_ENABLED": "false",
+    },
+    "governor": {
+        "STRATEGY_TRIAL_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",
@@ -124,6 +131,11 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
             report.get("status") in {"IDLE", "COMPLETE"}
             and isinstance(report.get("report_created"), bool)
         )
+    if role == "governor":
+        return bool(
+            report.get("status") in {"IDLE", "COMPLETE"}
+            and isinstance(report.get("trial_created"), bool)
+        )
     if role == "notifier":
         return bool(
             report.get("status") in {"IDLE", "COMPLETE"}
@@ -195,12 +207,18 @@ def collect_health() -> dict[str, Any]:
     checks["api_ready"] = _api_ready()
     checks["backup_fresh"] = _recent_backup()
 
-    for role in ("advisor", "notifier", "planner", "worker"):
+    for role in ("advisor", "governor", "notifier", "planner", "worker"):
         environment = _container_environment(CONTAINERS[role])
         checks[f"{role}_gates"] = _gates_match(role, environment)
         report = _latest_report(
             CONTAINERS[role],
-            since="7m" if role in {"advisor", "notifier"} else "2m",
+            since=(
+                "17m"
+                if role == "governor"
+                else "7m"
+                if role in {"advisor", "notifier"}
+                else "2m"
+            ),
         )
         checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
 

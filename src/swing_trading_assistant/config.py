@@ -54,7 +54,10 @@ class Settings:
     openai_reasoning_effort: str = "medium"
     openai_max_output_tokens: int = 24000
     advisor_analysis_enabled: bool = False
+    strategy_hypothesis_enabled: bool = False
+    strategy_trial_enabled: bool = False
     advisor_poll_seconds: int = 300
+    strategy_trial_poll_seconds: int = 900
     notification_email_enabled: bool = False
     notification_poll_seconds: int = 300
     smtp_host: str = "smtp.gmail.com"
@@ -100,43 +103,36 @@ class Settings:
                 default=24000,
                 name="OPENAI_MAX_OUTPUT_TOKENS",
             ),
-            advisor_analysis_enabled=_as_bool(
-                source.get("ADVISOR_ANALYSIS_ENABLED")
-            ),
+            advisor_analysis_enabled=_as_bool(source.get("ADVISOR_ANALYSIS_ENABLED")),
+            strategy_hypothesis_enabled=_as_bool(source.get("STRATEGY_HYPOTHESIS_ENABLED")),
+            strategy_trial_enabled=_as_bool(source.get("STRATEGY_TRIAL_ENABLED")),
             advisor_poll_seconds=_as_positive_int(
                 source.get("ADVISOR_POLL_SECONDS"),
                 default=300,
                 name="ADVISOR_POLL_SECONDS",
             ),
-            notification_email_enabled=_as_bool(
-                source.get("NOTIFICATION_EMAIL_ENABLED")
+            strategy_trial_poll_seconds=_as_positive_int(
+                source.get("STRATEGY_TRIAL_POLL_SECONDS"),
+                default=900,
+                name="STRATEGY_TRIAL_POLL_SECONDS",
             ),
+            notification_email_enabled=_as_bool(source.get("NOTIFICATION_EMAIL_ENABLED")),
             notification_poll_seconds=_as_positive_int(
                 source.get("NOTIFICATION_POLL_SECONDS"),
                 default=300,
                 name="NOTIFICATION_POLL_SECONDS",
             ),
             smtp_host=source.get("SMTP_HOST", "smtp.gmail.com").lower(),
-            smtp_port=_as_positive_int(
-                source.get("SMTP_PORT"), default=465, name="SMTP_PORT"
-            ),
+            smtp_port=_as_positive_int(source.get("SMTP_PORT"), default=465, name="SMTP_PORT"),
             smtp_username=source.get("SMTP_USERNAME") or None,
             smtp_password=source.get("SMTP_PASSWORD") or None,
             notification_email_from=source.get("NOTIFICATION_EMAIL_FROM") or None,
             notification_email_to=source.get("NOTIFICATION_EMAIL_TO") or None,
-            notification_email_not_before=(
-                source.get("NOTIFICATION_EMAIL_NOT_BEFORE") or None
-            ),
-            universe_discovery_enabled=_as_bool(
-                source.get("UNIVERSE_DISCOVERY_ENABLED")
-            ),
-            provider_connectivity_enabled=_as_bool(
-                source.get("PROVIDER_CONNECTIVITY_ENABLED")
-            ),
+            notification_email_not_before=(source.get("NOTIFICATION_EMAIL_NOT_BEFORE") or None),
+            universe_discovery_enabled=_as_bool(source.get("UNIVERSE_DISCOVERY_ENABLED")),
+            provider_connectivity_enabled=_as_bool(source.get("PROVIDER_CONNECTIVITY_ENABLED")),
             openai_research_enabled=_as_bool(source.get("OPENAI_RESEARCH_ENABLED")),
-            paper_order_submission_enabled=_as_bool(
-                source.get("PAPER_ORDER_SUBMISSION_ENABLED")
-            ),
+            paper_order_submission_enabled=_as_bool(source.get("PAPER_ORDER_SUBMISSION_ENABLED")),
             live_execution_enabled=_as_bool(source.get("LIVE_EXECUTION_ENABLED")),
         )
         settings.validate()
@@ -146,18 +142,20 @@ class Settings:
         if not self.openai_model.strip():
             raise ConfigurationError("OPENAI_MODEL must not be empty.")
         if self.openai_reasoning_effort not in {"low", "medium", "high"}:
-            raise ConfigurationError(
-                "OPENAI_REASONING_EFFORT must be one of: low, medium, high."
-            )
+            raise ConfigurationError("OPENAI_REASONING_EFFORT must be one of: low, medium, high.")
         if self.openai_base_url.rstrip("/") != "https://api.openai.com/v1":
             raise ConfigurationError("V1 OpenAI requests must use the official API endpoint.")
         if self.openai_research_enabled and not self.openai_api_key:
-            raise ConfigurationError(
-                "OpenAI research is enabled but OPENAI_API_KEY is missing."
-            )
+            raise ConfigurationError("OpenAI research is enabled but OPENAI_API_KEY is missing.")
         if self.advisor_analysis_enabled and not self.openai_research_enabled:
+            raise ConfigurationError("Advisor analysis requires OpenAI research to be enabled.")
+        if self.strategy_hypothesis_enabled and not self.advisor_analysis_enabled:
+            raise ConfigurationError("Strategy hypothesis generation requires advisor analysis.")
+        if self.strategy_trial_enabled and (
+            self.paper_order_submission_enabled or self.live_execution_enabled
+        ):
             raise ConfigurationError(
-                "Advisor analysis requires OpenAI research to be enabled."
+                "Strategy trials must run without Paper or Live execution authority."
             )
         if self.notification_email_enabled:
             if self.smtp_host not in {
@@ -202,9 +200,7 @@ class Settings:
                     "NOTIFICATION_EMAIL_NOT_BEFORE must be an ISO-8601 timestamp."
                 ) from error
             if not_before.tzinfo is None:
-                raise ConfigurationError(
-                    "NOTIFICATION_EMAIL_NOT_BEFORE must include a timezone."
-                )
+                raise ConfigurationError("NOTIFICATION_EMAIL_NOT_BEFORE must include a timezone.")
         if self.live_execution_enabled:
             raise ConfigurationError("Live execution is not implemented and must remain disabled.")
         if self.universe_discovery_enabled:
@@ -268,9 +264,7 @@ class Settings:
         values["notification_email_from"] = (
             "configured" if self.notification_email_from else "missing"
         )
-        values["notification_email_to"] = (
-            "configured" if self.notification_email_to else "missing"
-        )
+        values["notification_email_to"] = "configured" if self.notification_email_to else "missing"
         return values
 
 

@@ -279,9 +279,10 @@ class PostgresAdvisorRepository:
 
     def next_input(self, *, model: str, prompt_version: str) -> AdvisorInput | None:
         with self._factory() as session:
-            latest = session.execute(
-                text(
-                    """
+            latest = (
+                session.execute(
+                    text(
+                        """
                     SELECT evaluation.signal_session, strategy.strategy_id,
                            strategy.version AS strategy_version,
                            max(evaluation.created_at) AS as_of
@@ -294,8 +295,11 @@ class PostgresAdvisorRepository:
                              strategy.version DESC
                     LIMIT 1
                     """
+                    )
                 )
-            ).mappings().one_or_none()
+                .mappings()
+                .one_or_none()
+            )
             if latest is None:
                 return None
             exists = session.execute(
@@ -317,9 +321,10 @@ class PostgresAdvisorRepository:
             ).first()
             if exists is not None:
                 return None
-            evaluations = session.execute(
-                text(
-                    """
+            evaluations = (
+                session.execute(
+                    text(
+                        """
                     SELECT instrument.symbol, evaluation.status,
                            evaluation.rejection_reasons,
                            evaluation.decision_snapshot
@@ -332,12 +337,16 @@ class PostgresAdvisorRepository:
                       AND strategy.version = :strategy_version
                     ORDER BY instrument.symbol
                     """
-                ),
-                dict(latest),
-            ).mappings().all()
-            plans = session.execute(
-                text(
-                    """
+                    ),
+                    dict(latest),
+                )
+                .mappings()
+                .all()
+            )
+            plans = (
+                session.execute(
+                    text(
+                        """
                     SELECT instrument.symbol, plan.state, plan.entry_trigger,
                            plan.maximum_entry, plan.initial_stop, plan.quantity,
                            plan.valid_from, plan.expires_at, plan.published_at,
@@ -362,12 +371,16 @@ class PostgresAdvisorRepository:
                       AND strategy.version = :strategy_version
                     ORDER BY instrument.symbol
                     """
-                ),
-                dict(latest),
-            ).mappings().all()
-            totals = session.execute(
-                text(
-                    """
+                    ),
+                    dict(latest),
+                )
+                .mappings()
+                .all()
+            )
+            totals = (
+                session.execute(
+                    text(
+                        """
                     SELECT
                       CURRENT_TIMESTAMP AS snapshot_at,
                       (SELECT count(*) FROM strategy_evaluations) AS evaluations,
@@ -378,11 +391,15 @@ class PostgresAdvisorRepository:
                       (SELECT count(DISTINCT trade_plan_id) FROM paper_exit_events
                        WHERE phase = 'CLOSED') AS closed_plan_lifecycles
                     """
+                    )
                 )
-            ).mappings().one()
-            current_execution = session.execute(
-                text(
-                    """
+                .mappings()
+                .one()
+            )
+            current_execution = (
+                session.execute(
+                    text(
+                        """
                     SELECT
                       (SELECT count(*)
                        FROM order_intents intent
@@ -416,12 +433,16 @@ class PostgresAdvisorRepository:
                          AND strategy.strategy_id = :strategy_id
                          AND strategy.version = :strategy_version) AS closed_plan_lifecycles
                     """
-                ),
-                dict(latest),
-            ).mappings().one()
-            shadow_summary = session.execute(
-                text(
-                    """
+                    ),
+                    dict(latest),
+                )
+                .mappings()
+                .one()
+            )
+            shadow_summary = (
+                session.execute(
+                    text(
+                        """
                     SELECT outcome.horizon_sessions, evaluation.status,
                            count(*) AS observations,
                            avg(outcome.close_return) AS average_close_return,
@@ -433,11 +454,15 @@ class PostgresAdvisorRepository:
                     GROUP BY outcome.horizon_sessions, evaluation.status
                     ORDER BY outcome.horizon_sessions, evaluation.status
                     """
+                    )
                 )
-            ).mappings().all()
-            current_shadow_summary = session.execute(
-                text(
-                    """
+                .mappings()
+                .all()
+            )
+            current_shadow_summary = (
+                session.execute(
+                    text(
+                        """
                     SELECT outcome.horizon_sessions, evaluation.status,
                            count(*) AS observations,
                            avg(outcome.close_return) AS average_close_return,
@@ -454,12 +479,16 @@ class PostgresAdvisorRepository:
                     GROUP BY outcome.horizon_sessions, evaluation.status
                     ORDER BY outcome.horizon_sessions, evaluation.status
                     """
-                ),
-                dict(latest),
-            ).mappings().all()
-            performance_rows = session.execute(
-                text(
-                    """
+                    ),
+                    dict(latest),
+                )
+                .mappings()
+                .all()
+            )
+            performance_rows = (
+                session.execute(
+                    text(
+                        """
                     SELECT plan.id AS trade_plan_id, instrument.symbol,
                            signal.signal_session, plan.initial_stop,
                            closed.closed_at AS lifecycle_closed_at,
@@ -485,12 +514,16 @@ class PostgresAdvisorRepository:
                     ORDER BY signal.signal_session, instrument.symbol, plan.id,
                              fill.executed_at NULLS LAST, fill.id NULLS LAST
                     """
-                ),
-                dict(latest),
-            ).mappings().all()
-            positions = session.execute(
-                text(
-                    """
+                    ),
+                    dict(latest),
+                )
+                .mappings()
+                .all()
+            )
+            positions = (
+                session.execute(
+                    text(
+                        """
                     SELECT instrument.symbol, position.quantity, position.average_entry,
                            position.observed_at
                     FROM positions position
@@ -500,8 +533,11 @@ class PostgresAdvisorRepository:
                       AND position.quantity <> 0
                     ORDER BY instrument.symbol
                     """
+                    )
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
 
         as_of = latest["as_of"]
         if not isinstance(as_of, datetime) or as_of.tzinfo is None:
@@ -535,14 +571,12 @@ class PostgresAdvisorRepository:
         current_complete_trades = sum(
             1
             for trade in complete_trades
-            if isinstance(trade, dict)
-            and trade.get("signal_session") == signal_session.isoformat()
+            if isinstance(trade, dict) and trade.get("signal_session") == signal_session.isoformat()
         )
         current_incomplete_trades = sum(
             1
             for trade in incomplete_trades
-            if isinstance(trade, dict)
-            and trade.get("signal_session") == signal_session.isoformat()
+            if isinstance(trade, dict) and trade.get("signal_session") == signal_session.isoformat()
         )
         lifetime_activity = {
             key: int(totals[key])
@@ -554,12 +588,8 @@ class PostgresAdvisorRepository:
                 "shadow_outcomes",
             )
         }
-        lifetime_activity["closed_plan_lifecycles"] = int(
-            totals["closed_plan_lifecycles"]
-        )
-        lifetime_activity["closed_trades"] = int(
-            performance["complete_closed_trades"]
-        )
+        lifetime_activity["closed_plan_lifecycles"] = int(totals["closed_plan_lifecycles"])
+        lifetime_activity["closed_trades"] = int(performance["complete_closed_trades"])
         snapshot_at = totals["snapshot_at"]
         if not isinstance(snapshot_at, datetime) or snapshot_at.tzinfo is None:
             raise AdvisorError("Advisor lifetime snapshot timestamp is invalid.")
@@ -575,9 +605,7 @@ class PostgresAdvisorRepository:
                 "plans": len(plans),
                 "entries": int(current_execution["entries"]),
                 "fills": int(current_execution["fills"]),
-                "closed_plan_lifecycles": int(
-                    current_execution["closed_plan_lifecycles"]
-                ),
+                "closed_plan_lifecycles": int(current_execution["closed_plan_lifecycles"]),
                 "closed_trades": current_complete_trades,
                 "incomplete_executed_trades": current_incomplete_trades,
                 "candidate_status_counts": dict(sorted(candidate_status_counts.items())),
@@ -621,9 +649,7 @@ class PostgresAdvisorRepository:
                 "current_signal_session": [
                     _json_safe_mapping(dict(row)) for row in current_shadow_summary
                 ],
-                "lifetime_snapshot": [
-                    _json_safe_mapping(dict(row)) for row in shadow_summary
-                ],
+                "lifetime_snapshot": [_json_safe_mapping(dict(row)) for row in shadow_summary],
             },
             "paper_performance": performance,
             "published_plans": [_json_safe_mapping(dict(row)) for row in plans],
@@ -703,9 +729,10 @@ class PostgresAdvisorRepository:
 
     def latest(self) -> dict[str, Any] | None:
         with self._factory() as session:
-            row = session.execute(
-                text(
-                    """
+            row = (
+                session.execute(
+                    text(
+                        """
                     SELECT signal_session, as_of, strategy_id, strategy_version,
                            model, prompt_version, report, input_tokens, output_tokens,
                            created_at
@@ -713,8 +740,11 @@ class PostgresAdvisorRepository:
                     ORDER BY signal_session DESC, created_at DESC
                     LIMIT 1
                     """
+                    )
                 )
-            ).mappings().one_or_none()
+                .mappings()
+                .one_or_none()
+            )
         return None if row is None else _json_safe_mapping(dict(row))
 
 
@@ -814,6 +844,29 @@ def main() -> None:
     settings = Settings.from_env()
     repository = PostgresAdvisorRepository(build_session_factory(settings))
     client = OpenAIAdvisorClient.from_settings(settings)
+    if settings.strategy_hypothesis_enabled:
+        from swing_trading_assistant.strategy.governance import (
+            build_hypothesis_runtime,
+            run_governance_advisor_loop,
+        )
+
+        hypothesis_repository, hypothesis_client = build_hypothesis_runtime(settings)
+        try:
+            run_governance_advisor_loop(
+                settings=settings,
+                report_cycle=lambda now: run_advisor_cycle(
+                    settings=settings,
+                    repository=repository,
+                    client=client,
+                    now=now,
+                ),
+                hypothesis_repository=hypothesis_repository,
+                hypothesis_client=hypothesis_client,
+            )
+        finally:
+            hypothesis_client.close()
+            client.close()
+        return
     try:
         run_advisor_loop(settings=settings, repository=repository, client=client)
     finally:
@@ -897,10 +950,7 @@ def _paper_performance_facts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
         if entry_fills and not exit_fills:
             codes.append("PAPER_PERFORMANCE_NO_EXIT_FILLS")
         lifecycle_closed_at = first["lifecycle_closed_at"]
-        if (
-            not isinstance(lifecycle_closed_at, datetime)
-            or lifecycle_closed_at.tzinfo is None
-        ):
+        if not isinstance(lifecycle_closed_at, datetime) or lifecycle_closed_at.tzinfo is None:
             codes.append("PAPER_PERFORMANCE_INVALID_CLOSE_LIFECYCLE_TIME")
         elif exit_fills and max(fill.executed_at for fill in exit_fills) > lifecycle_closed_at:
             codes.append("PAPER_PERFORMANCE_FILL_AFTER_CLOSE_LIFECYCLE")
@@ -936,17 +986,14 @@ def _paper_performance_facts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
         )
 
     count = len(results)
-    gross_pnl = sum(
-        (result.gross_realized_pnl for result in results), Decimal("0")
-    )
+    gross_pnl = sum((result.gross_realized_pnl for result in results), Decimal("0"))
     average_return = (
         sum((result.gross_return for result in results), Decimal("0")) / Decimal(count)
         if count
         else None
     )
     average_r = (
-        sum((result.realized_r_multiple for result in results), Decimal("0"))
-        / Decimal(count)
+        sum((result.realized_r_multiple for result in results), Decimal("0")) / Decimal(count)
         if count
         else None
     )
@@ -967,9 +1014,7 @@ def _paper_performance_facts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
             else str(average_return.quantize(Decimal("0.000000000001")))
         ),
         "average_realized_r_multiple": (
-            None
-            if average_r is None
-            else str(average_r.quantize(Decimal("0.000000000001")))
+            None if average_r is None else str(average_r.quantize(Decimal("0.000000000001")))
         ),
         "complete_trades": complete,
         "incomplete_executed_trades": incomplete,

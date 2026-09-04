@@ -1,13 +1,15 @@
-"""Pure setup evaluation for champion_trend_pullback 1.1.0."""
+"""Pure setup evaluation for the deterministic trend-pullback strategy family."""
 
 from decimal import Decimal
 
 from swing_trading_assistant.strategy.champion_v1.indicators import sma, wilder_atr14
 from swing_trading_assistant.strategy.champion_v1.models import (
+    DEFAULT_PARAMETERS,
     DailyBar,
     Evaluation,
     Regime,
     SignalCandidate,
+    TrendPullbackParameters,
 )
 from swing_trading_assistant.strategy.champion_v1.pricing import (
     CENT,
@@ -26,7 +28,12 @@ def _latest_pivot(bars: list[DailyBar], signal_index: int) -> int | None:
     return None
 
 
-def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
+def evaluate(
+    bars: list[DailyBar],
+    effective_regime: Regime,
+    *,
+    parameters: TrendPullbackParameters = DEFAULT_PARAMETERS,
+) -> Evaluation:
     if len(bars) < 210:
         return Evaluation(
             None,
@@ -78,7 +85,7 @@ def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
     pullback_bars = bars[pivot + 1 : t + 1]
     pullback_low = min(bar.low for bar in pullback_bars)
     pullback_depth = (pivot_high - pullback_low) / pivot_high
-    if not Decimal("0.03") <= pullback_depth <= Decimal("0.10"):
+    if not parameters.pullback_depth_min <= pullback_depth <= parameters.pullback_depth_max:
         reasons.append("PULLBACK_DEPTH_OUT_OF_RANGE")
     if any(bar.high > pivot_high for bar in pullback_bars):
         reasons.append("PIVOT_HIGH_EXCEEDED")
@@ -91,25 +98,28 @@ def evaluate(bars: list[DailyBar], effective_regime: Regime) -> Evaluation:
         last.close > last.open,
         last.close > previous.close,
         last.high != last.low
-        and (last.close - last.low) / (last.high - last.low) >= Decimal("0.65"),
+        and (last.close - last.low) / (last.high - last.low) >= parameters.close_location_minimum,
     )
     confirmation_count = sum(predicates)
-    if confirmation_count < 2:
+    if confirmation_count < parameters.confirmation_minimum:
         reasons.append("REVERSAL_NOT_CONFIRMED")
 
     atr14 = wilder_atr14(bars, t)
     entry_trigger = round_up_cent(last.high + CENT)
     maximum_entry = round_down_cent(
-        min(entry_trigger + (Decimal("0.50") * atr14), last.close * Decimal("1.02"))
+        min(
+            entry_trigger + (parameters.maximum_entry_atr_multiple * atr14),
+            last.close * (Decimal(1) + parameters.maximum_entry_close_fraction),
+        )
     )
-    initial_stop = round_down_cent(pullback_low - (Decimal("0.25") * atr14))
+    initial_stop = round_down_cent(pullback_low - (parameters.stop_atr_multiple * atr14))
     if initial_stop <= 0:
         reasons.append("INITIAL_STOP_NON_POSITIVE")
     if initial_stop >= entry_trigger:
         reasons.append("INITIAL_STOP_NOT_BELOW_TRIGGER")
     if maximum_entry < entry_trigger:
         reasons.append("MAXIMUM_ENTRY_BELOW_TRIGGER")
-    if (maximum_entry - initial_stop) / maximum_entry > Decimal("0.08"):
+    if (maximum_entry - initial_stop) / maximum_entry > parameters.maximum_risk_fraction:
         reasons.append("ENTRY_RISK_DISTANCE_TOO_WIDE")
 
     snapshot.update(

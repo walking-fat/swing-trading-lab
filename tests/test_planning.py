@@ -6,6 +6,10 @@ from decimal import Decimal
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.planning import PortfolioSnapshot, build_paper_trade_plan
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    PARAMETER_HASH,
+    STRATEGY_VERSION,
+)
 
 
 def _candidate() -> SignalCandidate:
@@ -73,6 +77,9 @@ class PlanningTest(unittest.TestCase):
         self.assertEqual(plan.expires_at, datetime(2025, 3, 11, 19, 45, tzinfo=UTC))
         self.assertEqual(plan.state, "PUBLISHED_NO_SUBMISSION")
         self.assertEqual(plan.quantity, 8)
+        self.assertEqual(plan.strategy_version, "1.2.0")
+        self.assertEqual(STRATEGY_VERSION, "1.2.0")
+        self.assertEqual(len(PARAMETER_HASH), 64)
 
     def test_yellow_regime_only_reduces_size(self) -> None:
         sessions = (

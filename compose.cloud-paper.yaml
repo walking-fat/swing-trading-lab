@@ -32,8 +32,19 @@ services:
   advisor:
     environment:
       ADVISOR_ANALYSIS_ENABLED: "true"
+      STRATEGY_HYPOTHESIS_ENABLED: "true"
       OPENAI_MAX_OUTPUT_TOKENS: "24000"
       OPENAI_RESEARCH_ENABLED: "true"
+      PROVIDER_CONNECTIVITY_ENABLED: "false"
+      PAPER_ORDER_SUBMISSION_ENABLED: "false"
+      LIVE_EXECUTION_ENABLED: "false"
+
+  governor:
+    environment:
+      STRATEGY_TRIAL_ENABLED: "true"
+      STRATEGY_TRIAL_POLL_SECONDS: "900"
+      ADVISOR_ANALYSIS_ENABLED: "false"
+      OPENAI_RESEARCH_ENABLED: "false"
       PROVIDER_CONNECTIVITY_ENABLED: "false"
       PAPER_ORDER_SUBMISSION_ENABLED: "false"
       LIVE_EXECUTION_ENABLED: "false"
