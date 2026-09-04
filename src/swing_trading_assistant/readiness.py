@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0019_strategy_governance"
+ALEMBIC_HEAD = "0020_three_slot_index"
 
 
 @dataclass(frozen=True, slots=True)

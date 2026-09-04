@@ -32,6 +32,9 @@ UNIVERSE_ENRICHMENT_MIGRATION = ROOT / "migrations" / "versions" / "0018_univers
 STRATEGY_GOVERNANCE_MIGRATION = (
     ROOT / "migrations" / "versions" / "0019_autonomous_strategy_governance.py"
 )
+THREE_SLOT_INDEX_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0020_remove_single_plan_index.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -520,6 +523,31 @@ class M2MigrationTest(unittest.TestCase):
     def test_strategy_governance_migration_is_forward_only(self) -> None:
         spec = importlib.util.spec_from_file_location(
             "strategy_governance_migration", STRATEGY_GOVERNANCE_MIGRATION
+        )
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        self.assertLessEqual(len(module.revision), 32)
+        with self.assertRaisesRegex(RuntimeError, "forward-only"):
+            module.downgrade()
+
+    def test_three_slot_index_migration_removes_only_superseded_constraint(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0019_strategy_governance:0020_three_slot_index",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("DROP INDEX uq_trade_plans_one_champion_active", sql)
+        self.assertIn("CREATE INDEX ix_trade_plans_champion_commitments", sql)
+        self.assertIn("champion-paper-3slot-v1", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_three_slot_index_migration_is_forward_only(self) -> None:
+        spec = importlib.util.spec_from_file_location(
+            "three_slot_index_migration", THREE_SLOT_INDEX_MIGRATION
         )
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
