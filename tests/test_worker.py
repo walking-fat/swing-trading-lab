@@ -79,6 +79,7 @@ def _settings(*, provider: bool = False, paper: bool = False) -> Settings:
     return Settings(
         app_env="paper" if paper else "development",
         massive_api_key="test-massive" if provider else None,
+        alpha_vantage_api_key="test-alpha" if provider else None,
         alpaca_paper_api_key="test-alpaca" if provider else None,
         alpaca_paper_api_secret="test-secret" if provider else None,
         provider_connectivity_enabled=provider,

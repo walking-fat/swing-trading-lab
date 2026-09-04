@@ -41,6 +41,7 @@ def _settings() -> Settings:
     return Settings(
         provider_connectivity_enabled=True,
         massive_api_key="configured",
+        alpha_vantage_api_key="configured",
         alpaca_paper_api_key="configured",
         alpaca_paper_api_secret="configured",
     )

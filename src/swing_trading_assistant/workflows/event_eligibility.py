@@ -8,6 +8,7 @@ from enum import StrEnum
 
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.providers import (
+    AlphaVantageEarningsEvent,
     MassiveCorporateEvent,
     MassiveCorporateEventStatus,
     MassiveTickerProfile,
@@ -122,6 +123,32 @@ def earnings_calendar_from_massive(
     )
 
 
+def earnings_calendar_from_alpha_vantage(
+    symbol: str,
+    events: tuple[AlphaVantageEarningsEvent, ...],
+    *,
+    observed_at: datetime,
+) -> EarningsCalendarSnapshot:
+    """Map a complete Alpha Vantage calendar into the deterministic event gate."""
+    _require_aware(observed_at)
+    normalized = symbol.strip().upper()
+    return EarningsCalendarSnapshot(
+        symbol=normalized,
+        source="ALPHA_VANTAGE_EARNINGS_CALENDAR",
+        complete=True,
+        observed_at=observed_at,
+        events=tuple(
+            EarningsEvent(
+                symbol=event.symbol,
+                event_date=event.report_date,
+                status=EarningsEventStatus.UNCONFIRMED,
+                release_timing=EarningsReleaseTiming.UNKNOWN,
+            )
+            for event in events
+        ),
+    )
+
+
 def evaluate_event_eligibility(
     *,
     symbol: str,
@@ -138,9 +165,11 @@ def evaluate_event_eligibility(
     if len(next_sessions) < 5:
         return EventEligibility(False, ("EVENT_SESSION_WINDOW_INCOMPLETE",))
     sessions = next_sessions[:5]
-    if tuple(sorted(session.session_date for session in sessions)) != tuple(
-        session.session_date for session in sessions
-    ) or len({session.session_date for session in sessions}) != 5:
+    if (
+        tuple(sorted(session.session_date for session in sessions))
+        != tuple(session.session_date for session in sessions)
+        or len({session.session_date for session in sessions}) != 5
+    ):
         return EventEligibility(False, ("EVENT_SESSION_WINDOW_INVALID",))
 
     profile_codes = _profile_codes(normalized_symbol, profile, now)
@@ -158,17 +187,14 @@ def evaluate_event_eligibility(
     blocking = sorted(
         event.event_date
         for event in earnings.events
-        if event.event_date in session_dates
-        and event.status is not EarningsEventStatus.CANCELED
+        if event.event_date in session_dates and event.status is not EarningsEventStatus.CANCELED
     )
     if blocking:
         return EventEligibility(False, ("EARNINGS_WITHIN_FIVE_SESSIONS",), blocking[0])
     return EventEligibility(True, ())
 
 
-def _profile_codes(
-    symbol: str, profile: InstrumentEventProfile | None, now: datetime
-) -> list[str]:
+def _profile_codes(symbol: str, profile: InstrumentEventProfile | None, now: datetime) -> list[str]:
     if profile is None:
         return ["ASSET_CLASSIFICATION_MISSING"]
     _require_aware(profile.observed_at)
@@ -194,7 +220,10 @@ def _calendar_codes(
     codes: list[str] = []
     if snapshot.symbol != symbol:
         codes.append("EARNINGS_CALENDAR_SYMBOL_MISMATCH")
-    if snapshot.source != "MASSIVE_TMX_CORPORATE_EVENTS":
+    if snapshot.source not in {
+        "ALPHA_VANTAGE_EARNINGS_CALENDAR",
+        "MASSIVE_TMX_CORPORATE_EVENTS",
+    }:
         codes.append("EARNINGS_CALENDAR_SOURCE_UNTRUSTED")
     if not snapshot.complete:
         codes.append("EARNINGS_CALENDAR_INCOMPLETE")

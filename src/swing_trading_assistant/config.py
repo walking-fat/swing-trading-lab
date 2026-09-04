@@ -43,6 +43,8 @@ class Settings:
     database_url: str = "postgresql+psycopg://swing:swing@localhost:5432/swing"
     massive_api_key: str | None = None
     massive_base_url: str = "https://api.massive.com"
+    alpha_vantage_api_key: str | None = None
+    alpha_vantage_base_url: str = "https://www.alphavantage.co"
     alpaca_paper_api_key: str | None = None
     alpaca_paper_api_secret: str | None = None
     alpaca_trading_base_url: str = "https://paper-api.alpaca.markets"
@@ -85,6 +87,10 @@ class Settings:
             ),
             massive_api_key=source.get("MASSIVE_API_KEY") or None,
             massive_base_url=source.get("MASSIVE_BASE_URL", "https://api.massive.com"),
+            alpha_vantage_api_key=source.get("ALPHA_VANTAGE_API_KEY") or None,
+            alpha_vantage_base_url=source.get(
+                "ALPHA_VANTAGE_BASE_URL", "https://www.alphavantage.co"
+            ),
             alpaca_paper_api_key=source.get("ALPACA_PAPER_API_KEY") or None,
             alpaca_paper_api_secret=source.get("ALPACA_PAPER_API_SECRET") or None,
             alpaca_trading_base_url=source.get(
@@ -232,6 +238,8 @@ class Settings:
             )
         if self.massive_base_url.rstrip("/") != "https://api.massive.com":
             raise ConfigurationError("V1 Massive requests must use the official API endpoint.")
+        if self.alpha_vantage_base_url.rstrip("/") != "https://www.alphavantage.co":
+            raise ConfigurationError("Alpha Vantage requests must use the official API endpoint.")
 
         if self.provider_connectivity_enabled:
             missing = [
@@ -248,11 +256,16 @@ class Settings:
                     "Provider connectivity is enabled but credentials are missing: "
                     + ", ".join(missing)
                 )
+        if self.paper_order_submission_enabled and not self.alpha_vantage_api_key:
+            raise ConfigurationError(
+                "Paper order submission requires ALPHA_VANTAGE_API_KEY for the earnings gate."
+            )
 
     def safe_summary(self) -> dict[str, object]:
         values = asdict(self)
         for key in (
             "massive_api_key",
+            "alpha_vantage_api_key",
             "alpaca_paper_api_key",
             "alpaca_paper_api_secret",
             "openai_api_key",

@@ -27,8 +27,7 @@ from swing_trading_assistant.persistence.paper_execution import canonical_hash
 from swing_trading_assistant.plan_only_runtime import DefaultWorkerRuntimeFactory
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.providers import (
-    MassiveCorporateEvent,
-    MassiveCorporateEventStatus,
+    AlphaVantageEarningsEvent,
     MassiveDailyBarsResponse,
     MassiveTickerProfile,
     MassiveTickerType,
@@ -325,7 +324,7 @@ class Events:
                 "v": 100000,
             },
         )
-        self.corporate_events: tuple[MassiveCorporateEvent, ...] = ()
+        self.corporate_events: tuple[AlphaVantageEarningsEvent, ...] = ()
 
     def daily_bars_response(self, symbol: str, start: date, end: date) -> MassiveDailyBarsResponse:
         self.daily_calls += 1
@@ -344,7 +343,7 @@ class Events:
 
     def earnings_events(
         self, symbol: str, *, start: date, end: date
-    ) -> tuple[MassiveCorporateEvent, ...]:
+    ) -> tuple[AlphaVantageEarningsEvent, ...]:
         self.event_calls += 1
         return self.corporate_events
 
@@ -362,6 +361,7 @@ def _source(
         object(),  # type: ignore[arg-type]
         broker,  # type: ignore[arg-type]
         market,  # type: ignore[arg-type]
+        events,  # type: ignore[arg-type]
         events,  # type: ignore[arg-type]
         emergency_state=emergency or Emergency(),
     )
@@ -502,11 +502,14 @@ def test_ps_032_unscoped_system_order_without_valid_submission_time_fails_closed
         ),
     )
 
-    assert _source(broker, Market(), Events()).facts_for_exit(
-        plan=plan,
-        exit=new_paper_exit(plan),
-        now=NOW,
-    ) is None
+    assert (
+        _source(broker, Market(), Events()).facts_for_exit(
+            plan=plan,
+            exit=new_paper_exit(plan),
+            now=NOW,
+        )
+        is None
+    )
 
 
 def test_exit_source_classifies_broker_confirmed_first_reduction() -> None:
@@ -562,23 +565,23 @@ def test_exit_source_fails_closed_on_saturation_fractional_or_stale_facts() -> N
 
     saturated = Broker(plan)
     saturated.orders = saturated.orders * 250
-    assert _source(saturated, Market(), Events()).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
+    assert (
+        _source(saturated, Market(), Events()).facts_for_exit(plan=plan, exit=exit, now=NOW) is None
+    )
 
     fractional = Broker(plan)
-    fractional.positions = (
-        replace(fractional.positions[0], quantity=Decimal("4.5")),
+    fractional.positions = (replace(fractional.positions[0], quantity=Decimal("4.5")),)
+    assert (
+        _source(fractional, Market(), Events()).facts_for_exit(plan=plan, exit=exit, now=NOW)
+        is None
     )
-    assert _source(fractional, Market(), Events()).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
 
     stale_market = Market()
     stale_market.snapshot = replace(stale_market.snapshot, trade_at=NOW - timedelta(seconds=6))
-    assert _source(Broker(plan), stale_market, Events()).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
+    assert (
+        _source(Broker(plan), stale_market, Events()).facts_for_exit(plan=plan, exit=exit, now=NOW)
+        is None
+    )
 
 
 def test_exit_source_rejects_a_snapshot_that_took_too_long_to_assemble(
@@ -587,11 +590,14 @@ def test_exit_source_rejects_a_snapshot_that_took_too_long_to_assemble(
     ticks = iter((100.0, 106.0))
     monkeypatch.setattr(observation_module, "monotonic", lambda: next(ticks))
     plan = _plan()
-    assert _source(Broker(plan), Market(), Events()).facts_for_exit(
-        plan=plan,
-        exit=new_paper_exit(plan),
-        now=NOW,
-    ) is None
+    assert (
+        _source(Broker(plan), Market(), Events()).facts_for_exit(
+            plan=plan,
+            exit=new_paper_exit(plan),
+            now=NOW,
+        )
+        is None
+    )
 
 
 def test_exit_source_rejects_inconsistent_fill_leaves_status_and_order_state() -> None:
@@ -599,25 +605,26 @@ def test_exit_source_rejects_inconsistent_fill_leaves_status_and_order_state() -
     exit = new_paper_exit(plan)
     bad_leaves = Broker(plan)
     bad_leaves.fills = (replace(bad_leaves.fills[0], leaves_quantity=Decimal("1")),)
-    assert _source(bad_leaves, Market(), Events()).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
+    assert (
+        _source(bad_leaves, Market(), Events()).facts_for_exit(plan=plan, exit=exit, now=NOW)
+        is None
+    )
 
     bad_fill_status = Broker(plan)
-    bad_fill_status.fills = (
-        replace(bad_fill_status.fills[0], order_status="partially_filled"),
+    bad_fill_status.fills = (replace(bad_fill_status.fills[0], order_status="partially_filled"),)
+    assert (
+        _source(bad_fill_status, Market(), Events()).facts_for_exit(plan=plan, exit=exit, now=NOW)
+        is None
     )
-    assert _source(bad_fill_status, Market(), Events()).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
 
     bad_order_state = Broker(plan)
     bad_order_state.orders = (replace(bad_order_state.orders[0], status="new"),) + (
         bad_order_state.orders[1],
     )
-    assert _source(bad_order_state, Market(), Events()).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
+    assert (
+        _source(bad_order_state, Market(), Events()).facts_for_exit(plan=plan, exit=exit, now=NOW)
+        is None
+    )
 
 
 def test_exit_source_caches_slow_facts_but_keeps_market_reads_fresh() -> None:
@@ -742,31 +749,31 @@ def test_exit_source_rejects_unknown_open_order_incomplete_bar_and_uncertain_eve
             status="new",
         ),
     )
-    assert _source(unknown, Market(), Events()).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
+    assert (
+        _source(unknown, Market(), Events()).facts_for_exit(plan=plan, exit=exit, now=NOW) is None
+    )
 
     missing_bar = Events()
     missing_bar.daily_results = ()
-    assert _source(Broker(plan), Market(), missing_bar).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
+    assert (
+        _source(Broker(plan), Market(), missing_bar).facts_for_exit(plan=plan, exit=exit, now=NOW)
+        is None
+    )
 
     uncertain = Events()
     uncertain.corporate_events = (
-        MassiveCorporateEvent(
-            "AAPL",
-            date(2026, 9, 3),
-            "earnings_announcement_date",
-            MassiveCorporateEventStatus.PENDING_APPROVAL,
-        ),
+        AlphaVantageEarningsEvent("WRONG", date(2026, 9, 3)),  # type: ignore[assignment]
     )
-    assert _source(Broker(plan), Market(), uncertain).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
-    assert _source(Broker(plan), Market(), Events(), Emergency(None)).facts_for_exit(
-        plan=plan, exit=exit, now=NOW
-    ) is None
+    assert (
+        _source(Broker(plan), Market(), uncertain).facts_for_exit(plan=plan, exit=exit, now=NOW)
+        is None
+    )
+    assert (
+        _source(Broker(plan), Market(), Events(), Emergency(None)).facts_for_exit(
+            plan=plan, exit=exit, now=NOW
+        )
+        is None
+    )
 
 
 def test_emergency_breaker_defaults_closed_and_persists_latest_valid_state() -> None:
@@ -807,6 +814,7 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
     brokers: list[Broker] = []
     markets: list[Market] = []
     events: list[Events] = []
+    earnings_clients: list[Events] = []
 
     def session_builder(_: Settings) -> _EmergencyFactory:
         return _EmergencyFactory(())
@@ -829,12 +837,18 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
         events.append(client)
         return client
 
+    def alpha_builder(*_: object, **__: object) -> Events:
+        client = Events()
+        earnings_clients.append(client)
+        return client
+
     paper_factory = PostgresPaperRuntimeFactory(
         candidate_database_builder=candidate_builder,  # type: ignore[arg-type]
         session_factory_builder=session_builder,  # type: ignore[arg-type]
         alpaca_builder=alpaca_builder,  # type: ignore[arg-type]
         market_data_builder=market_builder,  # type: ignore[arg-type]
         massive_builder=massive_builder,  # type: ignore[arg-type]
+        alpha_vantage_builder=alpha_builder,  # type: ignore[arg-type]
     )
     factory_constructions = 0
 
@@ -853,6 +867,7 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
         provider_connectivity_enabled=True,
         paper_order_submission_enabled=True,
         massive_api_key="configured",
+        alpha_vantage_api_key="configured",
         alpaca_paper_api_key="configured",
         alpaca_paper_api_secret="configured",
     )
@@ -863,14 +878,18 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
         order_submission_enabled=True,
     )
     assert first_runtime.exit_observations is not None
-    assert first_runtime.exit_observations.facts_for_exit(
-        plan=plan,
-        exit=exit,
-        now=NOW,
-    ) is not None
+    assert (
+        first_runtime.exit_observations.facts_for_exit(
+            plan=plan,
+            exit=exit,
+            now=NOW,
+        )
+        is not None
+    )
     first_runtime.close()
 
     assert brokers[0].closed and markets[0].closed and events[0].closed
+    assert earnings_clients[0].closed
     second_runtime = default_factory.create_paper(
         settings,
         order_submission_enabled=True,
@@ -879,6 +898,7 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
     assert markets[1] is not markets[0]
     assert events[1] is not events[0]
     assert not brokers[1].closed and not markets[1].closed and not events[1].closed
+    assert not earnings_clients[1].closed
     later = NOW + timedelta(seconds=30)
     markets[1].snapshot = replace(
         markets[1].snapshot,
@@ -886,18 +906,24 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
         trade_at=later - timedelta(seconds=1),
     )
     assert second_runtime.exit_observations is not None
-    assert second_runtime.exit_observations.facts_for_exit(
-        plan=plan,
-        exit=exit,
-        now=later,
-    ) is not None
+    assert (
+        second_runtime.exit_observations.facts_for_exit(
+            plan=plan,
+            exit=exit,
+            now=later,
+        )
+        is not None
+    )
 
     assert brokers[0].calendar_calls == 1
     assert brokers[1].calendar_calls == 0
-    assert events[0].daily_calls == events[0].profile_calls == events[0].event_calls == 1
-    assert events[1].daily_calls == events[1].profile_calls == events[1].event_calls == 0
+    assert events[0].daily_calls == events[0].profile_calls == 1
+    assert earnings_clients[0].event_calls == 1
+    assert events[1].daily_calls == events[1].profile_calls == 0
+    assert earnings_clients[1].event_calls == 0
     assert brokers[1].order_calls == brokers[1].fill_calls == brokers[1].position_calls == 1
     assert markets[1].calls == 1
     second_runtime.close()
     assert brokers[1].closed and markets[1].closed and events[1].closed
+    assert earnings_clients[1].closed
     assert factory_constructions == 1

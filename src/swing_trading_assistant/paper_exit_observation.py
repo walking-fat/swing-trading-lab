@@ -47,9 +47,8 @@ from swing_trading_assistant.persistence.paper_execution import (
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.providers import (
+    AlphaVantageEarningsClient,
     MassiveClient,
-    MassiveCorporateEvent,
-    MassiveCorporateEventStatus,
     MassiveTickerType,
 )
 from swing_trading_assistant.providers.alpaca_market_data import (
@@ -81,9 +80,7 @@ LIMIT 101
 
 
 class EmergencyExitStateSource(Protocol):
-    def emergency_exit_required(
-        self, *, plan: PaperTradePlan, now: datetime
-    ) -> bool | None: ...
+    def emergency_exit_required(self, *, plan: PaperTradePlan, now: datetime) -> bool | None: ...
 
 
 class PostgresEmergencyExitStateSource:
@@ -92,9 +89,7 @@ class PostgresEmergencyExitStateSource:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
 
-    def emergency_exit_required(
-        self, *, plan: PaperTradePlan, now: datetime
-    ) -> bool | None:
+    def emergency_exit_required(self, *, plan: PaperTradePlan, now: datetime) -> bool | None:
         if plan.portfolio != "CHAMPION_PAPER" or not _aware(now):
             return None
         with self._factory.begin() as session:
@@ -161,14 +156,16 @@ class PostgresPaperExitObservationSource:
         factory: sessionmaker[Session],
         broker: AlpacaPaperClient,
         market_data: AlpacaMarketDataClient,
-        events: MassiveClient,
+        market_history: MassiveClient,
+        earnings: AlphaVantageEarningsClient,
         *,
         emergency_state: EmergencyExitStateSource | None = None,
         slow_cache: PaperExitSlowFactsCache | None = None,
     ) -> None:
         self._broker = broker
         self._market_data = market_data
-        self._events = events
+        self._market_history = market_history
+        self._earnings = earnings
         self._emergency = emergency_state or PostgresEmergencyExitStateSource(factory)
         self._slow_cache = slow_cache or PaperExitSlowFactsCache()
 
@@ -205,9 +202,7 @@ class PostgresPaperExitObservationSource:
             if broker_facts is None or not _market_is_current(market, plan.symbol, now):
                 return None
             calendar_start = _calendar_start(plan, broker_facts.entry_fills, now)
-            calendar_end = now.astimezone(_NEW_YORK).date() + timedelta(
-                days=_EVENT_LOOKAHEAD_DAYS
-            )
+            calendar_end = now.astimezone(_NEW_YORK).date() + timedelta(days=_EVENT_LOOKAHEAD_DAYS)
             if not 0 <= (calendar_end - calendar_start).days <= _MAX_CALENDAR_DAYS:
                 return None
             slow = self._slow_facts(
@@ -293,27 +288,24 @@ class PostgresPaperExitObservationSource:
             symbol,
             calendar_start,
             calendar_end,
-            entry_fills[0].filled_at.astimezone(_NEW_YORK).date()
-            if entry_fills
-            else None,
+            entry_fills[0].filled_at.astimezone(_NEW_YORK).date() if entry_fills else None,
         )
         cached = self._slow_cache.current(key, now)
         if cached is not None:
             return cached
-        sessions = normalize_market_calendar(
-            self._broker.calendar(calendar_start, calendar_end)
-        )
+        sessions = normalize_market_calendar(self._broker.calendar(calendar_start, calendar_end))
         if not sessions:
             return None
         highest_close, highest_close_at = _highest_complete_close(
-            self._events,
+            self._market_history,
             symbol,
             sessions,
             entry_fills,
             now,
         )
         mandatory_event_exit = _mandatory_event_exit(
-            self._events,
+            self._market_history,
+            self._earnings,
             symbol,
             sessions,
             now,
@@ -464,9 +456,7 @@ def _broker_facts(
         if (
             fill.activity_id in fill_ids
             or not _aware(fill.transaction_at)
-            or not plan.valid_from - _ORDER_LOOKBACK_PADDING
-            <= fill.transaction_at
-            <= now
+            or not plan.valid_from - _ORDER_LOOKBACK_PADDING <= fill.transaction_at <= now
         ):
             return None
         fill_ids.add(fill.activity_id)
@@ -501,9 +491,7 @@ def _broker_facts(
     reduction_id = _first_reduction_id(plan, exit)
     full_id = exit.pending_command_id if exit.phase is PaperExitPhase.FULL_EXIT_PENDING else None
     runner_id = (
-        exit.pending_command_id
-        if exit.phase is PaperExitPhase.RUNNER_STOP_PENDING
-        else None
+        exit.pending_command_id if exit.phase is PaperExitPhase.RUNNER_STOP_PENDING else None
     )
     protective = tuple(
         order
@@ -611,15 +599,11 @@ def _broker_facts(
     # retaining them here proves their journal ownership and blocks manual orders.
     facts.recent_orders = orders
     plan_order_ids = {order.broker_order_id for order in plan_orders}
-    facts.recent_fills = tuple(
-        fill for fill in fills if fill.broker_order_id in plan_order_ids
-    )
+    facts.recent_fills = tuple(fill for fill in fills if fill.broker_order_id in plan_order_ids)
     return facts
 
 
-def _current_plan_order_ids(
-    plan: PaperTradePlan, exit: PaperExit
-) -> frozenset[str]:
+def _current_plan_order_ids(plan: PaperTradePlan, exit: PaperExit) -> frozenset[str]:
     entry_id = client_order_id_for(f"paper-entry:{plan.decision_hash}")
     identities = {
         entry_id,
@@ -681,9 +665,7 @@ def _validated_order_fills(
         ):
             return None
         cumulative += fill_quantity
-        expected_fill_status = (
-            "filled" if cumulative == quantity else "partially_filled"
-        )
+        expected_fill_status = "filled" if cumulative == quantity else "partially_filled"
         if (
             fill.cumulative_quantity != Decimal(cumulative)
             or fill.leaves_quantity != Decimal(quantity - cumulative)
@@ -712,10 +694,8 @@ def _valid_sell_order(order: AlpacaPaperOrder) -> bool:
     return bool(
         quantity is not None
         and order.side is PaperOrderSide.SELL
-        and order.time_in_force
-        in {PaperTimeInForce.DAY.value, PaperTimeInForce.GTC.value}
-        and order.order_type
-        in {PaperOrderType.MARKET.value, PaperOrderType.STOP.value}
+        and order.time_in_force in {PaperTimeInForce.DAY.value, PaperTimeInForce.GTC.value}
+        and order.order_type in {PaperOrderType.MARKET.value, PaperOrderType.STOP.value}
         and (
             order.order_type != PaperOrderType.STOP.value
             or order.stop_price is not None
@@ -770,9 +750,7 @@ def _first_reduction_id(plan: PaperTradePlan, exit: PaperExit) -> str | None:
     return client_order_id_for(key)
 
 
-def _market_is_current(
-    snapshot: AlpacaActivationSnapshot, symbol: str, now: datetime
-) -> bool:
+def _market_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: datetime) -> bool:
     conditions = (*snapshot.quote_conditions, *snapshot.trade_conditions)
     return bool(
         snapshot.symbol == symbol
@@ -783,19 +761,14 @@ def _market_is_current(
         and snapshot.bid > 0
         and snapshot.ask > snapshot.bid
         and snapshot.last_trade > 0
-        and all(
-            isinstance(value, str) and bool(value) and value.isascii()
-            for value in conditions
-        )
+        and all(isinstance(value, str) and bool(value) and value.isascii() for value in conditions)
         and all(_aware(value) for value in (snapshot.quote_at, snapshot.trade_at))
         and timedelta(0) <= now - snapshot.quote_at <= _MARKET_MAX_AGE
         and timedelta(0) <= now - snapshot.trade_at <= _MARKET_MAX_AGE
     )
 
 
-def _calendar_start(
-    plan: PaperTradePlan, fills: tuple[EntryFillFact, ...], now: datetime
-) -> date:
+def _calendar_start(plan: PaperTradePlan, fills: tuple[EntryFillFact, ...], now: datetime) -> date:
     if fills:
         return fills[0].filled_at.astimezone(_NEW_YORK).date()
     return max(
@@ -808,9 +781,7 @@ def _regular_session_open(sessions: tuple[MarketSession, ...], now: datetime) ->
     return any(session.open_at <= now < session.close_at for session in sessions)
 
 
-def _slow_facts_expiry(
-    sessions: tuple[MarketSession, ...], now: datetime
-) -> datetime:
+def _slow_facts_expiry(sessions: tuple[MarketSession, ...], now: datetime) -> datetime:
     candidates = [now + _SLOW_FACT_MAX_AGE]
     event_boundary = datetime.combine(
         now.astimezone(_NEW_YORK).date(),
@@ -853,8 +824,7 @@ def _highest_complete_close(
     complete = tuple(
         session
         for session in sessions
-        if session.session_date >= entry_date
-        and session.close_at + timedelta(minutes=20) <= now
+        if session.session_date >= entry_date and session.close_at + timedelta(minutes=20) <= now
     )
     if not complete:
         return None, None
@@ -875,20 +845,19 @@ def _highest_complete_close(
         (item for item in normalized if item.bar.close == highest),
         key=lambda item: item.bar.session,
     )
-    session = next(
-        value for value in complete if value.session_date == latest_high.bar.session
-    )
+    session = next(value for value in complete if value.session_date == latest_high.bar.session)
     return highest, session.close_at
 
 
 def _mandatory_event_exit(
-    events: MassiveClient,
+    profiles: MassiveClient,
+    earnings: AlphaVantageEarningsClient,
     symbol: str,
     sessions: tuple[MarketSession, ...],
     now: datetime,
 ) -> bool | None:
     today = now.astimezone(_NEW_YORK).date()
-    profile = events.ticker_profile(symbol, as_of=today)
+    profile = profiles.ticker_profile(symbol, as_of=today)
     if (
         profile.symbol != symbol
         or not profile.active
@@ -899,34 +868,21 @@ def _mandatory_event_exit(
         return None
     if profile.ticker_type is MassiveTickerType.ETF:
         return False
-    upcoming = events.earnings_events(
+    upcoming = earnings.earnings_events(
         symbol,
         start=today,
         end=today + timedelta(days=_EVENT_LOOKAHEAD_DAYS),
     )
-    active: list[MassiveCorporateEvent] = []
     for event in upcoming:
-        if event.symbol != symbol or event.event_type not in {
-            "earnings_announcement_date",
-            "earnings_results_announcement",
-            "earnings_conference_call",
-        }:
+        if event.symbol != symbol:
             return None
-        if event.status is MassiveCorporateEventStatus.CANCELED:
-            continue
-        if event.status not in {
-            MassiveCorporateEventStatus.APPROVED,
-            MassiveCorporateEventStatus.CONFIRMED,
-        }:
-            return None
-        active.append(event)
-    if not active:
+    if not upcoming:
         return False
     session_dates = tuple(session.session_date for session in sessions)
     deadlines: list[date] = []
-    for event in active:
-        prior = tuple(value for value in session_dates if value < event.event_date)
-        if event.event_date == today:
+    for event in upcoming:
+        prior = tuple(value for value in session_dates if value < event.report_date)
+        if event.report_date == today:
             deadlines.append(today)
         elif not prior:
             return None
@@ -951,8 +907,7 @@ def _local_identity_valid(plan: PaperTradePlan, exit: PaperExit, now: datetime) 
         and exit.setup_key == plan.setup_key
         and exit.plan_decision_hash == plan.decision_hash
         and exit.symbol == plan.symbol
-        and exit.entry_client_order_id
-        == client_order_id_for(f"paper-entry:{plan.decision_hash}")
+        and exit.entry_client_order_id == client_order_id_for(f"paper-entry:{plan.decision_hash}")
     )
 
 

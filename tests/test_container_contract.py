@@ -94,11 +94,30 @@ def test_cloud_advisor_has_openai_only_and_no_execution_authority() -> None:
     assert 'ADVISOR_ANALYSIS_ENABLED: "false"' in advisor
     assert 'ALPACA_PAPER_API_KEY: ""' in advisor
     assert 'ALPACA_PAPER_API_SECRET: ""' in advisor
+    assert 'ALPHA_VANTAGE_API_KEY: ""' in advisor
     assert 'ADVISOR_ANALYSIS_ENABLED: "true"' in cloud_advisor
     assert 'OPENAI_RESEARCH_ENABLED: "true"' in cloud_advisor
     assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in cloud_advisor
     assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in cloud_advisor
     assert 'LIVE_EXECUTION_ENABLED: "false"' in cloud_advisor
+
+
+def test_alpha_vantage_key_is_available_only_to_the_paper_worker() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    worker = compose.split("  worker:\n", maxsplit=1)[1].split("\n  planner:\n", maxsplit=1)[0]
+    for service, next_service in (
+        ("migrate", "api"),
+        ("api", "worker"),
+        ("planner", "advisor"),
+        ("advisor", "governor"),
+        ("governor", "notifier"),
+        ("notifier", "test"),
+    ):
+        block = compose.split(f"  {service}:\n", maxsplit=1)[1].split(
+            f"\n  {next_service}:\n", maxsplit=1
+        )[0]
+        assert 'ALPHA_VANTAGE_API_KEY: ""' in block
+    assert "ALPHA_VANTAGE_API_KEY" not in worker
 
 
 def test_host_healthcheck_uses_independent_root_email_alert_wrapper() -> None:

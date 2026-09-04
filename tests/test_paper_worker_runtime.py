@@ -1230,7 +1230,8 @@ def test_ps_039_etf_candidate_skips_corporate_earnings_endpoint() -> None:
 
     result = ProviderPaperCandidateContextSource(
         calendar=_CandidateCalendar(),
-        events=events,
+        profiles=events,
+        earnings=events,
     ).context_for_candidate(plan=_plan(), now=NOW)
 
     assert result is not None
@@ -1243,7 +1244,8 @@ def test_ps_039_common_stock_candidate_still_requires_earnings_endpoint() -> Non
 
     result = ProviderPaperCandidateContextSource(
         calendar=_CandidateCalendar(),
-        events=events,
+        profiles=events,
+        earnings=events,
     ).context_for_candidate(plan=_plan(), now=NOW)
 
     assert result is not None
@@ -1307,6 +1309,7 @@ def test_default_paper_composition_fails_before_constructing_clients() -> None:
         provider_connectivity_enabled=True,
         paper_order_submission_enabled=True,
         massive_api_key="configured",
+        alpha_vantage_api_key="configured",
         alpaca_paper_api_key="configured",
         alpaca_paper_api_secret="configured",
     )
@@ -1330,6 +1333,7 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         provider_connectivity_enabled=True,
         paper_order_submission_enabled=True,
         massive_api_key="configured",
+        alpha_vantage_api_key="configured",
         alpaca_paper_api_key="configured",
         alpaca_paper_api_secret="configured",
     )
@@ -1371,6 +1375,12 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         events.append("massive")
         return ClosableProvider("massive", events)
 
+    def alpha_builder(api_key: str, base_url: str) -> ClosableProvider:
+        assert api_key == "configured"
+        assert base_url == "https://www.alphavantage.co"
+        events.append("alpha-vantage")
+        return ClosableProvider("alpha-vantage", events)
+
     def candidate_builder(
         factory: sessionmaker[Session],
     ) -> FixedDatabaseContext:
@@ -1382,6 +1392,7 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         broker: object,
         market_data: object,
         provider: object,
+        earnings: object,
     ) -> MissingExitObservations:
         events.append("exit-observations")
         return MissingExitObservations()
@@ -1393,6 +1404,7 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         alpaca_builder=alpaca_builder,  # type: ignore[arg-type]
         market_data_builder=market_data_builder,  # type: ignore[arg-type]
         massive_builder=massive_builder,  # type: ignore[arg-type]
+        alpha_vantage_builder=alpha_builder,  # type: ignore[arg-type]
     ).create_paper(settings, order_submission_enabled=True)
 
     assert runtime.safety == POSTGRES_SUPERVISOR_SAFETY
@@ -1402,10 +1414,16 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         "alpaca-armed",
         "market-data",
         "massive",
+        "alpha-vantage",
         "exit-observations",
     ]
     runtime.close()
-    assert events[-3:] == ["close-massive", "close-market-data", "close-alpaca"]
+    assert events[-4:] == [
+        "close-alpha-vantage",
+        "close-massive",
+        "close-market-data",
+        "close-alpaca",
+    ]
 
 
 def test_missing_or_closed_event_gate_fails_before_broker_or_checkpoint_call() -> None:

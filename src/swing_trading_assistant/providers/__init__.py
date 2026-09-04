@@ -5,6 +5,12 @@ from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaMarketDataClient,
     AlpacaMarketDataError,
 )
+from swing_trading_assistant.providers.alpha_vantage import (
+    AlphaVantageEarningsCalendarCache,
+    AlphaVantageEarningsClient,
+    AlphaVantageEarningsEvent,
+    AlphaVantageError,
+)
 from swing_trading_assistant.providers.massive import (
     MassiveClient,
     MassiveCorporateEvent,
@@ -21,6 +27,10 @@ __all__ = [
     "AlpacaActivationSnapshot",
     "AlpacaMarketDataClient",
     "AlpacaMarketDataError",
+    "AlphaVantageEarningsClient",
+    "AlphaVantageEarningsCalendarCache",
+    "AlphaVantageEarningsEvent",
+    "AlphaVantageError",
     "MassiveClient",
     "MassiveCorporateEvent",
     "MassiveCorporateEventStatus",

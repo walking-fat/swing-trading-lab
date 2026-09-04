@@ -60,18 +60,6 @@ from swing_trading_assistant.persistence import (
     RecoverablePaperExit,
     RecoverablePaperWork,
 )
-from swing_trading_assistant.persistence.champion import (
-    CODE_HASH as CHAMPION_CODE_HASH,
-)
-from swing_trading_assistant.persistence.champion import (
-    PARAMETER_HASH as CHAMPION_PARAMETER_HASH,
-)
-from swing_trading_assistant.persistence.champion import (
-    STRATEGY_ID as CHAMPION_STRATEGY_ID,
-)
-from swing_trading_assistant.persistence.champion import (
-    STRATEGY_VERSION as CHAMPION_STRATEGY_VERSION,
-)
 from swing_trading_assistant.persistence.paper_execution import (
     canonical_hash,
     validate_circuit_transition,
@@ -88,8 +76,11 @@ from swing_trading_assistant.portfolio_policy import (
     MAX_TECHNOLOGY_ETFS,
 )
 from swing_trading_assistant.providers import (
+    AlphaVantageEarningsCalendarCache,
+    AlphaVantageEarningsClient,
+    AlphaVantageEarningsEvent,
+    AlphaVantageError,
     MassiveClient,
-    MassiveCorporateEvent,
     MassiveError,
     MassiveTickerProfile,
     MassiveTickerType,
@@ -97,6 +88,18 @@ from swing_trading_assistant.providers import (
 from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
     AlpacaMarketDataClient,
+)
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    CODE_HASH as CHAMPION_CODE_HASH,
+)
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    PARAMETER_HASH as CHAMPION_PARAMETER_HASH,
+)
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    STRATEGY_ID as CHAMPION_STRATEGY_ID,
+)
+from swing_trading_assistant.strategy.champion_v1.identity import (
+    STRATEGY_VERSION as CHAMPION_STRATEGY_VERSION,
 )
 from swing_trading_assistant.worker import (
     PaperCyclePreflight,
@@ -117,7 +120,7 @@ from swing_trading_assistant.workflows import (
     activation_observation_from_alpaca,
 )
 from swing_trading_assistant.workflows.event_eligibility import (
-    earnings_calendar_from_massive,
+    earnings_calendar_from_alpha_vantage,
     evaluate_event_eligibility,
     instrument_event_profile_from_massive,
 )
@@ -593,20 +596,29 @@ class CandidateCalendarSource(Protocol):
     def calendar(self, start: date, end: date) -> list[dict[str, Any]]: ...
 
 
-class CandidateEventSource(Protocol):
+class CandidateProfileSource(Protocol):
     def ticker_profile(self, symbol: str, *, as_of: date) -> MassiveTickerProfile: ...
 
+
+class CandidateEarningsSource(Protocol):
     def earnings_events(
         self, symbol: str, *, start: date, end: date
-    ) -> tuple[MassiveCorporateEvent, ...]: ...
+    ) -> tuple[AlphaVantageEarningsEvent, ...]: ...
 
 
 class ProviderPaperCandidateContextSource:
     """Derive session and event gates only from typed provider responses."""
 
-    def __init__(self, *, calendar: CandidateCalendarSource, events: CandidateEventSource) -> None:
+    def __init__(
+        self,
+        *,
+        calendar: CandidateCalendarSource,
+        profiles: CandidateProfileSource,
+        earnings: CandidateEarningsSource,
+    ) -> None:
         self._calendar = calendar
-        self._events = events
+        self._profiles = profiles
+        self._earnings = earnings
 
     def context_for_candidate(
         self, *, plan: PaperTradePlan, now: datetime
@@ -623,7 +635,7 @@ class ProviderPaperCandidateContextSource:
             upcoming = tuple(session for session in sessions if session.close_at >= now)
             if len(upcoming) < 5:
                 return None
-            provider_profile = self._events.ticker_profile(
+            provider_profile = self._profiles.ticker_profile(
                 symbol, as_of=now.astimezone(_NEW_YORK).date()
             )
             profile = instrument_event_profile_from_massive(
@@ -632,9 +644,9 @@ class ProviderPaperCandidateContextSource:
             )
             earnings = None
             if provider_profile.ticker_type is not MassiveTickerType.ETF:
-                earnings = earnings_calendar_from_massive(
+                earnings = earnings_calendar_from_alpha_vantage(
                     symbol,
-                    self._events.earnings_events(
+                    self._earnings.earnings_events(
                         symbol,
                         start=upcoming[0].session_date,
                         end=upcoming[4].session_date,
@@ -648,7 +660,14 @@ class ProviderPaperCandidateContextSource:
                 next_sessions=upcoming,
                 now=now,
             )
-        except (AlpacaPaperError, BarIngestionError, MassiveError, ValueError, TypeError):
+        except (
+            AlpacaPaperError,
+            AlphaVantageError,
+            BarIngestionError,
+            MassiveError,
+            ValueError,
+            TypeError,
+        ):
             return None
         return VerifiedCandidateProviderContext(
             symbol=symbol,
@@ -1197,7 +1216,8 @@ class ExitObservationSourceBuilder(Protocol):
         factory: sessionmaker[Session],
         broker: AlpacaPaperClient,
         market_data: AlpacaMarketDataClient,
-        events: MassiveClient,
+        market_history: MassiveClient,
+        earnings: AlphaVantageEarningsClient,
     ) -> PaperExitObservationSource: ...
 
 
@@ -1227,6 +1247,10 @@ class MassiveClientBuilder(Protocol):
     def __call__(self, api_key: str, base_url: str) -> MassiveClient: ...
 
 
+class AlphaVantageClientBuilder(Protocol):
+    def __call__(self, api_key: str, base_url: str) -> AlphaVantageEarningsClient: ...
+
+
 class PostgresPaperRuntimeFactory:
     """Compose one cycle from shared durable and provider dependencies.
 
@@ -1249,6 +1273,8 @@ class PostgresPaperRuntimeFactory:
         alpaca_builder: AlpacaPaperClientBuilder = AlpacaPaperClient,
         market_data_builder: AlpacaMarketDataClientBuilder = AlpacaMarketDataClient,
         massive_builder: MassiveClientBuilder = MassiveClient,
+        alpha_vantage_builder: AlphaVantageClientBuilder = AlphaVantageEarningsClient,
+        alpha_vantage_cache: AlphaVantageEarningsCalendarCache | None = None,
         exit_slow_cache: PaperExitSlowFactsCache | None = None,
     ) -> None:
         self._candidate_database_builder = candidate_database_builder
@@ -1257,6 +1283,8 @@ class PostgresPaperRuntimeFactory:
         self._alpaca_builder = alpaca_builder
         self._market_data_builder = market_data_builder
         self._massive_builder = massive_builder
+        self._alpha_vantage_builder = alpha_vantage_builder
+        self._alpha_vantage_cache = alpha_vantage_cache or AlphaVantageEarningsCalendarCache()
         self._exit_slow_cache = exit_slow_cache or PaperExitSlowFactsCache()
 
     def create_paper(
@@ -1285,11 +1313,13 @@ class PostgresPaperRuntimeFactory:
         assert settings.alpaca_paper_api_key
         assert settings.alpaca_paper_api_secret
         assert settings.massive_api_key
+        assert settings.alpha_vantage_api_key
 
         factory = self._session_factory_builder(settings)
         alpaca: AlpacaPaperClient | None = None
         market_data: AlpacaMarketDataClient | None = None
         massive: MassiveClient | None = None
+        alpha_vantage: AlphaVantageEarningsClient | None = None
         try:
             candidate_database = self._candidate_database_builder(factory)
             alpaca = self._alpaca_builder(
@@ -1305,12 +1335,24 @@ class PostgresPaperRuntimeFactory:
                 feed=settings.alpaca_market_data_feed,
             )
             massive = self._massive_builder(settings.massive_api_key, settings.massive_base_url)
+            if self._alpha_vantage_builder is AlphaVantageEarningsClient:
+                alpha_vantage = AlphaVantageEarningsClient(
+                    settings.alpha_vantage_api_key,
+                    settings.alpha_vantage_base_url,
+                    cache=self._alpha_vantage_cache,
+                )
+            else:
+                alpha_vantage = self._alpha_vantage_builder(
+                    settings.alpha_vantage_api_key,
+                    settings.alpha_vantage_base_url,
+                )
             repository = PostgresPaperExecutionRepository(factory)
             entry_journal = PostgresPaperExecutionJournal(factory)
             exit_journal = PostgresPaperExitJournal(factory)
             provider_context = ProviderPaperCandidateContextSource(
                 calendar=alpaca,
-                events=massive,
+                profiles=massive,
+                earnings=alpha_vantage,
             )
             context = VerifiedPaperCandidateContextSource(
                 database=candidate_database,
@@ -1328,6 +1370,7 @@ class PostgresPaperRuntimeFactory:
                     alpaca,
                     market_data,
                     massive,
+                    alpha_vantage,
                     slow_cache=self._exit_slow_cache,
                 )
             else:
@@ -1336,6 +1379,7 @@ class PostgresPaperRuntimeFactory:
                     alpaca,
                     market_data,
                     massive,
+                    alpha_vantage,
                 )
             runtime = PaperWorkerRuntime(
                 preflight=PostgresPaperPreflightAdapter(
@@ -1362,11 +1406,11 @@ class PostgresPaperRuntimeFactory:
                 exit_initializer=exit_journal,
                 safety=POSTGRES_SUPERVISOR_SAFETY,
                 close_callback=lambda: _close_paper_resources(
-                    factory, alpaca, market_data, massive
+                    factory, alpaca, market_data, massive, alpha_vantage
                 ),
             )
         except Exception:
-            _close_paper_resources(factory, alpaca, market_data, massive)
+            _close_paper_resources(factory, alpaca, market_data, massive, alpha_vantage)
             raise
         return runtime
 
@@ -1951,9 +1995,10 @@ def _close_paper_resources(
     alpaca: AlpacaPaperClient | None,
     market_data: AlpacaMarketDataClient | None,
     massive: MassiveClient | None,
+    alpha_vantage: AlphaVantageEarningsClient | None,
 ) -> None:
     first_error: Exception | None = None
-    for resource in (massive, market_data, alpaca):
+    for resource in (alpha_vantage, massive, market_data, alpaca):
         if resource is None:
             continue
         try:

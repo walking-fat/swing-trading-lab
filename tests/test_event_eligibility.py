@@ -4,6 +4,7 @@ from datetime import UTC, date, datetime, timedelta
 
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.providers import (
+    AlphaVantageEarningsEvent,
     MassiveCorporateEvent,
     MassiveCorporateEventStatus,
     MassiveTickerProfile,
@@ -16,6 +17,7 @@ from swing_trading_assistant.workflows import (
     EarningsReleaseTiming,
     InstrumentEventProfile,
     SupportedAssetType,
+    earnings_calendar_from_alpha_vantage,
     earnings_calendar_from_massive,
     evaluate_event_eligibility,
     instrument_event_profile_from_massive,
@@ -187,5 +189,23 @@ def test_massive_tmx_event_maps_to_a_complete_gate_snapshot() -> None:
         next_sessions=_sessions(),
         now=NOW,
     )
+    assert not result.eligible
+    assert result.reason_codes == ("EARNINGS_WITHIN_FIVE_SESSIONS",)
+
+
+def test_alpha_vantage_event_maps_to_a_complete_fail_closed_gate_snapshot() -> None:
+    snapshot = earnings_calendar_from_alpha_vantage(
+        "AAPL",
+        (AlphaVantageEarningsEvent("AAPL", date(2026, 9, 8)),),
+        observed_at=NOW,
+    )
+    result = evaluate_event_eligibility(
+        symbol="AAPL",
+        profile=_profile(SupportedAssetType.COMMON_STOCK),
+        earnings=snapshot,
+        next_sessions=_sessions(),
+        now=NOW,
+    )
+    assert snapshot.source == "ALPHA_VANTAGE_EARNINGS_CALENDAR"
     assert not result.eligible
     assert result.reason_codes == ("EARNINGS_WITHIN_FIVE_SESSIONS",)

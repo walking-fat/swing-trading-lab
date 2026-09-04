@@ -67,6 +67,7 @@ class SettingsTest(unittest.TestCase):
                 "PROVIDER_CONNECTIVITY_ENABLED": "true",
                 "PAPER_ORDER_SUBMISSION_ENABLED": "true",
                 "MASSIVE_API_KEY": "configured",
+                "ALPHA_VANTAGE_API_KEY": "configured",
                 "ALPACA_PAPER_API_KEY": "configured",
                 "ALPACA_PAPER_API_SECRET": "configured",
             }
@@ -78,6 +79,19 @@ class SettingsTest(unittest.TestCase):
         with self.assertRaisesRegex(ConfigurationError, "Paper endpoint"):
             Settings.from_env({"ALPACA_TRADING_BASE_URL": "https://api.alpaca.markets"})
 
+    def test_paper_order_submission_requires_alpha_vantage_earnings_key(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "ALPHA_VANTAGE_API_KEY"):
+            Settings.from_env(
+                {
+                    "APP_ENV": "paper",
+                    "PROVIDER_CONNECTIVITY_ENABLED": "true",
+                    "PAPER_ORDER_SUBMISSION_ENABLED": "true",
+                    "MASSIVE_API_KEY": "configured",
+                    "ALPACA_PAPER_API_KEY": "configured",
+                    "ALPACA_PAPER_API_SECRET": "configured",
+                }
+            )
+
     def test_delayed_activation_feed_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "real-time equity feed"):
             Settings.from_env({"ALPACA_MARKET_DATA_FEED": "delayed_sip"})
@@ -87,6 +101,8 @@ class SettingsTest(unittest.TestCase):
             Settings.from_env({"MASSIVE_BASE_URL": "https://example.invalid"})
         with self.assertRaisesRegex(ConfigurationError, "OpenAI"):
             Settings.from_env({"OPENAI_BASE_URL": "https://example.invalid/v1"})
+        with self.assertRaisesRegex(ConfigurationError, "Alpha Vantage"):
+            Settings.from_env({"ALPHA_VANTAGE_BASE_URL": "https://example.invalid"})
 
     def test_invalid_boolean_error_does_not_echo_value(self) -> None:
         secret_like_value = "not-a-bool-secret"
@@ -150,11 +166,16 @@ class SettingsTest(unittest.TestCase):
 
     def test_safe_summary_never_returns_secret_values(self) -> None:
         settings = Settings.from_env(
-            {"MASSIVE_API_KEY": "super-secret", "SMTP_PASSWORD": "mail-secret"}
+            {
+                "MASSIVE_API_KEY": "super-secret",
+                "ALPHA_VANTAGE_API_KEY": "alpha-secret",
+                "SMTP_PASSWORD": "mail-secret",
+            }
         )
         self.assertEqual(settings.safe_summary()["massive_api_key"], "configured")
         self.assertNotIn("super-secret", str(settings.safe_summary()))
         self.assertNotIn("mail-secret", str(settings.safe_summary()))
+        self.assertNotIn("alpha-secret", str(settings.safe_summary()))
 
     def test_email_notifications_require_tls_and_complete_configuration(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "configuration is missing"):
