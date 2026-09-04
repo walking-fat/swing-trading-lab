@@ -15,10 +15,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol, cast
 
 import httpx
 from sqlalchemy import text
+from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
@@ -28,8 +29,19 @@ from swing_trading_assistant.paper_performance import (
     PaperPerformanceFill,
     calculate_closed_paper_trade,
 )
+from swing_trading_assistant.recommendations import (
+    RECOMMENDATION_RANKING_RULE,
+    RECOMMENDATION_SCHEMA_VERSION,
+    RECOMMENDATION_SNAPSHOT_MAX_AGE,
+    OwnerRecommendation,
+    RecommendationContractError,
+    RecommendationSnapshot,
+    canonical_positions_hash,
+    parse_recommendation_snapshot,
+)
 
-PROMPT_VERSION = "daily-paper-evidence-v8"
+PROMPT_VERSION = "daily-paper-evidence-v9"
+REPORT_SCHEMA_VERSION = "1.1"
 MINIMUM_CLOSED_PAPER_TRADES = 30
 MAX_REJECTED_FOCUS_CANDIDATES = 6
 MAX_CAPACITY_FOCUS_CANDIDATES = 6
@@ -67,6 +79,7 @@ class AdvisorReport:
     model: str
     input_tokens: int
     output_tokens: int
+    owner_recommendations: RecommendationSnapshot | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,7 +105,7 @@ class AdvisorCycleResult:
 REPORT_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "schema_version": {"type": "string", "const": "1.0"},
+        "schema_version": {"type": "string", "const": REPORT_SCHEMA_VERSION},
         "signal_session": {"type": "string"},
         "as_of": {"type": "string"},
         "executive_summary": {"type": "string"},
@@ -148,6 +161,11 @@ attention changed. State exact plan quantities and price boundaries for accepted
 or capacity-skipped candidates when supplied. Summarize repeated rejections from
 candidate_population and rejection_summary; do not enumerate symbols outside the
 explicit focus set.
+
+owner_recommendation_artifact is a deterministic, ranked, advice-only projection
+that will be copied to the owner report after your response. You may explain it,
+but never alter, contradict, reorder, add to, or omit its BUY/WATCH/HOLD/SELL
+items. Paper quantities are reference evidence, not real-account sizing.
 
 Never create a new trading signal, invent a price, change sizing, recommend or
 place a real order, claim profitability, or promote a strategy. Copy the
@@ -359,9 +377,14 @@ class PostgresAdvisorRepository:
                 session.execute(
                     text(
                         """
-                    SELECT instrument.symbol, plan.state, plan.entry_trigger,
+                    SELECT plan.id AS plan_id, instrument.symbol, plan.state, plan.entry_trigger,
                            plan.maximum_entry, plan.initial_stop, plan.quantity,
                            plan.valid_from, plan.expires_at, plan.published_at,
+                           EXISTS (
+                             SELECT 1 FROM order_intents intent
+                             WHERE intent.trade_plan_id = plan.id
+                               AND intent.purpose = 'ENTRY'
+                           ) AS has_entry_intent,
                            lifecycle.action AS lifecycle_action,
                            lifecycle.event_data->'reason_codes' AS lifecycle_reason_codes,
                            lifecycle.occurred_at AS lifecycle_occurred_at
@@ -532,24 +555,81 @@ class PostgresAdvisorRepository:
                 .mappings()
                 .all()
             )
-            positions = (
+            checkpoint = (
                 session.execute(
                     text(
                         """
-                    SELECT instrument.symbol, position.quantity, position.average_entry,
-                           position.observed_at
-                    FROM positions position
-                    JOIN portfolios portfolio ON portfolio.id = position.portfolio_id
-                    JOIN instruments instrument ON instrument.id = position.instrument_id
+                    SELECT checkpoint.id AS checkpoint_id, checkpoint.status,
+                           checkpoint.broker, checkpoint.broker_observed_at,
+                           checkpoint.recorded_at, checkpoint.actual_positions,
+                           snapshot.id AS position_snapshot_id,
+                           snapshot.is_complete AS position_snapshot_complete,
+                           snapshot.broker AS position_snapshot_broker,
+                           snapshot.broker_observed_at AS position_snapshot_observed_at
+                    FROM paper_broker_checkpoints checkpoint
+                    JOIN portfolios portfolio ON portfolio.id = checkpoint.portfolio_id
+                    JOIN paper_position_snapshots snapshot
+                      ON snapshot.id = checkpoint.position_snapshot_id
+                     AND snapshot.portfolio_id = checkpoint.portfolio_id
                     WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
-                      AND position.quantity <> 0
-                    ORDER BY instrument.symbol
+                    ORDER BY checkpoint.broker_observed_at DESC, checkpoint.id DESC
+                    LIMIT 1
                     """
                     )
                 )
                 .mappings()
-                .all()
+                .one_or_none()
             )
+            positions: Sequence[RowMapping] = ()
+            if checkpoint is not None:
+                positions = (
+                    session.execute(
+                        text(
+                            """
+                        SELECT instrument.symbol, item.quantity, item.average_entry,
+                               item.available_quantity,
+                               active_plan.id AS plan_id,
+                               active_plan.state AS plan_state,
+                               active_plan.initial_stop,
+                               active_plan.valid_from, active_plan.expires_at,
+                               exit_state.id AS exit_event_id,
+                               exit_state.phase AS exit_phase,
+                               exit_state.discrepancy_codes AS exit_discrepancy_codes
+                        FROM paper_broker_checkpoints checkpoint
+                        JOIN paper_position_snapshots snapshot
+                          ON snapshot.id = checkpoint.position_snapshot_id
+                         AND snapshot.portfolio_id = checkpoint.portfolio_id
+                        JOIN paper_position_snapshot_items item
+                          ON item.snapshot_id = snapshot.id
+                        JOIN instruments instrument ON instrument.id = item.instrument_id
+                        LEFT JOIN LATERAL (
+                          SELECT plan.id, plan.state, plan.initial_stop,
+                                 plan.valid_from, plan.expires_at
+                          FROM trade_plans plan
+                          JOIN signals signal ON signal.id = plan.signal_id
+                          WHERE signal.instrument_id = item.instrument_id
+                            AND plan.portfolio = 'CHAMPION_PAPER'
+                            AND plan.state NOT IN ('CLOSED', 'CANCELED', 'EXPIRED')
+                          ORDER BY plan.published_at DESC, plan.id DESC
+                          LIMIT 1
+                        ) active_plan ON true
+                        LEFT JOIN LATERAL (
+                          SELECT event.id, event.phase, event.discrepancy_codes
+                          FROM paper_exit_events event
+                          WHERE event.trade_plan_id = active_plan.id
+                          ORDER BY event.event_version DESC, event.id DESC
+                          LIMIT 1
+                        ) exit_state ON true
+                        WHERE checkpoint.id = :checkpoint_id
+                          AND item.quantity <> 0
+                        ORDER BY instrument.symbol
+                        """
+                        ),
+                        {"checkpoint_id": checkpoint["checkpoint_id"]},
+                    )
+                    .mappings()
+                    .all()
+                )
 
         as_of = latest["as_of"]
         if not isinstance(as_of, datetime) or as_of.tzinfo is None:
@@ -656,6 +736,13 @@ class PostgresAdvisorRepository:
                 and int(performance["incomplete_executed_trade_count"]) == 0
             ),
         }
+        recommendation_artifact = _build_owner_recommendation_artifact(
+            candidates=candidates,
+            plans=[dict(row) for row in plans],
+            positions=[dict(row) for row in positions],
+            checkpoint=dict(checkpoint) if checkpoint is not None else None,
+            as_of=snapshot_at,
+        )
         facts: dict[str, Any] = {
             "schema_version": "1.0",
             "signal_session": signal_session.isoformat(),
@@ -712,6 +799,7 @@ class PostgresAdvisorRepository:
             "paper_performance": performance_brief,
             "published_plans": [_json_safe_mapping(dict(row)) for row in plans],
             "open_internal_positions": [_json_safe_mapping(dict(row)) for row in positions],
+            "owner_recommendation_artifact": recommendation_artifact.as_json_value(),
             "analysis_limits": {
                 "minimum_closed_paper_trades_for_strategy_change_review": (
                     MINIMUM_CLOSED_PAPER_TRADES
@@ -986,6 +1074,385 @@ def _select_notable_candidates(
     return [*accepted, *capacity, *rejected]
 
 
+def _build_owner_recommendation_artifact(
+    *,
+    candidates: Sequence[Mapping[str, Any]],
+    plans: Sequence[Mapping[str, Any]],
+    positions: Sequence[Mapping[str, Any]],
+    checkpoint: Mapping[str, Any] | None,
+    as_of: datetime,
+) -> RecommendationSnapshot:
+    """Build a complete, ranked, advice-only view without model discretion.
+
+    Every open Paper position and every current nonterminal Paper plan appears
+    exactly once. Capacity-skipped deterministic setups are retained as WATCH
+    items. Closed/canceled/expired plans and rejected setups are intentionally
+    omitted because they do not support an owner action.
+    """
+    if as_of.tzinfo is None:
+        raise AdvisorError("Owner recommendation timestamp must be timezone-aware.")
+    generated_at = as_of.astimezone(UTC)
+    checkpoint_reasons_list = list(
+        _checkpoint_evidence_reasons(checkpoint=checkpoint, as_of=generated_at)
+    )
+    checkpoint_positions_hash: str | None = None
+    if checkpoint is not None:
+        try:
+            checkpoint_positions_hash = canonical_positions_hash(
+                checkpoint.get("actual_positions")
+            )
+        except RecommendationContractError:
+            checkpoint_reasons_list.append("CHECKPOINT_ACTUAL_POSITIONS_INVALID")
+    checkpoint_reasons = tuple(dict.fromkeys(checkpoint_reasons_list))
+    checkpoint_verified = not checkpoint_reasons
+    checkpoint_observed_at = (
+        _required_timestamp(checkpoint.get("broker_observed_at"))
+        if checkpoint is not None
+        else None
+    )
+    valid_until = (
+        checkpoint_observed_at + RECOMMENDATION_SNAPSHOT_MAX_AGE
+        if checkpoint_observed_at is not None
+        else generated_at
+    )
+    candidate_by_symbol = {str(item["symbol"]): item for item in candidates}
+    position_symbols = {str(item["symbol"]) for item in positions}
+    nonterminal_plan_states = {
+        "PUBLISHED_NO_SUBMISSION",
+        "ACTIVE",
+        "SUBMITTING",
+        "ACKNOWLEDGED",
+        "PARTIALLY_FILLED",
+        "FILLED",
+        "PROTECTED",
+    }
+    plan_symbols = {
+        str(item["symbol"])
+        for item in plans
+        if str(item["state"]) in nonterminal_plan_states
+    }
+    drafts: list[tuple[tuple[object, ...], OwnerRecommendation]] = []
+
+    for position in positions:
+        symbol = str(position["symbol"])
+        phase_value = position.get("exit_phase")
+        phase = str(phase_value or "UNAVAILABLE")
+        discrepancies = position.get("exit_discrepancy_codes")
+        reasons = list(checkpoint_reasons)
+        if position.get("plan_id") is None:
+            reasons.append("ACTIVE_PLAN_MISSING")
+        if position.get("initial_stop") is None:
+            reasons.append("ACTIVE_PLAN_STOP_MISSING")
+        if position.get("exit_event_id") is None or phase_value is None:
+            reasons.append("EXIT_LIFECYCLE_MISSING")
+        if discrepancies:
+            reasons.append("EXIT_LIFECYCLE_DISCREPANCY")
+        verified_phase = phase in {
+            "INITIAL_PROTECTION",
+            "FIRST_REDUCTION_PENDING",
+            "RUNNER",
+            "RUNNER_STOP_PENDING",
+            "FULL_EXIT_PENDING",
+            "PROTECTIVE_EXIT_PENDING",
+        }
+        if not verified_phase:
+            reasons.append("EXIT_LIFECYCLE_UNVERIFIED")
+        reasons = list(dict.fromkeys(reasons))
+        if reasons:
+            action = "WATCH"
+            evidence_status = "UNVERIFIED"
+            rationale = (
+                "Paper position evidence is incomplete, stale, or inconsistent; "
+                "take no real-account action until a fresh reconciliation."
+            )
+        elif phase in {"FULL_EXIT_PENDING", "PROTECTIVE_EXIT_PENDING"}:
+            action = "SELL"
+            evidence_status = "VERIFIED"
+            rationale = (
+                f"Paper exit lifecycle is {phase}; review a manual sell. "
+                "No real order is sent."
+            )
+        else:
+            action = "HOLD"
+            evidence_status = "VERIFIED"
+            rationale = (
+                f"Paper position remains open in lifecycle {phase}; monitor its "
+                "deterministic stop and exit rules."
+            )
+        recommendation = OwnerRecommendation(
+            rank=1,
+            action=cast(Literal["BUY", "WATCH", "HOLD", "SELL"], action),
+            evidence_status=cast(
+                Literal["VERIFIED", "UNVERIFIED"], evidence_status
+            ),
+            evidence_reasons=tuple(reasons),
+            symbol=symbol,
+            rationale=rationale,
+            paper_quantity_reference=_optional_string(position.get("quantity")),
+            average_entry=_optional_string(position.get("average_entry")),
+            entry_trigger=None,
+            maximum_entry=None,
+            initial_stop=_optional_string(position.get("initial_stop")),
+            valid_from=_optional_timestamp(position.get("valid_from")),
+            expires_at=_optional_timestamp(position.get("expires_at")),
+            plan_id=_optional_uuid(position.get("plan_id")),
+            exit_event_id=_optional_uuid(position.get("exit_event_id")),
+        )
+        drafts.append(
+            (
+                (
+                    _owner_action_priority(action),
+                    *_candidate_priority(symbol, candidate_by_symbol),
+                ),
+                recommendation,
+            )
+        )
+
+    included_plan_count = 0
+    for plan in plans:
+        symbol = str(plan["symbol"])
+        state = str(plan["state"])
+        if symbol in position_symbols or state not in nonterminal_plan_states:
+            continue
+        included_plan_count += 1
+        reasons = list(checkpoint_reasons)
+        if plan.get("plan_id") is None:
+            reasons.append("PLAN_ID_MISSING")
+        if plan.get("initial_stop") is None:
+            reasons.append("PLAN_STOP_MISSING")
+        if bool(plan.get("has_entry_intent")) and state == "PUBLISHED_NO_SUBMISSION":
+            reasons.append("PLAN_ENTRY_LIFECYCLE_CONFLICT")
+        if reasons:
+            action = "WATCH"
+            evidence_status = "UNVERIFIED"
+            rationale = (
+                "Paper plan evidence is incomplete, stale, or inconsistent; take no "
+                "real-account action until a fresh reconciliation."
+            )
+        elif state == "PUBLISHED_NO_SUBMISSION":
+            valid_from = _required_timestamp(plan.get("valid_from"))
+            expires_at = _required_timestamp(plan.get("expires_at"))
+            if expires_at <= generated_at:
+                action = "WATCH"
+                evidence_status = "UNVERIFIED"
+                reasons.append("PLAN_ENTRY_WINDOW_EXPIRED")
+                rationale = (
+                    "Published Paper plan is past its entry expiry but still marked "
+                    "nonterminal; wait for lifecycle reconciliation."
+                )
+            elif valid_from > generated_at:
+                action = "BUY"
+                evidence_status = "VERIFIED"
+                rationale = (
+                    "Conditional manual buy only during the upcoming published Paper "
+                    "entry window; no real order is sent."
+                )
+            else:
+                action = "BUY"
+                evidence_status = "VERIFIED"
+                rationale = (
+                    "Conditional manual buy only inside the active published Paper "
+                    "entry range; no real order is sent."
+                )
+        else:
+            action = "WATCH"
+            evidence_status = "VERIFIED"
+            rationale = (
+                f"Paper plan is already in lifecycle {state}; do not duplicate it "
+                "in a real account while execution evidence is unresolved."
+            )
+        recommendation = OwnerRecommendation(
+            rank=1,
+            action=cast(Literal["BUY", "WATCH", "HOLD", "SELL"], action),
+            evidence_status=cast(
+                Literal["VERIFIED", "UNVERIFIED"], evidence_status
+            ),
+            evidence_reasons=tuple(reasons),
+            symbol=symbol,
+            rationale=rationale,
+            paper_quantity_reference=_optional_string(plan.get("quantity")),
+            average_entry=None,
+            entry_trigger=_optional_string(plan.get("entry_trigger")),
+            maximum_entry=_optional_string(plan.get("maximum_entry")),
+            initial_stop=_optional_string(plan.get("initial_stop")),
+            valid_from=_optional_timestamp(plan.get("valid_from")),
+            expires_at=_optional_timestamp(plan.get("expires_at")),
+            plan_id=_optional_uuid(plan.get("plan_id")),
+            exit_event_id=None,
+        )
+        drafts.append(
+            (
+                (
+                    _owner_action_priority(action),
+                    *_candidate_priority(symbol, candidate_by_symbol),
+                ),
+                recommendation,
+            )
+        )
+
+    capacity_count = 0
+    for candidate in candidates:
+        symbol = str(candidate["symbol"])
+        if (
+            candidate.get("deterministic_status") != "CAPACITY_SKIPPED"
+            or symbol in position_symbols
+            or symbol in plan_symbols
+        ):
+            continue
+        capacity_count += 1
+        setup = candidate.get("candidate")
+        setup_value = setup if isinstance(setup, Mapping) else {}
+        recommendation = OwnerRecommendation(
+            rank=1,
+            action="WATCH",
+            evidence_status="VERIFIED" if checkpoint_verified else "UNVERIFIED",
+            evidence_reasons=tuple(checkpoint_reasons),
+            symbol=symbol,
+            rationale=(
+                "Deterministic setup qualified but portfolio capacity rejected it; "
+                "watch only, with no published quantity or real order."
+            ),
+            paper_quantity_reference=None,
+            average_entry=None,
+            entry_trigger=_optional_string(setup_value.get("entry_trigger")),
+            maximum_entry=_optional_string(setup_value.get("maximum_entry")),
+            initial_stop=_optional_string(setup_value.get("initial_stop")),
+            valid_from=None,
+            expires_at=None,
+            plan_id=None,
+            exit_event_id=None,
+        )
+        drafts.append(
+            (
+                (
+                    _owner_action_priority("WATCH"),
+                    *_candidate_priority(symbol, candidate_by_symbol),
+                ),
+                recommendation,
+            )
+        )
+
+    drafts.sort(key=lambda item: item[0])
+    ranked = [
+        OwnerRecommendation(
+            rank=index,
+            action=item.action,
+            evidence_status=item.evidence_status,
+            evidence_reasons=item.evidence_reasons,
+            symbol=item.symbol,
+            rationale=item.rationale,
+            paper_quantity_reference=item.paper_quantity_reference,
+            average_entry=item.average_entry,
+            entry_trigger=item.entry_trigger,
+            maximum_entry=item.maximum_entry,
+            initial_stop=item.initial_stop,
+            valid_from=item.valid_from,
+            expires_at=item.expires_at,
+            plan_id=item.plan_id,
+            exit_event_id=item.exit_event_id,
+        )
+        for index, (_, item) in enumerate(drafts, 1)
+    ]
+    return RecommendationSnapshot(
+        schema_version=RECOMMENDATION_SCHEMA_VERSION,
+        generated_at=generated_at,
+        valid_until=valid_until,
+        checkpoint_id=(
+            _optional_uuid(checkpoint.get("checkpoint_id"))
+            if checkpoint is not None
+            else None
+        ),
+        checkpoint_observed_at=(
+            checkpoint_observed_at if checkpoint_observed_at is not None else None
+        ),
+        checkpoint_actual_positions_hash=checkpoint_positions_hash,
+        evidence_status="VERIFIED" if checkpoint_verified else "UNVERIFIED",
+        evidence_reasons=tuple(checkpoint_reasons),
+        open_paper_positions=len(positions),
+        nonterminal_current_session_plans=included_plan_count,
+        capacity_skipped_setups=capacity_count,
+        ranking_rule=RECOMMENDATION_RANKING_RULE,
+        real_account_execution="MANUAL_ONLY",
+        real_account_sizing="REFERENCE_ONLY",
+        items=tuple(ranked),
+    )
+
+
+def _checkpoint_evidence_reasons(
+    *, checkpoint: Mapping[str, Any] | None, as_of: datetime
+) -> tuple[str, ...]:
+    if checkpoint is None:
+        return ("BROKER_CHECKPOINT_MISSING",)
+    reasons: list[str] = []
+    observed_at = _required_timestamp(checkpoint.get("broker_observed_at"))
+    snapshot_observed_at = _required_timestamp(
+        checkpoint.get("position_snapshot_observed_at")
+    )
+    if checkpoint.get("status") != "CLEAR":
+        reasons.append("BROKER_CHECKPOINT_NOT_CLEAR")
+    if checkpoint.get("broker") != "ALPACA_PAPER":
+        reasons.append("BROKER_CHECKPOINT_WRONG_BROKER")
+    if checkpoint.get("position_snapshot_complete") is not True:
+        reasons.append("POSITION_SNAPSHOT_INCOMPLETE")
+    if checkpoint.get("position_snapshot_broker") != "ALPACA_PAPER":
+        reasons.append("POSITION_SNAPSHOT_WRONG_BROKER")
+    if snapshot_observed_at != observed_at:
+        reasons.append("POSITION_SNAPSHOT_CHECKPOINT_TIME_MISMATCH")
+    if observed_at > as_of:
+        reasons.append("BROKER_CHECKPOINT_FROM_FUTURE")
+    elif observed_at + RECOMMENDATION_SNAPSHOT_MAX_AGE <= as_of:
+        reasons.append("BROKER_CHECKPOINT_STALE")
+    return tuple(reasons)
+
+
+def _owner_action_priority(action: str) -> int:
+    return {"SELL": 0, "BUY": 1, "HOLD": 2, "WATCH": 3}[action]
+
+
+def _candidate_priority(
+    symbol: str, candidates: Mapping[str, Mapping[str, Any]]
+) -> tuple[Decimal, int, Decimal, Decimal, str]:
+    candidate = candidates.get(symbol, {})
+    diagnostics = candidate.get("decision_diagnostics")
+    priority = diagnostics.get("priority") if isinstance(diagnostics, Mapping) else None
+    values = priority if isinstance(priority, Mapping) else {}
+    try:
+        excess_return = Decimal(str(values.get("excess_return_vs_qqq_20", "-Infinity")))
+        confirmations = int(values.get("confirmation_count", -1))
+        stop_distance = Decimal(str(values.get("stop_distance_fraction", "Infinity")))
+        liquidity = Decimal(str(values.get("median_dollar_volume_20", "-Infinity")))
+    except (ArithmeticError, TypeError, ValueError) as error:
+        raise AdvisorError("Candidate recommendation priority is malformed.") from error
+    return (-excess_return, -confirmations, stop_distance, -liquidity, symbol)
+
+
+def _optional_string(value: object) -> str | None:
+    return None if value is None else str(value)
+
+
+def _optional_timestamp(value: object) -> datetime | None:
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise AdvisorError("Recommendation timestamp is invalid.")
+    return value.astimezone(UTC)
+
+
+def _optional_uuid(value: object) -> uuid.UUID | None:
+    if value is None:
+        return None
+    try:
+        return uuid.UUID(str(value))
+    except ValueError as error:
+        raise AdvisorError("Recommendation evidence UUID is invalid.") from error
+
+
+def _required_timestamp(value: object) -> datetime:
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise AdvisorError("Recommendation plan timestamp is invalid.")
+    return value.astimezone(UTC)
+
+
 def _paper_performance_facts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Aggregate only reconciled closed trades from immutable Paper fill rows."""
     grouped: dict[str, list[Mapping[str, Any]]] = {}
@@ -1170,7 +1637,7 @@ def _validated_report(
     required = set(REPORT_SCHEMA["required"])
     if not isinstance(value, dict) or set(value) != required:
         raise AdvisorError("Advisor report fields do not match the schema.")
-    if value["schema_version"] != "1.0":
+    if value["schema_version"] != REPORT_SCHEMA_VERSION:
         raise AdvisorError("Advisor report schema version is invalid.")
     if value["signal_session"] != expected_session or value["as_of"] != expected_as_of:
         raise AdvisorError("Advisor report identity does not match its evidence.")
@@ -1230,7 +1697,7 @@ def _validated_report(
     if not isinstance(usage, dict):
         raise AdvisorError("Advisor response is missing token usage.")
     return AdvisorReport(
-        schema_version="1.0",
+        schema_version=REPORT_SCHEMA_VERSION,
         signal_session=expected_session,
         as_of=expected_as_of,
         executive_summary=_nonempty_string(
@@ -1272,6 +1739,7 @@ def _validated_report(
         model=model,
         input_tokens=_token_count(usage, "input_tokens"),
         output_tokens=_token_count(usage, "output_tokens"),
+        owner_recommendations=_validated_owner_recommendations(facts),
     )
 
 
@@ -1279,7 +1747,20 @@ def _report_value(report: AdvisorReport) -> dict[str, Any]:
     value = asdict(report)
     for key in ("response_id", "model", "input_tokens", "output_tokens"):
         value.pop(key)
+    if report.owner_recommendations is not None:
+        value["owner_recommendations"] = report.owner_recommendations.as_json_value()
     return value
+
+
+def _validated_owner_recommendations(
+    facts: Mapping[str, Any],
+) -> RecommendationSnapshot:
+    try:
+        return parse_recommendation_snapshot(
+            facts.get("owner_recommendation_artifact")
+        )
+    except RecommendationContractError as error:
+        raise AdvisorError("Owner recommendation artifact is invalid.") from error
 
 
 def _nonempty_string(value: Any, field: str, *, max_length: int | None = None) -> str:

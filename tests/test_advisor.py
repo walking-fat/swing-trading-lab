@@ -13,14 +13,37 @@ from swing_trading_assistant.advisor import (
     AdvisorReport,
     CandidateNote,
     OpenAIAdvisorClient,
+    _build_owner_recommendation_artifact,
     _candidate_fact,
     _paper_performance_facts,
     _select_notable_candidates,
+    _validated_owner_recommendations,
     run_advisor_cycle,
 )
 from swing_trading_assistant.config import Settings
+from swing_trading_assistant.recommendations import canonical_positions_hash
 
 NOW = datetime(2026, 9, 3, 21, 0, tzinfo=UTC)
+
+
+def _empty_recommendation_snapshot() -> dict[str, object]:
+    return {
+        "schema_version": "owner-recommendations-v1",
+        "generated_at": "2026-09-03T20:00:00Z",
+        "valid_until": "2026-09-03T20:10:00Z",
+        "checkpoint_id": str(uuid.UUID(int=1)),
+        "checkpoint_observed_at": "2026-09-03T20:00:00Z",
+        "checkpoint_actual_positions_hash": canonical_positions_hash({}),
+        "evidence_status": "VERIFIED",
+        "evidence_reasons": [],
+        "open_paper_positions": 0,
+        "nonterminal_current_session_plans": 0,
+        "capacity_skipped_setups": 0,
+        "ranking_rule": "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;STRATEGY_PRIORITY;SYMBOL",
+        "real_account_execution": "MANUAL_ONLY",
+        "real_account_sizing": "REFERENCE_ONLY",
+        "items": [],
+    }
 
 
 def _facts(*, sufficient: bool = False) -> dict[str, object]:
@@ -63,6 +86,7 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
             {"symbol": "SPY", "deterministic_status": "REJECTED"},
         ],
         "rejection_summary": {"total": 1, "reason_counts": {"NO_SETUP": 1}},
+        "owner_recommendation_artifact": _empty_recommendation_snapshot(),
     }
 
 
@@ -79,7 +103,7 @@ def _source(*, sufficient: bool = False) -> AdvisorInput:
 
 def _report_json(*, sufficient: bool = False) -> dict[str, object]:
     return {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "signal_session": "2026-09-02",
         "as_of": "2026-09-03T20:00:00Z",
         "executive_summary": "One deterministic setup was published.",
@@ -257,6 +281,233 @@ def test_daily_report_focus_keeps_actions_and_bounds_rejected_detail() -> None:
     assert all(len(item["rejection_reasons"]) <= 2 for item in rejected)
 
 
+def test_owner_recommendations_are_complete_ranked_and_never_create_real_authority() -> None:
+    as_of = datetime(2026, 9, 4, 20, tzinfo=UTC)
+    checkpoint = {
+        "checkpoint_id": uuid.UUID(int=10),
+        "status": "CLEAR",
+        "broker": "ALPACA_PAPER",
+        "broker_observed_at": as_of,
+        "recorded_at": as_of,
+        "position_snapshot_id": uuid.UUID(int=11),
+        "position_snapshot_complete": True,
+        "position_snapshot_broker": "ALPACA_PAPER",
+        "position_snapshot_observed_at": as_of,
+        "actual_positions": {
+            str(uuid.UUID(int=31)): "5",
+            str(uuid.UUID(int=32)): "7",
+        },
+    }
+    plan_ids = {
+        symbol: uuid.uuid5(uuid.NAMESPACE_DNS, symbol)
+        for symbol in ("BUY1", "SELL1", "STALE", "HOLD1")
+    }
+    exit_ids = {
+        symbol: uuid.uuid5(uuid.NAMESPACE_URL, symbol)
+        for symbol in ("SELL1", "HOLD1")
+    }
+
+    def candidate(
+        symbol: str, status: str, excess_return: str
+    ) -> dict[str, object]:
+        return {
+            "symbol": symbol,
+            "deterministic_status": status,
+            "candidate": {
+                "entry_trigger": "100.00",
+                "maximum_entry": "102.00",
+                "initial_stop": "95.00",
+            },
+            "decision_diagnostics": {
+                "priority": {
+                    "excess_return_vs_qqq_20": excess_return,
+                    "confirmation_count": 2,
+                    "stop_distance_fraction": "0.05",
+                    "median_dollar_volume_20": "500000000",
+                }
+            },
+        }
+
+    plans = [
+        {
+            "plan_id": plan_ids["BUY1"],
+            "symbol": "BUY1",
+            "state": "PUBLISHED_NO_SUBMISSION",
+            "quantity": 10,
+            "entry_trigger": Decimal("100"),
+            "maximum_entry": Decimal("102"),
+            "initial_stop": Decimal("95"),
+            "valid_from": as_of,
+            "expires_at": datetime(2026, 9, 8, 20, tzinfo=UTC),
+            "has_entry_intent": False,
+        },
+        {
+            "plan_id": plan_ids["SELL1"],
+            "symbol": "SELL1",
+            "state": "ACTIVE",
+            "quantity": 5,
+            "entry_trigger": Decimal("50"),
+            "maximum_entry": Decimal("51"),
+            "initial_stop": Decimal("47"),
+            "valid_from": as_of,
+            "expires_at": datetime(2026, 9, 8, 20, tzinfo=UTC),
+            "has_entry_intent": True,
+        },
+        {
+            "plan_id": plan_ids["STALE"],
+            "symbol": "STALE",
+            "state": "PUBLISHED_NO_SUBMISSION",
+            "quantity": 4,
+            "entry_trigger": Decimal("80"),
+            "maximum_entry": Decimal("81"),
+            "initial_stop": Decimal("77"),
+            "valid_from": datetime(2026, 9, 2, 20, tzinfo=UTC),
+            "expires_at": datetime(2026, 9, 3, 20, tzinfo=UTC),
+            "has_entry_intent": False,
+        },
+        {"symbol": "OLD", "state": "CANCELED"},
+    ]
+    positions = [
+        {
+            "plan_id": plan_ids["SELL1"],
+            "symbol": "SELL1",
+            "quantity": Decimal("5"),
+            "average_entry": Decimal("50.25"),
+            "initial_stop": Decimal("47"),
+            "valid_from": as_of,
+            "expires_at": datetime(2026, 9, 8, 20, tzinfo=UTC),
+            "exit_phase": "FULL_EXIT_PENDING",
+            "exit_event_id": exit_ids["SELL1"],
+            "exit_discrepancy_codes": [],
+        },
+        {
+            "plan_id": plan_ids["HOLD1"],
+            "plan_state": "ACTIVE",
+            "symbol": "HOLD1",
+            "quantity": Decimal("7"),
+            "average_entry": Decimal("75.50"),
+            "initial_stop": Decimal("70"),
+            "valid_from": as_of,
+            "expires_at": datetime(2026, 9, 8, 20, tzinfo=UTC),
+            "exit_phase": "RUNNER",
+            "exit_event_id": exit_ids["HOLD1"],
+            "exit_discrepancy_codes": [],
+        },
+    ]
+    artifact = _build_owner_recommendation_artifact(
+        candidates=[
+            candidate("SELL1", "ACCEPTED", "0.01"),
+            candidate("BUY1", "ACCEPTED", "0.03"),
+            candidate("HOLD1", "ACCEPTED", "0.02"),
+            candidate("STALE", "ACCEPTED", "0.05"),
+            candidate("WATCH1", "CAPACITY_SKIPPED", "0.04"),
+            candidate("NOPE", "REJECTED", "0.50"),
+        ],
+        plans=plans,
+        positions=positions,
+        checkpoint=checkpoint,
+        as_of=as_of,
+    )
+
+    assert artifact.real_account_execution == "MANUAL_ONLY"
+    assert artifact.real_account_sizing == "REFERENCE_ONLY"
+    assert artifact.open_paper_positions == 2
+    assert artifact.nonterminal_current_session_plans == 2
+    assert artifact.capacity_skipped_setups == 1
+    items = artifact.items
+    assert [(item.rank, item.action, item.symbol) for item in items] == [
+        (1, "SELL", "SELL1"),
+        (2, "BUY", "BUY1"),
+        (3, "HOLD", "HOLD1"),
+        (4, "WATCH", "STALE"),
+        (5, "WATCH", "WATCH1"),
+    ]
+    assert items[0].average_entry == "50.25"
+    assert items[1].paper_quantity_reference == "10"
+    assert items[3].rationale.startswith("Published Paper plan is past")
+    assert items[3].evidence_status == "UNVERIFIED"
+    assert items[4].paper_quantity_reference is None
+    assert "no real order is sent" in items[1].rationale
+
+    artifact_dict = artifact.as_json_value()
+    validated = _validated_owner_recommendations(
+        {"owner_recommendation_artifact": artifact_dict}
+    )
+    assert [(item.rank, item.action, item.symbol) for item in validated.items] == [
+        (1, "SELL", "SELL1"),
+        (2, "BUY", "BUY1"),
+        (3, "HOLD", "HOLD1"),
+        (4, "WATCH", "STALE"),
+        (5, "WATCH", "WATCH1"),
+    ]
+
+    artifact_dict["items"][0]["rank"] = 2
+    try:
+        _validated_owner_recommendations({"owner_recommendation_artifact": artifact_dict})
+    except AdvisorError as error:
+        assert "artifact is invalid" in str(error)
+    else:
+        raise AssertionError("Recommendation rank corruption must fail closed")
+
+
+def test_owner_recommendations_fail_closed_on_unverified_plan_evidence() -> None:
+    as_of = datetime(2026, 9, 4, 20, tzinfo=UTC)
+    good_checkpoint: dict[str, object] = {
+        "checkpoint_id": uuid.UUID(int=20),
+        "status": "CLEAR",
+        "broker": "ALPACA_PAPER",
+        "broker_observed_at": as_of,
+        "recorded_at": as_of,
+        "position_snapshot_id": uuid.UUID(int=21),
+        "position_snapshot_complete": True,
+        "position_snapshot_broker": "ALPACA_PAPER",
+        "position_snapshot_observed_at": as_of,
+        "actual_positions": {},
+    }
+    good_plan: dict[str, object] = {
+        "plan_id": uuid.UUID(int=22),
+        "symbol": "AAA",
+        "state": "PUBLISHED_NO_SUBMISSION",
+        "quantity": 10,
+        "entry_trigger": Decimal("100"),
+        "maximum_entry": Decimal("102"),
+        "initial_stop": Decimal("95"),
+        "valid_from": as_of,
+        "expires_at": datetime(2026, 9, 8, 20, tzinfo=UTC),
+        "has_entry_intent": False,
+    }
+    cases: list[tuple[dict[str, object] | None, dict[str, object], str]] = [
+        (None, good_plan, "BROKER_CHECKPOINT_MISSING"),
+        (
+            {**good_checkpoint, "broker_observed_at": as_of.replace(hour=19),
+             "position_snapshot_observed_at": as_of.replace(hour=19)},
+            good_plan,
+            "BROKER_CHECKPOINT_STALE",
+        ),
+        (
+            {**good_checkpoint, "position_snapshot_complete": False},
+            good_plan,
+            "POSITION_SNAPSHOT_INCOMPLETE",
+        ),
+        (good_checkpoint, {**good_plan, "plan_id": None}, "PLAN_ID_MISSING"),
+        (good_checkpoint, {**good_plan, "initial_stop": None}, "PLAN_STOP_MISSING"),
+    ]
+
+    for checkpoint, plan, expected_reason in cases:
+        artifact = _build_owner_recommendation_artifact(
+            candidates=[],
+            plans=[plan],
+            positions=[],
+            checkpoint=checkpoint,
+            as_of=as_of,
+        )
+
+        assert len(artifact.items) == 1
+        assert artifact.items[0].action == "WATCH"
+        assert artifact.items[0].evidence_status == "UNVERIFIED"
+        assert expected_reason in artifact.items[0].evidence_reasons
+
+
 def test_openai_advisor_cannot_widen_deterministic_sample_gate() -> None:
     def handler(_: httpx.Request) -> httpx.Response:
         return httpx.Response(
@@ -307,7 +558,7 @@ class _Repository:
 class _Client:
     def analyze(self, source: AdvisorInput) -> AdvisorReport:
         return AdvisorReport(
-            schema_version="1.0",
+            schema_version="1.1",
             signal_session=source.signal_session.isoformat(),
             as_of="2026-09-03T20:00:00Z",
             executive_summary="Summary",

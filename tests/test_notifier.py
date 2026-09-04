@@ -19,6 +19,11 @@ from swing_trading_assistant.notifier import (
     render_strategy_activation_email,
     run_notification_cycle,
 )
+from swing_trading_assistant.recommendations import (
+    canonical_positions_hash,
+    parse_recommendation_snapshot,
+    recommendation_snapshot_is_current,
+)
 
 
 class _Repository:
@@ -186,6 +191,288 @@ def test_advisor_email_is_a_bounded_digest_not_an_execution_instruction() -> Non
     assert "Full evidence: private PostgreSQL/API" in body
     assert "Paper only" in body
     assert len(body) <= 4_000
+
+
+def test_advisor_email_uses_deterministic_ranked_manual_recommendations() -> None:
+    row: dict[str, Any] = {
+        "signal_session": date(2042, 1, 2),
+        "strategy_id": "champion-v1",
+        "strategy_version": "1.1.0",
+        "model": "test-model",
+        "prompt_version": "prompt-v1",
+        "input_tokens": 123,
+        "output_tokens": 456,
+        "report": {
+            "executive_summary": "Two owner-facing actions are supported by Paper evidence.",
+            "sample_sufficient_for_strategy_change": False,
+            "candidate_notes": [
+                {
+                    "symbol": "MODEL_ONLY",
+                    "deterministic_status": "ACCEPTED",
+                    "observation": "This model prose must not become a recommendation.",
+                }
+            ],
+            "owner_recommendations": {
+                "schema_version": "owner-recommendations-v1",
+                "generated_at": "2042-01-03T14:45:00Z",
+                "valid_until": "2042-01-03T14:55:00Z",
+                "checkpoint_id": str(uuid.UUID(int=1)),
+                "checkpoint_observed_at": "2042-01-03T14:45:00Z",
+                "checkpoint_actual_positions_hash": canonical_positions_hash({}),
+                "evidence_status": "VERIFIED",
+                "evidence_reasons": [],
+                "open_paper_positions": 1,
+                "nonterminal_current_session_plans": 1,
+                "capacity_skipped_setups": 0,
+                "ranking_rule": "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;STRATEGY_PRIORITY;SYMBOL",
+                "real_account_execution": "MANUAL_ONLY",
+                "real_account_sizing": "REFERENCE_ONLY",
+                "items": [{
+                    "rank": 1,
+                    "action": "SELL",
+                    "evidence_status": "VERIFIED",
+                    "evidence_reasons": [],
+                    "symbol": "EXIT",
+                    "rationale": "Paper exit lifecycle requires a manual review.",
+                    "paper_quantity_reference": "5",
+                    "average_entry": "50.25",
+                    "entry_trigger": None,
+                    "maximum_entry": None,
+                    "initial_stop": "47.00",
+                    "valid_from": None,
+                    "expires_at": None,
+                    "plan_id": str(uuid.UUID(int=2)),
+                    "exit_event_id": str(uuid.UUID(int=3)),
+                },
+                {
+                    "rank": 2,
+                    "action": "BUY",
+                    "evidence_status": "VERIFIED",
+                    "evidence_reasons": [],
+                    "symbol": "ENTRY",
+                    "rationale": "Conditional manual buy; no real order is sent.",
+                    "paper_quantity_reference": "10",
+                    "average_entry": None,
+                    "entry_trigger": "100.00",
+                    "maximum_entry": "102.00",
+                    "initial_stop": "95.00",
+                    "valid_from": "2042-01-03T14:45:00Z",
+                    "expires_at": "2042-01-06T20:45:00Z",
+                    "plan_id": str(uuid.UUID(int=4)),
+                    "exit_event_id": None,
+                },
+                ],
+            },
+            "strategy_observations": [],
+            "risk_observations": [],
+            "data_quality_observations": [],
+            "next_review_actions": [],
+        },
+    }
+
+    subject, body = render_advisor_email(row)
+
+    assert subject == "[Swing Paper] Daily brief — 2042-01-02"
+    assert "MANUAL RECOMMENDATIONS" in body
+    assert "Deterministic Paper evidence produced 2 ranked manual-review items" in body
+    assert "SELL 1, BUY 1" in body
+    assert "1. SELL EXIT [VERIFIED] — Paper ref 5 sh · avg 50.25 · stop 47.00" in body
+    assert "2. BUY ENTRY [VERIFIED] — Paper ref 10 sh · entry 100.00–102.00" in body
+    assert "valid from 2042-01-03T14:45:00Z" in body
+    assert "expires 2042-01-06T20:45:00Z" in body
+    assert "MODEL_ONLY" not in body
+    assert "verify real holdings and size manually" in body
+    assert "Paper quantities are reference-only" in body
+    assert "cannot send real orders" in body
+    assert body.index("MANUAL RECOMMENDATIONS") < body.index("AI CONTEXT")
+    assert body.index("AI CONTEXT") < body.index(
+        "Two owner-facing actions are supported by Paper evidence."
+    )
+    assert len(body) <= 4_000
+
+
+def test_advisor_email_downgrades_actionable_items_after_snapshot_expiry() -> None:
+    row: dict[str, Any] = {
+        "signal_session": date(2042, 1, 2),
+        "strategy_id": "champion-v1",
+        "strategy_version": "1.1.0",
+        "model": "test-model",
+        "prompt_version": "prompt-v9",
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "report": {
+            "executive_summary": "BUY ENTRY now; AI prose cannot restore stale advice.",
+            "sample_sufficient_for_strategy_change": False,
+            "candidate_notes": [],
+            "owner_recommendations": {
+                "schema_version": "owner-recommendations-v1",
+                "generated_at": "2042-01-03T14:45:00Z",
+                "valid_until": "2042-01-03T14:55:00Z",
+                "checkpoint_id": str(uuid.UUID(int=1)),
+                "checkpoint_observed_at": "2042-01-03T14:45:00Z",
+                "checkpoint_actual_positions_hash": canonical_positions_hash({}),
+                "evidence_status": "VERIFIED",
+                "evidence_reasons": [],
+                "open_paper_positions": 0,
+                "nonterminal_current_session_plans": 1,
+                "capacity_skipped_setups": 0,
+                "ranking_rule": "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;STRATEGY_PRIORITY;SYMBOL",
+                "real_account_execution": "MANUAL_ONLY",
+                "real_account_sizing": "REFERENCE_ONLY",
+                "items": [{
+                    "rank": 1,
+                    "action": "BUY",
+                    "evidence_status": "VERIFIED",
+                    "evidence_reasons": [],
+                    "symbol": "ENTRY",
+                    "rationale": "Conditional buy.",
+                    "paper_quantity_reference": "10",
+                    "average_entry": None,
+                    "entry_trigger": "100.00",
+                    "maximum_entry": "102.00",
+                    "initial_stop": "95.00",
+                    "valid_from": "2042-01-03T14:45:00Z",
+                    "expires_at": "2042-01-06T20:45:00Z",
+                    "plan_id": str(uuid.UUID(int=4)),
+                    "exit_event_id": None,
+                }],
+            },
+            "strategy_observations": [],
+            "risk_observations": [],
+            "data_quality_observations": [],
+            "next_review_actions": [],
+        },
+    }
+
+    _, body = render_advisor_email(
+        row,
+        now=datetime(2042, 1, 3, 14, 55, tzinfo=UTC),
+    )
+
+    assert "BUY ENTRY" not in body
+    assert "AI prose cannot restore stale advice" not in body
+    assert "EVIDENCE STALE" in body
+    assert "Current Paper evidence could not verify" in body
+
+
+def test_invalid_owner_artifact_never_falls_back_to_actionable_legacy_digest() -> None:
+    row: dict[str, Any] = {
+        "signal_session": date(2042, 1, 2),
+        "strategy_id": "champion-v1",
+        "strategy_version": "1.1.0",
+        "model": "test-model",
+        "prompt_version": "prompt-v9",
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "report": {
+            "executive_summary": "BUY MODEL_ONLY immediately.",
+            "candidate_notes": [
+                {"symbol": "MODEL_ONLY", "deterministic_status": "ACCEPTED"}
+            ],
+            "owner_recommendations": {"schema_version": "invalid"},
+        },
+    }
+
+    subject, body = render_advisor_email(row)
+
+    assert subject == "[Swing Paper] Evidence stale — 2042-01-02"
+    assert "EVIDENCE STALE" in body
+    assert "BUY" not in body
+    assert "MODEL_ONLY" not in body
+
+
+def test_delivery_revalidation_rejects_buy_after_plan_lifecycle_changes() -> None:
+    checkpoint_id = uuid.UUID(int=101)
+    plan_id = uuid.UUID(int=102)
+    observed_at = datetime(2042, 1, 3, 14, 50, tzinfo=UTC)
+
+    class _Result:
+        def __init__(self, value: dict[str, object]) -> None:
+            self.value = value
+
+        def mappings(self) -> _Result:
+            return self
+
+        def one_or_none(self) -> dict[str, object]:
+            return self.value
+
+        def all(self) -> list[dict[str, object]]:
+            return [self.value]
+
+    class _Session:
+        def __init__(self) -> None:
+            self.results = iter(
+                (
+                    {
+                        "id": checkpoint_id,
+                        "status": "CLEAR",
+                        "broker": "ALPACA_PAPER",
+                        "broker_observed_at": observed_at,
+                        "actual_positions": {},
+                        "position_snapshot_complete": True,
+                        "position_snapshot_broker": "ALPACA_PAPER",
+                        "position_snapshot_observed_at": observed_at,
+                    },
+                    {
+                        "id": plan_id,
+                        "state": "ACTIVE",
+                        "initial_stop": 95,
+                        "expires_at": datetime(2042, 1, 6, tzinfo=UTC),
+                        "has_entry_intent": True,
+                        "exit_event_id": None,
+                        "exit_phase": None,
+                        "exit_discrepancy_codes": None,
+                    },
+                )
+            )
+
+        def execute(self, *_: object, **__: object) -> _Result:
+            return _Result(next(self.results))
+
+    report = {
+        "owner_recommendations": {
+            "schema_version": "owner-recommendations-v1",
+            "generated_at": "2042-01-03T14:50:00Z",
+            "evidence_status": "VERIFIED",
+            "evidence_reasons": [],
+            "valid_until": "2042-01-03T15:00:00Z",
+            "checkpoint_id": str(checkpoint_id),
+            "checkpoint_observed_at": "2042-01-03T14:50:00Z",
+            "checkpoint_actual_positions_hash": canonical_positions_hash({}),
+            "open_paper_positions": 0,
+            "nonterminal_current_session_plans": 1,
+            "capacity_skipped_setups": 0,
+            "ranking_rule": "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;STRATEGY_PRIORITY;SYMBOL",
+            "real_account_execution": "MANUAL_ONLY",
+            "real_account_sizing": "REFERENCE_ONLY",
+            "items": [
+                {
+                    "rank": 1,
+                    "action": "BUY",
+                    "evidence_status": "VERIFIED",
+                    "evidence_reasons": [],
+                    "symbol": "ENTRY",
+                    "rationale": "Conditional manual buy.",
+                    "paper_quantity_reference": "10",
+                    "average_entry": None,
+                    "entry_trigger": "100",
+                    "maximum_entry": "102",
+                    "initial_stop": "95",
+                    "valid_from": "2042-01-03T14:45:00Z",
+                    "expires_at": "2042-01-06T00:00:00Z",
+                    "plan_id": str(plan_id),
+                    "exit_event_id": None,
+                }
+            ],
+        }
+    }
+
+    snapshot = parse_recommendation_snapshot(report["owner_recommendations"])
+    assert not recommendation_snapshot_is_current(
+        _Session(),  # type: ignore[arg-type]
+        snapshot,
+        now=observed_at,
+    )
 
 
 def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> None:

@@ -23,6 +23,12 @@ from swing_trading_assistant.providers import (
     MassiveFullMarketSnapshotResponse,
     MassiveTickerReferenceResponse,
 )
+from swing_trading_assistant.recommendations import (
+    canonical_positions_hash,
+    parse_recommendation_snapshot,
+    recommendation_snapshot_is_current,
+)
+from swing_trading_assistant.review import PostgresStrategyReviewRepository
 from swing_trading_assistant.strategy import promotion as strategy_promotion
 from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
 from swing_trading_assistant.strategy.backtest import EVALUATOR_VERSION, evaluate_challenger
@@ -379,6 +385,11 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
             )
         ).one()
         assert assessment == ("INSUFFICIENT", True, False)
+        review_repository = PostgresStrategyReviewRepository(factory)
+        promoted_review = review_repository.latest()
+        assert promoted_review is not None
+        assert promoted_review["activation"]["action"] == "PROMOTED"  # type: ignore[index]
+        assert promoted_review["runtime_assessment"] is not None
 
         promoted_version_id = connection.execute(
             text(
@@ -412,11 +423,21 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
                 "occurred_at": now + timedelta(minutes=3),
             },
         )
+        frozen_review = review_repository.latest()
+        assert frozen_review is not None
+        assert frozen_review["activation"]["action"] == "FROZEN"  # type: ignore[index]
+        # A prior PROMOTED assessment must never be relabeled as evidence for
+        # the newer FROZEN authority event, even though the strategy version is shared.
+        assert frozen_review["runtime_assessment"] is None
         rolled_back = governor.reconcile(now=now + timedelta(minutes=4))
         assert rolled_back.action == "ROLLED_BACK"
         release = PostgresPaperStrategyAuthority(factory).active_release()
         assert release.version == STRATEGY_VERSION
         assert release.parameter_hash == PARAMETER_HASH
+        rollback_review = review_repository.latest()
+        assert rollback_review is not None
+        assert rollback_review["activation"]["action"] == "ROLLED_BACK"  # type: ignore[index]
+        assert rollback_review["runtime_assessment"] is None
         live_grants = connection.execute(
             text(
                 "SELECT count(*) FROM paper_strategy_activation_events "
@@ -1316,6 +1337,9 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
     executed_plan_id = uuid.uuid4()
     entry_intent_id = uuid.uuid4()
     exit_intent_id = uuid.uuid4()
+    prior_signal_id = uuid.uuid4()
+    prior_plan_id = uuid.uuid4()
+    prior_exit_event_id = uuid.uuid4()
     signal_session = date(2043, 1, 2)
     created_at = datetime(2043, 1, 2, 22, tzinfo=UTC)
     try:
@@ -1599,6 +1623,193 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
                 },
             )
 
+        portfolio_id = connection.execute(
+            text(
+                """
+                INSERT INTO portfolios
+                  (id, portfolio_key, environment, broker, execution_mode,
+                   policy_version, created_at)
+                VALUES (:id, 'CHAMPION_PAPER', 'PAPER', 'ALPACA_PAPER',
+                        'JOURNAL_FIRST', 'champion-paper-3slot-v1', :created_at)
+                ON CONFLICT (portfolio_key) DO UPDATE
+                SET portfolio_key = EXCLUDED.portfolio_key
+                RETURNING id
+                """
+            ),
+            {"id": uuid.uuid4(), "created_at": created_at},
+        ).scalar_one()
+        connection.execute(
+            text(
+                """
+                INSERT INTO signals
+                  (id, instrument_id, strategy_version_id, signal_session,
+                   pivot_session, decision_snapshot, created_at, setup_key,
+                   decision_hash)
+                VALUES (:id, :instrument_id, :strategy_version_id, :signal_session,
+                        :pivot_session, '{}'::jsonb, :created_at, :setup_key,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": prior_signal_id,
+                "instrument_id": instrument_id,
+                "strategy_version_id": strategy_version_id,
+                "signal_session": signal_session - timedelta(days=1),
+                "pivot_session": signal_session - timedelta(days=2),
+                "created_at": created_at - timedelta(days=1),
+                "setup_key": f"advisor-prior-position:{prior_signal_id}",
+                "decision_hash": "e" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO trade_plans
+                  (id, signal_id, portfolio, revision, state, entry_trigger,
+                   maximum_entry, initial_stop, quantity, valid_from, expires_at,
+                   published_at, decision_hash)
+                VALUES (:id, :signal_id, 'CHAMPION_PAPER', 1, 'ACTIVE', 88,
+                        89, 84, 3, :valid_from, :expires_at, :published_at,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": prior_plan_id,
+                "signal_id": prior_signal_id,
+                "valid_from": created_at - timedelta(days=1),
+                "expires_at": created_at + timedelta(days=3),
+                "published_at": created_at - timedelta(days=1),
+                "decision_hash": "f" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_exit_events
+                  (id, trade_plan_id, plan_decision_hash, event_version, phase,
+                   previous_exit_hash, exit_hash, transition_hash, exit_snapshot,
+                   command_hashes, action_hashes, discrepancy_codes,
+                   idempotency_key, occurred_at)
+                VALUES (:id, :plan_id, :decision_hash, 1, 'RUNNER', NULL,
+                        :exit_hash, :transition_hash, '{}'::jsonb, '[]'::jsonb,
+                        '[]'::jsonb, '[]'::jsonb, :key, :occurred_at)
+                """
+            ),
+            {
+                "id": prior_exit_event_id,
+                "plan_id": prior_plan_id,
+                "decision_hash": "f" * 64,
+                "exit_hash": "1" * 64,
+                "transition_hash": "2" * 64,
+                "key": f"advisor-prior-position-exit:{prior_plan_id}",
+                "occurred_at": created_at,
+            },
+        )
+        account_observation_id = uuid.uuid4()
+        position_snapshot_id = uuid.uuid4()
+        checkpoint_at = connection.execute(
+            text("SELECT CURRENT_TIMESTAMP")
+        ).scalar_one()
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_account_observations
+                  (id, portfolio_id, broker, is_complete, cash, equity,
+                   non_marginable_buying_power, trading_blocked, account_blocked,
+                   trade_suspended_by_user, broker_observed_at, ingested_at,
+                   content_hash)
+                VALUES (:id, :portfolio_id, 'ALPACA_PAPER', true, 100000, 100267,
+                        90000, false, false, false, :observed_at, :observed_at,
+                        :content_hash)
+                """
+            ),
+            {
+                "id": account_observation_id,
+                "portfolio_id": portfolio_id,
+                "observed_at": checkpoint_at,
+                "content_hash": "3" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_position_snapshots
+                  (id, portfolio_id, broker, is_complete, broker_observed_at,
+                   ingested_at, content_hash, raw_snapshot)
+                VALUES (:id, :portfolio_id, 'ALPACA_PAPER', true, :observed_at,
+                        :observed_at, :content_hash, '{}'::jsonb)
+                """
+            ),
+            {
+                "id": position_snapshot_id,
+                "portfolio_id": portfolio_id,
+                "observed_at": checkpoint_at,
+                "content_hash": "4" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_position_snapshot_items
+                  (id, snapshot_id, instrument_id, quantity, average_entry,
+                   available_quantity)
+                VALUES (:id, :snapshot_id, :instrument_id, 3, 89, 3)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "snapshot_id": position_snapshot_id,
+                "instrument_id": instrument_id,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_broker_checkpoints
+                  (id, portfolio_id, account_observation_id, position_snapshot_id,
+                   broker, account_status, currency, required_notional, status,
+                   expected_positions, actual_positions, discrepancy_codes,
+                   open_order_client_ids, open_orders_complete,
+                   recent_order_client_ids, recent_orders_complete,
+                   known_terminal_recent_order_client_ids,
+                   known_terminal_recent_orders_complete,
+                   known_terminal_recent_orders_snapshot_hash,
+                   known_terminal_recent_orders_observed_after,
+                   known_terminal_recent_orders_observed_through,
+                   recent_order_semantic_snapshot,
+                   recent_order_semantic_snapshot_hash,
+                   known_open_order_semantic_snapshot,
+                   known_open_orders_complete, known_open_orders_snapshot_hash,
+                   portfolio_commitment_snapshot_hash, checkpoint_hash,
+                   idempotency_key, broker_observed_at, recorded_at)
+                VALUES (:id, :portfolio_id, :account_id, :snapshot_id,
+                        'ALPACA_PAPER', 'ACTIVE', 'USD', 0, 'CLEAR',
+                        CAST(:positions AS jsonb), CAST(:positions AS jsonb),
+                        '[]'::jsonb,
+                        '[]'::jsonb, true, '[]'::jsonb, true, '[]'::jsonb, true,
+                        :known_hash, :observed_after, :observed_at, '[]'::jsonb,
+                        :semantic_hash, '[]'::jsonb, true, :open_hash,
+                        :commitment_hash, :checkpoint_hash, :key, :observed_at,
+                        :observed_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "portfolio_id": portfolio_id,
+                "account_id": account_observation_id,
+                "snapshot_id": position_snapshot_id,
+                "positions": json.dumps({str(instrument_id): "3"}),
+                "known_hash": "5" * 64,
+                "observed_after": checkpoint_at - timedelta(days=1),
+                "observed_at": checkpoint_at,
+                "semantic_hash": "6" * 64,
+                "open_hash": "7" * 64,
+                "commitment_hash": "8" * 64,
+                "checkpoint_hash": "9" * 64,
+                "key": f"advisor-prior-position-checkpoint:{prior_plan_id}",
+            },
+        )
+
         source = repository.next_input(
             model="advisor-scope-test-model",
             prompt_version="advisor-scope-test-v1",
@@ -1632,6 +1843,26 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
         assert performance["average_realized_r_multiple"] == "1.200000000000"
         assert performance["incomplete_executed_trade_count"] == 0
         assert activity["sample_sufficient_for_strategy_change"] is False
+        owner_snapshot = source.facts["owner_recommendation_artifact"]
+        assert isinstance(owner_snapshot, dict)
+        assert owner_snapshot["open_paper_positions"] == 1
+        assert owner_snapshot["evidence_status"] == "VERIFIED", owner_snapshot
+        assert owner_snapshot["checkpoint_actual_positions_hash"] == (
+            canonical_positions_hash({str(instrument_id): "3"})
+        )
+        assert owner_snapshot["items"][0]["symbol"] == "SCOPE1"
+        assert owner_snapshot["items"][0]["action"] == "HOLD"
+        assert owner_snapshot["items"][0]["plan_id"] == str(prior_plan_id)
+        assert owner_snapshot["items"][0]["exit_event_id"] == str(
+            prior_exit_event_id
+        )
+        parsed_owner_snapshot = parse_recommendation_snapshot(owner_snapshot)
+        with factory() as validation_session:
+            assert recommendation_snapshot_is_current(
+                validation_session,
+                parsed_owner_snapshot,
+                now=checkpoint_at,
+            )
     finally:
         outer.rollback()
         connection.close()
@@ -1661,8 +1892,181 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
     intent_id = uuid.uuid4()
     intent_event_id = uuid.uuid4()
     exit_event_id = uuid.uuid4()
+    recommendation_instrument_id = uuid.uuid4()
+    recommendation_strategy_id = uuid.uuid4()
+    recommendation_signal_id = uuid.uuid4()
+    recommendation_plan_id = uuid.uuid4()
+    recommendation_account_id = uuid.uuid4()
+    recommendation_snapshot_id = uuid.uuid4()
+    recommendation_checkpoint_id = uuid.uuid4()
     observed_at = datetime(2042, 1, 3, tzinfo=UTC)
     try:
+        portfolio_id = connection.execute(
+            text(
+                """
+                INSERT INTO portfolios
+                  (id, portfolio_key, environment, broker, execution_mode,
+                   policy_version, created_at)
+                VALUES (:id, 'CHAMPION_PAPER', 'PAPER', 'ALPACA_PAPER',
+                        'JOURNAL_FIRST', 'notification-test-v1', :created_at)
+                ON CONFLICT (portfolio_key) DO UPDATE
+                SET portfolio_key = EXCLUDED.portfolio_key
+                RETURNING id
+                """
+            ),
+            {"id": uuid.uuid4(), "created_at": observed_at},
+        ).scalar_one()
+        connection.execute(
+            text(
+                """
+                INSERT INTO instruments
+                  (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                VALUES (:id, 'NOTIFYBUY', 'EQUITY', 'NASDAQ', 'USD', true,
+                        :created_at)
+                """
+            ),
+            {"id": recommendation_instrument_id, "created_at": observed_at},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status,
+                   activated_at)
+                VALUES (:id, 'notification_recommendation', '1.0.0',
+                        :parameter_hash, :code_hash, 'ACTIVE', :activated_at)
+                """
+            ),
+            {
+                "id": recommendation_strategy_id,
+                "parameter_hash": "a" * 64,
+                "code_hash": "b" * 64,
+                "activated_at": observed_at,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO signals
+                  (id, instrument_id, strategy_version_id, signal_session,
+                   pivot_session, decision_snapshot, created_at, setup_key,
+                   decision_hash)
+                VALUES (:id, :instrument_id, :strategy_id, '2042-01-02',
+                        '2042-01-01', '{}'::jsonb, :created_at, :setup_key,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": recommendation_signal_id,
+                "instrument_id": recommendation_instrument_id,
+                "strategy_id": recommendation_strategy_id,
+                "created_at": observed_at,
+                "setup_key": f"notification-recommendation:{recommendation_signal_id}",
+                "decision_hash": "c" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO trade_plans
+                  (id, signal_id, portfolio, revision, state, entry_trigger,
+                   maximum_entry, initial_stop, quantity, valid_from, expires_at,
+                   published_at, decision_hash)
+                VALUES (:id, :signal_id, 'CHAMPION_PAPER', 1,
+                        'PUBLISHED_NO_SUBMISSION', 100, 102, 95, 10,
+                        :valid_from, :expires_at, :published_at, :decision_hash)
+                """
+            ),
+            {
+                "id": recommendation_plan_id,
+                "signal_id": recommendation_signal_id,
+                "valid_from": observed_at,
+                "expires_at": observed_at + timedelta(days=2),
+                "published_at": observed_at,
+                "decision_hash": "d" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_account_observations
+                  (id, portfolio_id, broker, is_complete, cash, equity,
+                   non_marginable_buying_power, trading_blocked, account_blocked,
+                   trade_suspended_by_user, broker_observed_at, ingested_at,
+                   content_hash)
+                VALUES (:id, :portfolio_id, 'ALPACA_PAPER', true, 100000, 100000,
+                        100000, false, false, false, :observed_at, :observed_at,
+                        :content_hash)
+                """
+            ),
+            {
+                "id": recommendation_account_id,
+                "portfolio_id": portfolio_id,
+                "observed_at": observed_at,
+                "content_hash": "e" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_position_snapshots
+                  (id, portfolio_id, broker, is_complete, broker_observed_at,
+                   ingested_at, content_hash, raw_snapshot)
+                VALUES (:id, :portfolio_id, 'ALPACA_PAPER', true, :observed_at,
+                        :observed_at, :content_hash, '{}'::jsonb)
+                """
+            ),
+            {
+                "id": recommendation_snapshot_id,
+                "portfolio_id": portfolio_id,
+                "observed_at": observed_at,
+                "content_hash": "f" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_broker_checkpoints
+                  (id, portfolio_id, account_observation_id, position_snapshot_id,
+                   broker, account_status, currency, required_notional, status,
+                   expected_positions, actual_positions, discrepancy_codes,
+                   open_order_client_ids, open_orders_complete,
+                   recent_order_client_ids, recent_orders_complete,
+                   known_terminal_recent_order_client_ids,
+                   known_terminal_recent_orders_complete,
+                   known_terminal_recent_orders_snapshot_hash,
+                   known_terminal_recent_orders_observed_after,
+                   known_terminal_recent_orders_observed_through,
+                   recent_order_semantic_snapshot,
+                   recent_order_semantic_snapshot_hash,
+                   known_open_order_semantic_snapshot,
+                   known_open_orders_complete, known_open_orders_snapshot_hash,
+                   portfolio_commitment_snapshot_hash, checkpoint_hash,
+                   idempotency_key, broker_observed_at, recorded_at)
+                VALUES (:id, :portfolio_id, :account_id, :snapshot_id,
+                        'ALPACA_PAPER', 'ACTIVE', 'USD', 0, 'CLEAR', '{}'::jsonb,
+                        '{}'::jsonb, '[]'::jsonb, '[]'::jsonb, true,
+                        '[]'::jsonb, true, '[]'::jsonb, true, :known_hash,
+                        :observed_after, :observed_at, '[]'::jsonb, :semantic_hash,
+                        '[]'::jsonb, true, :open_hash, :commitment_hash,
+                        :checkpoint_hash, :key, :observed_at, :observed_at)
+                """
+            ),
+            {
+                "id": recommendation_checkpoint_id,
+                "portfolio_id": portfolio_id,
+                "account_id": recommendation_account_id,
+                "snapshot_id": recommendation_snapshot_id,
+                "known_hash": "1" * 64,
+                "observed_after": observed_at - timedelta(days=1),
+                "observed_at": observed_at,
+                "semantic_hash": "2" * 64,
+                "open_hash": "3" * 64,
+                "commitment_hash": "4" * 64,
+                "checkpoint_hash": "5" * 64,
+                "key": f"notification-recommendation:{recommendation_checkpoint_id}",
+            },
+        )
         connection.execute(
             text(
                 """
@@ -1684,16 +2088,62 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
                 "source_hash": "e" * 64,
                 "report_hash": "f" * 64,
                 "response_id": f"response-{report_id}",
-                "report": """{
-                  "executive_summary": "test",
-                  "paper_activity_summary": "no fills",
-                  "candidate_notes": [],
-                  "strategy_observations": [],
-                  "risk_observations": [],
-                  "data_quality_observations": [],
-                  "next_review_actions": [],
-                  "sample_sufficient_for_strategy_change": false
-                }""",
+                "report": json.dumps(
+                    {
+                        "executive_summary": "BUY NOTIFYBUY from the old AI summary.",
+                        "paper_activity_summary": "no fills",
+                        "candidate_notes": [],
+                        "strategy_observations": [],
+                        "risk_observations": [],
+                        "data_quality_observations": [],
+                        "next_review_actions": [],
+                        "sample_sufficient_for_strategy_change": False,
+                        "owner_recommendations": {
+                            "schema_version": "owner-recommendations-v1",
+                            "generated_at": observed_at.isoformat(),
+                            "valid_until": (
+                                observed_at + timedelta(minutes=10)
+                            ).isoformat(),
+                            "checkpoint_id": str(recommendation_checkpoint_id),
+                            "checkpoint_observed_at": observed_at.isoformat(),
+                            "checkpoint_actual_positions_hash": (
+                                canonical_positions_hash({})
+                            ),
+                            "evidence_status": "VERIFIED",
+                            "evidence_reasons": [],
+                            "open_paper_positions": 0,
+                            "nonterminal_current_session_plans": 1,
+                            "capacity_skipped_setups": 0,
+                            "ranking_rule": (
+                                "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;"
+                                "STRATEGY_PRIORITY;SYMBOL"
+                            ),
+                            "real_account_execution": "MANUAL_ONLY",
+                            "real_account_sizing": "REFERENCE_ONLY",
+                            "items": [
+                                {
+                                    "rank": 1,
+                                    "action": "BUY",
+                                    "evidence_status": "VERIFIED",
+                                    "evidence_reasons": [],
+                                    "symbol": "NOTIFYBUY",
+                                    "rationale": "Old conditional Paper setup.",
+                                    "paper_quantity_reference": "10",
+                                    "average_entry": None,
+                                    "entry_trigger": "100",
+                                    "maximum_entry": "102",
+                                    "initial_stop": "95",
+                                    "valid_from": observed_at.isoformat(),
+                                    "expires_at": (
+                                        observed_at + timedelta(days=2)
+                                    ).isoformat(),
+                                    "plan_id": str(recommendation_plan_id),
+                                    "exit_event_id": None,
+                                }
+                            ],
+                        },
+                    }
+                ),
                 "created_at": observed_at,
             },
         )
@@ -1713,9 +2163,26 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
             )
             == 0
         )
+        connection.execute(
+            text("UPDATE trade_plans SET state = 'CANCELED' WHERE id = :id"),
+            {"id": recommendation_plan_id},
+        )
         pending = repository.claim(now=observed_at)
         assert pending is not None
         assert pending.attempt == 1
+        stored_subject, stored_body = connection.execute(
+            text(
+                """
+                SELECT subject, body FROM notification_outbox
+                WHERE id = :notification_id
+                """
+            ),
+            {"notification_id": pending.id},
+        ).one()
+        assert (stored_subject, stored_body) == (pending.subject, pending.body)
+        assert "EVIDENCE STALE" in pending.body
+        assert "BUY" not in pending.body
+        assert "NOTIFYBUY" not in pending.body
         repository.mark_sent(notification=pending, now=observed_at)
         assert repository.claim(now=observed_at) is None
         state, attempts, delivered_at = connection.execute(

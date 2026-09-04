@@ -20,11 +20,23 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.recommendations import (
+    RecommendationContractError,
+    RecommendationSnapshot,
+    effective_recommendation_snapshot,
+    parse_recommendation_snapshot,
+    recommendation_snapshot_is_current,
+)
 
 CLAIM_TTL = timedelta(minutes=10)
 MAX_BODY_CHARACTERS = 24_000
 MAX_ADVISOR_EMAIL_CHARACTERS = 4_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
+STALE_RECOMMENDATION_WARNING = (
+    "Current Paper evidence could not verify this recommendation snapshot. "
+    "Do not take any real-account action from this email; wait for a fresh, "
+    "reconciled recommendation brief."
+)
 PAPER_INTENT_NOTIFICATION_STATES = (
     "ACKNOWLEDGED",
     "PARTIALLY_FILLED",
@@ -354,13 +366,71 @@ class PostgresNotificationRepository:
                     FROM candidate
                     WHERE notification.id = candidate.id
                     RETURNING notification.id, notification.subject, notification.body,
-                              notification.attempt_count
+                              notification.attempt_count, notification.source_type,
+                              notification.source_id
                     """
                 ),
                 {"now": observed_at, "claim_expires_at": claim_expires_at},
             ).mappings().one_or_none()
             if row is None:
                 return None
+            subject = str(row["subject"])
+            body = str(row["body"])
+            if row["source_type"] == "ADVISOR_REPORT":
+                advisor_row = session.execute(
+                    text(
+                        """
+                        SELECT id, signal_session, strategy_id, strategy_version, model,
+                               prompt_version, report, input_tokens, output_tokens
+                        FROM advisor_reports
+                        WHERE id = :id
+                        """
+                    ),
+                    {"id": row["source_id"]},
+                ).mappings().one_or_none()
+                if advisor_row is None:
+                    raise RuntimeError("Advisor report for notification is missing.")
+                report = advisor_row["report"]
+                effective_snapshot: RecommendationSnapshot | None = None
+                if isinstance(report, dict) and report.get("owner_recommendations"):
+                    try:
+                        persisted_snapshot = parse_recommendation_snapshot(
+                            report["owner_recommendations"]
+                        )
+                    except RecommendationContractError:
+                        persisted_snapshot = None
+                    if persisted_snapshot is not None:
+                        effective_snapshot = effective_recommendation_snapshot(
+                            persisted_snapshot,
+                            now=observed_at,
+                            current_state_verified=recommendation_snapshot_is_current(
+                                session, persisted_snapshot, now=observed_at
+                            ),
+                        )
+                subject, body = render_advisor_email(
+                    dict(advisor_row),
+                    effective_recommendations=effective_snapshot,
+                )
+                updated = session.execute(
+                    text(
+                        """
+                        UPDATE notification_outbox
+                        SET subject = :subject, body = :body, updated_at = :now
+                        WHERE id = :id AND state = 'SENDING'
+                          AND attempt_count = :attempt
+                        RETURNING id
+                        """
+                    ),
+                    {
+                        "id": row["id"],
+                        "attempt": row["attempt_count"],
+                        "subject": subject,
+                        "body": body,
+                        "now": observed_at,
+                    },
+                ).scalar_one_or_none()
+                if updated is None:
+                    raise RuntimeError("Notification claim no longer matches.")
             session.execute(
                 text(
                     """
@@ -379,8 +449,8 @@ class PostgresNotificationRepository:
             )
             return PendingNotification(
                 id=row["id"],
-                subject=str(row["subject"]),
-                body=str(row["body"]),
+                subject=subject,
+                body=body,
                 attempt=int(row["attempt_count"]),
             )
 
@@ -508,11 +578,18 @@ class SmtpEmailSender:
             smtp.send_message(message)
 
 
-def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
+def render_advisor_email(
+    row: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+    effective_recommendations: RecommendationSnapshot | None = None,
+) -> tuple[str, str]:
     report = row["report"]
     if not isinstance(report, dict):
         raise ValueError("Advisor report must be an object.")
     signal_session = str(row["signal_session"])
+    artifact_present = "owner_recommendations" in report
+    artifact_invalid = False
     notes = report.get("candidate_notes", [])
     actionable_notes = [
         note
@@ -520,15 +597,61 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
         if isinstance(note, dict)
         and str(note.get("deterministic_status")) != "REJECTED"
     ]
+    recommendations = effective_recommendations
+    if recommendations is None and artifact_present:
+        try:
+            persisted_snapshot = parse_recommendation_snapshot(
+                report["owner_recommendations"]
+            )
+        except RecommendationContractError:
+            persisted_snapshot = None
+            artifact_invalid = True
+        if persisted_snapshot is not None:
+            recommendations = (
+                effective_recommendation_snapshot(
+                    persisted_snapshot,
+                    now=now,
+                    current_state_verified=None,
+                )
+                if now is not None
+                else persisted_snapshot
+            )
+    if artifact_present and (
+        artifact_invalid
+        or recommendations is None
+        or recommendations.evidence_status != "VERIFIED"
+    ):
+        return _render_stale_advisor_email(row, signal_session=signal_session)
+    recommendation_lines = _format_owner_recommendations(recommendations, limit=8)
+    decision = (
+        _owner_recommendation_decision(recommendations)
+        if recommendation_lines
+        else _bounded_text(report.get("executive_summary"), 700)
+    )
     lines = [
         f"Swing Trading Assistant — daily Paper brief ({signal_session})",
         "",
         "DECISION",
-        _bounded_text(report.get("executive_summary"), 700),
+        "EVIDENCE STALE",
+        decision,
         "",
-        "PAPER PLANS / WATCHLIST",
+        "MANUAL RECOMMENDATIONS" if recommendation_lines else "PAPER PLANS / WATCHLIST",
     ]
-    lines.extend(_format_candidate_brief(actionable_notes))
+    if recommendation_lines:
+        lines.append(
+            "Paper-derived advice only. Paper quantities are reference-only; verify "
+            "real holdings and size manually. The system cannot send real orders."
+        )
+        lines.extend(recommendation_lines)
+        lines.extend(
+            (
+                "",
+                "AI CONTEXT",
+                _bounded_text(report.get("executive_summary"), 500),
+            )
+        )
+    else:
+        lines.extend(_format_candidate_brief(actionable_notes))
 
     strategy_items = _format_items(report.get("strategy_observations"), limit=2)
     risk_items = _format_items(report.get("risk_observations"), limit=2)
@@ -554,7 +677,7 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
         (
             "",
             f"Evidence gate: {gate}",
-            f"{row['strategy_id']} {row['strategy_version']} · {row['model']} · "
+            f"System: {row['strategy_id']} {row['strategy_version']} · {row['model']} · "
             f"{row['input_tokens']} in / {row['output_tokens']} out tokens",
             "",
             "Full evidence: private PostgreSQL/API. Paper only; no real order authorized.",
@@ -563,6 +686,28 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
     body = "\n".join(lines)
     return (
         f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session}",
+        body[:MAX_ADVISOR_EMAIL_CHARACTERS],
+    )
+
+
+def _render_stale_advisor_email(
+    row: Mapping[str, Any], *, signal_session: str
+) -> tuple[str, str]:
+    """Render no model-authored prose when recommendation evidence is unusable."""
+    body = "\n".join(
+        (
+            f"Swing Trading Assistant — daily Paper brief ({signal_session})",
+            "",
+            "EVIDENCE STALE",
+            STALE_RECOMMENDATION_WARNING,
+            "",
+            f"System: {row['strategy_id']} {row['strategy_version']} · {row['model']}",
+            "",
+            "Full evidence: private PostgreSQL/API. Paper only; no real order authorized.",
+        )
+    )
+    return (
+        f"{EMAIL_SUBJECT_PREFIX} Evidence stale — {signal_session}",
         body[:MAX_ADVISOR_EMAIL_CHARACTERS],
     )
 
@@ -742,6 +887,8 @@ def _bounded_text(value: object, limit: int = 4_000) -> str:
 def _render_email_html(body: str) -> str:
     section_headings = {
         "DECISION",
+        "MANUAL RECOMMENDATIONS",
+        "AI CONTEXT",
         "PAPER PLANS / WATCHLIST",
         "STRATEGY SIGNALS",
         "RISKS / BLOCKERS",
@@ -784,8 +931,7 @@ def _render_email_html(body: str) -> str:
             close_list()
             css_class = (
                 "meta"
-                if line.startswith(("Evidence gate:", "Full evidence:"))
-                or " · " in line
+                if line.startswith(("Evidence gate:", "Full evidence:", "System:"))
                 else ""
             )
             class_attribute = f' class="{css_class}"' if css_class else ""
@@ -889,6 +1035,72 @@ def _format_candidate_brief(notes: Sequence[Mapping[str, Any]]) -> list[str]:
         f"{_bounded_text(note.get('observation'), 320)}"
         for note in notes
     ]
+
+
+def _utc_text(value: datetime) -> str:
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _format_owner_recommendations(
+    value: RecommendationSnapshot | None, *, limit: int
+) -> list[str]:
+    if value is None:
+        return []
+    lines: list[str] = []
+    for item in value.items[:limit]:
+        action = item.action
+        symbol = item.symbol
+        evidence_status = item.evidence_status
+        details: list[str] = []
+        quantity = item.paper_quantity_reference
+        average_entry = item.average_entry
+        trigger = item.entry_trigger
+        maximum = item.maximum_entry
+        stop = item.initial_stop
+        valid_from = item.valid_from
+        expires_at = item.expires_at
+        if quantity is not None:
+            details.append(f"Paper ref {quantity} sh")
+        if average_entry is not None:
+            details.append(f"avg {average_entry}")
+        if trigger is not None and maximum is not None:
+            details.append(f"entry {trigger}–{maximum}")
+        if stop is not None:
+            details.append(f"stop {stop}")
+        if valid_from is not None and action in {"BUY", "WATCH"}:
+            details.append(f"valid from {_utc_text(valid_from)}")
+        if expires_at is not None and action in {"BUY", "WATCH"}:
+            details.append(f"expires {_utc_text(expires_at)}")
+        evidence = " · ".join(details)
+        prefix = f"{item.rank}. {action} {symbol} [{evidence_status}]"
+        if evidence:
+            prefix += f" — {evidence}"
+        rationale = _bounded_text(item.rationale, 180)
+        lines.append(f"{prefix}. {rationale}")
+    if len(value.items) > limit:
+        lines.append(
+            f"- {len(value.items) - limit} more ranked items remain in private evidence."
+        )
+    return lines
+
+
+def _owner_recommendation_decision(value: RecommendationSnapshot | None) -> str:
+    if value is None:
+        return "No deterministic owner recommendation is available."
+    actions = [
+        item.action
+        for item in value.items
+    ]
+    counts = [
+        f"{action} {actions.count(action)}"
+        for action in ("SELL", "BUY", "HOLD", "WATCH")
+        if action in actions
+    ]
+    summary = ", ".join(counts) if counts else "none"
+    return (
+        f"Deterministic Paper evidence produced {len(actions)} ranked manual-review "
+        f"items ({summary}). Real-account execution remains disabled."
+    )
 
 
 if __name__ == "__main__":
