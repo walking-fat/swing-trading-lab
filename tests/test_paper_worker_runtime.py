@@ -479,12 +479,8 @@ def _candidate_database_rows() -> dict[str, object]:
             "pairwise_correlations": {},
             "limits": {
                 "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
-                "portfolio_planned_risk_fraction": str(
-                    MAX_PORTFOLIO_PLANNED_RISK_FRACTION
-                ),
-                "portfolio_gross_notional_fraction": str(
-                    MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION
-                ),
+                "portfolio_planned_risk_fraction": str(MAX_PORTFOLIO_PLANNED_RISK_FRACTION),
+                "portfolio_gross_notional_fraction": str(MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION),
                 "positions_per_bucket": MAX_POSITIONS_PER_BUCKET,
                 "technology_etfs": MAX_TECHNOLOGY_ETFS,
                 "correlation_lookback_returns": CORRELATION_LOOKBACK_RETURNS,
@@ -1021,6 +1017,23 @@ def test_postgres_candidate_source_verifies_full_database_context() -> None:
     assert result.aggregate_breaker_state_complete is True
     assert result.kill_switch_engaged is False
     assert session.results == []
+
+
+def test_candidate_context_accepts_exact_append_only_bar_revision() -> None:
+    rows = _candidate_database_rows()
+    bars = list(rows["bars"])  # type: ignore[arg-type]
+    exact_revision = dict(bars[0])
+    canonical = dict(bars[0])
+    canonical["raw_content_hash"] = "f" * 64
+    assert canonical["raw_content_hash"] != exact_revision["raw_content_hash"]
+    bars[0] = canonical
+    bars.insert(1, exact_revision)
+    rows["bars"] = tuple(bars)
+
+    result = _context_from_candidate_rows(rows)
+
+    assert result is not None
+    assert result.data_lineage_complete is True
 
 
 @pytest.mark.parametrize("corruption", ("missing", "mismatch", "corrupt", "selection"))

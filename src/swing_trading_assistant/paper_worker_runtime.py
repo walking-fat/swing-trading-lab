@@ -240,19 +240,43 @@ ORDER BY symbol, id
 """
 
 CANDIDATE_BAR_LINEAGE_SQL = """
-SELECT bar.session_date, bar.raw_content_hash, bar.provider,
-       bar.adjustment_basis, bar.provider_timestamp, bar.ingested_at,
-       bar.quality_status, bar.is_complete, bar.raw_payload_id,
+WITH selected_sessions AS (
+  SELECT bar.session_date
+  FROM daily_bars bar
+  WHERE bar.instrument_id = :instrument_id
+    AND bar.provider = 'massive'
+    AND bar.adjustment_basis = 'split-adjusted-dividend-unadjusted'
+    AND bar.session_date <= :signal_session
+  ORDER BY bar.session_date DESC
+  LIMIT 210
+), lineage AS (
+  SELECT bar.instrument_id, bar.session_date, bar.raw_content_hash, bar.provider,
+         bar.adjustment_basis, bar.provider_timestamp, bar.ingested_at,
+         bar.quality_status, bar.is_complete, bar.raw_payload_id
+  FROM daily_bars bar
+  UNION ALL
+  SELECT revision.instrument_id, revision.session_date,
+         revision.raw_content_hash, revision.provider,
+         revision.adjustment_basis, revision.provider_timestamp,
+         revision.observed_at AS ingested_at,
+         'VALID' AS quality_status, true AS is_complete,
+         revision.raw_payload_id
+  FROM daily_bar_revisions revision
+)
+SELECT lineage.session_date, lineage.raw_content_hash, lineage.provider,
+       lineage.adjustment_basis, lineage.provider_timestamp,
+       lineage.ingested_at, lineage.quality_status, lineage.is_complete,
+       lineage.raw_payload_id,
        session.open_at, session.close_at, session.source AS calendar_source,
        session.calendar_version
-FROM daily_bars bar
-JOIN market_sessions session ON session.session_date = bar.session_date
-WHERE bar.instrument_id = :instrument_id
-  AND bar.provider = 'massive'
-  AND bar.adjustment_basis = 'split-adjusted-dividend-unadjusted'
-  AND bar.session_date <= :signal_session
-ORDER BY bar.session_date DESC
-LIMIT 210
+FROM lineage
+JOIN selected_sessions selected ON selected.session_date = lineage.session_date
+JOIN market_sessions session ON session.session_date = lineage.session_date
+WHERE lineage.instrument_id = :instrument_id
+  AND lineage.provider = 'massive'
+  AND lineage.adjustment_basis = 'split-adjusted-dividend-unadjusted'
+ORDER BY lineage.session_date DESC, lineage.ingested_at DESC,
+         lineage.raw_content_hash
 """
 
 CANDIDATE_LIFECYCLE_SQL = """
@@ -1619,16 +1643,33 @@ def _bar_lineage_is_verified(
     expected = tuple(expected_raw)
     if any(not _valid_hash(value) for value in expected):
         return False
-    if len(rows_descending) != _CHAMPION_BAR_COUNT:
+    sessions_descending = tuple(dict.fromkeys(row["session_date"] for row in rows_descending))
+    if len(sessions_descending) != _CHAMPION_BAR_COUNT:
         return False
-    rows = tuple(reversed(rows_descending))
-    sessions: list[date] = []
+    ordered_session_dates = tuple(reversed(sessions_descending))
+    if (
+        ordered_session_dates != tuple(sorted(ordered_session_dates))
+        or ordered_session_dates[-1] != plan["signal_session"]
+    ):
+        return False
+    rows_by_identity: dict[tuple[object, str], list[RowMapping]] = {}
+    for row in rows_descending:
+        rows_by_identity.setdefault((row["session_date"], str(row["raw_content_hash"])), []).append(
+            row
+        )
+    matched_rows: list[RowMapping] = []
+    for session_date, expected_hash in zip(ordered_session_dates, expected, strict=True):
+        matches = rows_by_identity.get((session_date, expected_hash), [])
+        if len(matches) != 1:
+            return False
+        matched_rows.append(matches[0])
+    verified_sessions: list[date] = []
     observed_hashes: list[str] = []
-    for row in rows:
+    for row in matched_rows:
         session_date = row["session_date"]
         if not isinstance(session_date, date):
             return False
-        sessions.append(session_date)
+        verified_sessions.append(session_date)
         observed_hashes.append(str(row["raw_content_hash"]))
         provider_at = _aware_datetime(row["provider_timestamp"])
         ingested_at = _aware_datetime(row["ingested_at"])
@@ -1650,12 +1691,7 @@ def _bar_lineage_is_verified(
             or ingested_at > _aware_datetime(plan["evaluation_created_at"])
         ):
             return False
-    if (
-        len(sessions) != len(set(sessions))
-        or sessions != sorted(sessions)
-        or sessions[-1] != plan["signal_session"]
-        or tuple(observed_hashes) != expected
-    ):
+    if len(verified_sessions) != len(set(verified_sessions)) or tuple(observed_hashes) != expected:
         return False
     input_hash = canonical_hash(
         {
