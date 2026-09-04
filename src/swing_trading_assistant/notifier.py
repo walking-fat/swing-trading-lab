@@ -1,4 +1,4 @@
-"""Durable, email-only owner notifications over stored advisor evidence."""
+"""Durable, email-only owner notifications over stored Paper evidence."""
 
 from __future__ import annotations
 
@@ -24,6 +24,27 @@ from swing_trading_assistant.database import build_session_factory
 CLAIM_TTL = timedelta(minutes=10)
 MAX_BODY_CHARACTERS = 24_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
+PAPER_INTENT_NOTIFICATION_STATES = (
+    "ACKNOWLEDGED",
+    "PARTIALLY_FILLED",
+    "FILLED",
+    "PROTECTED",
+    "CLOSED",
+    "REJECTED",
+    "EXPIRED",
+    "CANCELED",
+    "UNKNOWN",
+    "QUARANTINED",
+)
+PAPER_EXIT_NOTIFICATION_PHASES = (
+    "INITIAL_PROTECTION",
+    "FIRST_REDUCTION_PENDING",
+    "RUNNER",
+    "FULL_EXIT_PENDING",
+    "PROTECTIVE_EXIT_PENDING",
+    "CLOSED",
+    "QUARANTINED",
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +65,10 @@ class NotificationCycleResult:
 
 class NotificationRepository(Protocol):
     def enqueue_advisor_reports(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
+    def enqueue_paper_lifecycle_events(
         self, *, recipient_hash: str, not_before: datetime, now: datetime
     ) -> int: ...
 
@@ -119,6 +144,140 @@ class PostgresNotificationRepository:
                 ).scalar_one_or_none()
                 created += int(inserted is not None)
         return created
+
+    def enqueue_paper_lifecycle_events(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        created = 0
+        observed_at = now.astimezone(UTC)
+        boundary = not_before.astimezone(UTC)
+        with self._factory.begin() as session:
+            intent_rows = session.execute(
+                text(
+                    """
+                    SELECT event.id, event.state, event.reason_code, event.occurred_at,
+                           intent.purpose, plan.quantity, plan.entry_trigger,
+                           plan.maximum_entry, plan.initial_stop, plan.decision_hash,
+                           signal.signal_session, instrument.symbol
+                    FROM order_intent_events AS event
+                    JOIN order_intents AS intent ON intent.id = event.order_intent_id
+                    JOIN trade_plans AS plan ON plan.id = intent.trade_plan_id
+                    JOIN signals AS signal ON signal.id = plan.signal_id
+                    JOIN instruments AS instrument
+                      ON instrument.id = signal.instrument_id
+                    WHERE event.occurred_at >= :not_before
+                      AND event.state IN (
+                        'ACKNOWLEDGED', 'PARTIALLY_FILLED', 'FILLED', 'PROTECTED',
+                        'CLOSED', 'REJECTED', 'EXPIRED', 'CANCELED', 'UNKNOWN',
+                        'QUARANTINED'
+                      )
+                    ORDER BY event.occurred_at, event.id
+                    """
+                ),
+                {"not_before": boundary},
+            ).mappings()
+            for row in intent_rows:
+                subject, body, priority = render_paper_intent_email(dict(row))
+                created += self._insert_notification(
+                    session,
+                    dedupe_key=f"paper-intent:{row['id']}:email:{recipient_hash}",
+                    source_type="PAPER_INTENT_EVENT",
+                    source_id=row["id"],
+                    priority=priority,
+                    recipient_hash=recipient_hash,
+                    subject=subject,
+                    body=body,
+                    now=observed_at,
+                )
+
+            exit_rows = session.execute(
+                text(
+                    """
+                    WITH first_phase AS (
+                      SELECT event.*,
+                             row_number() OVER (
+                               PARTITION BY event.trade_plan_id, event.phase
+                               ORDER BY event.event_version, event.id
+                             ) AS phase_occurrence
+                      FROM paper_exit_events AS event
+                    )
+                    SELECT event.id, event.phase, event.discrepancy_codes,
+                           event.occurred_at, plan.quantity, plan.entry_trigger,
+                           plan.maximum_entry, plan.initial_stop, plan.decision_hash,
+                           signal.signal_session, instrument.symbol
+                    FROM first_phase AS event
+                    JOIN trade_plans AS plan ON plan.id = event.trade_plan_id
+                    JOIN signals AS signal ON signal.id = plan.signal_id
+                    JOIN instruments AS instrument
+                      ON instrument.id = signal.instrument_id
+                    WHERE event.phase_occurrence = 1
+                      AND event.occurred_at >= :not_before
+                      AND event.phase IN (
+                        'INITIAL_PROTECTION', 'FIRST_REDUCTION_PENDING', 'RUNNER',
+                        'FULL_EXIT_PENDING', 'PROTECTIVE_EXIT_PENDING', 'CLOSED',
+                        'QUARANTINED'
+                      )
+                    ORDER BY event.occurred_at, event.id
+                    """
+                ),
+                {"not_before": boundary},
+            ).mappings()
+            for row in exit_rows:
+                subject, body, priority = render_paper_exit_email(dict(row))
+                created += self._insert_notification(
+                    session,
+                    dedupe_key=f"paper-exit:{row['id']}:email:{recipient_hash}",
+                    source_type="PAPER_EXIT_EVENT",
+                    source_id=row["id"],
+                    priority=priority,
+                    recipient_hash=recipient_hash,
+                    subject=subject,
+                    body=body,
+                    now=observed_at,
+                )
+        return created
+
+    @staticmethod
+    def _insert_notification(
+        session: Session,
+        *,
+        dedupe_key: str,
+        source_type: str,
+        source_id: uuid.UUID,
+        priority: str,
+        recipient_hash: str,
+        subject: str,
+        body: str,
+        now: datetime,
+    ) -> int:
+        inserted = session.execute(
+            text(
+                """
+                INSERT INTO notification_outbox
+                  (id, dedupe_key, source_type, source_id, priority, channel,
+                   recipient_hash, subject, body, state, attempt_count,
+                   next_attempt_at, created_at, updated_at)
+                VALUES
+                  (:id, :dedupe_key, :source_type, :source_id, :priority,
+                   'EMAIL', :recipient_hash, :subject, :body, 'PENDING', 0,
+                   :now, :now, :now)
+                ON CONFLICT (dedupe_key) DO NOTHING
+                RETURNING id
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "dedupe_key": dedupe_key,
+                "source_type": source_type,
+                "source_id": source_id,
+                "priority": priority,
+                "recipient_hash": recipient_hash,
+                "subject": subject,
+                "body": body,
+                "now": now,
+            },
+        ).scalar_one_or_none()
+        return int(inserted is not None)
 
     def claim(self, *, now: datetime) -> PendingNotification | None:
         observed_at = now.astimezone(UTC)
@@ -351,6 +510,50 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
     )
 
 
+def render_paper_intent_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    state = str(row["state"])
+    if state not in PAPER_INTENT_NOTIFICATION_STATES:
+        raise ValueError("Unsupported Paper intent notification state.")
+    symbol = str(row["symbol"])
+    priority = "P1" if state in {"UNKNOWN", "QUARANTINED"} else "P2"
+    action = "Owner review required." if priority == "P1" else "No owner action is required."
+    subject = f"{EMAIL_SUBJECT_PREFIX} Paper {state.lower()} — {symbol}"
+    body = _paper_lifecycle_body(
+        row,
+        lifecycle_name="Order intent state",
+        lifecycle_value=state,
+        detail_name="Reason code",
+        detail_value=str(row["reason_code"]),
+        action=action,
+    )
+    return subject, body, priority
+
+
+def render_paper_exit_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    phase = str(row["phase"])
+    if phase not in PAPER_EXIT_NOTIFICATION_PHASES:
+        raise ValueError("Unsupported Paper exit notification phase.")
+    symbol = str(row["symbol"])
+    discrepancies = row.get("discrepancy_codes")
+    priority = "P1" if phase == "QUARANTINED" or bool(discrepancies) else "P2"
+    action = "Owner review required." if priority == "P1" else "No owner action is required."
+    subject = f"{EMAIL_SUBJECT_PREFIX} Paper exit {phase.lower()} — {symbol}"
+    detail = (
+        ", ".join(str(value) for value in discrepancies)
+        if isinstance(discrepancies, Sequence) and not isinstance(discrepancies, (str, bytes))
+        else "None"
+    )
+    body = _paper_lifecycle_body(
+        row,
+        lifecycle_name="Exit lifecycle phase",
+        lifecycle_value=phase,
+        detail_name="Discrepancy codes",
+        detail_value=detail or "None",
+        action=action,
+    )
+    return subject, body, priority
+
+
 def run_notification_cycle(
     *,
     settings: Settings,
@@ -372,6 +575,11 @@ def run_notification_cycle(
     )
     try:
         enqueued = repository.enqueue_advisor_reports(
+            recipient_hash=recipient_hash,
+            not_before=not_before,
+            now=now,
+        )
+        enqueued += repository.enqueue_paper_lifecycle_events(
             recipient_hash=recipient_hash,
             not_before=not_before,
             now=now,
@@ -434,6 +642,36 @@ def main() -> None:
 
 def _bounded_text(value: object, limit: int = 4_000) -> str:
     return str(value or "Not available.")[:limit]
+
+
+def _paper_lifecycle_body(
+    row: Mapping[str, Any],
+    *,
+    lifecycle_name: str,
+    lifecycle_value: str,
+    detail_name: str,
+    detail_value: str,
+    action: str,
+) -> str:
+    lines = (
+        "Swing Trading Assistant — Paper lifecycle update",
+        "",
+        f"Symbol: {row['symbol']}",
+        f"Signal session: {row['signal_session']}",
+        f"{lifecycle_name}: {lifecycle_value}",
+        f"{detail_name}: {detail_value}",
+        f"Observed at: {row['occurred_at']}",
+        f"Plan quantity: {row['quantity']}",
+        f"Entry trigger: {row['entry_trigger']}",
+        f"Maximum entry: {row['maximum_entry']}",
+        f"Initial stop: {row['initial_stop']}",
+        f"Plan decision hash: {row['decision_hash']}",
+        "",
+        action,
+        "This message reports Paper-account evidence only. It is not a real-account "
+        "order instruction; real-account execution remains manual.",
+    )
+    return "\n".join(lines)[:MAX_BODY_CHARACTERS]
 
 
 def _format_items(value: object) -> list[str]:

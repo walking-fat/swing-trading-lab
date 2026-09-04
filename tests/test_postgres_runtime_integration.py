@@ -473,6 +473,13 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
     )
     repository = PostgresNotificationRepository(factory)
     report_id = uuid.uuid4()
+    instrument_id = uuid.uuid4()
+    strategy_version_id = uuid.uuid4()
+    signal_id = uuid.uuid4()
+    plan_id = uuid.uuid4()
+    intent_id = uuid.uuid4()
+    intent_event_id = uuid.uuid4()
+    exit_event_id = uuid.uuid4()
     observed_at = datetime(2042, 1, 3, tzinfo=UTC)
     try:
         connection.execute(
@@ -545,6 +552,173 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
             {"notification_id": pending.id},
         ).scalars().all()
         assert phases == ["STARTED", "SUCCEEDED"]
+
+        connection.execute(
+            text(
+                """
+                INSERT INTO instruments
+                  (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                VALUES (:id, 'NOTIFY1', 'EQUITY', 'NASDAQ', 'USD', true, :created_at)
+                """
+            ),
+            {"id": instrument_id, "created_at": observed_at},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status,
+                   activated_at)
+                VALUES (:id, 'notification_test', '1.0.0', :parameter_hash,
+                        :code_hash, 'ACTIVE', :activated_at)
+                """
+            ),
+            {
+                "id": strategy_version_id,
+                "parameter_hash": "1" * 64,
+                "code_hash": "2" * 64,
+                "activated_at": observed_at,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO signals
+                  (id, instrument_id, strategy_version_id, signal_session,
+                   pivot_session, decision_snapshot, created_at, setup_key,
+                   decision_hash)
+                VALUES (:id, :instrument_id, :strategy_version_id, '2042-01-02',
+                        '2042-01-01', '{}'::jsonb, :created_at, :setup_key,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": signal_id,
+                "instrument_id": instrument_id,
+                "strategy_version_id": strategy_version_id,
+                "created_at": observed_at,
+                "setup_key": f"notification-test:{signal_id}",
+                "decision_hash": "3" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO trade_plans
+                  (id, signal_id, portfolio, revision, state, entry_trigger,
+                   maximum_entry, initial_stop, quantity, valid_from, expires_at,
+                   published_at, decision_hash)
+                VALUES (:id, :signal_id, 'CHAMPION_PAPER', 1, 'ACTIVE', 101,
+                        102, 98, 5, :valid_from, :expires_at, :published_at,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": plan_id,
+                "signal_id": signal_id,
+                "valid_from": observed_at,
+                "expires_at": datetime(2042, 1, 5, tzinfo=UTC),
+                "published_at": observed_at,
+                "decision_hash": "4" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO order_intents
+                  (id, trade_plan_id, purpose, state, idempotency_key,
+                   request_snapshot, created_at, updated_at, request_hash,
+                   client_order_id)
+                VALUES (:id, :plan_id, 'ENTRY', 'FILLED', :idempotency_key,
+                        '{}'::jsonb, :created_at, :created_at, :request_hash,
+                        :client_order_id)
+                """
+            ),
+            {
+                "id": intent_id,
+                "plan_id": plan_id,
+                "idempotency_key": f"notification-intent:{intent_id}",
+                "created_at": observed_at,
+                "request_hash": "5" * 64,
+                "client_order_id": f"notify-{str(intent_id)[:16]}",
+            },
+        )
+        lifecycle_at = datetime(2042, 1, 3, 0, 1, tzinfo=UTC)
+        connection.execute(
+            text(
+                """
+                INSERT INTO order_intent_events
+                  (id, order_intent_id, event_version, state, reason_code,
+                   event_hash, event_data, idempotency_key, occurred_at)
+                VALUES (:id, :intent_id, 1, 'FILLED',
+                        'BROKER_TERMINAL_ORDER_OBSERVED', :event_hash,
+                        '{}'::jsonb, :idempotency_key, :occurred_at)
+                """
+            ),
+            {
+                "id": intent_event_id,
+                "intent_id": intent_id,
+                "event_hash": "6" * 64,
+                "idempotency_key": f"notification-intent-event:{intent_event_id}",
+                "occurred_at": lifecycle_at,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_exit_events
+                  (id, trade_plan_id, plan_decision_hash, event_version, phase,
+                   previous_exit_hash, exit_hash, transition_hash, exit_snapshot,
+                   command_hashes, action_hashes, discrepancy_codes,
+                   idempotency_key, occurred_at)
+                VALUES (:id, :plan_id, :decision_hash, 1, 'INITIAL_PROTECTION',
+                        NULL, :exit_hash, :transition_hash, '{}'::jsonb,
+                        '[]'::jsonb, '[]'::jsonb, '[]'::jsonb,
+                        :idempotency_key, :occurred_at)
+                """
+            ),
+            {
+                "id": exit_event_id,
+                "plan_id": plan_id,
+                "decision_hash": "4" * 64,
+                "exit_hash": "7" * 64,
+                "transition_hash": "8" * 64,
+                "idempotency_key": f"notification-exit-event:{exit_event_id}",
+                "occurred_at": lifecycle_at,
+            },
+        )
+        assert repository.enqueue_paper_lifecycle_events(
+            recipient_hash="a" * 64,
+            not_before=observed_at,
+            now=lifecycle_at,
+        ) == 2
+        assert repository.enqueue_paper_lifecycle_events(
+            recipient_hash="a" * 64,
+            not_before=observed_at,
+            now=lifecycle_at,
+        ) == 0
+        lifecycle_rows = connection.execute(
+            text(
+                """
+                SELECT source_type, priority, subject
+                FROM notification_outbox
+                WHERE source_id IN (:intent_event_id, :exit_event_id)
+                ORDER BY source_type
+                """
+            ),
+            {
+                "intent_event_id": intent_event_id,
+                "exit_event_id": exit_event_id,
+            },
+        ).all()
+        assert lifecycle_rows == [
+            (
+                "PAPER_EXIT_EVENT",
+                "P2",
+                "[Swing Paper] Paper exit initial_protection — NOTIFY1",
+            ),
+            ("PAPER_INTENT_EVENT", "P2", "[Swing Paper] Paper filled — NOTIFY1"),
+        ]
         with pytest.raises(DBAPIError):
             connection.execute(
                 text(

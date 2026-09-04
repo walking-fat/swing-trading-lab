@@ -13,6 +13,8 @@ from swing_trading_assistant.notifier import (
     PendingNotification,
     SmtpEmailSender,
     render_advisor_email,
+    render_paper_exit_email,
+    render_paper_intent_email,
     run_notification_cycle,
 )
 
@@ -21,6 +23,7 @@ class _Repository:
     def __init__(self, pending: PendingNotification | None) -> None:
         self.pending = pending
         self.enqueued = False
+        self.paper_enqueued = False
         self.sent = False
         self.failed: str | None = None
 
@@ -32,6 +35,15 @@ class _Repository:
         assert now.tzinfo is not None
         self.enqueued = True
         return 1
+
+    def enqueue_paper_lifecycle_events(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        assert len(recipient_hash) == 64
+        assert not_before.tzinfo is not None
+        assert now.tzinfo is not None
+        self.paper_enqueued = True
+        return 0
 
     def claim(self, *, now: datetime) -> PendingNotification | None:
         assert now.tzinfo is not None
@@ -89,6 +101,7 @@ def test_disabled_notifier_has_no_side_effects() -> None:
     assert result.status == "IDLE"
     assert result.reason_codes == ("EMAIL_NOTIFICATIONS_DISABLED",)
     assert not repository.enqueued
+    assert not repository.paper_enqueued
 
 
 def test_notification_cycle_enqueues_and_sends_one_claim() -> None:
@@ -106,6 +119,7 @@ def test_notification_cycle_enqueues_and_sends_one_claim() -> None:
     assert result.notification_id == str(pending.id)
     assert repository.sent
     assert repository.failed is None
+    assert repository.paper_enqueued
     assert sender.messages == [("subject", "body")]
 
 
@@ -160,3 +174,38 @@ def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> Non
     with pytest.raises(ValueError, match="required product prefix"):
         sender.send(subject="Daily evidence", body="Must not be delivered")
     assert EMAIL_SUBJECT_PREFIX == "[Swing Paper]"
+
+
+def test_paper_lifecycle_emails_are_bounded_paper_only_updates() -> None:
+    common: dict[str, Any] = {
+        "symbol": "AAPL",
+        "signal_session": date(2042, 1, 2),
+        "occurred_at": datetime(2042, 1, 3, 15, tzinfo=UTC),
+        "quantity": 5,
+        "entry_trigger": "101.00",
+        "maximum_entry": "102.00",
+        "initial_stop": "98.00",
+        "decision_hash": "a" * 64,
+    }
+    intent_subject, intent_body, intent_priority = render_paper_intent_email(
+        {**common, "state": "FILLED", "reason_code": "BROKER_TERMINAL_ORDER_OBSERVED"}
+    )
+    exit_subject, exit_body, exit_priority = render_paper_exit_email(
+        {**common, "phase": "QUARANTINED", "discrepancy_codes": ["PROTECTION_MISMATCH"]}
+    )
+
+    assert intent_subject == "[Swing Paper] Paper filled — AAPL"
+    assert intent_priority == "P2"
+    assert "Plan quantity: 5" in intent_body
+    assert "Paper-account evidence only" in intent_body
+    assert "real-account execution remains manual" in intent_body
+    assert exit_subject == "[Swing Paper] Paper exit quarantined — AAPL"
+    assert exit_priority == "P1"
+    assert "PROTECTION_MISMATCH" in exit_body
+
+    with pytest.raises(ValueError, match="Unsupported Paper intent"):
+        render_paper_intent_email({**common, "state": "INVENTED", "reason_code": "NONE"})
+    with pytest.raises(ValueError, match="Unsupported Paper exit"):
+        render_paper_exit_email(
+            {**common, "phase": "INVENTED", "discrepancy_codes": []}
+        )
