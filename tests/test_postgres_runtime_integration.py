@@ -139,7 +139,7 @@ def test_current_champion_release_binds_parameters_and_paper_activation() -> Non
                 "strategy_version": STRATEGY_VERSION,
             },
         ).one()
-        assert row.version == "1.2.2"
+        assert row.version == "1.3.0"
         assert row.parameter_hash == PARAMETER_HASH
         assert row.parameters == DEFAULT_PARAMETERS.as_json_value()
         assert row.action == "BASELINE"
@@ -774,6 +774,41 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable()
             {"nomination_id": work.nomination_id},
         ).one()
         assert row == (True, "ELIGIBLE_FOR_MANIFEST_REVIEW", True, False)
+
+        paper_universe = repository.resolve_paper_research_universe(
+            signal_session=signal_session,
+            discovery_version=DISCOVERY_VERSION,
+            assessment_version=ASSESSMENT_VERSION,
+            base_universe_version="core-test-v1",
+            core_symbols=("AAPL",),
+            core_buckets=(("AAPL", "core_technology"),),
+            recorded_at=recorded_at,
+        )
+        replayed_universe = repository.resolve_paper_research_universe(
+            signal_session=signal_session,
+            discovery_version=DISCOVERY_VERSION,
+            assessment_version=ASSESSMENT_VERSION,
+            base_universe_version="core-test-v1",
+            core_symbols=("AAPL",),
+            core_buckets=(("AAPL", "core_technology"),),
+            recorded_at=recorded_at,
+        )
+        assert paper_universe == replayed_universe
+        assert paper_universe.symbols == ("AAPL", work.symbol)
+        assert paper_universe.core_count == 1
+        assert paper_universe.dynamic_count == 1
+        release_row = connection.execute(
+            text(
+                """
+                SELECT target_size, core_count, dynamic_count,
+                       paper_authority, live_authority, complete
+                FROM paper_universe_releases
+                WHERE signal_session = :signal_session
+                """
+            ),
+            {"signal_session": signal_session},
+        ).one()
+        assert release_row == (100, 1, 1, True, False, True)
 
         with pytest.raises(DBAPIError):
             connection.execute(

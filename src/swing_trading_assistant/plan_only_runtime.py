@@ -21,6 +21,10 @@ from swing_trading_assistant.brokers.alpaca import AlpacaPaperClient
 from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
+from swing_trading_assistant.paper_universe import (
+    PAPER_RESEARCH_UNIVERSE_POLICY,
+    PaperResearchUniverse,
+)
 from swing_trading_assistant.persistence import PostgresChampionRepository
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.providers import (
@@ -218,6 +222,18 @@ class PlanOnlyRepository(ChampionRepository, Protocol):
         recorded_at: datetime,
     ) -> bool: ...
 
+    def resolve_paper_research_universe(
+        self,
+        *,
+        signal_session: date,
+        discovery_version: str,
+        assessment_version: str,
+        base_universe_version: str,
+        core_symbols: tuple[str, ...],
+        core_buckets: tuple[tuple[str, str], ...],
+        recorded_at: datetime,
+    ) -> PaperResearchUniverse: ...
+
 
 class ChampionWorkflowBuilder(Protocol):
     def __call__(
@@ -316,10 +332,6 @@ class ChampionPlanOnlyRunner:
             history, activation = _calendar_windows(alpaca, now)
             signal_session = history[-1].session_date
             repository = self._repository_builder(self._settings)
-            core_processed = repository.has_processed_signal_session(
-                signal_session=signal_session,
-                symbols=self._inputs.symbols,
-            )
             discovery_processed = (
                 not self._settings.universe_discovery_enabled
                 or repository.has_processed_discovery(
@@ -334,39 +346,22 @@ class ChampionPlanOnlyRunner:
                     discovery_version=DISCOVERY_VERSION,
                     assessment_version=ASSESSMENT_VERSION,
                 )
-            if (
-                self._cadence.already_processed(signal_session)
-                or (core_processed and discovery_processed and enrichment_pending == 0)
-            ):
+            if self._cadence.already_processed(signal_session):
                 self._cadence.record_success(signal_session, now)
                 return PlanOnlyCycleResult(already_processed=True)
+
+            if not self._settings.universe_discovery_enabled:
+                core_processed = repository.has_processed_signal_session(
+                    signal_session=signal_session,
+                    symbols=self._inputs.symbols,
+                )
+                if core_processed:
+                    self._cadence.record_success(signal_session, now)
+                    return PlanOnlyCycleResult(already_processed=True)
             massive = self._massive_builder(
                 self._settings.massive_api_key, self._settings.massive_base_url
             )
             evaluated = published = 0
-            if not core_processed:
-                workflow = self._workflow_builder(massive, repository)
-                summary = workflow.run(
-                    symbols=self._inputs.symbols,
-                    universe_version=self._inputs.universe_version,
-                    universe_buckets=dict(self._inputs.universe_buckets),
-                    history_sessions=history,
-                    activation_sessions=activation,
-                    portfolio=self._inputs.portfolio,
-                    now=now,
-                )
-                _validate_champion_summary(
-                    summary,
-                    signal_session=signal_session,
-                    expected_evaluations=len(self._inputs.symbols),
-                )
-                evaluated = summary.evaluated
-                published = (
-                    len(summary.published_plan_hashes)
-                    if summary.published_plan_hashes
-                    else int(summary.published_plan_hash is not None)
-                )
-
             discovery_source_count = discovery_nominated = 0
             if not discovery_processed:
                 provider_snapshot = massive.full_market_snapshot()
@@ -426,8 +421,67 @@ class ChampionPlanOnlyRunner:
             )
             if enrichment_pending:
                 self._cadence.record_progress(now)
+                return PlanOnlyCycleResult(
+                    submission_attempted=False,
+                    discovery_source_count=discovery_source_count,
+                    discovery_nominated=discovery_nominated,
+                    discovery_assessed=discovery_assessed,
+                    discovery_pending=enrichment_pending,
+                )
+
+            if self._settings.universe_discovery_enabled:
+                universe = repository.resolve_paper_research_universe(
+                    signal_session=signal_session,
+                    discovery_version=DISCOVERY_VERSION,
+                    assessment_version=ASSESSMENT_VERSION,
+                    base_universe_version=self._inputs.universe_version,
+                    core_symbols=self._inputs.symbols,
+                    core_buckets=self._inputs.universe_buckets,
+                    recorded_at=now,
+                )
+                target_symbols = universe.symbols
+                target_buckets = dict(universe.buckets)
+                universe_version = (
+                    f"{PAPER_RESEARCH_UNIVERSE_POLICY}:{universe.decision_hash[:12]}"
+                )
             else:
-                self._cadence.record_success(signal_session, now)
+                target_symbols = self._inputs.symbols
+                target_buckets = dict(self._inputs.universe_buckets)
+                universe_version = self._inputs.universe_version
+
+            unprocessed_symbols = tuple(
+                symbol
+                for symbol in target_symbols
+                if not repository.has_processed_signal_session(
+                    signal_session=signal_session,
+                    symbols=(symbol,),
+                )
+            )
+            if unprocessed_symbols:
+                workflow = self._workflow_builder(massive, repository)
+                summary = workflow.run(
+                    symbols=unprocessed_symbols,
+                    universe_version=universe_version,
+                    universe_buckets={
+                        symbol: target_buckets[symbol] for symbol in unprocessed_symbols
+                    },
+                    history_sessions=history,
+                    activation_sessions=activation,
+                    portfolio=self._inputs.portfolio,
+                    now=now,
+                )
+                _validate_champion_summary(
+                    summary,
+                    signal_session=signal_session,
+                    expected_evaluations=len(unprocessed_symbols),
+                )
+                evaluated = summary.evaluated
+                published = (
+                    len(summary.published_plan_hashes)
+                    if summary.published_plan_hashes
+                    else int(summary.published_plan_hash is not None)
+                )
+            self._cadence.record_success(signal_session, now)
             return PlanOnlyCycleResult(
                 evaluated=evaluated,
                 published=published,
@@ -531,8 +585,8 @@ def _validate_champion_summary(
         raise RuntimeError("PLAN_ONLY workflow returned an incomplete plan identity.")
     if len(summary.published_plan_symbols) != len(summary.published_plan_hashes):
         raise RuntimeError("PLAN_ONLY workflow returned incomplete plan identities.")
-    if len(summary.published_plan_hashes) > 3:
-        raise RuntimeError("PLAN_ONLY workflow exceeded the three-plan policy.")
+    if len(summary.published_plan_hashes) > 12:
+        raise RuntimeError("PLAN_ONLY workflow exceeded the Paper research plan limit.")
     if summary.signal_session != signal_session:
         raise RuntimeError("PLAN_ONLY workflow returned the wrong signal session.")
     if (

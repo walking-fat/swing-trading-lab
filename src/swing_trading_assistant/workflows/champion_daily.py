@@ -42,6 +42,7 @@ from swing_trading_assistant.strategy.champion_v1 import (
     priority_values,
     regime_observations,
 )
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE, StrategyRelease
 
 SENSORS = ("SPY", "QQQ", "XLK")
 MIN_LISTING_SESSIONS = 252
@@ -108,9 +109,16 @@ class ChampionRunSummary:
 class ChampionDailyWorkflow:
     """Orchestrates external reads before atomic persistence calls."""
 
-    def __init__(self, source: DailyBarsSource, repository: ChampionRepository) -> None:
+    def __init__(
+        self,
+        source: DailyBarsSource,
+        repository: ChampionRepository,
+        *,
+        release: StrategyRelease = BASELINE_RELEASE,
+    ) -> None:
         self._source = source
         self._repository = repository
+        self._release = release
 
     def run(
         self,
@@ -219,7 +227,11 @@ class ChampionDailyWorkflow:
             result = (
                 Evaluation(None, admission_reasons, {})
                 if admission_reasons
-                else evaluate(symbol_bars[-STRATEGY_INPUT_SESSIONS:], regime)
+                else evaluate(
+                    symbol_bars[-STRATEGY_INPUT_SESSIONS:],
+                    regime,
+                    parameters=self._release.parameters,
+                )
             )
             snapshot = {
                 **result.decision_snapshot,
@@ -270,6 +282,7 @@ class ChampionDailyWorkflow:
                 regime=regime,
                 portfolio=portfolio,
                 activation_sessions=activation_sessions,
+                release=self._release,
             )
             if plan is not None:
                 plans_by_symbol[symbol] = plan

@@ -14,6 +14,13 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.paper_universe import (
+    PAPER_RESEARCH_UNIVERSE_SIZE,
+    EligibleDynamicCandidate,
+    PaperResearchUniverse,
+    build_paper_research_universe,
+    paper_research_universe_snapshot,
+)
 from swing_trading_assistant.planning.champion import PaperTradePlan, plan_snapshot
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
@@ -25,23 +32,23 @@ from swing_trading_assistant.shadow_outcomes import (
     calculate_shadow_outcome,
 )
 from swing_trading_assistant.strategy.champion_v1 import (
-    DEFAULT_PARAMETERS,
     PARAMETER_SCHEMA_VERSION,
     DailyBar,
     Evaluation,
     Regime,
 )
-from swing_trading_assistant.strategy.champion_v1.identity import (
-    CODE_HASH,
-    PARAMETER_HASH,
-    STRATEGY_ID,
-    STRATEGY_VERSION,
-)
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE, StrategyRelease
 from swing_trading_assistant.universe_discovery import UniverseDiscoverySummary
 from swing_trading_assistant.universe_enrichment import (
     UniverseEnrichmentWorkItem,
     UniverseNominationAssessment,
 )
+
+# Backward-compatible names for persisted baseline fixtures and diagnostics.
+STRATEGY_ID = BASELINE_RELEASE.strategy_id
+STRATEGY_VERSION = BASELINE_RELEASE.version
+PARAMETER_HASH = BASELINE_RELEASE.parameter_hash
+CODE_HASH = BASELINE_RELEASE.code_hash
 
 NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
 PRICE_STORAGE_QUANTUM = Decimal("0.00000001")
@@ -65,8 +72,18 @@ class BarStoreResult:
 
 
 class PostgresChampionRepository:
-    def __init__(self, factory: sessionmaker[Session]) -> None:
+    def __init__(
+        self,
+        factory: sessionmaker[Session],
+        *,
+        release: StrategyRelease = BASELINE_RELEASE,
+    ) -> None:
         self._factory = factory
+        self._release = release
+
+    @property
+    def release(self) -> StrategyRelease:
+        return self._release
 
     def has_processed_signal_session(
         self, *, signal_session: date, symbols: tuple[str, ...]
@@ -93,8 +110,8 @@ class PostgresChampionRepository:
                     ),
                     {
                         "signal_session": signal_session,
-                        "strategy_id": STRATEGY_ID,
-                        "strategy_version": STRATEGY_VERSION,
+                        "strategy_id": self._release.strategy_id,
+                        "strategy_version": self._release.version,
                     },
                 ).scalars()
             )
@@ -375,6 +392,161 @@ class PostgresChampionRepository:
                     },
                 ).scalar_one()
             )
+
+    def resolve_paper_research_universe(
+        self,
+        *,
+        signal_session: date,
+        discovery_version: str,
+        assessment_version: str,
+        base_universe_version: str,
+        core_symbols: tuple[str, ...],
+        core_buckets: tuple[tuple[str, str], ...],
+        recorded_at: datetime,
+    ) -> PaperResearchUniverse:
+        """Bind eligible daily discoveries to immutable Paper-only authority."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        with self._factory.begin() as session:
+            rows = (
+                session.execute(
+                    text(
+                        """
+                        SELECT nomination.id AS nomination_id,
+                               assessment.id AS assessment_id,
+                               nomination.symbol, nomination.liquidity_rank
+                        FROM universe_nominations nomination
+                        JOIN universe_discovery_runs run
+                          ON run.id = nomination.discovery_run_id
+                        JOIN universe_nomination_assessments assessment
+                          ON assessment.nomination_id = nomination.id
+                         AND assessment.assessment_version = :assessment_version
+                        WHERE run.signal_session = :signal_session
+                          AND run.discovery_version = :discovery_version
+                          AND run.complete = true
+                          AND assessment.complete = true
+                          AND assessment.eligible = true
+                          AND assessment.status = 'ELIGIBLE_FOR_MANIFEST_REVIEW'
+                          AND assessment.executable = false
+                        ORDER BY nomination.liquidity_rank, nomination.symbol
+                        LIMIT 100
+                        """
+                    ),
+                    {
+                        "signal_session": signal_session,
+                        "discovery_version": discovery_version,
+                        "assessment_version": assessment_version,
+                    },
+                )
+                .mappings()
+                .all()
+            )
+            candidates = tuple(
+                EligibleDynamicCandidate(
+                    nomination_id=row["nomination_id"],
+                    assessment_id=row["assessment_id"],
+                    symbol=row["symbol"],
+                    liquidity_rank=row["liquidity_rank"],
+                )
+                for row in rows
+            )
+            universe = build_paper_research_universe(
+                signal_session=signal_session,
+                base_universe_version=base_universe_version,
+                core_symbols=core_symbols,
+                core_buckets=core_buckets,
+                dynamic_candidates=candidates,
+            )
+            snapshot = paper_research_universe_snapshot(
+                signal_session=signal_session,
+                base_universe_version=base_universe_version,
+                core_symbols=core_symbols,
+                selected=universe.dynamic_candidates,
+            )
+            release_id = _id(
+                f"paper-universe:{universe.policy_version}:{signal_session.isoformat()}"
+            )
+            now = recorded_at.astimezone(UTC)
+            inserted = session.execute(
+                text(
+                    """
+                    INSERT INTO paper_universe_releases
+                      (id, policy_version, signal_session, base_universe_version,
+                       target_size, core_count, dynamic_count, decision_hash,
+                       selection_snapshot, paper_authority, live_authority,
+                       complete, created_at)
+                    VALUES
+                      (:id, :policy_version, :signal_session, :base_universe_version,
+                       :target_size, :core_count, :dynamic_count, :decision_hash,
+                       CAST(:selection_snapshot AS jsonb), true, false, true, :created_at)
+                    ON CONFLICT (policy_version, signal_session) DO NOTHING
+                    RETURNING id
+                    """
+                ),
+                {
+                    "id": release_id,
+                    "policy_version": universe.policy_version,
+                    "signal_session": signal_session,
+                    "base_universe_version": base_universe_version,
+                    "target_size": PAPER_RESEARCH_UNIVERSE_SIZE,
+                    "core_count": universe.core_count,
+                    "dynamic_count": universe.dynamic_count,
+                    "decision_hash": universe.decision_hash,
+                    "selection_snapshot": _json(snapshot),
+                    "created_at": now,
+                },
+            ).scalar_one_or_none()
+            stored = (
+                session.execute(
+                    text(
+                        """
+                        SELECT id, base_universe_version, target_size, core_count,
+                               dynamic_count, decision_hash, selection_snapshot,
+                               paper_authority, live_authority, complete
+                        FROM paper_universe_releases
+                        WHERE policy_version = :policy_version
+                          AND signal_session = :signal_session
+                        """
+                    ),
+                    {
+                        "policy_version": universe.policy_version,
+                        "signal_session": signal_session,
+                    },
+                )
+                .mappings()
+                .one()
+            )
+            if (
+                stored["id"] != release_id
+                or stored["base_universe_version"] != base_universe_version
+                or stored["target_size"] != PAPER_RESEARCH_UNIVERSE_SIZE
+                or stored["core_count"] != universe.core_count
+                or stored["dynamic_count"] != universe.dynamic_count
+                or stored["decision_hash"] != universe.decision_hash
+                or stored["selection_snapshot"] != snapshot
+                or stored["paper_authority"] is not True
+                or stored["live_authority"] is not False
+                or stored["complete"] is not True
+            ):
+                raise ValueError("Paper research universe authority conflicted.")
+            if inserted is not None:
+                _append_audit(
+                    session,
+                    action="PAPER_RESEARCH_UNIVERSE_RELEASED",
+                    entity_type="paper_universe_release",
+                    entity_id=release_id,
+                    idempotency_key=f"paper-universe-release:{universe.decision_hash}",
+                    data={
+                        "policy_version": universe.policy_version,
+                        "signal_session": signal_session,
+                        "core_count": universe.core_count,
+                        "dynamic_count": universe.dynamic_count,
+                        "paper_authority": True,
+                        "live_authority": False,
+                    },
+                    occurred_at=now,
+                )
+            return universe
 
     def persist_universe_assessment(
         self,
@@ -659,18 +831,23 @@ class PostgresChampionRepository:
             raise ValueError("At least one normalized bar is required.")
         symbol = symbol.upper()
         instrument_id = _id(f"instrument:{symbol}")
-        strategy_version_id = _id(f"strategy:{STRATEGY_ID}:{STRATEGY_VERSION}")
-        evaluation_key = f"{STRATEGY_ID}:{STRATEGY_VERSION}:{symbol}:{bars[-1].bar.session}"
+        release = self._release
+        strategy_version_id = _id(f"strategy:{release.strategy_id}:{release.version}")
+        evaluation_key = (
+            f"{release.strategy_id}:{release.version}:{symbol}:{bars[-1].bar.session}"
+        )
         evaluation_id = _id(f"evaluation:{evaluation_key}")
-        input_hash = _input_hash(bars, regime)
-        snapshot = _evaluation_snapshot(evaluation, bars, regime, evaluation_status)
+        input_hash = _input_hash(bars, regime, release)
+        snapshot = _evaluation_snapshot(
+            evaluation, bars, regime, evaluation_status, release
+        )
         decision_hash = _hash_json(snapshot)
         setup_key = None
         if evaluation.candidate is not None:
             setup_key = ":".join(
                 (
-                    STRATEGY_ID,
-                    STRATEGY_VERSION,
+                    release.strategy_id,
+                    release.version,
                     symbol,
                     evaluation.candidate.pivot_session.isoformat(),
                     evaluation.candidate.signal_session.isoformat(),
@@ -680,6 +857,19 @@ class PostgresChampionRepository:
         trade_plan_id = _id(f"plan:{plan.decision_hash}") if plan is not None else None
         if plan is not None and plan.setup_key != setup_key:
             raise ValueError("Trade Plan setup identity does not match its evaluation.")
+        universe_snapshot = evaluation.decision_snapshot.get("universe")
+        universe_bucket = (
+            universe_snapshot.get("bucket")
+            if isinstance(universe_snapshot, dict)
+            else None
+        )
+        dynamic_member = universe_bucket == "dynamic_candidate"
+        membership_name = "PAPER_DYNAMIC" if dynamic_member else "CORE"
+        membership_reason = (
+            "Deterministic daily Paper research universe release"
+            if dynamic_member
+            else "Reviewed Core Universe anchor"
+        )
         payload_envelope = {
             "request": {
                 "symbol": symbol,
@@ -712,15 +902,20 @@ class PostgresChampionRepository:
                     INSERT INTO universe_memberships
                       (id, instrument_id, universe, effective_from, effective_through,
                        review_status, reason, created_at)
-                    VALUES (:id, :instrument_id, 'CORE', :effective_from, NULL,
-                            'ACTIVE', 'M1 configured Core Universe seed', :created_at)
+                    VALUES (:id, :instrument_id, :universe, :effective_from, NULL,
+                            'ACTIVE', :reason, :created_at)
                     ON CONFLICT (instrument_id, universe, effective_from) DO NOTHING
                     """
                 ),
                 {
-                    "id": _id(f"membership:CORE:{symbol}:{sessions[0].session_date}"),
+                    "id": _id(
+                        f"membership:{membership_name}:{symbol}:"
+                        f"{bars[-1].bar.session}"
+                    ),
                     "instrument_id": instrument_id,
-                    "effective_from": sessions[0].session_date,
+                    "universe": membership_name,
+                    "effective_from": bars[-1].bar.session,
+                    "reason": membership_reason,
                     "created_at": now,
                 },
             )
@@ -775,16 +970,17 @@ class PostgresChampionRepository:
                 ),
                 {
                     "id": strategy_version_id,
-                    "strategy_id": STRATEGY_ID,
-                    "version": STRATEGY_VERSION,
-                    "parameter_hash": PARAMETER_HASH,
-                    "code_hash": CODE_HASH,
+                    "strategy_id": release.strategy_id,
+                    "version": release.version,
+                    "parameter_hash": release.parameter_hash,
+                    "code_hash": release.code_hash,
                     "activated_at": now,
                 },
             )
-            session.execute(
-                text(
-                    """
+            if release == BASELINE_RELEASE:
+                session.execute(
+                    text(
+                        """
                     INSERT INTO strategy_parameter_sets
                       (id, strategy_version_id, source_hypothesis_id, schema_version,
                        family, parameter_hash, parameters, created_at)
@@ -793,20 +989,23 @@ class PostgresChampionRepository:
                        'trend_pullback_v1', :parameter_hash,
                        CAST(:parameters AS jsonb), :created_at)
                     ON CONFLICT (strategy_version_id) DO NOTHING
-                    """
-                ),
-                {
-                    "id": _id(f"strategy-parameters:{STRATEGY_ID}:{STRATEGY_VERSION}"),
-                    "strategy_version_id": strategy_version_id,
-                    "schema_version": PARAMETER_SCHEMA_VERSION,
-                    "parameter_hash": PARAMETER_HASH,
-                    "parameters": _json(DEFAULT_PARAMETERS.as_json_value()),
-                    "created_at": now,
-                },
-            )
-            session.execute(
-                text(
-                    """
+                        """
+                    ),
+                    {
+                        "id": _id(
+                            "strategy-parameters:"
+                            f"{release.strategy_id}:{release.version}"
+                        ),
+                        "strategy_version_id": strategy_version_id,
+                        "schema_version": PARAMETER_SCHEMA_VERSION,
+                        "parameter_hash": release.parameter_hash,
+                        "parameters": _json(release.parameters.as_json_value()),
+                        "created_at": now,
+                    },
+                )
+                session.execute(
+                    text(
+                        """
                     INSERT INTO paper_strategy_activation_events
                       (id, strategy_version_id, prior_strategy_version_id, trial_id,
                        action, reason_codes, idempotency_key, paper_authority,
@@ -816,16 +1015,26 @@ class PostgresChampionRepository:
                        CAST(:reason_codes AS jsonb), :idempotency_key,
                        true, false, :occurred_at)
                     ON CONFLICT (idempotency_key) DO NOTHING
-                    """
-                ),
-                {
-                    "id": _id(f"strategy-activation:{STRATEGY_ID}:{STRATEGY_VERSION}"),
-                    "strategy_version_id": strategy_version_id,
-                    "reason_codes": _json(["THREE_SLOT_POLICY_BOUND_BASELINE_RELEASE"]),
-                    "idempotency_key": (f"strategy-baseline:{STRATEGY_ID}:{STRATEGY_VERSION}"),
-                    "occurred_at": now,
-                },
-            )
+                        """
+                    ),
+                    {
+                        "id": _id(
+                            "strategy-activation:"
+                            f"{release.strategy_id}:{release.version}"
+                        ),
+                        "strategy_version_id": strategy_version_id,
+                        "reason_codes": _json(
+                            ["THREE_SLOT_POLICY_BOUND_BASELINE_RELEASE"]
+                        ),
+                        "idempotency_key": (
+                            "strategy-baseline:"
+                            f"{release.strategy_id}:{release.version}"
+                        ),
+                        "occurred_at": now,
+                    },
+                )
+            else:
+                _verify_promoted_release(session, release, strategy_version_id)
             feature_id = _id(f"features:{evaluation_key}:{input_hash}")
             session.execute(
                 text(
@@ -1494,11 +1703,66 @@ def _append_audit(
     )
 
 
+def _verify_promoted_release(
+    session: Session,
+    release: StrategyRelease,
+    strategy_version_id: uuid.UUID,
+) -> None:
+    """Require the latest append-only Paper authority event to bind this release."""
+    row = (
+        session.execute(
+            text(
+                """
+                WITH latest AS (
+                  SELECT *
+                  FROM paper_strategy_activation_events
+                  ORDER BY occurred_at DESC, id DESC
+                  LIMIT 1
+                )
+                SELECT latest.action, latest.paper_authority,
+                       latest.live_authority, strategy.id,
+                       strategy.strategy_id, strategy.version,
+                       strategy.parameter_hash, strategy.code_hash,
+                       parameters.schema_version, parameters.family,
+                       parameters.parameter_hash AS stored_parameter_hash,
+                       parameters.parameters
+                FROM latest
+                JOIN strategy_versions strategy
+                  ON strategy.id = latest.strategy_version_id
+                JOIN strategy_parameter_sets parameters
+                  ON parameters.strategy_version_id = strategy.id
+                """
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        raise ValueError("Promoted Paper strategy authority is unavailable.")
+    expected = release.parameters.as_json_value()
+    if (
+        row["action"] not in {"PROMOTED", "ROLLED_BACK"}
+        or not row["paper_authority"]
+        or row["live_authority"]
+        or row["id"] != strategy_version_id
+        or row["strategy_id"] != release.strategy_id
+        or row["version"] != release.version
+        or row["parameter_hash"] != release.parameter_hash
+        or row["stored_parameter_hash"] != release.parameter_hash
+        or row["code_hash"] != release.code_hash
+        or row["schema_version"] != PARAMETER_SCHEMA_VERSION
+        or row["family"] != "trend_pullback_v1"
+        or row["parameters"] != expected
+    ):
+        raise ValueError("Promoted Paper strategy authority does not match its release.")
+
+
 def _evaluation_snapshot(
     evaluation: Evaluation,
     bars: tuple[NormalizedDailyBar, ...],
     regime: Regime,
     status: str,
+    release: StrategyRelease = BASELINE_RELEASE,
 ) -> dict[str, object]:
     features = dict(evaluation.decision_snapshot)
     portfolio_selection = features.pop("portfolio_selection", None)
@@ -1507,10 +1771,10 @@ def _evaluation_snapshot(
         candidate = _json_safe(asdict(evaluation.candidate))
     snapshot: dict[str, object] = {
         "schema_version": "1.0",
-        "strategy_id": STRATEGY_ID,
-        "strategy_version": STRATEGY_VERSION,
-        "parameter_hash": PARAMETER_HASH,
-        "code_hash": CODE_HASH,
+        "strategy_id": release.strategy_id,
+        "strategy_version": release.version,
+        "parameter_hash": release.parameter_hash,
+        "code_hash": release.code_hash,
         "status": status,
         "effective_regime": regime.value,
         "research_gate": "NOT_REQUIRED_RESEARCH_DISABLED",
@@ -1524,13 +1788,17 @@ def _evaluation_snapshot(
     return snapshot
 
 
-def _input_hash(bars: tuple[NormalizedDailyBar, ...], regime: Regime) -> str:
+def _input_hash(
+    bars: tuple[NormalizedDailyBar, ...],
+    regime: Regime,
+    release: StrategyRelease = BASELINE_RELEASE,
+) -> str:
     return _hash_json(
         {
             "bar_content_hashes": [bar.raw_content_hash for bar in bars],
             "effective_regime": regime.value,
-            "strategy_id": STRATEGY_ID,
-            "strategy_version": STRATEGY_VERSION,
+            "strategy_id": release.strategy_id,
+            "strategy_version": release.version,
         }
     )
 

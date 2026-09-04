@@ -35,6 +35,12 @@ STRATEGY_GOVERNANCE_MIGRATION = (
 THREE_SLOT_INDEX_MIGRATION = ROOT / "migrations" / "versions" / "0020_remove_single_plan_index.py"
 PAPER_CAPITAL_MIGRATION = ROOT / "migrations" / "versions" / "0021_paper_capital_100k.py"
 EVALUATION_ENVELOPE_MIGRATION = ROOT / "migrations" / "versions" / "0022_evaluation_envelope.py"
+PAPER_RESEARCH_CAPACITY_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0023_paper_research_12slot.py"
+)
+DYNAMIC_PAPER_UNIVERSE_MIGRATION = (
+    ROOT / "migrations" / "versions" / "0024_dynamic_paper_universe.py"
+)
 
 
 class M2MigrationTest(unittest.TestCase):
@@ -608,6 +614,48 @@ class M2MigrationTest(unittest.TestCase):
         self.assertLessEqual(len(module.revision), 32)
         with self.assertRaisesRegex(RuntimeError, "forward-only"):
             module.downgrade()
+
+    def test_paper_research_capacity_migration_is_audited_and_paper_only(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0022_evaluation_envelope:0023_paper_research_12slot",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("PAPER_TRADE_PLAN_CANCELED_FOR_RESEARCH_CAPACITY_POLICY", sql)
+        self.assertIn("champion-paper-research-12-v1", sql)
+        self.assertIn("'live_authority', false", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_dynamic_paper_universe_is_immutable_and_never_live_authorized(self) -> None:
+        output = io.StringIO()
+        config = Config(str(ROOT / "alembic.ini"), output_buffer=output)
+        command.upgrade(
+            config,
+            "0023_paper_research_12slot:0024_dynamic_paper_universe",
+            sql=True,
+        )
+        sql = output.getvalue()
+        self.assertIn("CREATE TABLE paper_universe_releases", sql)
+        self.assertIn("paper_universe_releases_append_only", sql)
+        self.assertIn("live_authority = false", sql)
+        self.assertIn("target_size = 100", sql)
+        self.assertNotIn("DROP TABLE", sql)
+
+    def test_new_paper_research_migrations_are_forward_only(self) -> None:
+        for name, path in (
+            ("paper_research_capacity", PAPER_RESEARCH_CAPACITY_MIGRATION),
+            ("dynamic_paper_universe", DYNAMIC_PAPER_UNIVERSE_MIGRATION),
+        ):
+            spec = importlib.util.spec_from_file_location(name, path)
+            assert spec is not None and spec.loader is not None
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            self.assertLessEqual(len(module.revision), 32)
+            with self.assertRaisesRegex(RuntimeError, "forward-only"):
+                module.downgrade()
 
 
 if __name__ == "__main__":

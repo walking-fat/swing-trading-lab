@@ -10,6 +10,7 @@ from uuid import uuid4
 import pytest
 
 from swing_trading_assistant.config import ConfigurationError, Settings
+from swing_trading_assistant.paper_universe import build_paper_research_universe
 from swing_trading_assistant.plan_only_runtime import (
     DefaultWorkerRuntimeFactory,
     ProcessLocalPlanOnlyCadence,
@@ -180,6 +181,15 @@ class FakeRepository:
 
     def persist_universe_assessment(self, **values: object) -> bool:
         return True
+
+    def resolve_paper_research_universe(self, **values: object):
+        return build_paper_research_universe(
+            signal_session=values["signal_session"],
+            base_universe_version=values["base_universe_version"],
+            core_symbols=values["core_symbols"],
+            core_buckets=values["core_buckets"],
+            dynamic_candidates=(),
+        )
 
 
 def _factory(

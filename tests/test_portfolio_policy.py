@@ -31,8 +31,10 @@ def _candidate(
     )
 
 
-def test_three_slot_policy_enforces_risk_notional_cash_and_concentration() -> None:
-    # Alternating return shapes keep the first three candidates below the
+def test_twelve_slot_policy_enforces_risk_notional_cash_and_concentration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Alternating return shapes keep candidates below the
     # pairwise correlation ceiling while exercising the aggregate limits.
     paths = (
         tuple(Decimal("100") + Decimal(index) + Decimal(index % 2) for index in range(61)),
@@ -40,21 +42,34 @@ def test_three_slot_policy_enforces_risk_notional_cash_and_concentration() -> No
         tuple(Decimal("100") + Decimal(index) + Decimal(index % 5) for index in range(61)),
         tuple(Decimal("100") + Decimal(index) + Decimal(index % 7) for index in range(61)),
     )
+    candidates = tuple(
+        _candidate(
+            f"T{index}",
+            bucket=("core_technology", "supply_chain", "adjacent_infrastructure")[
+                index % 3
+            ],
+            risk="250",
+            notional="8000",
+            closes=paths[index % len(paths)],
+        )
+        for index in range(13)
+    )
+    monkeypatch.setattr(
+        "swing_trading_assistant.portfolio_policy.MAX_PAIRWISE_CORRELATION",
+        Decimal("1.01"),
+    )
     result = select_portfolio_candidates(
-        (
-            _candidate("AAPL", closes=paths[0]),
-            _candidate("AMAT", bucket="supply_chain", closes=paths[1]),
-            _candidate("UBER", bucket="adjacent_infrastructure", closes=paths[2]),
-            _candidate("MSFT", closes=paths[3]),
-        ),
-        portfolio_equity=Decimal("20000"),
-        settled_unreserved_cash=Decimal("20000"),
+        candidates,
+        portfolio_equity=Decimal("100000"),
+        settled_unreserved_cash=Decimal("100000"),
     )
 
-    assert result.selected_symbols == ("AAPL", "AMAT", "UBER")
-    assert result.skipped_reasons["MSFT"] == (
+    assert len(result.selected_symbols) == 12
+    assert result.skipped_reasons["T12"] == (
         "PORTFOLIO_SLOT_LIMIT",
         "PORTFOLIO_PLANNED_RISK_LIMIT",
+        "PORTFOLIO_GROSS_NOTIONAL_LIMIT",
+        "PORTFOLIO_SETTLED_CASH_LIMIT",
     )
 
 

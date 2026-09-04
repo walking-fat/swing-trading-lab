@@ -298,7 +298,7 @@ WHERE plan.portfolio = 'CHAMPION_PAPER'
   AND portfolio.environment = 'PAPER'
   AND portfolio.broker = 'ALPACA_PAPER'
   AND portfolio.execution_mode = 'JOURNAL_FIRST'
-  AND portfolio.policy_version = 'champion-paper-3slot-v1'
+  AND portfolio.policy_version = 'champion-paper-research-12-v1'
   AND plan.state = 'PUBLISHED_NO_SUBMISSION'
   AND plan.decision_hash IS NOT NULL
   AND plan.quantity >= 2
@@ -3704,7 +3704,7 @@ def _validate_portfolio_claim(
         or cash < plan.maximum_notional
         or buying_power < plan.maximum_notional
     ):
-        raise PersistenceConflict("Triggered ENTRY violates the three-slot portfolio policy.")
+        raise PersistenceConflict("Triggered ENTRY violates the Paper research portfolio policy.")
 
 
 def stable_id(name: str) -> uuid.UUID:
@@ -4347,7 +4347,7 @@ def _portfolio_commitment_from_session(
         rows: list[RowMapping] = []
     else:
         rows = list(session.execute(text(PORTFOLIO_COMMITMENT_SQL)).mappings().all())
-    if len(rows) > 3:
+    if len(rows) > MAX_ACTIVE_OR_PENDING_POSITIONS:
         codes.append("PORTFOLIO_ACTIVE_PLAN_LIMIT_EXCEEDED")
 
     positions: dict[uuid.UUID, Decimal] = {}

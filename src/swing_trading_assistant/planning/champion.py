@@ -12,10 +12,7 @@ from zoneinfo import ZoneInfo
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.portfolio_policy import CHAMPION_PORTFOLIO_POLICY_VERSION
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
-from swing_trading_assistant.strategy.champion_v1.identity import (
-    STRATEGY_ID,
-    STRATEGY_VERSION,
-)
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE, StrategyRelease
 
 CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
 NEW_YORK = ZoneInfo("America/New_York")
@@ -78,6 +75,7 @@ def build_paper_trade_plan(
     regime: Regime,
     portfolio: PortfolioSnapshot,
     activation_sessions: tuple[MarketSession, MarketSession],
+    release: StrategyRelease = BASELINE_RELEASE,
 ) -> PaperTradePlan | None:
     """Size and publish a plan artifact; this function cannot submit an order."""
     if regime not in {Regime.GREEN, Regime.YELLOW}:
@@ -109,8 +107,8 @@ def build_paper_trade_plan(
         raise ValueError("Activation sessions do not contain the required entry window.")
     setup_key = ":".join(
         (
-            STRATEGY_ID,
-            STRATEGY_VERSION,
+            release.strategy_id,
+            release.version,
             symbol,
             candidate.pivot_session.isoformat(),
             candidate.signal_session.isoformat(),
@@ -129,8 +127,8 @@ def build_paper_trade_plan(
         after_hours_disabled=True,
     )
     canonical = {
-        "strategy_id": STRATEGY_ID,
-        "strategy_version": STRATEGY_VERSION,
+        "strategy_id": release.strategy_id,
+        "strategy_version": release.version,
         "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
         "portfolio": CHAMPION_PORTFOLIO,
         "symbol": symbol,
@@ -156,8 +154,8 @@ def build_paper_trade_plan(
     ).hexdigest()
     planned_risk = Decimal(quantity) * (candidate.maximum_entry - candidate.initial_stop)
     return PaperTradePlan(
-        strategy_id=STRATEGY_ID,
-        strategy_version=STRATEGY_VERSION,
+        strategy_id=release.strategy_id,
+        strategy_version=release.version,
         portfolio_policy_version=CHAMPION_PORTFOLIO_POLICY_VERSION,
         portfolio=CHAMPION_PORTFOLIO,
         symbol=symbol,

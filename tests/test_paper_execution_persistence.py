@@ -73,7 +73,7 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         decision = {
             "strategy_id": "champion_trend_pullback",
             "strategy_version": "1.0.0",
-            "portfolio_policy_version": "champion-paper-3slot-v1",
+            "portfolio_policy_version": "champion-paper-research-12-v1",
             "portfolio": "CHAMPION_PAPER",
             "symbol": "TEST",
             "side": "BUY_LONG",
