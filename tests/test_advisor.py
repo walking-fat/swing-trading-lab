@@ -23,7 +23,27 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
         "schema_version": "1.0",
         "signal_session": "2026-09-02",
         "as_of": "2026-09-03T20:00:00Z",
-        "paper_activity": {"sample_sufficient_for_strategy_change": sufficient},
+        "detail_set_scope": {
+            "candidate_evaluations": {
+                "scope": "current_signal_session",
+                "complete": True,
+                "count": 2,
+            },
+            "published_plans": {
+                "scope": "current_signal_session",
+                "complete": True,
+                "count": 1,
+            },
+        },
+        "paper_activity": {
+            "scope_definition": {
+                "current_signal_session": "2026-09-02",
+                "lifetime_snapshot_at": "2026-09-03T20:00:00Z",
+            },
+            "current_signal_session": {"evaluations": 2, "plans": 1},
+            "lifetime_snapshot": {"evaluations": 14, "plans": 3},
+            "sample_sufficient_for_strategy_change": sufficient,
+        },
         "candidate_evaluations": [
             {"symbol": "VGT", "deterministic_status": "ACCEPTED"},
             {"symbol": "SPY", "deterministic_status": "REJECTED"},
@@ -123,6 +143,10 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert payload["tool_choice"] == "none"
     assert payload["store"] is False
     assert payload["text"]["format"]["strict"] is True
+    instructions = payload["instructions"]
+    assert "never compare a current_signal_session detail count" in instructions
+    assert "lifetime_snapshot total" in instructions
+    assert "published_plans as the complete plan list" in instructions
     assert report.response_id == "resp_advisor"
     assert report.sample_sufficient_for_strategy_change is False
 

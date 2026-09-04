@@ -23,6 +23,7 @@ from swing_trading_assistant.database import build_session_factory
 
 CLAIM_TTL = timedelta(minutes=10)
 MAX_BODY_CHARACTERS = 24_000
+EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
 
 
 @dataclass(frozen=True, slots=True)
@@ -283,6 +284,8 @@ class SmtpEmailSender:
         self._recipient = settings.notification_email_to
 
     def send(self, *, subject: str, body: str) -> None:
+        if not subject.startswith(f"{EMAIL_SUBJECT_PREFIX} "):
+            raise ValueError("Owner email subject is missing the required product prefix.")
         message = EmailMessage()
         message["Subject"] = subject
         message["From"] = self._sender
@@ -342,7 +345,10 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
         )
     )
     body = "\n".join(lines)
-    return f"[Swing Paper] Daily evidence — {signal_session}", body[:MAX_BODY_CHARACTERS]
+    return (
+        f"{EMAIL_SUBJECT_PREFIX} Daily evidence — {signal_session}",
+        body[:MAX_BODY_CHARACTERS],
+    )
 
 
 def run_notification_cycle(

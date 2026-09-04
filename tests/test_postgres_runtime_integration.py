@@ -10,6 +10,7 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant.advisor import PostgresAdvisorRepository
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.notifier import PostgresNotificationRepository
 from swing_trading_assistant.persistence.champion import PostgresChampionRepository
@@ -294,6 +295,162 @@ def test_shadow_candidate_outcomes_mature_once_at_exact_horizons() -> None:
         assert [row[0] for row in outcomes] == [1, 3, 5, 10]
         assert [row[2] for row in outcomes] == [2, 4, 6, 11]
         assert outcomes[-1][1] == Decimal("0.100000000000")
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecycle() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresAdvisorRepository(factory)
+    instrument_id = uuid.uuid4()
+    strategy_version_id = uuid.uuid4()
+    evaluation_id = uuid.uuid4()
+    signal_id = uuid.uuid4()
+    plan_id = uuid.uuid4()
+    signal_session = date(2043, 1, 2)
+    created_at = datetime(2043, 1, 2, 22, tzinfo=UTC)
+    try:
+        connection.execute(
+            text(
+                """
+                INSERT INTO instruments
+                  (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                VALUES (:id, 'SCOPE1', 'EQUITY', 'NASDAQ', 'USD', true, :created_at)
+                """
+            ),
+            {"id": instrument_id, "created_at": created_at},
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status,
+                   activated_at)
+                VALUES (:id, 'advisor_scope_test', '1.0.0', :parameter_hash,
+                        :code_hash, 'ACTIVE', :activated_at)
+                """
+            ),
+            {
+                "id": strategy_version_id,
+                "parameter_hash": "1" * 64,
+                "code_hash": "2" * 64,
+                "activated_at": created_at,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_evaluations
+                  (id, instrument_id, strategy_version_id, signal_session,
+                   input_hash, decision_hash, status, selected_pivot_session,
+                   rejection_reasons, decision_snapshot, created_at)
+                VALUES (:id, :instrument_id, :strategy_version_id, :signal_session,
+                        :input_hash, :decision_hash, 'ACCEPTED', :signal_session,
+                        '[]'::jsonb, :snapshot, :created_at)
+                """
+            ),
+            {
+                "id": evaluation_id,
+                "instrument_id": instrument_id,
+                "strategy_version_id": strategy_version_id,
+                "signal_session": signal_session,
+                "input_hash": "3" * 64,
+                "decision_hash": "4" * 64,
+                "snapshot": '{"effective_regime":"GREEN","candidate":{}}',
+                "created_at": created_at,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO signals
+                  (id, instrument_id, strategy_version_id, signal_session,
+                   pivot_session, decision_snapshot, created_at, setup_key,
+                   decision_hash)
+                VALUES (:id, :instrument_id, :strategy_version_id, :signal_session,
+                        :signal_session, '{}'::jsonb, :created_at, :setup_key,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": signal_id,
+                "instrument_id": instrument_id,
+                "strategy_version_id": strategy_version_id,
+                "signal_session": signal_session,
+                "created_at": created_at,
+                "setup_key": f"scope-test:{signal_id}",
+                "decision_hash": "5" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO trade_plans
+                  (id, signal_id, portfolio, revision, state, entry_trigger,
+                   maximum_entry, initial_stop, quantity, valid_from, expires_at,
+                   published_at, decision_hash)
+                VALUES (:id, :signal_id, 'CHAMPION_PAPER', 1, 'CANCELED', 101,
+                        102, 99, 5, :valid_from, :expires_at, :published_at,
+                        :decision_hash)
+                """
+            ),
+            {
+                "id": plan_id,
+                "signal_id": signal_id,
+                "valid_from": datetime(2043, 1, 3, 15, tzinfo=UTC),
+                "expires_at": datetime(2043, 1, 4, 20, tzinfo=UTC),
+                "published_at": created_at,
+                "decision_hash": "6" * 64,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO audit_events
+                  (id, actor, action, entity_type, entity_id, event_data,
+                   occurred_at, idempotency_key)
+                VALUES (:id, 'system:test', 'PAPER_TRADE_PLAN_CANCELED_TEST',
+                        'trade_plan', :plan_id,
+                        '{"reason_codes":["TEST_RETIREMENT"]}'::jsonb,
+                        :occurred_at, :idempotency_key)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "plan_id": plan_id,
+                "occurred_at": created_at,
+                "idempotency_key": f"advisor-scope-test:{plan_id}",
+            },
+        )
+
+        source = repository.next_input(
+            model="advisor-scope-test-model",
+            prompt_version="advisor-scope-test-v1",
+        )
+        assert source is not None
+        activity = source.facts["paper_activity"]
+        assert isinstance(activity, dict)
+        assert activity["current_signal_session"]["evaluations"] == 1
+        assert activity["current_signal_session"]["plans"] == 1
+        assert activity["lifetime_snapshot"]["evaluations"] >= 1
+        plans = source.facts["published_plans"]
+        assert isinstance(plans, list)
+        assert plans[0]["lifecycle_reason_codes"] == ["TEST_RETIREMENT"]
+        assert source.facts["detail_set_scope"]["published_plans"]["complete"] is True
     finally:
         outer.rollback()
         connection.close()

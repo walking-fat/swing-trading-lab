@@ -5,9 +5,13 @@ import uuid
 from datetime import UTC, date, datetime
 from typing import Any
 
+import pytest
+
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.notifier import (
+    EMAIL_SUBJECT_PREFIX,
     PendingNotification,
+    SmtpEmailSender,
     render_advisor_email,
     run_notification_cycle,
 )
@@ -149,3 +153,10 @@ def test_advisor_email_is_a_bounded_digest_not_an_execution_instruction() -> Non
     assert "Sample sufficient for strategy change: False" in body
     assert "analysis, not an order instruction" in body
     assert "AAA" not in body
+
+
+def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> None:
+    sender = SmtpEmailSender(_settings())
+    with pytest.raises(ValueError, match="required product prefix"):
+        sender.send(subject="Daily evidence", body="Must not be delivered")
+    assert EMAIL_SUBJECT_PREFIX == "[Swing Paper]"
