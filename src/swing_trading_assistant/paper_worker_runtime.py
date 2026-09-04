@@ -128,7 +128,10 @@ _EVENT_CALENDAR_LOOKAHEAD = timedelta(days=14)
 _NEW_YORK = ZoneInfo("America/New_York")
 _CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
 _CHAMPION_POLICY_VERSION = CHAMPION_PORTFOLIO_POLICY_VERSION
-_CHAMPION_BAR_COUNT = 210
+# The execution lineage must cover the same complete history persisted and
+# signed by Champion planning. Strategy calculations use the latest 210 bars,
+# but Core admission and the evaluation envelope bind all 252 sessions.
+_CHAMPION_BAR_COUNT = 252
 _ACTIVE_PLAN_STATES = frozenset(
     {
         "ACTIVE",
@@ -248,7 +251,7 @@ WITH selected_sessions AS (
     AND bar.adjustment_basis = 'split-adjusted-dividend-unadjusted'
     AND bar.session_date <= :signal_session
   ORDER BY bar.session_date DESC
-  LIMIT 210
+  LIMIT 252
 ), lineage AS (
   SELECT bar.instrument_id, bar.session_date, bar.raw_content_hash, bar.provider,
          bar.adjustment_basis, bar.provider_timestamp, bar.ingested_at,

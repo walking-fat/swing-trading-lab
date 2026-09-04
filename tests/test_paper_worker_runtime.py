@@ -451,7 +451,7 @@ def _candidate_database_rows() -> dict[str, object]:
     signal_id = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
     raw_payload_id = UUID("cccccccc-cccc-4ccc-8ccc-cccccccccccc")
     bar_hashes = tuple(
-        hashlib.sha256(f"candidate-bar:{index}".encode()).hexdigest() for index in range(210)
+        hashlib.sha256(f"candidate-bar:{index}".encode()).hexdigest() for index in range(252)
     )
     candidate = {
         "pivot_session": "2025-03-06",
@@ -499,7 +499,7 @@ def _candidate_database_rows() -> dict[str, object]:
     )
     evaluated = NOW - timedelta(minutes=10)
     published = NOW - timedelta(minutes=5)
-    first_session = date(2024, 8, 10)
+    first_session = date(2025, 3, 7) - timedelta(days=len(bar_hashes) - 1)
     bars_ascending: list[dict[str, object]] = []
     for index, bar_hash in enumerate(bar_hashes):
         session_date = (
