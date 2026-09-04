@@ -52,10 +52,8 @@ class Settings:
     alpaca_market_data_feed: str = "iex"
     openai_api_key: str | None = None
     openai_base_url: str = "https://api.openai.com/v1"
-    # OPENAI_MODEL remains the backwards-compatible model for bounded research.
     # Daily evidence prose and strategy-changing hypotheses deliberately use
     # separate identities so cost tuning can never silently weaken governance.
-    openai_model: str = "gpt-5.6-sol"
     openai_advisor_model: str = "gpt-5.6-terra"
     openai_strategy_model: str = "gpt-5.6-sol"
     openai_reasoning_effort: str = "medium"
@@ -85,7 +83,6 @@ class Settings:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         source = os.environ if env is None else env
-        legacy_openai_model = source.get("OPENAI_MODEL", "gpt-5.6-sol")
         settings = cls(
             app_env=source.get("APP_ENV", "development"),
             log_level=source.get("LOG_LEVEL", "INFO"),
@@ -110,12 +107,11 @@ class Settings:
             alpaca_market_data_feed=source.get("ALPACA_MARKET_DATA_FEED", "iex").lower(),
             openai_api_key=source.get("OPENAI_API_KEY") or None,
             openai_base_url=source.get("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-            openai_model=legacy_openai_model,
             openai_advisor_model=source.get(
                 "OPENAI_ADVISOR_MODEL", "gpt-5.6-terra"
             ),
             openai_strategy_model=source.get(
-                "OPENAI_STRATEGY_MODEL", legacy_openai_model
+                "OPENAI_STRATEGY_MODEL", "gpt-5.6-sol"
             ),
             openai_reasoning_effort=source.get("OPENAI_REASONING_EFFORT", "medium"),
             openai_max_output_tokens=_as_positive_int(
@@ -168,7 +164,6 @@ class Settings:
 
     def validate(self) -> None:
         for name, model_value in (
-            ("OPENAI_MODEL", self.openai_model),
             ("OPENAI_ADVISOR_MODEL", self.openai_advisor_model),
             ("OPENAI_STRATEGY_MODEL", self.openai_strategy_model),
         ):
@@ -179,9 +174,9 @@ class Settings:
         if self.openai_base_url.rstrip("/") != "https://api.openai.com/v1":
             raise ConfigurationError("V1 OpenAI requests must use the official API endpoint.")
         if self.openai_research_enabled and not self.openai_api_key:
-            raise ConfigurationError("OpenAI research is enabled but OPENAI_API_KEY is missing.")
+            raise ConfigurationError("OpenAI calls are enabled but OPENAI_API_KEY is missing.")
         if self.advisor_analysis_enabled and not self.openai_research_enabled:
-            raise ConfigurationError("Advisor analysis requires OpenAI research to be enabled.")
+            raise ConfigurationError("Advisor analysis requires OpenAI call gate enablement.")
         if self.strategy_hypothesis_enabled and not self.advisor_analysis_enabled:
             raise ConfigurationError("Strategy hypothesis generation requires advisor analysis.")
         if self.strategy_trial_enabled and (

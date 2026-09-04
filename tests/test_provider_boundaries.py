@@ -6,7 +6,6 @@ import httpx
 from swing_trading_assistant.brokers.alpaca import AlpacaPaperClient
 from swing_trading_assistant.providers import (
     MassiveClient,
-    MassiveCorporateEventStatus,
     MassiveError,
     MassiveTickerType,
 )
@@ -275,65 +274,3 @@ class ProviderBoundaryTest(unittest.TestCase):
         finally:
             client.close()
         self.assertNotIn("secret-value", str(raised.exception))
-
-    def test_massive_tmx_earnings_query_is_bounded_and_complete(self) -> None:
-        seen: list[httpx.Request] = []
-
-        def handler(request: httpx.Request) -> httpx.Response:
-            seen.append(request)
-            return httpx.Response(
-                200,
-                json={
-                    "status": "OK",
-                    "results": [
-                        {
-                            "ticker": "AAPL",
-                            "date": "2026-09-08",
-                            "type": "earnings_announcement_date",
-                            "status": "confirmed",
-                        }
-                    ],
-                },
-            )
-
-        client = MassiveClient("unused", transport=httpx.MockTransport(handler))
-        try:
-            events = client.earnings_events(
-                "AAPL", start=date(2026, 9, 3), end=date(2026, 9, 10)
-            )
-        finally:
-            client.close()
-        self.assertEqual(events[0].status, MassiveCorporateEventStatus.CONFIRMED)
-        self.assertEqual(seen[0].url.path, "/tmx/v1/corporate-events")
-        self.assertEqual(seen[0].url.params["ticker"], "AAPL")
-        self.assertEqual(seen[0].url.params["limit"], "50000")
-
-    def test_massive_tmx_pagination_or_malformed_data_fails_closed(self) -> None:
-        for payload in (
-            {"status": "OK", "results": [], "next_url": "secret-next-page"},
-            {
-                "status": "OK",
-                "results": [
-                    {
-                        "ticker": "AAPL",
-                        "date": "not-a-date",
-                        "type": "earnings_announcement_date",
-                        "status": "confirmed",
-                    }
-                ],
-            },
-        ):
-            client = MassiveClient(
-                "unused",
-                transport=httpx.MockTransport(
-                    lambda request, payload=payload: httpx.Response(200, json=payload)
-                ),
-            )
-            try:
-                with self.assertRaises(MassiveError) as raised:
-                    client.earnings_events(
-                        "AAPL", start=date(2026, 9, 3), end=date(2026, 9, 10)
-                    )
-            finally:
-                client.close()
-            self.assertNotIn("secret-next-page", str(raised.exception))

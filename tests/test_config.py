@@ -6,7 +6,6 @@ from swing_trading_assistant.config import ConfigurationError, Settings
 class SettingsTest(unittest.TestCase):
     def test_defaults_keep_all_external_side_effects_disabled(self) -> None:
         settings = Settings.from_env({})
-        self.assertEqual(settings.openai_model, "gpt-5.6-sol")
         self.assertEqual(settings.openai_advisor_model, "gpt-5.6-terra")
         self.assertEqual(settings.openai_strategy_model, "gpt-5.6-sol")
         self.assertEqual(settings.openai_reasoning_effort, "medium")
@@ -23,13 +22,11 @@ class SettingsTest(unittest.TestCase):
     def test_daily_advisor_and_strategy_models_are_independently_configurable(self) -> None:
         settings = Settings.from_env(
             {
-                "OPENAI_MODEL": "legacy-research-model",
                 "OPENAI_ADVISOR_MODEL": "daily-summary-model",
                 "OPENAI_STRATEGY_MODEL": "strategy-governance-model",
                 "OPENAI_ADVISOR_MAX_OUTPUT_TOKENS": "7000",
             }
         )
-        self.assertEqual(settings.openai_model, "legacy-research-model")
         self.assertEqual(settings.openai_advisor_model, "daily-summary-model")
         self.assertEqual(settings.openai_strategy_model, "strategy-governance-model")
         self.assertEqual(settings.openai_advisor_max_output_tokens, 7000)

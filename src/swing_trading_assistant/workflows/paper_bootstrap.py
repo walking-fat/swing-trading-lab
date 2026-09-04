@@ -18,6 +18,9 @@ from swing_trading_assistant.brokers import (
     PaperOrderSemanticIdentity,
     classify_order_status,
 )
+from swing_trading_assistant.paper_account_policy import (
+    paper_account_policy_reason_codes,
+)
 
 _OPEN_ORDER_LIMIT = 500
 _RECENT_ORDER_LIMIT = 500
@@ -223,7 +226,7 @@ class PaperBootstrapWorkflow:
             elif any(observed[client_id] != identity for client_id, identity in known.items()):
                 codes.append("PRE_ENTRY_RECENT_ORDER_IDENTITY_MISMATCH")
 
-        account_eligible = _account_policy_eligible(account)
+        account_eligible = not paper_account_policy_reason_codes(account)
         if account is not None and not account_eligible:
             codes.append("BROKER_ACCOUNT_POLICY_INELIGIBLE")
 
@@ -264,19 +267,6 @@ class PaperBootstrapWorkflow:
                 recent_orders_page_complete=recent_page_complete,
             ),
         )
-
-
-def _account_policy_eligible(account: AlpacaPaperAccount | None) -> bool:
-    return bool(
-        account is not None
-        and account.status == "ACTIVE"
-        and account.currency == "USD"
-        and account.equity > 0
-        and not account.trading_blocked
-        and not account.account_blocked
-        and not account.trade_suspended_by_user
-    )
-
 
 def _require_aware(value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() is None:

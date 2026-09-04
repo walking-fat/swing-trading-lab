@@ -9,8 +9,6 @@ from enum import StrEnum
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.providers import (
     AlphaVantageEarningsEvent,
-    MassiveCorporateEvent,
-    MassiveCorporateEventStatus,
     MassiveTickerProfile,
     MassiveTickerType,
 )
@@ -86,40 +84,6 @@ def instrument_event_profile_from_massive(
         source="MASSIVE_REFERENCE",
         complete=True,
         observed_at=observed_at,
-    )
-
-
-def earnings_calendar_from_massive(
-    symbol: str,
-    events: tuple[MassiveCorporateEvent, ...],
-    *,
-    observed_at: datetime,
-) -> EarningsCalendarSnapshot:
-    _require_aware(observed_at)
-    status_map = {
-        MassiveCorporateEventStatus.APPROVED: EarningsEventStatus.APPROVED,
-        MassiveCorporateEventStatus.CANCELED: EarningsEventStatus.CANCELED,
-        MassiveCorporateEventStatus.CONFIRMED: EarningsEventStatus.CONFIRMED,
-        MassiveCorporateEventStatus.HISTORICAL: EarningsEventStatus.UNCONFIRMED,
-        MassiveCorporateEventStatus.PENDING_APPROVAL: EarningsEventStatus.PENDING,
-        MassiveCorporateEventStatus.POSTPONED: EarningsEventStatus.POSTPONED,
-        MassiveCorporateEventStatus.UNCONFIRMED: EarningsEventStatus.UNCONFIRMED,
-    }
-    normalized = symbol.strip().upper()
-    return EarningsCalendarSnapshot(
-        symbol=normalized,
-        source="MASSIVE_TMX_CORPORATE_EVENTS",
-        complete=True,
-        observed_at=observed_at,
-        events=tuple(
-            EarningsEvent(
-                symbol=event.symbol,
-                event_date=event.event_date,
-                status=status_map[event.status],
-                release_timing=EarningsReleaseTiming.UNKNOWN,
-            )
-            for event in events
-        ),
     )
 
 
@@ -220,10 +184,7 @@ def _calendar_codes(
     codes: list[str] = []
     if snapshot.symbol != symbol:
         codes.append("EARNINGS_CALENDAR_SYMBOL_MISMATCH")
-    if snapshot.source not in {
-        "ALPHA_VANTAGE_EARNINGS_CALENDAR",
-        "MASSIVE_TMX_CORPORATE_EVENTS",
-    }:
+    if snapshot.source != "ALPHA_VANTAGE_EARNINGS_CALENDAR":
         codes.append("EARNINGS_CALENDAR_SOURCE_UNTRUSTED")
     if not snapshot.complete:
         codes.append("EARNINGS_CALENDAR_INCOMPLETE")

@@ -22,16 +22,6 @@ class MassiveTickerType(StrEnum):
     ETF = "ETF"
 
 
-class MassiveCorporateEventStatus(StrEnum):
-    APPROVED = "approved"
-    CANCELED = "canceled"
-    CONFIRMED = "confirmed"
-    HISTORICAL = "historical"
-    PENDING_APPROVAL = "pending_approval"
-    POSTPONED = "postponed"
-    UNCONFIRMED = "unconfirmed"
-
-
 @dataclass(frozen=True, slots=True)
 class MassiveDailyBarsResponse:
     symbol: str
@@ -63,14 +53,6 @@ class MassiveTickerProfile:
     market: str
     locale: str
     currency: str
-
-
-@dataclass(frozen=True, slots=True)
-class MassiveCorporateEvent:
-    symbol: str
-    event_date: date
-    event_type: str
-    status: MassiveCorporateEventStatus
 
 
 class MassiveClient:
@@ -239,54 +221,6 @@ class MassiveClient:
             raw_payload=dict(payload),
         )
 
-    def earnings_events(
-        self, symbol: str, *, start: date, end: date
-    ) -> tuple[MassiveCorporateEvent, ...]:
-        """Read one complete TMX earnings-event page for a bounded symbol window."""
-        normalized = symbol.strip().upper()
-        if not normalized or start > end:
-            raise ValueError("A valid symbol and ordered event date window are required.")
-        response = self._get(
-            "/tmx/v1/corporate-events",
-            params={
-                "ticker": normalized,
-                "date.gte": start.isoformat(),
-                "date.lte": end.isoformat(),
-                "type": (
-                    "earnings_announcement_date,earnings_results_announcement,"
-                    "earnings_conference_call"
-                ),
-                "limit": 50000,
-                "sort": "date.asc",
-            },
-            operation="earnings-calendar",
-        )
-        if response.is_error:
-            raise MassiveError(
-                f"Massive earnings-calendar request failed with HTTP {response.status_code}."
-            )
-        try:
-            payload = response.json()
-            results = payload["results"]
-            if (
-                payload["status"] != "OK"
-                or not isinstance(results, list)
-                or not all(isinstance(item, dict) for item in results)
-                or payload.get("next_url")
-            ):
-                raise ValueError
-            events = tuple(_parse_corporate_event(item) for item in results)
-        except (KeyError, TypeError, ValueError):
-            raise MassiveError(
-                "Massive earnings-calendar response is incomplete or invalid."
-            ) from None
-        if any(
-            event.symbol != normalized or not start <= event.event_date <= end
-            for event in events
-        ):
-            raise MassiveError("Massive earnings-calendar response identity is invalid.")
-        return events
-
     def _get(
         self,
         path: str,
@@ -329,21 +263,3 @@ class MassiveClient:
             except (TypeError, ValueError, OverflowError):
                 return fallback
         return min(max(seconds, 0.0), self._retry_delay_cap_seconds)
-
-
-def _parse_corporate_event(payload: dict[str, Any]) -> MassiveCorporateEvent:
-    event_types = {
-        "earnings_announcement_date",
-        "earnings_results_announcement",
-        "earnings_conference_call",
-    }
-    symbol = str(payload["ticker"]).strip().upper()
-    event_type = str(payload["type"]).strip().lower()
-    if not symbol or event_type not in event_types:
-        raise ValueError("unsupported corporate event")
-    return MassiveCorporateEvent(
-        symbol=symbol,
-        event_date=date.fromisoformat(str(payload["date"])),
-        event_type=event_type,
-        status=MassiveCorporateEventStatus(str(payload["status"]).strip().lower()),
-    )

@@ -5,8 +5,6 @@ from datetime import UTC, date, datetime, timedelta
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.providers import (
     AlphaVantageEarningsEvent,
-    MassiveCorporateEvent,
-    MassiveCorporateEventStatus,
     MassiveTickerProfile,
     MassiveTickerType,
 )
@@ -18,7 +16,6 @@ from swing_trading_assistant.workflows import (
     InstrumentEventProfile,
     SupportedAssetType,
     earnings_calendar_from_alpha_vantage,
-    earnings_calendar_from_massive,
     evaluate_event_eligibility,
     instrument_event_profile_from_massive,
 )
@@ -50,7 +47,7 @@ def _profile(asset_type: SupportedAssetType) -> InstrumentEventProfile:
 def _calendar(*events: EarningsEvent) -> EarningsCalendarSnapshot:
     return EarningsCalendarSnapshot(
         symbol="AAPL",
-        source="MASSIVE_TMX_CORPORATE_EVENTS",
+        source="ALPHA_VANTAGE_EARNINGS_CALENDAR",
         complete=True,
         observed_at=NOW,
         events=tuple(events),
@@ -70,7 +67,7 @@ def test_ps_017_unknown_or_stale_company_earnings_data_blocks_entry() -> None:
         profile=_profile(SupportedAssetType.COMMON_STOCK),
         earnings=EarningsCalendarSnapshot(
             symbol="AAPL",
-            source="MASSIVE_TMX_CORPORATE_EVENTS",
+            source="ALPHA_VANTAGE_EARNINGS_CALENDAR",
             complete=True,
             observed_at=NOW - timedelta(days=2),
             events=(),
@@ -167,30 +164,6 @@ def test_massive_reference_profile_maps_only_supported_asset_types() -> None:
     )
     assert profile.asset_type is SupportedAssetType.ETF
     assert profile.source == "MASSIVE_REFERENCE"
-
-
-def test_massive_tmx_event_maps_to_a_complete_gate_snapshot() -> None:
-    snapshot = earnings_calendar_from_massive(
-        "AAPL",
-        (
-            MassiveCorporateEvent(
-                symbol="AAPL",
-                event_date=date(2026, 9, 8),
-                event_type="earnings_announcement_date",
-                status=MassiveCorporateEventStatus.CONFIRMED,
-            ),
-        ),
-        observed_at=NOW,
-    )
-    result = evaluate_event_eligibility(
-        symbol="AAPL",
-        profile=_profile(SupportedAssetType.COMMON_STOCK),
-        earnings=snapshot,
-        next_sessions=_sessions(),
-        now=NOW,
-    )
-    assert not result.eligible
-    assert result.reason_codes == ("EARNINGS_WITHIN_FIVE_SESSIONS",)
 
 
 def test_alpha_vantage_event_maps_to_a_complete_fail_closed_gate_snapshot() -> None:

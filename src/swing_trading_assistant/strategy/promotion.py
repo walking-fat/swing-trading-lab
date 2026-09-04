@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
@@ -1013,23 +1012,3 @@ def _require_aware(value: datetime) -> None:
 
 def _optional_string(value: object) -> str | None:
     return None if value is None else str(value)
-
-
-def run_activation_loop(
-    *,
-    settings: Settings,
-    governor: PaperStrategyGovernor,
-    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-    sleep: Callable[[float], None] = time.sleep,
-    emit: Callable[[str], None] = print,
-    max_cycles: int | None = None,
-) -> None:
-    completed = 0
-    while max_cycles is None or completed < max_cycles:
-        result = run_strategy_activation_cycle(
-            settings=settings, governor=governor, now=clock()
-        )
-        emit(_json(asdict(result)))
-        completed += 1
-        if max_cycles is None or completed < max_cycles:
-            sleep(float(settings.strategy_trial_poll_seconds))

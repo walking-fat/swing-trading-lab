@@ -386,6 +386,93 @@ def test_typed_exit_source_builds_coherent_entry_protection_market_and_calendar_
     assert facts.broker_snapshot.recent_fills == (broker.fills[-1],)
 
 
+def test_ps_009_partial_protective_fill_reconciles_net_position_and_remaining_coverage() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    broker.orders = (
+        broker.orders[0],
+        replace(
+            broker.orders[1],
+            filled_quantity=Decimal("1"),
+            status="partially_filled",
+            filled_at=NOW.isoformat(),
+        ),
+    )
+    broker.fills = (
+        broker.fills[0],
+        _fill(
+            broker_id="protective-order",
+            activity_id="protective-fill-1",
+            side=PaperOrderSide.SELL,
+            quantity="1",
+            cumulative="1",
+            leaves="3",
+            order_status="partially_filled",
+        ),
+    )
+    broker.positions = (
+        replace(
+            broker.positions[0],
+            quantity=Decimal("3"),
+            market_value=Decimal("315"),
+        ),
+    )
+
+    facts = _source(broker, Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=new_paper_exit(plan),
+        now=NOW,
+    )
+
+    assert facts is not None
+    assert facts.observation.broker_position_quantity == 3
+    assert facts.observation.aggregate_open_sell_quantity == 3
+    assert facts.observation.confirmed_protective_quantity == 3
+    assert facts.observation.protective_triggered_or_filled
+    assert facts.broker_snapshot.position_quantity == 3
+    assert facts.broker_snapshot.aggregate_open_sell_quantity == 3
+    assert facts.broker_snapshot.protective_orders == (broker.orders[1],)
+
+
+def test_ps_009_full_protective_fill_reconciles_flat_without_remaining_coverage() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    broker.orders = (
+        broker.orders[0],
+        replace(
+            broker.orders[1],
+            filled_quantity=Decimal("4"),
+            status="filled",
+            filled_at=NOW.isoformat(),
+        ),
+    )
+    broker.fills = (
+        broker.fills[0],
+        _fill(
+            broker_id="protective-order",
+            activity_id="protective-fill-4",
+            side=PaperOrderSide.SELL,
+            quantity="4",
+        ),
+    )
+    broker.positions = ()
+
+    facts = _source(broker, Market(), Events()).facts_for_exit(
+        plan=plan,
+        exit=new_paper_exit(plan),
+        now=NOW,
+    )
+
+    assert facts is not None
+    assert facts.observation.broker_position_quantity == 0
+    assert facts.observation.aggregate_open_sell_quantity == 0
+    assert facts.observation.confirmed_protective_quantity == 0
+    assert facts.observation.protective_triggered_or_filled
+    assert facts.broker_snapshot.position_quantity == 0
+    assert facts.broker_snapshot.aggregate_open_sell_quantity == 0
+    assert facts.broker_snapshot.protective_orders == ()
+
+
 def test_ps_032_prior_plan_terminal_orders_do_not_block_current_exit() -> None:
     plan = _plan()
     broker = Broker(plan)

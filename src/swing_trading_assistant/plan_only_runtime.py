@@ -52,9 +52,10 @@ from swing_trading_assistant.worker import (
     PlanOnlyCycleResult,
     PlanOnlyRunner,
 )
-from swing_trading_assistant.workflows import ChampionDailyWorkflow, ChampionRunSummary
 from swing_trading_assistant.workflows.champion_daily import (
+    ChampionDailyWorkflow,
     ChampionRepository,
+    ChampionRunSummary,
     DailyBarsSource,
 )
 

@@ -13,8 +13,6 @@ from swing_trading_assistant.providers.alpha_vantage import (
 )
 from swing_trading_assistant.providers.massive import (
     MassiveClient,
-    MassiveCorporateEvent,
-    MassiveCorporateEventStatus,
     MassiveDailyBarsResponse,
     MassiveError,
     MassiveFullMarketSnapshotResponse,
@@ -32,8 +30,6 @@ __all__ = [
     "AlphaVantageEarningsEvent",
     "AlphaVantageError",
     "MassiveClient",
-    "MassiveCorporateEvent",
-    "MassiveCorporateEventStatus",
     "MassiveDailyBarsResponse",
     "MassiveError",
     "MassiveFullMarketSnapshotResponse",

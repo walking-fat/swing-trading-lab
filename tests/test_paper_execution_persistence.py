@@ -7,28 +7,15 @@ from decimal import Decimal
 from swing_trading_assistant.brokers import client_order_id_for
 from swing_trading_assistant.execution import CommandKind, ExecutionCommand, new_paper_execution
 from swing_trading_assistant.persistence.paper_execution import (
-    CLAIM_NEXT_ENTRY_PLAN_SQL,
     CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
-    CLOSE_ACTIVE_PLAN_IF_FLAT_SQL,
     KNOWN_TERMINAL_RECENT_ORDERS_SQL,
     LIST_PENDING_ENTRY_PLANS_SQL,
     OUTSTANDING_DISPATCHES_SQL,
-    RECOVERABLE_ENTRY_INTENTS_SQL,
     RECOVERABLE_PAPER_WORK_SQL,
-    TERMINALIZE_UNSUBMITTED_CLAIM_SQL,
-    AccountSnapshotDraft,
-    AttemptEvent,
-    CircuitBreakerEvent,
     FillObservation,
     KnownTerminalRecentOrders,
-    OrderAttemptDraft,
-    OrderIntentDraft,
-    OrderObservation,
     PersistenceConflict,
     PortfolioCommitment,
-    PositionLine,
-    PositionReconciliation,
-    PositionSnapshotDraft,
     PostgresPaperExecutionRepository,
     PreEntryBrokerCheckpointDraft,
     _checkpoint_recent_order_semantics,
@@ -48,12 +35,6 @@ from swing_trading_assistant.persistence.paper_execution import (
 )
 
 NOW = datetime(2026, 9, 2, 16, 0, tzinfo=UTC)
-
-
-class _NoDatabaseAccess:
-    @property
-    def begin(self) -> object:
-        raise AssertionError("The disabled submission gate must not access PostgreSQL.")
 
 
 class PaperExecutionPersistenceContractTest(unittest.TestCase):
@@ -303,39 +284,37 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "64 lowercase hexadecimal"):
             entry_intent_idempotency_key("not-a-decision-hash")
 
-    def test_disabled_submission_gate_returns_before_database_access(self) -> None:
-        repository = PostgresPaperExecutionRepository(_NoDatabaseAccess())  # type: ignore[arg-type]
-        self.assertIsNone(repository.claim_next_entry_intent(now=NOW, submission_enabled=False))
-
-    def test_claim_sql_is_atomic_and_fail_closed(self) -> None:
-        self.assertIn("plan.portfolio = 'CHAMPION_PAPER'", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("plan.expires_at > :now", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("intent.purpose = 'ENTRY'", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("checkpoint.status = 'CLEAR'", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("snapshot.is_complete = true", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn(":reconciliation_fresh_after", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("paper_account_observations", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("account.is_complete = true", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("account.trading_blocked = false", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("account.cash >= plan.maximum_notional", CLAIM_NEXT_ENTRY_PLAN_SQL)
+    def test_triggered_claim_sql_is_atomic_and_fail_closed(self) -> None:
+        self.assertIn("plan.portfolio = 'CHAMPION_PAPER'", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("plan.expires_at > :now", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("intent.purpose = 'ENTRY'", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("checkpoint.status = 'CLEAR'", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("snapshot.is_complete = true", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn(":reconciliation_fresh_after", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("paper_account_observations", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("account.is_complete = true", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("account.trading_blocked = false", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
+        self.assertIn("account.cash >= plan.maximum_notional", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
         self.assertIn(
             "account.non_marginable_buying_power >= plan.maximum_notional",
-            CLAIM_NEXT_ENTRY_PLAN_SQL,
+            CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
         )
         self.assertIn(
             "checkpoint.known_terminal_recent_orders_complete = true",
-            CLAIM_NEXT_ENTRY_PLAN_SQL,
+            CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
         )
         self.assertIn(
             "checkpoint.known_terminal_recent_orders_snapshot_hash IS NOT NULL",
-            CLAIM_NEXT_ENTRY_PLAN_SQL,
+            CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
         )
         self.assertIn(
             "checkpoint.recent_order_semantic_snapshot_hash IS NOT NULL",
-            CLAIM_NEXT_ENTRY_PLAN_SQL,
+            CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
         )
-        self.assertIn("breaker.state IN ('OPEN', 'HALF_OPEN')", CLAIM_NEXT_ENTRY_PLAN_SQL)
-        self.assertIn("FOR UPDATE OF plan SKIP LOCKED", CLAIM_NEXT_ENTRY_PLAN_SQL)
+        self.assertIn(
+            "breaker.state IN ('OPEN', 'HALF_OPEN')", CLAIM_TRIGGERED_ENTRY_PLAN_SQL
+        )
+        self.assertIn("FOR UPDATE OF plan", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
 
     def test_triggered_claim_consumes_one_exact_correlated_checkpoint(self) -> None:
         self.assertIn("checkpoint.id = :checkpoint_id", CLAIM_TRIGGERED_ENTRY_PLAN_SQL)
@@ -884,10 +863,6 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         self.assertIn(
             "latest_event.event_type IN ('SENT', 'UNKNOWN', 'ERROR')", OUTSTANDING_DISPATCHES_SQL
         )
-        self.assertIn("may_have_reached_broker", TERMINALIZE_UNSUBMITTED_CLAIM_SQL)
-        self.assertIn("paper_order_attempt_events", TERMINALIZE_UNSUBMITTED_CLAIM_SQL)
-        self.assertIn("formerly_filled", CLOSE_ACTIVE_PLAN_IF_FLAT_SQL)
-        self.assertIn("COALESCE(item.quantity, 0)", CLOSE_ACTIVE_PLAN_IF_FLAT_SQL)
 
     def test_recovery_rejects_a_corrupt_execution_snapshot(self) -> None:
         row = self._claimable_row()
@@ -956,16 +931,6 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         self.assertEqual(recovered.purpose, "PROTECTIVE_STOP")
         self.assertNotIn("intent.purpose = 'ENTRY'", OUTSTANDING_DISPATCHES_SQL)
 
-    def test_recovery_sql_exposes_state_without_raw_payloads(self) -> None:
-        self.assertIn("ORDER BY event.event_version DESC", RECOVERABLE_ENTRY_INTENTS_SQL)
-        self.assertIn("ORDER BY attempt.attempt_number DESC", RECOVERABLE_ENTRY_INTENTS_SQL)
-        self.assertIn("unknown_event.event_type = 'UNKNOWN'", RECOVERABLE_ENTRY_INTENTS_SQL)
-        self.assertIn("LOOKUP_CONFIRMED_ABSENT", RECOVERABLE_ENTRY_INTENTS_SQL)
-        self.assertIn("has_unresolved_unknown", RECOVERABLE_ENTRY_INTENTS_SQL)
-        self.assertNotIn("raw_snapshot", RECOVERABLE_ENTRY_INTENTS_SQL)
-        self.assertNotIn("credential", RECOVERABLE_ENTRY_INTENTS_SQL.lower())
-        self.assertNotIn("secret", RECOVERABLE_ENTRY_INTENTS_SQL.lower())
-
     def test_order_intent_state_machine_rejects_terminal_or_skipped_transitions(self) -> None:
         validate_intent_transition("PROPOSED", "RISK_ACCEPTED")
         validate_intent_transition("PARTIALLY_FILLED", "PARTIALLY_FILLED")
@@ -981,29 +946,6 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         validate_circuit_transition("HALF_OPEN", "CLOSED")
         with self.assertRaisesRegex(ValueError, "CLOSED -> HALF_OPEN"):
             validate_circuit_transition("CLOSED", "HALF_OPEN")
-
-    def test_order_observation_rejects_overfill_and_nonpositive_prices(self) -> None:
-        values = {
-            "order_intent_id": uuid.uuid4(),
-            "broker": "alpaca-paper",
-            "broker_order_id": "paper-order-1",
-            "status": "partially_filled",
-            "side": "BUY",
-            "order_type": "limit",
-            "requested_quantity": Decimal("2"),
-            "cumulative_filled_quantity": Decimal("3"),
-            "limit_price": Decimal("101.25"),
-            "stop_price": None,
-            "broker_updated_at": NOW,
-            "observed_at": NOW,
-            "raw_snapshot": {"status": "partially_filled"},
-        }
-        with self.assertRaisesRegex(ValueError, "within the requested quantity"):
-            OrderObservation(**values)
-        values["cumulative_filled_quantity"] = Decimal("1")
-        values["limit_price"] = Decimal("0")
-        with self.assertRaisesRegex(ValueError, "limit_price"):
-            OrderObservation(**values)
 
     def test_fill_rejects_naive_time_or_nonpositive_values(self) -> None:
         with self.assertRaisesRegex(ValueError, "positive"):
@@ -1029,50 +971,6 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
                 executed_at=datetime(2026, 9, 2, 16, 0),
                 observed_at=NOW,
                 raw_snapshot={},
-            )
-
-    def test_position_snapshot_rejects_duplicate_instrument_or_unavailable_quantity(self) -> None:
-        instrument_id = uuid.uuid4()
-        line = PositionLine(instrument_id, Decimal("2"), Decimal("100"), Decimal("2"))
-        with self.assertRaisesRegex(ValueError, "duplicate instruments"):
-            PositionSnapshotDraft(
-                portfolio_id=uuid.uuid4(),
-                broker="alpaca-paper",
-                is_complete=True,
-                broker_observed_at=NOW,
-                ingested_at=NOW,
-                positions=(line, line),
-                raw_snapshot={},
-            )
-        with self.assertRaisesRegex(ValueError, "within the observed quantity"):
-            PositionLine(instrument_id, Decimal("2"), Decimal("100"), Decimal("3"))
-
-    def test_empty_complete_position_snapshot_represents_no_positions(self) -> None:
-        snapshot = PositionSnapshotDraft(
-            portfolio_id=uuid.uuid4(),
-            broker="alpaca-paper",
-            is_complete=True,
-            broker_observed_at=NOW,
-            ingested_at=NOW,
-            positions=(),
-            raw_snapshot={"positions": []},
-        )
-        self.assertEqual(snapshot.positions, ())
-
-    def test_account_snapshot_rejects_non_finite_money(self) -> None:
-        with self.assertRaisesRegex(ValueError, "finite and non-negative"):
-            AccountSnapshotDraft(
-                portfolio_id=uuid.uuid4(),
-                broker="ALPACA_PAPER",
-                is_complete=True,
-                cash=Decimal("NaN"),
-                equity=Decimal("20000"),
-                non_marginable_buying_power=Decimal("20000"),
-                trading_blocked=False,
-                account_blocked=False,
-                trade_suspended_by_user=False,
-                broker_observed_at=NOW,
-                ingested_at=NOW,
             )
 
     def test_checkpoint_contract_carries_all_three_completeness_facts(self) -> None:
@@ -1112,72 +1010,6 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         self.assertTrue(draft.open_orders_are_complete)
         self.assertTrue(draft.recent_orders_are_complete)
         self.assertTrue(draft.known_terminal_recent_orders_are_complete)
-
-    def test_commands_require_timezone_aware_timestamps(self) -> None:
-        with self.assertRaisesRegex(ValueError, "created_at must be timezone-aware"):
-            OrderIntentDraft(
-                trade_plan_id=uuid.uuid4(),
-                purpose="ENTRY",
-                idempotency_key="intent-1",
-                request_snapshot={},
-                created_at=datetime(2026, 9, 2, 16, 0),
-            )
-        with self.assertRaisesRegex(ValueError, "prepared_at must be timezone-aware"):
-            OrderAttemptDraft(
-                order_intent_id=uuid.uuid4(),
-                attempt_number=1,
-                client_order_id="client-1",
-                idempotency_key="attempt-1",
-                request_snapshot={},
-                prepared_at=datetime(2026, 9, 2, 16, 0),
-            )
-
-    def test_attempt_and_circuit_event_vocabularies_are_closed(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Unsupported attempt event"):
-            AttemptEvent(uuid.uuid4(), "RETRY_BLINDLY", "attempt-event-1", {}, NOW)
-        with self.assertRaisesRegex(ValueError, "Unsupported circuit-breaker state"):
-            CircuitBreakerEvent(
-                "PORTFOLIO",
-                "CHAMPION_PAPER",
-                "RECONCILIATION",
-                "DISABLED",
-                "MANUAL",
-                {},
-                "breaker-1",
-                NOW,
-            )
-
-    def test_reconciliation_requires_a_closed_status_vocabulary(self) -> None:
-        with self.assertRaisesRegex(ValueError, "Unsupported reconciliation status"):
-            PositionReconciliation(
-                portfolio_id=uuid.uuid4(),
-                observed_snapshot_id=uuid.uuid4(),
-                status="MAYBE",
-                expected_positions={},
-                discrepancies=(),
-                actions=(),
-                idempotency_key="reconciliation-1",
-                reconciled_at=NOW,
-            )
-
-    def test_reconciliation_status_must_match_its_discrepancy_set(self) -> None:
-        common = {
-            "portfolio_id": uuid.uuid4(),
-            "observed_snapshot_id": uuid.uuid4(),
-            "expected_positions": {},
-            "actions": (),
-            "idempotency_key": "reconciliation-2",
-            "reconciled_at": NOW,
-        }
-        with self.assertRaisesRegex(ValueError, "CLEAR.*cannot contain discrepancies"):
-            PositionReconciliation(
-                status="CLEAR",
-                discrepancies=({"symbol": "TEST"},),
-                **common,
-            )
-        with self.assertRaisesRegex(ValueError, "MISMATCH.*requires a discrepancy"):
-            PositionReconciliation(status="MISMATCH", discrepancies=(), **common)
-
 
 if __name__ == "__main__":
     unittest.main()

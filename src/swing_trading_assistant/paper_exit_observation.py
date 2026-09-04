@@ -56,7 +56,7 @@ from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaMarketDataClient,
 )
 from swing_trading_assistant.worker import PaperExitCycleFacts
-from swing_trading_assistant.workflows import PaperExitBrokerSnapshot
+from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _ORDER_LIMIT = 500

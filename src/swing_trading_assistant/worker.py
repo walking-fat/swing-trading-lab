@@ -32,12 +32,17 @@ from swing_trading_assistant.execution import (
     apply_exit_observation,
     new_paper_exit,
 )
+from swing_trading_assistant.paper_account_policy import (
+    paper_account_policy_reason_codes,
+)
 from swing_trading_assistant.planning import PaperTradePlan
-from swing_trading_assistant.workflows import (
-    ExitApplicationStatus,
+from swing_trading_assistant.workflows.paper_execution import (
     JournaledDispatch,
-    JournaledExitDispatch,
     PaperExecutionWorkflowResult,
+)
+from swing_trading_assistant.workflows.paper_exit_application import (
+    ExitApplicationStatus,
+    JournaledExitDispatch,
     PaperExitApplicationGates,
     PaperExitApplicationResult,
     PaperExitBrokerSnapshot,
@@ -140,7 +145,7 @@ class PaperCyclePreflight:
             (
                 self.account_complete,
                 self.account_eligible,
-                _account_policy_eligible(self.account),
+                not paper_account_policy_reason_codes(self.account),
                 self.market_session_open,
                 self.reconciliation_complete,
                 self.reconciliation_clear,
@@ -1115,30 +1120,10 @@ def _execution_is_fully_protected(execution: PaperExecution) -> bool:
     )
 
 
-def _account_policy_eligible(account: AlpacaPaperAccount | None) -> bool:
-    return bool(
-        account is not None
-        and account.status == "ACTIVE"
-        and account.currency == "USD"
-        and not account.trading_blocked
-        and not account.account_blocked
-        and not account.trade_suspended_by_user
-        and account.equity.is_finite()
-        and account.equity > 0
-        and account.cash.is_finite()
-        and account.cash >= 0
-        and account.non_marginable_buying_power.is_finite()
-        and account.non_marginable_buying_power >= 0
-    )
-
-
 def _account_allows_plan(account: AlpacaPaperAccount, plan: PaperTradePlan) -> bool:
-    return bool(
-        _account_policy_eligible(account)
-        and plan.maximum_notional.is_finite()
-        and plan.maximum_notional > 0
-        and account.cash >= plan.maximum_notional
-        and account.non_marginable_buying_power >= plan.maximum_notional
+    return not paper_account_policy_reason_codes(
+        account,
+        required_notional=plan.maximum_notional,
     )
 
 
@@ -1157,7 +1142,9 @@ def _preflight_reason_codes(preflight: PaperCyclePreflight, now: datetime) -> tu
     reasons: list[str] = []
     if not preflight.account_complete:
         reasons.append("ACCOUNT_SNAPSHOT_INCOMPLETE")
-    if not preflight.account_eligible or not _account_policy_eligible(preflight.account):
+    if not preflight.account_eligible or paper_account_policy_reason_codes(
+        preflight.account
+    ):
         reasons.append("ACCOUNT_POLICY_BLOCKED")
     if not preflight.market_session_open:
         reasons.append("MARKET_SESSION_CLOSED")

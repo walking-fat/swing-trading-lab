@@ -41,6 +41,9 @@ from swing_trading_assistant.ingestion import (
     BarIngestionError,
     normalize_market_calendar,
 )
+from swing_trading_assistant.paper_account_policy import (
+    paper_account_policy_reason_codes,
+)
 from swing_trading_assistant.paper_exit_observation import (
     PaperExitSlowFactsCache,
     PostgresPaperExitObservationSource,
@@ -109,20 +112,24 @@ from swing_trading_assistant.worker import (
     PaperRuntimeSafety,
     PaperWorkerRuntime,
 )
-from swing_trading_assistant.workflows import (
-    JournaledDispatch,
-    PaperBootstrapStatus,
-    PaperBootstrapWorkflow,
-    PaperExecutionWorkflow,
-    PaperExitApplicationWorkflow,
-    activation_observation_from_alpaca,
-)
 from swing_trading_assistant.workflows.event_eligibility import (
     earnings_calendar_from_alpha_vantage,
     evaluate_event_eligibility,
     instrument_event_profile_from_massive,
 )
-from swing_trading_assistant.workflows.paper_execution import ActivationQuoteSource
+from swing_trading_assistant.workflows.paper_bootstrap import (
+    PaperBootstrapStatus,
+    PaperBootstrapWorkflow,
+)
+from swing_trading_assistant.workflows.paper_execution import (
+    ActivationQuoteSource,
+    JournaledDispatch,
+    PaperExecutionWorkflow,
+    activation_observation_from_alpaca,
+)
+from swing_trading_assistant.workflows.paper_exit_application import (
+    PaperExitApplicationWorkflow,
+)
 
 _RECENT_ORDER_LOOKBACK = timedelta(days=7)
 _EVENT_CALENDAR_LOOKAHEAD = timedelta(days=14)
@@ -1176,7 +1183,10 @@ class PostgresTriggeredClaimAdapter:
         regular_session_open: bool,
     ) -> PaperExecutionWork | None:
         _require_aware(now)
-        if not submission_enabled or not _account_allows_plan(account, candidate_plan):
+        if not submission_enabled or paper_account_policy_reason_codes(
+            account,
+            required_notional=candidate_plan.maximum_notional,
+        ):
             return None
         snapshot = self._quote_source.activation_snapshot(candidate_plan.symbol)
         observation = activation_observation_from_alpaca(
@@ -1961,29 +1971,6 @@ def _paper_exit_recovery_work(item: RecoverablePaperExit) -> PaperExitRecoveryWo
         dispatches=item.dispatches,
         exit_event_version=item.exit_event_version,
     )
-
-
-def _account_allows_plan(account: AlpacaPaperAccount, plan: PaperTradePlan) -> bool:
-    return bool(
-        account.status == "ACTIVE"
-        and account.currency == "USD"
-        and not account.trading_blocked
-        and not account.account_blocked
-        and not account.trade_suspended_by_user
-        and account.equity.is_finite()
-        and account.equity > 0
-        and account.cash.is_finite()
-        and account.cash >= plan.maximum_notional
-        and account.non_marginable_buying_power.is_finite()
-        and account.non_marginable_buying_power >= plan.maximum_notional
-    )
-
-
-def _activation_evidence_hash(
-    plan: PaperTradePlan, snapshot: AlpacaActivationSnapshot, observed_at: datetime
-) -> str:
-    return canonical_hash(_activation_evidence(plan, snapshot, observed_at))
-
 
 def _activation_evidence(
     plan: PaperTradePlan, snapshot: AlpacaActivationSnapshot, observed_at: datetime
