@@ -102,3 +102,19 @@ def test_discovery_fails_closed_for_incomplete_or_duplicate_source_identity() ->
             core_symbols=(),
             minimum_source_count=2,
         )
+
+
+def test_discovery_quarantines_case_collisions_without_merging_tickers() -> None:
+    result = nominate_from_full_market_snapshot(
+        _response(
+            _item("BCPC", 100, 1000000),
+            _item("BCpC", 101, 1000000),
+            _item("JPM", 200, 1000000),
+        ),
+        signal_session=SESSION,
+        core_symbols=(),
+        minimum_source_count=3,
+    )
+
+    assert [item.symbol for item in result.nominations] == ["JPM"]
+    assert result.exclusion_counts == {"AMBIGUOUS_NORMALIZED_SYMBOL": 2}

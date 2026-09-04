@@ -77,7 +77,15 @@ def nominate_from_full_market_snapshot(
     ):
         raise ValueError("Core symbols must be unique normalized equity symbols.")
     core = frozenset(normalized_core)
-    seen: set[str] = set()
+    raw_symbols = [
+        value
+        for item in response.results
+        if isinstance((value := item.get("ticker")), str)
+    ]
+    raw_counts = Counter(raw_symbols)
+    if any(count > 1 for count in raw_counts.values()):
+        raise UniverseDiscoveryError("Full-market snapshot contains duplicate symbols.")
+    normalized_counts = Counter(value.strip().upper() for value in raw_symbols)
     exclusions: Counter[str] = Counter()
     eligible: list[tuple[Decimal, str, Decimal, Decimal]] = []
 
@@ -87,11 +95,11 @@ def nominate_from_full_market_snapshot(
             exclusions["INVALID_SYMBOL"] += 1
             continue
         symbol = symbol_value.strip().upper()
-        if symbol in seen:
-            raise UniverseDiscoveryError("Full-market snapshot contains duplicate symbols.")
-        seen.add(symbol)
         if _SYMBOL.fullmatch(symbol) is None:
             exclusions["INVALID_SYMBOL"] += 1
+            continue
+        if normalized_counts[symbol] > 1:
+            exclusions["AMBIGUOUS_NORMALIZED_SYMBOL"] += 1
             continue
         if symbol in core:
             exclusions["ALREADY_CORE"] += 1
