@@ -124,3 +124,16 @@ def test_advisor_combined_report_and_hypothesis_heartbeat_is_healthy() -> None:
             },
         },
     )
+
+
+def test_advisor_in_progress_heartbeat_is_healthy() -> None:
+    assert _runtime_report_healthy(
+        "advisor",
+        {
+            "report": {"status": "RUNNING", "report_created": False},
+            "hypothesis": {"status": "IDLE", "hypothesis_created": False},
+        },
+    )
+    assert _runtime_report_healthy(
+        "advisor", {"status": "RUNNING", "report_created": False}
+    )

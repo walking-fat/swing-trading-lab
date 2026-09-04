@@ -338,6 +338,22 @@ def run_governance_advisor_loop(
     completed = 0
     while max_cycles is None or completed < max_cycles:
         now = clock()
+        emit(
+            json.dumps(
+                {
+                    "report": {
+                        "status": "RUNNING",
+                        "report_created": False,
+                        "reason_codes": ["ADVISOR_ANALYSIS_IN_PROGRESS"],
+                    },
+                    "hypothesis": {
+                        "status": "IDLE",
+                        "hypothesis_created": False,
+                    },
+                },
+                sort_keys=True,
+            )
+        )
         report_result = report_cycle(now)
         report_value = (
             asdict(report_result)

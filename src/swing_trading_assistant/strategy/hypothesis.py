@@ -230,7 +230,7 @@ class OpenAIHypothesisClient:
         self._client = httpx.Client(
             base_url="https://api.openai.com/v1",
             headers={"Authorization": f"Bearer {api_key}"},
-            timeout=httpx.Timeout(90.0, connect=10.0),
+            timeout=httpx.Timeout(300.0, connect=10.0),
             transport=transport,
         )
 

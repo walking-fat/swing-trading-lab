@@ -133,13 +133,13 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
             nested_hypothesis, Mapping
         ):
             return bool(
-                nested_report.get("status") in {"IDLE", "COMPLETE"}
+                nested_report.get("status") in {"IDLE", "RUNNING", "COMPLETE"}
                 and isinstance(nested_report.get("report_created"), bool)
                 and nested_hypothesis.get("status") in {"IDLE", "COMPLETE"}
                 and isinstance(nested_hypothesis.get("hypothesis_created"), bool)
             )
         return bool(
-            report.get("status") in {"IDLE", "COMPLETE"}
+            report.get("status") in {"IDLE", "RUNNING", "COMPLETE"}
             and isinstance(report.get("report_created"), bool)
         )
     if role == "governor":

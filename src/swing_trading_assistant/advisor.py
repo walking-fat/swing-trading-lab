@@ -203,7 +203,10 @@ class OpenAIAdvisorClient:
         self._client = httpx.Client(
             base_url="https://api.openai.com/v1",
             headers={"Authorization": f"Bearer {api_key}"},
-            timeout=httpx.Timeout(90.0, connect=10.0),
+            # A complete 100-symbol evidence report can legitimately take longer
+            # than the original small-universe budget. Keep the call bounded while
+            # avoiding repeated retries of the same expensive request.
+            timeout=httpx.Timeout(300.0, connect=10.0),
             transport=transport,
         )
 
@@ -824,6 +827,16 @@ def run_advisor_loop(
 ) -> None:
     completed = 0
     while max_cycles is None or completed < max_cycles:
+        emit(
+            json.dumps(
+                {
+                    "status": "RUNNING",
+                    "report_created": False,
+                    "reason_codes": ["ADVISOR_ANALYSIS_IN_PROGRESS"],
+                },
+                sort_keys=True,
+            )
+        )
         result = run_advisor_cycle(
             settings=settings,
             repository=repository,
