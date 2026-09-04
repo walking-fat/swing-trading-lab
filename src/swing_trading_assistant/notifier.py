@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import smtplib
 import ssl
@@ -22,6 +23,7 @@ from swing_trading_assistant.database import build_session_factory
 
 CLAIM_TTL = timedelta(minutes=10)
 MAX_BODY_CHARACTERS = 24_000
+MAX_ADVISOR_EMAIL_CHARACTERS = 4_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
 PAPER_INTENT_NOTIFICATION_STATES = (
     "ACKNOWLEDGED",
@@ -449,6 +451,7 @@ class SmtpEmailSender:
         message["From"] = self._sender
         message["To"] = self._recipient
         message.set_content(body)
+        message.add_alternative(_render_email_html(body), subtype="html")
         with smtplib.SMTP_SSL(
             self._host,
             self._port,
@@ -471,40 +474,30 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
         if isinstance(note, dict)
         and str(note.get("deterministic_status")) != "REJECTED"
     ]
-    rejected_focus = [
-        note
-        for note in notes
-        if isinstance(note, dict)
-        and str(note.get("deterministic_status")) == "REJECTED"
-    ]
     lines = [
         f"Swing Trading Assistant — daily Paper brief ({signal_session})",
         "",
-        "TODAY'S DECISION",
-        _bounded_text(report.get("executive_summary"), 1_500),
-        "",
-        "PAPER ACTIVITY",
-        _bounded_text(report.get("paper_activity_summary"), 1_500),
+        "DECISION",
+        _bounded_text(report.get("executive_summary"), 700),
         "",
         "PAPER PLANS / WATCHLIST",
     ]
-    lines.extend(_format_candidate_notes(actionable_notes))
-    if rejected_focus:
-        lines.extend(("", "CLOSEST REJECTED SETUPS"))
-        lines.extend(_format_candidate_notes(rejected_focus))
+    lines.extend(_format_candidate_brief(actionable_notes))
 
-    strategy_items = _format_items(report.get("strategy_observations"))
-    risk_items = _format_items(report.get("risk_observations"))
-    data_items = _format_items(report.get("data_quality_observations"))
-    next_items = _format_numbered(report.get("next_review_actions"))
+    strategy_items = _format_items(report.get("strategy_observations"), limit=2)
+    risk_items = _format_items(report.get("risk_observations"), limit=2)
+    data_items = _format_material_data_issues(
+        report.get("data_quality_observations"), limit=2
+    )
+    next_items = _format_numbered(report.get("next_review_actions"), limit=2)
     if strategy_items:
-        lines.extend(("", "WHAT THE STRATEGY LEARNED", *strategy_items))
+        lines.extend(("", "STRATEGY SIGNALS", *strategy_items))
     if risk_items:
-        lines.extend(("", "IMPORTANT RISKS / BLOCKERS", *risk_items))
+        lines.extend(("", "RISKS / BLOCKERS", *risk_items))
     if data_items:
         lines.extend(("", "DATA ISSUES", *data_items))
     if next_items:
-        lines.extend(("", "NEXT AUTOMATED ACTIONS", *next_items))
+        lines.extend(("", "NEXT", *next_items))
 
     gate = (
         "READY"
@@ -514,19 +507,17 @@ def render_advisor_email(row: Mapping[str, Any]) -> tuple[str, str]:
     lines.extend(
         (
             "",
-            f"Strategy-change evidence gate: {gate}",
-            f"Strategy/model: {row['strategy_id']} {row['strategy_version']} / "
-            f"{row['model']}",
-            f"API usage: {row['input_tokens']} input / {row['output_tokens']} output tokens",
+            f"Evidence gate: {gate}",
+            f"{row['strategy_id']} {row['strategy_version']} · {row['model']} · "
+            f"{row['input_tokens']} in / {row['output_tokens']} out tokens",
             "",
-            "Full candidate-level evidence remains in private PostgreSQL/API storage. "
-            "Paper analysis only; no real-account order was authorized.",
+            "Full evidence: private PostgreSQL/API. Paper only; no real order authorized.",
         )
     )
     body = "\n".join(lines)
     return (
         f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session}",
-        body[:MAX_BODY_CHARACTERS],
+        body[:MAX_ADVISOR_EMAIL_CHARACTERS],
     )
 
 
@@ -664,6 +655,81 @@ def _bounded_text(value: object, limit: int = 4_000) -> str:
     return str(value or "Not available.")[:limit]
 
 
+def _render_email_html(body: str) -> str:
+    section_headings = {
+        "DECISION",
+        "PAPER PLANS / WATCHLIST",
+        "STRATEGY SIGNALS",
+        "RISKS / BLOCKERS",
+        "DATA ISSUES",
+        "NEXT",
+    }
+    rendered: list[str] = []
+    open_list: str | None = None
+
+    def close_list() -> None:
+        nonlocal open_list
+        if open_list is not None:
+            rendered.append(f"</{open_list}>")
+            open_list = None
+
+    for index, raw_line in enumerate(body.splitlines()):
+        line = raw_line.strip()
+        if not line:
+            close_list()
+            continue
+        escaped = html.escape(line)
+        if index == 0:
+            rendered.append(f"<h1>{escaped}</h1>")
+        elif line in section_headings:
+            close_list()
+            rendered.append(f"<h2>{escaped}</h2>")
+        elif line.startswith("- "):
+            if open_list != "ul":
+                close_list()
+                rendered.append("<ul>")
+                open_list = "ul"
+            rendered.append(f"<li>{html.escape(line[2:])}</li>")
+        elif (numbered := line.partition(". "))[0].isdigit() and numbered[1]:
+            if open_list != "ol":
+                close_list()
+                rendered.append("<ol>")
+                open_list = "ol"
+            rendered.append(f"<li>{html.escape(numbered[2])}</li>")
+        else:
+            close_list()
+            css_class = (
+                "meta"
+                if line.startswith(("Evidence gate:", "Full evidence:"))
+                or " · " in line
+                else ""
+            )
+            class_attribute = f' class="{css_class}"' if css_class else ""
+            rendered.append(f"<p{class_attribute}>{escaped}</p>")
+    close_list()
+    content = "\n".join(rendered)
+    return f"""<!doctype html>
+<html>
+<head>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <style>
+    body {{ margin: 0; padding: 24px; background: #f6f7f9; color: #172033;
+            font: 16px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }}
+    main {{ max-width: 720px; margin: 0 auto; padding: 28px; background: #ffffff;
+            border: 1px solid #e3e7ee; border-radius: 12px; }}
+    h1 {{ margin: 0 0 24px; font-size: 22px; line-height: 1.3; }}
+    h2 {{ margin: 24px 0 8px; color: #526078; font-size: 13px;
+          letter-spacing: .06em; }}
+    p {{ margin: 8px 0; }}
+    ul, ol {{ margin: 8px 0 8px 22px; padding: 0; }}
+    li {{ margin: 7px 0; }}
+    .meta {{ color: #6a7486; font-size: 13px; }}
+  </style>
+</head>
+<body><main>{content}</main></body>
+</html>"""
+
+
 def _paper_lifecycle_body(
     row: Mapping[str, Any],
     *,
@@ -694,33 +760,52 @@ def _paper_lifecycle_body(
     return "\n".join(lines)[:MAX_BODY_CHARACTERS]
 
 
-def _format_items(value: object) -> list[str]:
+def _format_items(value: object, *, limit: int = 3) -> list[str]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         return []
-    return [f"- {_bounded_text(item, 1_200)}" for item in value]
+    return [f"- {_bounded_text(item, 500)}" for item in value[:limit]]
 
 
-def _format_numbered(value: object) -> list[str]:
+def _format_numbered(value: object, *, limit: int = 3) -> list[str]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         return []
-    return [f"{index}. {_bounded_text(item, 1_200)}" for index, item in enumerate(value, 1)]
+    return [
+        f"{index}. {_bounded_text(item, 500)}"
+        for index, item in enumerate(value[:limit], 1)
+    ]
 
 
-def _format_candidate_notes(notes: Sequence[Mapping[str, Any]]) -> list[str]:
+def _format_material_data_issues(value: object, *, limit: int) -> list[str]:
+    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
+        return []
+    issue_markers = (
+        "conflict",
+        "error",
+        "gap",
+        "incomplete",
+        "mismatch",
+        "missing",
+        "stale",
+        "unavailable",
+    )
+    material = [
+        item
+        for item in value
+        if any(marker in str(item).lower() for marker in issue_markers)
+    ]
+    return _format_items(material, limit=limit)
+
+
+def _format_candidate_brief(notes: Sequence[Mapping[str, Any]]) -> list[str]:
     if not notes:
-        return ["- No notable candidate in this section."]
-    lines: list[str] = []
-    for note in notes:
-        symbol = _bounded_text(note.get("symbol"), 32)
-        status = _bounded_text(note.get("deterministic_status"), 64)
-        observation = _bounded_text(note.get("observation"), 1_200)
-        lines.append(f"- {symbol} [{status}] — {observation}")
-        uncertainties = note.get("uncertainties")
-        if isinstance(uncertainties, Sequence) and not isinstance(
-            uncertainties, (str, bytes)
-        ):
-            for uncertainty in uncertainties:
-                lines.append(f"  Watch: {_bounded_text(uncertainty, 600)}")
-    return lines
+        return ["- None."]
+    return [
+        f"- {_bounded_text(note.get('symbol'), 32)} "
+        f"[{_bounded_text(note.get('deterministic_status'), 64)}] — "
+        f"{_bounded_text(note.get('observation'), 320)}"
+        for note in notes
+    ]
+
+
 if __name__ == "__main__":
     main()

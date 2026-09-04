@@ -12,6 +12,7 @@ from swing_trading_assistant.notifier import (
     EMAIL_SUBJECT_PREFIX,
     PendingNotification,
     SmtpEmailSender,
+    _render_email_html,
     render_advisor_email,
     render_paper_exit_email,
     render_paper_intent_email,
@@ -157,20 +158,25 @@ def test_advisor_email_is_a_bounded_digest_not_an_execution_instruction() -> Non
             ],
             "strategy_observations": ["Observe more sessions."],
             "risk_observations": [],
-            "data_quality_observations": ["No conflict."],
+            "data_quality_observations": [
+                "Candidate population is complete.",
+                "One source mismatch requires review.",
+            ],
             "next_review_actions": ["Wait for evidence."],
         },
     }
     subject, body = render_advisor_email(row)
     assert subject == "[Swing Paper] Daily brief — 2042-01-02"
-    assert "TODAY'S DECISION" in body
+    assert "DECISION" in body
     assert "PAPER PLANS / WATCHLIST" in body
     assert "- AAA [ACCEPTED]" in body
-    assert "CLOSEST REJECTED SETUPS" in body
-    assert "- BBB [REJECTED]" in body
-    assert "Strategy-change evidence gate: WAITING" in body
-    assert "Full candidate-level evidence remains" in body
-    assert "Paper analysis only" in body
+    assert "BBB" not in body
+    assert "Candidate population is complete" not in body
+    assert "One source mismatch requires review" in body
+    assert "Evidence gate: WAITING" in body
+    assert "Full evidence: private PostgreSQL/API" in body
+    assert "Paper only" in body
+    assert len(body) <= 4_000
 
 
 def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> None:
@@ -178,6 +184,20 @@ def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> Non
     with pytest.raises(ValueError, match="required product prefix"):
         sender.send(subject="Daily evidence", body="Must not be delivered")
     assert EMAIL_SUBJECT_PREFIX == "[Swing Paper]"
+
+
+def test_email_html_is_readable_bounded_markup_and_escapes_content() -> None:
+    rendered = _render_email_html(
+        "Swing Paper <brief>\n\nDECISION\nNo fill.\n\nPAPER PLANS / WATCHLIST\n"
+        "- AAPL [ACCEPTED]\n\nNEXT\n1. Monitor & reconcile.\n\n"
+        "Evidence gate: WAITING"
+    )
+    assert "font: 16px/1.55" in rendered
+    assert "<h1>Swing Paper &lt;brief&gt;</h1>" in rendered
+    assert "<h2>DECISION</h2>" in rendered
+    assert "<ul>" in rendered and "<ol>" in rendered
+    assert "Monitor &amp; reconcile." in rendered
+    assert '<p class="meta">Evidence gate: WAITING</p>' in rendered
 
 
 def test_paper_lifecycle_emails_are_bounded_paper_only_updates() -> None:
