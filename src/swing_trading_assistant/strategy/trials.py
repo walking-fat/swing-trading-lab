@@ -29,9 +29,8 @@ from swing_trading_assistant.strategy.champion_v1 import (
     TrendPullbackParameters,
 )
 from swing_trading_assistant.strategy.champion_v1.identity import (
-    PARAMETER_HASH,
     STRATEGY_ID,
-    STRATEGY_VERSION,
+    SUPPORTED_BASELINE_IDENTITIES,
 )
 
 TRIAL_NAMESPACE = uuid.UUID("8d3f8080-604f-4bc6-b762-83cc9a330748")
@@ -296,10 +295,13 @@ def build_trial_runtime(settings: Settings) -> PostgresTrialRepository:
 def _base_parameters(row: Mapping[str, Any]) -> TrendPullbackParameters:
     stored = row["base_parameters"]
     if stored is None:
+        identity = (
+            str(row["base_strategy_version"]),
+            str(row["base_parameter_hash"]),
+        )
         if (
             str(row["base_strategy_id"]) != STRATEGY_ID
-            or str(row["base_strategy_version"]) != STRATEGY_VERSION
-            or str(row["base_parameter_hash"]) != PARAMETER_HASH
+            or identity not in SUPPORTED_BASELINE_IDENTITIES
         ):
             raise RuntimeError("Base strategy parameters are unavailable.")
         return DEFAULT_PARAMETERS
@@ -316,11 +318,14 @@ def _load_replay_bars(
             text(
                 """
                 SELECT DISTINCT instrument.symbol
-                FROM universe_memberships membership
-                JOIN instruments instrument ON instrument.id = membership.instrument_id
-                WHERE membership.universe = 'CORE'
-                  AND membership.review_status = 'ACTIVE'
-                  AND membership.effective_through IS NULL
+                FROM instruments instrument
+                LEFT JOIN universe_memberships membership
+                  ON instrument.id = membership.instrument_id
+                 AND membership.universe = 'CORE'
+                 AND membership.review_status = 'ACTIVE'
+                 AND membership.effective_through IS NULL
+                WHERE membership.id IS NOT NULL
+                   OR instrument.symbol IN ('SPY', 'QQQ', 'XLK')
                 ORDER BY instrument.symbol
                 """
             )

@@ -205,23 +205,24 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                     {"id": instrument_id, "symbol": symbol, "created_at": now},
                 )
             instrument_ids[symbol] = instrument_id
-            connection.execute(
-                text(
-                    """
-                    INSERT INTO universe_memberships
-                      (id, instrument_id, universe, effective_from,
-                       effective_through, review_status, reason, created_at)
-                    VALUES
-                      (:id, :instrument_id, 'CORE', '2045-01-01', NULL,
-                       'ACTIVE', 'strategy trial integration fixture', :created_at)
-                    """
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "instrument_id": instrument_id,
-                    "created_at": now,
-                },
-            )
+            if symbol != "SPY":
+                connection.execute(
+                    text(
+                        """
+                        INSERT INTO universe_memberships
+                          (id, instrument_id, universe, effective_from,
+                           effective_through, review_status, reason, created_at)
+                        VALUES
+                          (:id, :instrument_id, 'CORE', '2045-01-01', NULL,
+                           'ACTIVE', 'strategy trial integration fixture', :created_at)
+                        """
+                    ),
+                    {
+                        "id": uuid.uuid4(),
+                        "instrument_id": instrument_id,
+                        "created_at": now,
+                    },
+                )
             rows = []
             for index in range(252):
                 session_date = date(2045, 1, 2) + timedelta(days=index)

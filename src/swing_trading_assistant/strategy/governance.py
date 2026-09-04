@@ -18,9 +18,8 @@ from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.champion_v1.identity import (
-    PARAMETER_HASH,
     STRATEGY_ID,
-    STRATEGY_VERSION,
+    SUPPORTED_BASELINE_IDENTITIES,
 )
 from swing_trading_assistant.strategy.hypothesis import (
     HYPOTHESIS_FAMILY,
@@ -33,8 +32,6 @@ from swing_trading_assistant.strategy.hypothesis import (
 GOVERNANCE_NAMESPACE = uuid.UUID("846458e3-3800-4746-96f4-695458441d70")
 BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS = 50
 BOOTSTRAP_MINIMUM_EVALUATED_SYMBOLS = 50
-LEGACY_STRATEGY_VERSION = "1.1.0"
-LEGACY_PARAMETER_HASH = hashlib.sha256(b"champion_trend_pullback:1.1.0:docs/07").hexdigest()
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,10 +154,10 @@ class PostgresHypothesisRepository:
                 str(row["strategy_version"]),
                 str(row["parameter_hash"]),
             )
-            if str(row["strategy_id"]) != STRATEGY_ID or identity not in {
-                (LEGACY_STRATEGY_VERSION, LEGACY_PARAMETER_HASH),
-                (STRATEGY_VERSION, PARAMETER_HASH),
-            }:
+            if (
+                str(row["strategy_id"]) != STRATEGY_ID
+                or identity not in SUPPORTED_BASELINE_IDENTITIES
+            ):
                 raise RuntimeError("Active strategy parameters are unavailable.")
             parameters = DEFAULT_PARAMETERS
         elif isinstance(stored_parameters, dict):
