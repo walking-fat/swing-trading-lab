@@ -55,6 +55,10 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_planning_run_id,
 )
 
+# One historical point pairs each plan row with its latest effective lifecycle row.
+type _EquityPlanState = tuple[Mapping[str, Any], Mapping[str, Any] | None]
+type _EquityPointStates = dict[datetime, tuple[_EquityPlanState, ...]]
+
 
 @dataclass(frozen=True, slots=True)
 class QualifiedShadowPromotion:
@@ -89,10 +93,7 @@ def _equity_point_plan_states(
     plan_rows: tuple[Mapping[str, Any], ...],
     event_rows: tuple[Mapping[str, Any], ...],
     observation_rows: tuple[Mapping[str, Any], ...],
-) -> dict[
-    datetime,
-    tuple[tuple[Mapping[str, Any], Mapping[str, Any] | None], ...],
-]:
+) -> _EquityPointStates:
     """Share exact historical portfolio points between mark collection and replay."""
     events_by_plan: dict[uuid.UUID, list[tuple[datetime, Mapping[str, Any]]]] = {}
     cutoffs = {
@@ -112,14 +113,11 @@ def _equity_point_plan_states(
         events_by_plan.setdefault(event["shadow_plan_id"], []).append((effective_at, event))
         if event["state"] in {"OPEN", "REDUCED", "CLOSED"}:
             cutoffs.add(effective_at)
-    result: dict[
-        datetime,
-        tuple[tuple[Mapping[str, Any], Mapping[str, Any] | None], ...],
-    ] = {}
+    result: _EquityPointStates = {}
     for point_at in sorted(
         point for point in cutoffs if program.frozen_at <= point <= evidence_cutoff
     ):
-        point_plans: list[tuple[Mapping[str, Any], Mapping[str, Any] | None]] = []
+        point_plans: list[_EquityPlanState] = []
         for plan in plan_rows:
             if plan["created_at"] > point_at:
                 continue
@@ -1327,10 +1325,7 @@ class PostgresShadowChallengerRepository:
         with self._factory() if session is None else nullcontext(session) as db:
             # Serialize the multi-query read with pair publication so READ
             # COMMITTED cannot combine pre-commit runs with post-commit rows.
-            db.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {"key": f"shadow-planning-pair:{program_id}:{signal_session}"},
-            )
+            _lock_planning_pair(db, program_id=program_id, signal_session=signal_session)
             row = (
                 db.execute(
                     text("SELECT * FROM paper_shadow_challenger_programs WHERE id=:id"),
@@ -1364,10 +1359,7 @@ class PostgresShadowChallengerRepository:
             raise ValueError("Shadow planning requires a complete BASE/CHALLENGER pair.")
         program_id, signal_session = runs[0].program_id, runs[0].signal_session
         with self._factory.begin() as session:
-            session.execute(
-                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
-                {"key": f"shadow-planning-pair:{program_id}:{signal_session}"},
-            )
+            _lock_planning_pair(session, program_id=program_id, signal_session=signal_session)
             row = (
                 session.execute(
                     text("SELECT * FROM paper_shadow_challenger_programs WHERE id=:id"),
@@ -2529,6 +2521,16 @@ def _append_plan_row(session: Session, plan: ShadowPlan, *, created_at: datetime
         if stored != plan.paper_plan.decision_hash:
             raise RuntimeError("Conflicting Shadow plan already exists.")
     return inserted is not None
+
+
+def _lock_planning_pair(
+    session: Session, *, program_id: uuid.UUID, signal_session: date
+) -> None:
+    """Keep pair reads and publication in the same transaction-scoped lock namespace."""
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+        {"key": f"shadow-planning-pair:{program_id}:{signal_session}"},
+    )
 
 
 def _verify_planning_pair(
