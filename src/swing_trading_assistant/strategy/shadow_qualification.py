@@ -361,6 +361,7 @@ def _verify_lifecycles(
         ]
 
     observations = rows("paper_shadow_challenger_observations")
+    raw_cycles = rows("paper_shadow_challenger_raw_cycles")
     events = rows("paper_shadow_challenger_lifecycle_events")
     outcomes = rows("paper_shadow_challenger_outcomes")
     claims = [
@@ -374,6 +375,7 @@ def _verify_lifecycles(
     ]
     _require(
         all(row["received_at"] <= cutoff for row in observations)
+        and all(row["captured_at"] <= cutoff for row in raw_cycles)
         and all(row["occurred_at"] <= cutoff for row in events),
         "New Shadow evidence arrived after this assessment.",
     )
@@ -383,6 +385,10 @@ def _verify_lifecycles(
     for plan in plans:
         lifecycle = replay_plan_lifecycle(
             plan=plan,
+            raw_cycles=sorted(
+                (row for row in raw_cycles if row["shadow_plan_id"] == plan.id),
+                key=lambda row: row["sequence"],
+            ),
             observations=sorted(
                 (row for row in observations if row["shadow_plan_id"] == plan.id),
                 key=lambda row: row["sequence"],
@@ -488,6 +494,13 @@ def _read_planning_evidence(
     for row in run_rows:
         values = {field.name: row[field.name] for field in fields(ShadowPlanningRun)}
         values["cohort"] = ShadowCohort(values["cohort"])
+        sensors = values["sensor_bar_hashes"]
+        _require(isinstance(sensors, Mapping), "Shadow sensor manifest is malformed.")
+        values["sensor_bar_hashes"] = {
+            str(symbol): tuple(hashes)
+            for symbol, hashes in sensors.items()
+            if isinstance(hashes, list)
+        }
         for key in ("expected_symbols", "evaluation_hashes", "selected_plan_hashes"):
             values[key] = tuple(values[key])
         run = ShadowPlanningRun(**values)
@@ -550,9 +563,8 @@ def _datetime(value: object) -> datetime:
     return result
 
 
-def observation_from_row(row: Mapping[str, Any]) -> ShadowCycleObservation:
-    """Rehydrate the full observation and require its stored hash to reproduce."""
-    activation_values = dict(row["activation_snapshot"])
+def _activation_from_snapshot(value: Mapping[str, Any]) -> ActivationObservation:
+    activation_values = dict(value)
     for key in ("observed_at", "quote_at", "last_trade_at"):
         activation_values[key] = _datetime(activation_values[key])
     for key in ("bid", "ask", "last_trade"):
@@ -563,7 +575,89 @@ def observation_from_row(row: Mapping[str, Any]) -> ShadowCycleObservation:
         type(activation_values["regular_session_open"]) is bool,
         "Invalid session-open evidence type.",
     )
-    activation = ActivationObservation(**activation_values)
+    return ActivationObservation(**activation_values)
+
+
+def _raw_cycle_facts(row: Mapping[str, Any]) -> ShadowRawCycleFacts:
+    gates = dict(row["gate_snapshot"])
+    health = dict(row["health_snapshot"])
+    _require(
+        all(type(value) is bool for value in (*gates.values(), *health.values())),
+        "Shadow raw-cycle safety evidence is not boolean.",
+    )
+    return ShadowRawCycleFacts(
+        market_session=row["market_session"],
+        regular_window_started_at=row["regular_window_started_at"],
+        regular_window_ended_at=row["regular_window_ended_at"],
+        evidence_cutoff_at=row["evidence_cutoff_at"],
+        received_at=row["captured_at"],
+        activation=_activation_from_snapshot(row["activation_snapshot"]),
+        gates=PaperExecutionGates(**gates),
+        worker_healthy=health["worker"],
+        broker_healthy=health["broker"],
+        reconciliation_healthy=health["reconciliation"],
+        checkpoint_hash=row["checkpoint_hash"],
+        event_snapshot_current=row["event_snapshot_current"],
+        mandatory_event_exit_due=row["mandatory_event_exit_due"],
+        event_snapshot_source_at=row["event_snapshot_source_at"],
+        event_snapshot_hash=row["event_snapshot_hash"],
+    )
+
+
+def _verify_raw_cycle(
+    *,
+    plan: ShadowPlan,
+    row: Mapping[str, Any],
+    expected_sequence: int,
+    previous_raw_cycle_hash: str | None,
+) -> ShadowRawCycleFacts:
+    facts = _raw_cycle_facts(row)
+    raw_value = {
+        "schema_version": "prospective-shadow-challenger-v1",
+        "shadow_plan_id": str(plan.id),
+        "program_hash": plan.program.program_hash,
+        "cohort": plan.cohort.value,
+        "parameter_hash": plan.parameter_hash,
+        "plan_decision_hash": plan.paper_plan.decision_hash,
+        "sequence": expected_sequence,
+        "previous_raw_cycle_hash": previous_raw_cycle_hash,
+        "lifecycle_state_at_capture": row["lifecycle_state_at_capture"],
+        "lifecycle_event_hash_at_capture": row["lifecycle_event_hash_at_capture"],
+        "facts": asdict(facts),
+    }
+    digest = evidence_hash(raw_value)
+    _require(
+        row["sequence"] == expected_sequence
+        and row["previous_raw_cycle_hash"] == previous_raw_cycle_hash
+        and row["shadow_plan_id"] == plan.id
+        and row["program_hash"] == plan.program.program_hash
+        and row["cohort"] == plan.cohort.value
+        and row["parameter_hash"] == plan.parameter_hash
+        and row["plan_decision_hash"] == plan.paper_plan.decision_hash
+        and row["raw_cycle_hash"] == digest
+        and row["id"] == uuid.uuid5(uuid.NAMESPACE_URL, digest)
+        and row["complete"] is True,
+        "Shadow raw-cycle identity, chain, or hash does not reproduce.",
+    )
+    return facts
+
+
+def observation_from_row(
+    row: Mapping[str, Any],
+    *,
+    plan: ShadowPlan,
+    raw_cycle: Mapping[str, Any],
+    expected_raw_sequence: int,
+    previous_raw_cycle_hash: str | None,
+) -> ShadowCycleObservation:
+    """Rehydrate one observation from its independently verified raw cycle."""
+    raw = _verify_raw_cycle(
+        plan=plan,
+        row=raw_cycle,
+        expected_sequence=expected_raw_sequence,
+        previous_raw_cycle_hash=previous_raw_cycle_hash,
+    )
+    activation = _activation_from_snapshot(row["activation_snapshot"])
     gates = dict(row["gate_snapshot"])
     health = dict(row["health_snapshot"])
     _require(
@@ -605,29 +699,48 @@ def observation_from_row(row: Mapping[str, Any]) -> ShadowCycleObservation:
         and row["last_trade"] == activation.last_trade
         and tuple(row["quote_conditions"]) == activation.quote_conditions
         and tuple(row["trade_conditions"]) == activation.trade_conditions
+        and row["created_at"] == observation.received_at
         and row["complete"] is True,
         "Shadow observation hash or denormalized source fields mismatch.",
     )
     settlement = row["settlement_context"]
-    raw_values = {
-        field.name: getattr(observation, field.name)
-        for field in fields(ShadowRawCycleFacts)
-        if field.name not in {"event_snapshot_current", "mandatory_event_exit_due"}
-    }
-    raw_values.update(
-        event_snapshot_current=settlement["event_snapshot_current"],
-        mandatory_event_exit_due=settlement["mandatory_event_exit_due"],
-    )
-    raw = ShadowRawCycleFacts(**raw_values)
     _require(
-        row["cycle_key"]
-        == evidence_hash(
-            {
-                "shadow_plan_id": str(observation.shadow_plan_id),
-                "fact_hash": raw.fact_hash,
-            }
+        row["raw_cycle_id"] == raw_cycle["id"]
+        and row["raw_cycle_hash"] == raw_cycle["raw_cycle_hash"]
+        and row["cycle_key"] == raw_cycle["raw_cycle_hash"]
+        and observation.sequence == raw_cycle["sequence"]
+        and observation.market_session == raw.market_session
+        and observation.regular_window_started_at == raw.regular_window_started_at
+        and observation.regular_window_ended_at == raw.regular_window_ended_at
+        and observation.evidence_cutoff_at == raw.evidence_cutoff_at
+        and observation.activation == raw.activation
+        and observation.gates == raw.gates
+        and observation.worker_healthy == raw.worker_healthy
+        and observation.broker_healthy == raw.broker_healthy
+        and observation.reconciliation_healthy == raw.reconciliation_healthy
+        and observation.checkpoint_hash == raw.checkpoint_hash
+        and settlement["event_snapshot_current"] == raw.event_snapshot_current
+        and settlement["mandatory_event_exit_due"] == raw.mandatory_event_exit_due
+        and (
+            None
+            if settlement["event_snapshot_source_at"] is None
+            else _datetime(settlement["event_snapshot_source_at"])
+        )
+        == raw.event_snapshot_source_at
+        and settlement["event_snapshot_hash"] == raw.event_snapshot_hash
+        and observation.received_at >= raw.received_at,
+        "Shadow settlement changed immutable realtime facts or raw-cycle identity.",
+    )
+    capture_state = ShadowPlanState(raw_cycle["lifecycle_state_at_capture"])
+    delayed = capture_state in {ShadowPlanState.OPEN, ShadowPlanState.REDUCED}
+    _require(
+        (delayed and observation.interval_complete)
+        or (
+            not delayed
+            and not observation.interval_complete
+            and observation.received_at == raw.received_at
         ),
-        "Shadow cycle key differs from its raw facts.",
+        "Shadow settlement may only add delayed interval evidence and settled_at.",
     )
     return observation
 
@@ -635,6 +748,7 @@ def observation_from_row(row: Mapping[str, Any]) -> ShadowCycleObservation:
 def replay_plan_lifecycle(
     *,
     plan: ShadowPlan,
+    raw_cycles: Sequence[Mapping[str, Any]],
     observations: Sequence[Mapping[str, Any]],
     events: Sequence[Mapping[str, Any]],
     claims: Sequence[Mapping[str, Any]],
@@ -646,6 +760,21 @@ def replay_plan_lifecycle(
     previous_event_hash = None
     observation_index = 0
     claimed_at: set[datetime] = set()
+    raw_by_id = {row["id"]: row for row in raw_cycles}
+    _require(
+        len(raw_by_id) == len(raw_cycles) == len(observations),
+        "Shadow raw cycles and observations are not one-to-one.",
+    )
+    previous_raw_hash: str | None = None
+    for sequence, raw_row in enumerate(raw_cycles, 1):
+        _verify_raw_cycle(
+            plan=plan,
+            row=raw_row,
+            expected_sequence=sequence,
+            previous_raw_cycle_hash=previous_raw_hash,
+        )
+        previous_raw_hash = raw_row["raw_cycle_hash"]
+    consumed_raw_ids: set[uuid.UUID] = set()
     for sequence, event in enumerate(events, 1):
         stored = _lifecycle_from_value(event["event_data"])
         _require(
@@ -676,7 +805,26 @@ def replay_plan_lifecycle(
             _require(observation_index < len(observations), "Missing Shadow observation.")
             row = observations[observation_index]
             observation_index += 1
-            observation = observation_from_row(row)
+            source_raw = raw_by_id.get(row["raw_cycle_id"])
+            _require(source_raw is not None, "Shadow observation raw-cycle source is missing.")
+            assert source_raw is not None
+            raw_sequence = int(source_raw["sequence"])
+            observation = observation_from_row(
+                row,
+                plan=plan,
+                raw_cycle=source_raw,
+                expected_raw_sequence=raw_sequence,
+                previous_raw_cycle_hash=(
+                    None if raw_sequence == 1 else raw_cycles[raw_sequence - 2]["raw_cycle_hash"]
+                ),
+            )
+            _require(
+                source_raw["lifecycle_state_at_capture"] == lifecycle.state.value
+                and source_raw["lifecycle_event_hash_at_capture"] == previous_event_hash
+                and source_raw["id"] not in consumed_raw_ids,
+                "Shadow raw cycle was captured from a different lifecycle or reused.",
+            )
+            consumed_raw_ids.add(source_raw["id"])
             settlement = row["settlement_context"]
             _require(
                 observation.sequence == lifecycle.last_sequence + 1
@@ -739,6 +887,10 @@ def replay_plan_lifecycle(
         previous_event_hash = digest
         lifecycle = rebuilt
     _require(observation_index == len(observations), "Unaccounted Shadow observations.")
+    _require(
+        consumed_raw_ids == set(raw_by_id),
+        "Unaccounted Shadow raw cycles.",
+    )
     plan_claims = [claim for claim in claims if claim["chosen_plan_id"] == plan.id]
     _require(
         len(plan_claims) == len(claimed_at)
@@ -1026,6 +1178,7 @@ def verify_planning_manifest(
     sessions = tuple(expected_sessions)
     _require(
         bool(sessions)
+        and len(sessions) == 15
         and sessions == tuple(sorted(set(sessions)))
         and sessions[0] == program.holdout_started_on
         and sessions[-1] == program.holdout_planning_ends_on,
@@ -1068,6 +1221,10 @@ def verify_planning_manifest(
             and paired.universe_release_hash == run.universe_release_hash,
             "BASE and CHALLENGER did not evaluate the same population.",
         )
+        _require(
+            paired.sensor_bar_hashes == run.sensor_bar_hashes,
+            "BASE and CHALLENGER did not use the same exact sensor revisions.",
+        )
         selected_evaluations = sorted(
             (
                 item
@@ -1094,6 +1251,10 @@ def verify_planning_manifest(
             "Shadow manifest differs from its evaluations or ordered plans.",
         )
         for evaluation in selected_evaluations:
+            _require(
+                len(evaluation.source_bar_hashes) == 252,
+                "Shadow candidate lineage is not an exact 252-session window.",
+            )
             verify_evaluation_identity(program=program, run=run, evaluation=evaluation)
         selected_ids = {item.source_evaluation_id for item in selected_plans}
         _require(

@@ -4,6 +4,8 @@ import hashlib
 import json
 import os
 import uuid
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
@@ -64,6 +66,11 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
 )
 from swing_trading_assistant.strategy.governance import PostgresHypothesisRepository
 from swing_trading_assistant.strategy.promotion import PostgresPaperStrategyGovernor
+from swing_trading_assistant.strategy.shadow_challenger import ShadowNomination
+from swing_trading_assistant.strategy.shadow_qualification import evidence_hash
+from swing_trading_assistant.strategy.shadow_repository import (
+    PostgresShadowChallengerRepository,
+)
 from swing_trading_assistant.strategy.trials import (
     EVALUATOR_VERSION,
     PostgresTrialRepository,
@@ -77,6 +84,226 @@ from swing_trading_assistant.universe_enrichment import (
     ASSESSMENT_VERSION,
     assess_nomination_profile_and_history,
 )
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_shadow_generation_is_base_locked_and_retries_only_after_terminal() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    now = datetime(2047, 1, 5, 20, tzinfo=UTC)
+    base_hash = hashlib.sha256(f"base:{uuid.uuid4()}".encode()).hexdigest()
+    source_created_at = datetime(2030, 1, 5, 20, tzinfo=UTC)
+    unique = base_hash[:12]
+    challenger = replace(DEFAULT_PARAMETERS, confirmation_minimum=3)
+    source_ids: list[tuple[uuid.UUID, uuid.UUID, str]] = []
+    with engine.begin() as connection:
+        for ordinal in range(2):
+            report_id = uuid.uuid4()
+            hypothesis_id = uuid.uuid4()
+            trial_id = uuid.uuid4()
+            trial_hash = hashlib.sha256(f"trial:{trial_id}".encode()).hexdigest()
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO advisor_reports
+                      (id, signal_session, as_of, strategy_id, strategy_version,
+                       model, reasoning_effort, prompt_version, source_set_hash,
+                       report_hash, response_id, report, input_tokens, output_tokens,
+                       created_at)
+                    VALUES
+                      (:id, :signal_session, :as_of, 'generation_lock_test', '1.0.0',
+                       'test-model', 'medium', :prompt_version, :source_set_hash,
+                       :report_hash, :response_id, '{}'::jsonb, 1, 1, :created_at)
+                    """
+                ),
+                {
+                    "id": report_id,
+                    "signal_session": source_created_at.date(),
+                    "as_of": source_created_at,
+                    "prompt_version": f"gen-{unique}-{ordinal}",
+                    "source_set_hash": hashlib.sha256(f"source:{report_id}".encode()).hexdigest(),
+                    "report_hash": hashlib.sha256(f"report:{report_id}".encode()).hexdigest(),
+                    "response_id": f"report-{report_id}",
+                    "created_at": source_created_at,
+                },
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO strategy_hypotheses
+                      (id, source_report_id, schema_version, family,
+                       base_strategy_id, base_strategy_version, base_parameter_hash,
+                       model, reasoning_effort, prompt_version, source_set_hash,
+                       hypothesis_hash, response_id, hypothesis, input_tokens,
+                       output_tokens, complete, executable, created_at)
+                    VALUES
+                      (:id, :source_report_id, '1.0', 'trend_pullback_v1',
+                       'generation_lock_test', '1.0.0', :base_hash, 'test-model',
+                       'medium', :prompt_version, :source_set_hash, :hypothesis_hash,
+                       :response_id, CAST(:hypothesis AS jsonb), 1, 1, true, false,
+                       :created_at)
+                    """
+                ),
+                {
+                    "id": hypothesis_id,
+                    "source_report_id": report_id,
+                    "base_hash": base_hash,
+                    "prompt_version": f"gen-hyp-{unique}-{ordinal}",
+                    "source_set_hash": hashlib.sha256(
+                        f"hypothesis-source:{hypothesis_id}".encode()
+                    ).hexdigest(),
+                    "hypothesis_hash": hashlib.sha256(
+                        f"hypothesis:{hypothesis_id}".encode()
+                    ).hexdigest(),
+                    "response_id": f"hypothesis-{hypothesis_id}",
+                    "hypothesis": json.dumps(
+                        {"parameters": challenger.as_json_value()}
+                    ),
+                    "created_at": source_created_at,
+                },
+            )
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO strategy_trials
+                      (id, hypothesis_id, evaluator_version, data_cutoff,
+                       source_set_hash, trial_hash, status, reason_codes, metrics,
+                       promotable, complete, created_at)
+                    VALUES
+                      (:id, :hypothesis_id, 'trend-pullback-daily-replay-v4',
+                       :data_cutoff, :source_set_hash, :trial_hash, 'INCOMPLETE',
+                       '["EXECUTION_DIAGNOSTIC_REPLAY_NON_PROMOTABLE"]'::jsonb,
+                       '{}'::jsonb, false, true, :created_at)
+                    """
+                ),
+                {
+                    "id": trial_id,
+                    "hypothesis_id": hypothesis_id,
+                    "data_cutoff": source_created_at.date(),
+                    "source_set_hash": hashlib.sha256(
+                        f"trial-source:{trial_id}".encode()
+                    ).hexdigest(),
+                    "trial_hash": trial_hash,
+                    "created_at": source_created_at,
+                },
+            )
+            source_ids.append((hypothesis_id, trial_id, trial_hash))
+
+    def nomination(source: tuple[uuid.UUID, uuid.UUID, str]) -> ShadowNomination:
+        hypothesis_id, trial_id, trial_hash = source
+        only_gap = ("EXECUTION_DIAGNOSTIC_REPLAY_NON_PROMOTABLE",)
+        return ShadowNomination(
+            hypothesis_id=hypothesis_id,
+            source_trial_id=trial_id,
+            strategy_id="generation_lock_test",
+            active_strategy_version="1.0.0",
+            active_parameter_hash=base_hash,
+            challenger_parameters=challenger.as_json_value(),
+            source_evaluator_version="trend-pullback-daily-replay-v4",
+            source_status="INCOMPLETE",
+            source_complete=True,
+            source_promotable=False,
+            source_reason_codes=only_gap,
+            source_metrics={
+                "base_parameter_hash": base_hash,
+                "challenger_parameter_hash": challenger.parameter_hash,
+                "decision": {
+                    "status": "INCOMPLETE",
+                    "promotable": False,
+                    "reason_codes": list(only_gap),
+                },
+                "governance": {"evidence_mode": "EXECUTION_DIAGNOSTIC_REPLAY"},
+            },
+            risk_envelope_hash="1" * 64,
+            universe_release_hash="2" * 64,
+            market_calendar_hash="3" * 64,
+            planning_policy_hash="4" * 64,
+            historical_evidence_hash=trial_hash,
+            initial_checkpoint_hash="5" * 64,
+            initial_equity=Decimal("100000"),
+            initial_cash=Decimal("100000"),
+            initial_buying_power=Decimal("100000"),
+            next_market_session=date(2047, 1, 6),
+            holdout_planning_ends_on=date(2047, 1, 26),
+            frozen_at=now,
+        )
+
+    repository = PostgresShadowChallengerRepository(sessionmaker(bind=engine))
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        results = tuple(executor.map(repository.nominate_program, map(nomination, source_ids)))
+    created = tuple(result for result in results if result is not None)
+    assert len(created) == 1
+    loser_index = 0 if results[0] is None else 1
+    with engine.begin() as connection:
+        assert connection.execute(
+            text(
+                """
+                SELECT count(*) FROM paper_shadow_challenger_programs
+                WHERE strategy_id='generation_lock_test'
+                  AND base_strategy_version='1.0.0'
+                  AND base_parameter_hash=:base_hash
+                """
+            ),
+            {"base_hash": base_hash},
+        ).scalar_one() == 1
+    for day in (1, 10):
+        with engine.begin() as connection:
+            evidence_hash = hashlib.sha256(
+                f"incomplete:{day}:{created[0].id}".encode()
+            ).hexdigest()
+            connection.execute(
+                text(
+                    """
+                    INSERT INTO paper_shadow_challenger_assessments
+                      (id, program_id, evidence_cutoff, evidence_hash, status,
+                       reason_codes, metrics, source_outcome_hashes, complete,
+                       promotable, paper_authority, live_authority, created_at)
+                    VALUES
+                      (:id, :program_id, :cutoff, :evidence_hash, 'INCOMPLETE',
+                       '["SHADOW_SESSION_COVERAGE_INCOMPLETE"]'::jsonb,
+                       '{}'::jsonb, '[]'::jsonb, false, false, false, false,
+                       :cutoff)
+                    """
+                ),
+                {
+                    "id": uuid.uuid4(),
+                    "program_id": created[0].id,
+                    "cutoff": now + timedelta(days=day),
+                    "evidence_hash": evidence_hash,
+                },
+            )
+        assert (
+            repository.nominate_program(nomination(source_ids[loser_index])) is None
+        )
+
+    with engine.begin() as connection:
+        terminal_hash = hashlib.sha256(
+            f"terminal:{created[0].id}".encode()
+        ).hexdigest()
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_shadow_challenger_assessments
+                  (id, program_id, evidence_cutoff, evidence_hash, status,
+                   reason_codes, metrics, source_outcome_hashes, complete,
+                   promotable, paper_authority, live_authority, created_at)
+                VALUES
+                  (:id, :program_id, :cutoff, :evidence_hash, 'REJECTED',
+                   '["SHADOW_CHALLENGER_TRADES_INSUFFICIENT"]'::jsonb,
+                   '{}'::jsonb, '[]'::jsonb, true, false, false, false, :cutoff)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "program_id": created[0].id,
+                "cutoff": now + timedelta(days=30),
+                "evidence_hash": terminal_hash,
+            },
+        )
+    assert repository.nominate_program(nomination(source_ids[loser_index])) is not None
+    engine.dispose()
 
 
 @pytest.mark.skipif(
@@ -182,6 +409,43 @@ def test_current_champion_release_binds_parameters_and_paper_activation() -> Non
         outer.rollback()
         connection.close()
         engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_shadow_raw_cycle_hash_survives_postgres_jsonb_roundtrip_and_detects_tamper() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    raw_value = {
+        "schema_version": "prospective-shadow-challenger-v1",
+        "shadow_plan_id": str(uuid.uuid4()),
+        "program_hash": "1" * 64,
+        "cohort": "BASE",
+        "parameter_hash": "2" * 64,
+        "plan_decision_hash": "3" * 64,
+        "sequence": 1,
+        "previous_raw_cycle_hash": None,
+        "lifecycle_state_at_capture": "OPEN",
+        "lifecycle_event_hash_at_capture": "4" * 64,
+        "facts": {
+            "evidence_cutoff_at": "2047-01-05T20:00:00+00:00",
+            "checkpoint_hash": "5" * 64,
+            "health": {"worker": True, "broker": True, "reconciliation": True},
+            "interval_complete": False,
+        },
+    }
+    expected = evidence_hash(raw_value)
+    with engine.connect() as connection:
+        hydrated = connection.execute(
+            text("SELECT CAST(:value AS jsonb) AS value"),
+            {"value": json.dumps(raw_value)},
+        ).scalar_one()
+    engine.dispose()
+
+    assert evidence_hash(hydrated) == expected
+    hydrated["facts"]["checkpoint_hash"] = "6" * 64
+    assert evidence_hash(hydrated) != expected
 
 
 @pytest.mark.skipif(

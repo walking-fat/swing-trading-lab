@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol, runtime_checkable
@@ -880,6 +880,16 @@ class ProviderShadowPlanContextSource:
             return None
         if mandatory_exit is None:
             return None
+        event_snapshot_hash = canonical_hash(
+            {
+                "schema_version": "shadow-event-snapshot-v1",
+                "source_at": evidence_at,
+                "profile": asdict(profile),
+                "earnings": None if earnings is None else asdict(earnings),
+                "eligibility": asdict(event),
+                "mandatory_event_exit_due": mandatory_exit,
+            }
+        )
         return ShadowPlanCycleContext(
             market_session=current.session_date,
             regular_window_started_at=current.open_at,
@@ -894,6 +904,8 @@ class ProviderShadowPlanContextSource:
             exposure_eligible=True,
             event_snapshot_current=True,
             mandatory_event_exit_due=mandatory_exit,
+            event_snapshot_source_at=evidence_at,
+            event_snapshot_hash=event_snapshot_hash,
         )
 
 

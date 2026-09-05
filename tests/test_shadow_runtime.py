@@ -30,7 +30,9 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowCohort,
     ShadowCycleCursor,
     ShadowEvaluation,
+    ShadowIntervalSettlementFacts,
     ShadowLifecycle,
+    ShadowPendingSettlement,
     ShadowPlan,
     ShadowPlanningRun,
     ShadowPlanState,
@@ -152,11 +154,15 @@ class _Repository:
         plans: tuple[ShadowPlan, ...],
         lifecycle: ShadowLifecycle | None = None,
         expired_plans: int = 0,
+        close_on_finalize: bool = False,
     ) -> None:
         self.plans = plans
         self.lifecycle = lifecycle or ShadowLifecycle()
         self.expired_plans = expired_plans
+        self.close_on_finalize = close_on_finalize
+        self.finalized = False
         self.facts: list[ShadowRawCycleFacts] = []
+        self.pending_cycles: list[ShadowPendingSettlement] = []
 
     def next_nomination(self, *, now: datetime) -> None:
         del now
@@ -190,6 +196,14 @@ class _Repository:
 
     def pending_plan_cursors(self, *, now: datetime) -> tuple[ShadowCycleCursor, ...]:
         del now
+        if self.close_on_finalize and self.finalized:
+            return ()
+        if self.lifecycle.state in {
+            ShadowPlanState.CLOSED,
+            ShadowPlanState.CANCELED,
+            ShadowPlanState.INCOMPLETE,
+        }:
+            return ()
         return tuple(
             ShadowCycleCursor(plan=plan, lifecycle=self.lifecycle)
             for plan in self.plans
@@ -205,6 +219,60 @@ class _Repository:
         assert plan_id == self.plans[0].id
         self.facts.append(facts)
         return ShadowLifecycle()
+
+    def capture_realtime_cycle(
+        self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
+    ) -> ShadowPendingSettlement:
+        assert plan_id == self.plans[0].id
+        if self.pending_cycles:
+            return self.pending_cycles[0]
+        pending = ShadowPendingSettlement(
+            id=uuid.uuid5(uuid.NAMESPACE_URL, facts.fact_hash),
+            plan_id=plan_id,
+            sequence=1,
+            previous_raw_cycle_hash=None,
+            raw_cycle_hash=facts.fact_hash,
+            facts=facts,
+        )
+        self.pending_cycles.append(pending)
+        return pending
+
+    def pending_settlements(
+        self, *, now: datetime
+    ) -> tuple[ShadowPendingSettlement, ...]:
+        del now
+        return tuple(self.pending_cycles)
+
+    def finalize_cycle(
+        self,
+        *,
+        raw_cycle_id: uuid.UUID,
+        settlement: ShadowIntervalSettlementFacts,
+    ) -> ShadowLifecycle:
+        pending = next(item for item in self.pending_cycles if item.id == raw_cycle_id)
+        self.pending_cycles.remove(pending)
+        self.facts.append(
+            replace(
+                pending.facts,
+                received_at=settlement.settled_at,
+                interval_started_at=settlement.interval_started_at,
+                interval_ended_at=settlement.interval_ended_at,
+                interval_low_trade=settlement.interval_low_trade,
+                interval_min_ask=settlement.interval_min_ask,
+                interval_min_ask_at=settlement.interval_min_ask_at,
+                interval_provider=settlement.interval_provider,
+                interval_feed=settlement.interval_feed,
+                interval_market_coverage=settlement.interval_market_coverage,
+                interval_page_hashes=settlement.interval_page_hashes,
+                interval_event_hashes=settlement.interval_event_hashes,
+                interval_event_count=settlement.interval_event_count,
+                interval_evidence_hash=settlement.interval_evidence_hash,
+                interval_complete=True,
+            )
+        )
+        if self.close_on_finalize:
+            self.finalized = True
+        return self.lifecycle
 
     def assessment_input(
         self, *, program_id: uuid.UUID, now: datetime
@@ -266,9 +334,27 @@ class _Quotes:
 
 
 class _Intervals:
-    def __init__(self, evidence: ShadowIntervalEvidence | None) -> None:
+    def __init__(
+        self,
+        evidence: ShadowIntervalEvidence | None,
+        *,
+        realtime: ShadowIntervalEvidence | None = None,
+    ) -> None:
         self.evidence = evidence
+        self.realtime = evidence if realtime is None else realtime
         self.calls = 0
+        self.realtime_calls = 0
+
+    def realtime_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        context: ShadowPlanCycleContext,
+        observed_until: datetime,
+    ) -> ShadowIntervalEvidence | None:
+        del cursor, context, observed_until
+        self.realtime_calls += 1
+        return self.realtime
 
     def interval_evidence(
         self,
@@ -710,6 +796,140 @@ def test_shadow_observer_never_advances_pending_entry_without_interval_source() 
     assert repository.facts == []
 
 
+def test_open_shadow_cycle_freezes_realtime_facts_then_restart_drains_fixed_cutoff() -> None:
+    capture_now = NOW + timedelta(seconds=30, microseconds=123456)
+    previous_cutoff = NOW - timedelta(minutes=5)
+    lifecycle = ShadowLifecycle(
+        state=ShadowPlanState.OPEN,
+        last_sequence=1,
+        last_observation_hash="a" * 64,
+        last_received_at=previous_cutoff,
+        last_evidence_cutoff_at=previous_cutoff,
+        last_provider_trade_at=previous_cutoff,
+        entry_decided_at=previous_cutoff,
+        entry_at=previous_cutoff,
+        entry_price=Decimal("100"),
+        quantity=10,
+        remaining_quantity=10,
+        synthetic_position_quantity=10,
+        confirmed_stop=Decimal("95"),
+        source_observation_hashes=("a" * 64,),
+    )
+    repository = _Repository(
+        (_plan(),), lifecycle=lifecycle, close_on_finalize=True
+    )
+    context = ShadowPlanCycleContext(
+        market_session=NOW.date(),
+        regular_window_started_at=NOW - timedelta(minutes=30),
+        regular_window_ended_at=NOW + timedelta(hours=6),
+        data_eligible=True,
+        event_eligible=True,
+        research_eligible=True,
+        cash_eligible=True,
+        exposure_eligible=True,
+        event_snapshot_current=True,
+        mandatory_event_exit_due=False,
+    )
+    intervals = _Intervals(
+        _interval_evidence(
+            started_at=previous_cutoff,
+            cutoff_at=NOW,
+            market_coverage="CONSOLIDATED_MINUTE",
+        )
+    )
+    first = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(context),
+        quotes=_Quotes(_snapshot()),
+        intervals=intervals,
+        clock=lambda: capture_now + timedelta(seconds=2),
+    ).run(now=capture_now, worker=_worker())
+
+    assert first.status == "COMPLETE"
+    assert first.observed == 1
+    assert intervals.calls == 0
+    assert intervals.realtime_calls == 1
+    assert repository.facts == []
+    assert len(repository.pending_cycles) == 1
+    raw = repository.pending_cycles[0].facts
+    assert raw.evidence_cutoff_at == NOW
+    assert raw.received_at == capture_now + timedelta(seconds=2)
+    assert raw.interval_complete is False
+
+    restarted = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(context),
+        quotes=_Quotes(_snapshot(observed_at=NOW + timedelta(minutes=16))),
+        intervals=intervals,
+        clock=lambda: NOW + timedelta(minutes=17),
+    ).run(now=NOW + timedelta(minutes=17), worker=_worker(checkpoint_hash="f" * 64))
+
+    assert restarted.status == "COMPLETE"
+    assert restarted.observed == 1
+    assert repository.pending_cycles == []
+    assert len(repository.facts) == 1
+    settled = repository.facts[0]
+    assert settled.evidence_cutoff_at == NOW
+    assert settled.interval_ended_at == NOW
+    assert settled.received_at == NOW + timedelta(minutes=17)
+    assert settled.checkpoint_hash == "5" * 64
+    assert settled.gates.event_eligible is True
+    assert settled.mandatory_event_exit_due is False
+
+
+def test_missing_consolidated_minute_keeps_one_pending_and_never_completes() -> None:
+    previous_cutoff = NOW - timedelta(minutes=5)
+    lifecycle = ShadowLifecycle(
+        state=ShadowPlanState.OPEN,
+        last_evidence_cutoff_at=previous_cutoff,
+        last_provider_trade_at=previous_cutoff,
+        entry_decided_at=previous_cutoff,
+        entry_at=previous_cutoff,
+        entry_price=Decimal("100"),
+        quantity=10,
+        remaining_quantity=10,
+        synthetic_position_quantity=10,
+        confirmed_stop=Decimal("95"),
+    )
+    repository = _Repository((_plan(),), lifecycle=lifecycle)
+    context = ShadowPlanCycleContext(
+        market_session=NOW.date(),
+        regular_window_started_at=NOW - timedelta(minutes=30),
+        regular_window_ended_at=NOW + timedelta(hours=6),
+        data_eligible=True,
+        event_eligible=True,
+        research_eligible=True,
+        cash_eligible=True,
+        exposure_eligible=True,
+        event_snapshot_current=True,
+        mandatory_event_exit_due=False,
+    )
+    realtime = _interval_evidence(
+        started_at=previous_cutoff,
+        cutoff_at=NOW,
+    )
+    ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(context),
+        quotes=_Quotes(_snapshot()),
+        intervals=_Intervals(None, realtime=realtime),
+        clock=lambda: NOW + timedelta(seconds=2),
+    ).run(now=NOW, worker=_worker())
+
+    result = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(context),
+        quotes=_Quotes(_snapshot()),
+        intervals=_Intervals(None, realtime=realtime),
+        clock=lambda: NOW + timedelta(minutes=17),
+    ).run(now=NOW + timedelta(minutes=17), worker=_worker())
+
+    assert result.status == "FAILED_CLOSED"
+    assert result.observed == 0
+    assert len(repository.pending_cycles) == 1
+    assert repository.facts == []
+
+
 def test_shadow_governance_runs_expiry_without_any_execution_adapter() -> None:
     repository = _Repository((_plan(),), expired_plans=2)
 
@@ -813,6 +1033,56 @@ def test_open_interval_requires_every_consolidated_minute_and_uses_worst_low() -
     assert incomplete is None
 
 
+def test_open_realtime_capture_uses_last_completed_minute_at_nonminute_poll() -> None:
+    last_cutoff = NOW - timedelta(minutes=5)
+    cursor = ShadowCycleCursor(
+        plan=_plan(),
+        lifecycle=ShadowLifecycle(
+            state=ShadowPlanState.OPEN,
+            last_evidence_cutoff_at=last_cutoff,
+            last_provider_trade_at=last_cutoff,
+            entry_at=last_cutoff,
+            entry_price=Decimal("102"),
+            quantity=10,
+            remaining_quantity=10,
+            synthetic_position_quantity=10,
+            confirmed_stop=Decimal("95"),
+        ),
+    )
+    context = ShadowPlanCycleContext(
+        market_session=NOW.date(),
+        regular_window_started_at=NOW - timedelta(minutes=30),
+        regular_window_ended_at=NOW + timedelta(hours=6),
+        data_eligible=True,
+        event_eligible=True,
+        research_eligible=True,
+        cash_eligible=True,
+        exposure_eligible=True,
+        event_snapshot_current=True,
+        mandatory_event_exit_due=False,
+    )
+    alpaca = _HistoricalAlpaca()
+    massive = _HistoricalMassive()
+
+    evidence = ProviderShadowIntervalSource(  # type: ignore[arg-type]
+        alpaca=alpaca,
+        massive=massive,
+    ).realtime_evidence(
+        cursor=cursor,
+        context=context,
+        observed_until=NOW + timedelta(seconds=30, microseconds=123456),
+    )
+
+    assert evidence is not None
+    assert evidence.cutoff_at == NOW
+    assert evidence.snapshot.quote_at < NOW
+    assert evidence.snapshot.trade_at < NOW
+    assert evidence.market_coverage == "IEX"
+    assert alpaca.trade_calls == [(last_cutoff, NOW)]
+    assert alpaca.quote_calls == [(last_cutoff, NOW)]
+    assert massive.calls == []
+
+
 class _ShadowCalendar:
     def calendar(self, start: date, end: date) -> list[dict[str, str]]:
         del start, end
@@ -865,8 +1135,14 @@ def test_shadow_context_uses_authoritative_session_and_post_close_settlement() -
         2026, 9, 8, 13, 30, tzinfo=UTC
     )
     assert regular.regular_window_ended_at == datetime(2026, 9, 8, 20, 0, tzinfo=UTC)
+    assert regular.event_snapshot_source_at == NOW
+    assert regular.event_snapshot_hash is not None
     assert post_close is not None
     assert post_close.market_session == date(2026, 9, 8)
+    assert post_close.event_snapshot_source_at == datetime(
+        2026, 9, 8, 20, 0, tzinfo=UTC
+    )
+    assert post_close.event_snapshot_hash is not None
 
 
 def test_shadow_context_writes_nothing_on_holiday_or_after_settlement() -> None:

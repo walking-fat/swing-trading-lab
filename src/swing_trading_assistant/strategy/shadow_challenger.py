@@ -58,7 +58,7 @@ MAX_OBSERVATION_GAP = timedelta(minutes=6)
 MAX_CHECKPOINT_AGE = timedelta(minutes=10)
 MINIMUM_CHALLENGER_TRADES = 12
 MINIMUM_CHALLENGER_EXIT_SESSIONS = 5
-MINIMUM_HOLDOUT_SESSIONS = 10
+FIXED_HOLDOUT_SESSIONS = 15
 MINIMUM_PROFIT_FACTOR = Decimal("1.05")
 MINIMUM_ACTIVITY_IMPROVEMENT = Decimal("0.10")
 MAXIMUM_DRAWDOWN_R = Decimal("4.00")
@@ -1578,9 +1578,15 @@ def assess_shadow_promotion(
     }
     incomplete: list[str] = []
     rejected: list[str] = []
+    session_window_complete = bool(
+        context.holdout_sessions == FIXED_HOLDOUT_SESSIONS
+        and tuple(sorted(context.complete_session_dates))
+        == tuple(sorted(context.expected_session_dates))
+        and len(set(context.expected_session_dates)) == FIXED_HOLDOUT_SESSIONS
+    )
     if not _paired_equity_curves_complete(program, context, evidence_cutoff=current):
         incomplete.append("SHADOW_PORTFOLIO_EQUITY_CURVE_INCOMPLETE")
-    if context.holdout_sessions < MINIMUM_HOLDOUT_SESSIONS:
+    if context.holdout_sessions != FIXED_HOLDOUT_SESSIONS:
         incomplete.append("SHADOW_HOLDOUT_SESSIONS_INSUFFICIENT")
     expected_base = set(context.expected_base_plan_ids)
     expected_challenger = set(context.expected_challenger_plan_ids)
@@ -1641,9 +1647,13 @@ def assess_shadow_promotion(
     challenger_trades = _integer_metric(challenger, "trades")
     challenger_exit_sessions = _integer_metric(challenger, "exit_sessions")
     if challenger_trades < MINIMUM_CHALLENGER_TRADES:
-        incomplete.append("SHADOW_CHALLENGER_TRADES_INSUFFICIENT")
+        (rejected if session_window_complete else incomplete).append(
+            "SHADOW_CHALLENGER_TRADES_INSUFFICIENT"
+        )
     if challenger_exit_sessions < MINIMUM_CHALLENGER_EXIT_SESSIONS:
-        incomplete.append("SHADOW_CHALLENGER_EXIT_SESSIONS_INSUFFICIENT")
+        (rejected if session_window_complete else incomplete).append(
+            "SHADOW_CHALLENGER_EXIT_SESSIONS_INSUFFICIENT"
+        )
     if context.risk_envelope_hash != program.risk_envelope_hash:
         incomplete.append("SHADOW_FROZEN_RISK_ENVELOPE_MISMATCH")
     if context.current_risk_envelope_hash != program.risk_envelope_hash:
@@ -1675,6 +1685,14 @@ def assess_shadow_promotion(
         rejected.append("SHADOW_CHALLENGER_DRAWDOWN_LIMIT_BREACHED")
     if challenger_dd > base_dd + MAXIMUM_DRAWDOWN_NONINFERIORITY_R:
         rejected.append("SHADOW_CHALLENGER_DRAWDOWN_DEGRADED")
+    base_return = base["portfolio_return"]
+    challenger_return = challenger["portfolio_return"]
+    if (
+        base_return is not None
+        and challenger_return is not None
+        and Decimal(str(challenger_return)) < Decimal(str(base_return))
+    ):
+        rejected.append("SHADOW_CHALLENGER_RETURN_DEGRADED")
     base_trades = _integer_metric(base, "trades")
     required_activity = base_trades + max(
         1, int((Decimal(base_trades) * MINIMUM_ACTIVITY_IMPROVEMENT).to_integral_value())
@@ -1743,6 +1761,12 @@ def _cohort_metrics(
         str(PRODUCTION_RISK_ENVELOPE["per_trade_risk_fraction"])
     )
     portfolio_drawdown = shadow_portfolio_drawdown_r(equity_curve, risk_unit=risk_unit)
+    portfolio_return = (
+        None
+        if len(equity_curve) < 2
+        else (equity_curve[-1].equity - equity_curve[0].equity)
+        / equity_curve[0].equity
+    )
     return {
         "trades": len(values),
         "exit_sessions": len({outcome.exit_session for outcome in selected}),
@@ -1751,6 +1775,7 @@ def _cohort_metrics(
         "profit_factor_unbounded": bool(wins > 0 and losses == 0),
         "maximum_trade_drawdown_r": str(maximum_trade_drawdown),
         "portfolio_drawdown_r": str(portfolio_drawdown),
+        "portfolio_return": None if portfolio_return is None else str(portfolio_return),
         "portfolio_risk_unit": str(risk_unit),
         "equity_curve_hash": _hash(tuple(asdict(point) for point in equity_curve)),
         "equity_curve_source_hashes": [point.source_hash for point in equity_curve],

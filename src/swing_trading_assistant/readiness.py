@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0026_execution_starvation"
+ALEMBIC_HEAD = "0027_shadow_challengers"
 
 
 @dataclass(frozen=True, slots=True)

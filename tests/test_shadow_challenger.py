@@ -556,15 +556,15 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
         *_outcomes(ShadowCohort.CHALLENGER, 12, "0.6"),
     )
     context = ShadowPromotionContext(
-        holdout_sessions=12,
+        holdout_sessions=15,
         expected_base_plan_ids=tuple(item.plan_id for item in outcomes[:10]),
         expected_challenger_plan_ids=tuple(item.plan_id for item in outcomes[10:]),
         expected_outcome_plan_ids=tuple(item.plan_id for item in outcomes),
         terminal_plan_ids=tuple(item.plan_id for item in outcomes),
         incomplete_plan_ids=(),
-        complete_session_dates=tuple(date(2026, 9, 8) + timedelta(days=i) for i in range(12)),
-        expected_session_dates=tuple(date(2026, 9, 8) + timedelta(days=i) for i in range(12)),
-        universe_release_hashes=tuple("1" * 64 for _ in range(12)),
+        complete_session_dates=tuple(date(2026, 9, 8) + timedelta(days=i) for i in range(15)),
+        expected_session_dates=tuple(date(2026, 9, 8) + timedelta(days=i) for i in range(15)),
+        universe_release_hashes=tuple("1" * 64 for _ in range(15)),
         market_calendar_hash="2" * 64,
         planning_policy_hash="3" * 64,
         risk_envelope_hash=RISK_HASH,
@@ -585,6 +585,62 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
     assert result.complete
     assert not result.paper_authority
     assert not result.live_authority
+
+    day_ten = assess_shadow_promotion(
+        program=_program(),
+        outcomes=outcomes,
+        context=replace(
+            context,
+            holdout_sessions=10,
+            complete_session_dates=context.complete_session_dates[:10],
+            expected_session_dates=context.expected_session_dates[:10],
+            universe_release_hashes=context.universe_release_hashes[:10],
+        ),
+        now=NOW,
+    )
+    assert day_ten.status == "INCOMPLETE"
+    assert "SHADOW_HOLDOUT_SESSIONS_INSUFFICIENT" in day_ten.reason_codes
+
+    insufficient_outcomes = (
+        *_outcomes(ShadowCohort.BASE, 10, "0.4"),
+        *_outcomes(ShadowCohort.CHALLENGER, 11, "0.6"),
+    )
+    mature_insufficient = assess_shadow_promotion(
+        program=_program(),
+        outcomes=insufficient_outcomes,
+        context=replace(
+            context,
+            expected_base_plan_ids=tuple(
+                item.plan_id for item in insufficient_outcomes[:10]
+            ),
+            expected_challenger_plan_ids=tuple(
+                item.plan_id for item in insufficient_outcomes[10:]
+            ),
+            expected_outcome_plan_ids=tuple(
+                item.plan_id for item in insufficient_outcomes
+            ),
+            terminal_plan_ids=tuple(item.plan_id for item in insufficient_outcomes),
+        ),
+        now=NOW,
+    )
+    assert mature_insufficient.status == "REJECTED"
+    assert mature_insufficient.complete
+    assert "SHADOW_CHALLENGER_TRADES_INSUFFICIENT" in mature_insufficient.reason_codes
+
+    return_degraded = assess_shadow_promotion(
+        program=_program(),
+        outcomes=outcomes,
+        context=replace(
+            context,
+            base_equity_curve=_equity_curve(ShadowCohort.BASE, ending_equity="101000"),
+            challenger_equity_curve=_equity_curve(
+                ShadowCohort.CHALLENGER, ending_equity="100100"
+            ),
+        ),
+        now=NOW,
+    )
+    assert return_degraded.status == "REJECTED"
+    assert "SHADOW_CHALLENGER_RETURN_DEGRADED" in return_degraded.reason_codes
 
     synchronized_times = (
         _program().frozen_at,

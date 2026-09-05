@@ -98,33 +98,26 @@ def verify_planning_run(
     future = _sessions(session, run.signal_session, history=False)
     if len(history) != 252 or len(future) != 2:
         raise ShadowEvidenceError("Shadow replay lacks exact history/activation calendar.")
-    buckets: dict[str, str] = {}
-    versions: set[str] = set()
-    originals = {}
-    for evaluation in local:
-        features = evaluation.decision_snapshot["evaluation"]
-        if not isinstance(features, dict):
-            raise ShadowEvidenceError("Shadow planning diagnostics are missing.")
-        universe = features["decision_snapshot"]["universe"]
-        buckets[evaluation.symbol] = str(universe["bucket"])
-        versions.add(str(universe["version"]))
-        original = evaluation.decision_snapshot["source_strategy_evaluation"]
-        if not isinstance(original, dict):
-            raise ShadowEvidenceError("Shadow original evaluation identity is missing.")
-        import uuid
-
-        originals[evaluation.symbol] = ShadowSourceEvaluation(
-            evaluation_id=uuid.UUID(str(original["id"])),
-            instrument_id=evaluation.instrument_id,
-            decision_hash=str(original["decision_hash"]),
-        )
-    if len(versions) != 1:
-        raise ShadowEvidenceError("Shadow population uses inconsistent universe versions.")
     cutoff = datetime.fromisoformat(str(run.starting_ledger_snapshot["as_of"]))
+    symbols, buckets, universe_version, originals, candidate_hashes = (
+        _authoritative_population(
+            session=session,
+            program=program,
+            run=run,
+            cutoff=cutoff,
+        )
+    )
+    expected_hashes = dict(run.sensor_bar_hashes)
+    for symbol, hashes in candidate_hashes.items():
+        if symbol in expected_hashes and expected_hashes[symbol] != hashes:
+            raise ShadowEvidenceError(
+                "Shadow candidate and sensor lineage disagree for the same symbol."
+            )
+        expected_hashes[symbol] = hashes
     source = FrozenDailyBarsSource(
         session=session,
         as_of=cutoff,
-        expected_hashes={item.symbol: item.source_bar_hashes for item in local},
+        expected_hashes=expected_hashes,
     )
     collector = ShadowPlanningCollector(
         program=program,
@@ -138,8 +131,8 @@ def verify_planning_run(
         commitments=ledger,
     )
     ChampionDailyWorkflow(source, collector, release=release).run(
-        symbols=run.expected_symbols,
-        universe_version=next(iter(versions)),
+        symbols=symbols,
+        universe_version=universe_version,
         universe_buckets=buckets,
         history_sessions=history,
         activation_sessions=(future[0], future[1]),
@@ -171,6 +164,162 @@ def verify_planning_run(
     ordered_expected = sorted(expected_plans, key=lambda item: item.selection_rank)
     if rebuilt_plans != ordered_expected:
         raise ShadowEvidenceError("Shadow plan geometry/sizing/selection order does not replay.")
+
+
+def _authoritative_population(
+    *,
+    session: Session,
+    program: FrozenShadowProgram,
+    run: ShadowPlanningRun,
+    cutoff: datetime,
+) -> tuple[
+    tuple[str, ...],
+    dict[str, str],
+    str,
+    dict[str, ShadowSourceEvaluation],
+    dict[str, tuple[str, ...]],
+]:
+    """Rebuild the planning population from production authority, not Shadow rows."""
+    from swing_trading_assistant.strategy.shadow_qualification import (
+        ShadowEvidenceError,
+        evidence_hash,
+    )
+
+    release = (
+        session.execute(
+            text("""
+        SELECT policy_version, signal_session, base_universe_version, target_size,
+               core_count, dynamic_count, decision_hash, selection_snapshot,
+               paper_authority, live_authority, complete, created_at
+        FROM paper_universe_releases
+        WHERE signal_session=:signal_session AND decision_hash=:decision_hash
+    """),
+            {
+                "signal_session": run.signal_session,
+                "decision_hash": run.universe_release_hash,
+            },
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if release is None:
+        raise ShadowEvidenceError("Authoritative Paper universe release is unavailable.")
+    snapshot = release["selection_snapshot"]
+    dynamic = snapshot.get("dynamic_members") if isinstance(snapshot, dict) else None
+    core = snapshot.get("core_symbols") if isinstance(snapshot, dict) else None
+    dynamic_symbols = tuple(
+        item.get("symbol") for item in dynamic if isinstance(item, dict)
+    ) if isinstance(dynamic, list) else ()
+    members = (*tuple(core or ()), *dynamic_symbols)
+    if (
+        not isinstance(snapshot, dict)
+        or not isinstance(core, list)
+        or not isinstance(dynamic, list)
+        or release["policy_version"] != snapshot.get("policy_version")
+        or snapshot.get("schema_version") != "1.0"
+        or snapshot.get("paper_authority") is not True
+        or snapshot.get("live_authority") is not False
+        or release["signal_session"].isoformat() != snapshot.get("signal_session")
+        or release["base_universe_version"] != snapshot.get("base_universe_version")
+        or release["target_size"] != snapshot.get("target_size")
+        or release["target_size"] != 100
+        or release["core_count"] != len(core)
+        or len(dynamic_symbols) != len(dynamic)
+        or release["dynamic_count"] != len(dynamic_symbols)
+        or release["core_count"] + release["dynamic_count"] != 100
+        or len(members) != 100
+        or len(set(members)) != 100
+        or any(
+            not isinstance(symbol, str) or symbol != symbol.strip().upper()
+            for symbol in members
+        )
+        or evidence_hash(snapshot) != release["decision_hash"]
+        or release["decision_hash"] != run.universe_release_hash
+        or release["paper_authority"] is not True
+        or release["live_authority"] is not False
+        or release["complete"] is not True
+        or release["created_at"] > cutoff
+    ):
+        raise ShadowEvidenceError("Authoritative Paper universe release does not reproduce.")
+
+    rows = (
+        session.execute(
+            text("""
+        SELECT evaluation.id, evaluation.instrument_id, evaluation.input_hash,
+               evaluation.decision_hash,
+               evaluation.decision_snapshot, evaluation.status, evaluation.created_at,
+               instrument.symbol, strategy.code_hash
+        FROM strategy_evaluations evaluation
+        JOIN strategy_versions strategy ON strategy.id=evaluation.strategy_version_id
+        JOIN instruments instrument ON instrument.id=evaluation.instrument_id
+        WHERE strategy.strategy_id=:strategy_id AND strategy.version=:version
+          AND strategy.parameter_hash=:parameter_hash
+          AND evaluation.signal_session=:signal_session
+        ORDER BY instrument.symbol
+    """),
+            {
+                "strategy_id": program.strategy_id,
+                "version": program.base_strategy_version,
+                "parameter_hash": program.base_parameter_hash,
+                "signal_session": run.signal_session,
+            },
+        )
+        .mappings()
+        .all()
+    )
+    expected_symbols = tuple(sorted(members))
+    if len(rows) != 100 or tuple(row["symbol"] for row in rows) != expected_symbols:
+        raise ShadowEvidenceError("Authoritative strategy population is not exact.")
+    buckets: dict[str, str] = {}
+    originals: dict[str, ShadowSourceEvaluation] = {}
+    hashes_by_symbol: dict[str, tuple[str, ...]] = {}
+    versions: set[str] = set()
+    dynamic_set = set(dynamic_symbols)
+    for row in rows:
+        snapshot = row["decision_snapshot"]
+        features = snapshot.get("features") if isinstance(snapshot, dict) else None
+        universe = features.get("universe") if isinstance(features, dict) else None
+        hashes = snapshot.get("bar_content_hashes") if isinstance(snapshot, dict) else None
+        symbol = str(row["symbol"])
+        if (
+            row["status"] == "QUARANTINED"
+            or row["created_at"] > cutoff
+            or not isinstance(universe, dict)
+            or not isinstance(hashes, list)
+            or len(hashes) != 252
+            or any(not isinstance(value, str) or len(value) != 64 for value in hashes)
+            or evidence_hash(snapshot) != row["decision_hash"]
+            or snapshot.get("status") != row["status"]
+            or snapshot.get("strategy_id") != program.strategy_id
+            or snapshot.get("strategy_version") != program.base_strategy_version
+            or snapshot.get("parameter_hash") != program.base_parameter_hash
+            or snapshot.get("code_hash") != row["code_hash"]
+            or row["input_hash"]
+            != evidence_hash(
+                {
+                    "bar_content_hashes": hashes,
+                    "effective_regime": snapshot.get("effective_regime"),
+                    "strategy_id": program.strategy_id,
+                    "strategy_version": program.base_strategy_version,
+                }
+            )
+            or not isinstance(universe.get("version"), str)
+            or not isinstance(universe.get("bucket"), str)
+            or (symbol in dynamic_set) != (universe.get("bucket") == "dynamic_candidate")
+        ):
+            raise ShadowEvidenceError("Authoritative strategy evaluation does not reproduce.")
+        buckets[symbol] = universe["bucket"]
+        versions.add(universe["version"])
+        originals[symbol] = ShadowSourceEvaluation(
+            evaluation_id=row["id"],
+            instrument_id=row["instrument_id"],
+            decision_hash=row["decision_hash"],
+        )
+        hashes_by_symbol[symbol] = tuple(hashes)
+    expected_version = f"{release['policy_version']}:{release['decision_hash'][:12]}"
+    if versions != {expected_version}:
+        raise ShadowEvidenceError("Authoritative universe version is inconsistent.")
+    return expected_symbols, buckets, expected_version, originals, hashes_by_symbol
 
 
 def _sessions(session: Session, signal: date, *, history: bool) -> tuple[MarketSession, ...]:

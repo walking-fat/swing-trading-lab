@@ -48,9 +48,11 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowCohort,
     ShadowCycleCursor,
     ShadowEvaluation,
+    ShadowIntervalSettlementFacts,
     ShadowLifecycle,
     ShadowNomination,
     ShadowOutcome,
+    ShadowPendingSettlement,
     ShadowPlan,
     ShadowPlanningCommitments,
     ShadowPlanningRun,
@@ -153,12 +155,25 @@ class ShadowPlanCycleContext:
     exposure_eligible: bool
     event_snapshot_current: bool
     mandatory_event_exit_due: bool
+    event_snapshot_source_at: datetime | None = None
+    event_snapshot_hash: str | None = None
 
     def __post_init__(self) -> None:
         start = _aware(self.regular_window_started_at, "regular_window_started_at")
         end = _aware(self.regular_window_ended_at, "regular_window_ended_at")
         if start >= end:
             raise ValueError("Shadow plan cycle context is invalid.")
+        if (self.event_snapshot_source_at is None) != (self.event_snapshot_hash is None):
+            raise ValueError("Shadow event snapshot identity is incomplete.")
+        if self.event_snapshot_source_at is not None:
+            source_at = _aware(self.event_snapshot_source_at, "event_snapshot_source_at")
+            if source_at > end or self.event_snapshot_hash is None:
+                raise ValueError("Shadow event snapshot identity is invalid.")
+            if len(self.event_snapshot_hash) != 64 or any(
+                character not in "0123456789abcdef"
+                for character in self.event_snapshot_hash
+            ):
+                raise ValueError("Shadow event snapshot identity is invalid.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -230,6 +245,21 @@ class ShadowRepository(Protocol):
         self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
     ) -> ShadowLifecycle: ...
 
+    def capture_realtime_cycle(
+        self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
+    ) -> ShadowPendingSettlement: ...
+
+    def pending_settlements(
+        self, *, now: datetime
+    ) -> tuple[ShadowPendingSettlement, ...]: ...
+
+    def finalize_cycle(
+        self,
+        *,
+        raw_cycle_id: uuid.UUID,
+        settlement: ShadowIntervalSettlementFacts,
+    ) -> ShadowLifecycle: ...
+
     def assessment_input(
         self, *, program_id: uuid.UUID, now: datetime
     ) -> tuple[tuple[ShadowOutcome, ...], ShadowPromotionContext] | None: ...
@@ -250,6 +280,14 @@ class ShadowBatchQuoteSource(Protocol):
 
 
 class ShadowIntervalSource(Protocol):
+    def realtime_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        context: ShadowPlanCycleContext,
+        observed_until: datetime,
+    ) -> ShadowIntervalEvidence | None: ...
+
     def interval_evidence(
         self,
         *,
@@ -276,6 +314,112 @@ class ProviderShadowIntervalSource:
         self._alpaca = alpaca
         self._massive = massive
         self._settlement_delay = consolidated_settlement_delay
+
+    def realtime_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        context: ShadowPlanCycleContext,
+        observed_until: datetime,
+    ) -> ShadowIntervalEvidence | None:
+        """Freeze the most recent fully closed IEX minute before delayed settlement."""
+        observed = _aware(observed_until, "observed_until")
+        if cursor.lifecycle.state not in {
+            ShadowPlanState.OPEN,
+            ShadowPlanState.REDUCED,
+        }:
+            return None
+        ended_at = min(
+            _completed_minute_boundary(observed), context.regular_window_ended_at
+        )
+        started_at = (
+            cursor.lifecycle.last_evidence_cutoff_at
+            if cursor.lifecycle.last_evidence_cutoff_at is not None
+            and cursor.lifecycle.last_evidence_cutoff_at.date() == context.market_session
+            else context.regular_window_started_at
+        )
+        if ended_at <= started_at:
+            return None
+        return self._alpaca_evidence(
+            cursor=cursor,
+            started_at=started_at,
+            ended_at=ended_at,
+        )
+
+    def _alpaca_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        started_at: datetime,
+        ended_at: datetime,
+    ) -> ShadowIntervalEvidence | None:
+        symbol = cursor.plan.paper_plan.symbol
+        try:
+            trades = self._alpaca.interval_trades(
+                (symbol,), start=started_at, end=ended_at
+            )
+            quotes = self._alpaca.interval_quotes(
+                (symbol,), start=started_at, end=ended_at
+            )
+        except (AlpacaMarketDataError, ValueError) as error:
+            raise ShadowIntervalEvidenceError(
+                "Shadow Alpaca interval evidence is unavailable."
+            ) from error
+        symbol_trades = trades.trades[symbol]
+        symbol_quotes = quotes.quotes[symbol]
+        if not symbol_trades or not symbol_quotes:
+            return None
+        latest_trade = symbol_trades[-1]
+        latest_quote = symbol_quotes[-1]
+        min_ask_quote = min(symbol_quotes, key=lambda item: (item.ask, item.quote_at))
+        low_trade = min(item.price for item in symbol_trades)
+        page_hashes = (*trades.page_hashes, *quotes.page_hashes)
+        event_hashes = (
+            _canonical_hash({"kind": "TRADES", "source_hash": trades.source_hash}),
+            _canonical_hash({"kind": "QUOTES", "source_hash": quotes.source_hash}),
+        )
+        event_count = len(symbol_trades) + len(symbol_quotes)
+        if not 0 < len(page_hashes) <= 48:
+            return None
+        snapshot = AlpacaActivationSnapshot(
+            symbol=symbol,
+            feed=trades.feed,
+            bid=latest_quote.bid,
+            ask=latest_quote.ask,
+            last_trade=latest_trade.price,
+            quote_at=latest_quote.quote_at,
+            trade_at=latest_trade.trade_at,
+            quote_conditions=latest_quote.conditions,
+            trade_conditions=latest_trade.conditions,
+        )
+        evidence_hash = shadow_interval_evidence_hash(
+            provider="ALPACA_MARKET_DATA",
+            feed=trades.feed,
+            market_coverage="IEX" if trades.feed == "iex" else "CONSOLIDATED",
+            requested_start=started_at,
+            requested_end=ended_at,
+            page_hashes=page_hashes,
+            event_hashes=event_hashes,
+            event_count=event_count,
+            low_trade=low_trade,
+            min_ask=min_ask_quote.ask,
+            min_ask_at=min_ask_quote.quote_at,
+        )
+        return ShadowIntervalEvidence(
+            snapshot=snapshot,
+            cutoff_at=ended_at,
+            started_at=started_at,
+            low_trade=low_trade,
+            min_ask=min_ask_quote.ask,
+            min_ask_at=min_ask_quote.quote_at,
+            provider="ALPACA_MARKET_DATA",
+            feed=trades.feed,
+            market_coverage="IEX" if trades.feed == "iex" else "CONSOLIDATED",
+            page_hashes=page_hashes,
+            event_hashes=event_hashes,
+            event_count=event_count,
+            evidence_hash=evidence_hash,
+        )
 
     def interval_evidence(
         self,
@@ -969,9 +1113,13 @@ class ShadowObservationRunner:
         self, *, now: datetime, worker: ShadowWorkerEvidence
     ) -> ShadowObservationCycleResult:
         started_at = _aware(now, "now")
+        settlement_incomplete, settled = self._drain_pending_settlements(now=started_at)
         cursors = self._repository.pending_plan_cursors(now=started_at)
         if not cursors:
-            return ShadowObservationCycleResult(status="IDLE")
+            return ShadowObservationCycleResult(
+                status="COMPLETE" if settled else "IDLE",
+                observed=settled,
+            )
         if len(cursors) > MAX_SHADOW_PLANS_PER_CYCLE:
             return ShadowObservationCycleResult(
                 status="FAILED_CLOSED", pending=len(cursors)
@@ -997,10 +1145,15 @@ class ShadowObservationRunner:
         )
         if not actionable:
             return ShadowObservationCycleResult(status="IDLE", pending=len(cursors))
+        unsettled_plan_ids = {
+            pending.plan_id
+            for pending in self._repository.pending_settlements(now=started_at)
+        }
         waiting = tuple(
             cursor
             for cursor in actionable
             if cursor.lifecycle.state is ShadowPlanState.WAITING
+            and cursor.plan.id not in unsettled_plan_ids
         )
         symbols = tuple(
             dict.fromkeys(cursor.plan.paper_plan.symbol for cursor in waiting)
@@ -1040,11 +1193,21 @@ class ShadowObservationRunner:
                 interval_incomplete = True
                 continue
             try:
-                evidence = self._intervals.interval_evidence(
-                    cursor=cursor,
-                    context=contexts[cursor.plan.id],
-                    observed_until=started_at,
-                )
+                if cursor.lifecycle.state in {
+                    ShadowPlanState.OPEN,
+                    ShadowPlanState.REDUCED,
+                }:
+                    evidence = self._intervals.realtime_evidence(
+                        cursor=cursor,
+                        context=contexts[cursor.plan.id],
+                        observed_until=started_at,
+                    )
+                else:
+                    evidence = self._intervals.interval_evidence(
+                        cursor=cursor,
+                        context=contexts[cursor.plan.id],
+                        observed_until=started_at,
+                    )
             except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError):
                 interval_incomplete = True
                 continue
@@ -1084,6 +1247,8 @@ class ShadowObservationRunner:
                 and plan.paper_plan.symbol not in snapshots
             ):
                 continue
+            if plan.id in unsettled_plan_ids:
+                continue
             interval = interval_evidence.get(plan.id)
             if cursor.lifecycle.state is not ShadowPlanState.WAITING and interval is None:
                 continue
@@ -1092,7 +1257,9 @@ class ShadowObservationRunner:
                 if interval is None
                 else interval.snapshot
             )
-            evidence_cutoff_at = received_at if interval is None else interval.cutoff_at
+            evidence_cutoff_at = (
+                received_at if interval is None else interval.cutoff_at
+            )
             try:
                 activation = _activation_observation(
                     snapshot=snapshot,
@@ -1128,61 +1295,196 @@ class ShadowObservationRunner:
                 ),
                 kill_switch_engaged=worker.kill_switch_engaged,
             )
-            self._repository.append_cycle_facts(
-                plan_id=plan.id,
-                facts=ShadowRawCycleFacts(
-                    market_session=context.market_session,
-                    regular_window_started_at=context.regular_window_started_at,
-                    regular_window_ended_at=context.regular_window_ended_at,
-                    evidence_cutoff_at=evidence_cutoff_at,
-                    received_at=received_at,
-                    activation=activation,
-                    gates=gates,
-                    worker_healthy=True,
-                    broker_healthy=(worker.account_complete and worker.account_eligible),
-                    reconciliation_healthy=(
-                        worker.reconciliation_complete
-                        and worker.reconciliation_clear
-                        and worker.bootstrap_clear
-                    ),
-                    checkpoint_hash=checkpoint_hash,
-                    event_snapshot_current=context.event_snapshot_current,
-                    mandatory_event_exit_due=context.mandatory_event_exit_due,
-                    interval_started_at=(None if interval is None else interval.started_at),
-                    interval_ended_at=(None if interval is None else interval.cutoff_at),
-                    interval_low_trade=(None if interval is None else interval.low_trade),
-                    interval_min_ask=(None if interval is None else interval.min_ask),
-                    interval_min_ask_at=(None if interval is None else interval.min_ask_at),
-                    interval_provider=(None if interval is None else interval.provider),
-                    interval_feed=(None if interval is None else interval.feed),
-                    interval_market_coverage=(
-                        None if interval is None else interval.market_coverage
-                    ),
-                    interval_page_hashes=(
-                        () if interval is None else interval.page_hashes
-                    ),
-                    interval_event_hashes=(
-                        () if interval is None else interval.event_hashes
-                    ),
-                    interval_event_count=(
-                        0 if interval is None else interval.event_count
-                    ),
-                    interval_evidence_hash=(
-                        None if interval is None else interval.evidence_hash
-                    ),
-                    interval_complete=interval is not None,
+            facts = ShadowRawCycleFacts(
+                market_session=context.market_session,
+                regular_window_started_at=context.regular_window_started_at,
+                regular_window_ended_at=context.regular_window_ended_at,
+                evidence_cutoff_at=evidence_cutoff_at,
+                received_at=received_at,
+                activation=activation,
+                gates=gates,
+                worker_healthy=True,
+                broker_healthy=(worker.account_complete and worker.account_eligible),
+                reconciliation_healthy=(
+                    worker.reconciliation_complete
+                    and worker.reconciliation_clear
+                    and worker.bootstrap_clear
+                ),
+                checkpoint_hash=checkpoint_hash,
+                event_snapshot_current=context.event_snapshot_current,
+                mandatory_event_exit_due=context.mandatory_event_exit_due,
+                event_snapshot_source_at=context.event_snapshot_source_at,
+                event_snapshot_hash=context.event_snapshot_hash,
+                interval_started_at=(
+                    interval.started_at
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_ended_at=(
+                    interval.cutoff_at
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_low_trade=(
+                    interval.low_trade
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_min_ask=(
+                    interval.min_ask
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_min_ask_at=(
+                    interval.min_ask_at
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_provider=(
+                    interval.provider
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_feed=(
+                    interval.feed
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_market_coverage=(
+                    interval.market_coverage
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_page_hashes=(
+                    interval.page_hashes
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else ()
+                ),
+                interval_event_hashes=(
+                    interval.event_hashes
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else ()
+                ),
+                interval_event_count=(
+                    interval.event_count
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else 0
+                ),
+                interval_evidence_hash=(
+                    interval.evidence_hash
+                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
+                    else None
+                ),
+                interval_complete=(
+                    cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                    and interval is not None
                 ),
             )
+            if cursor.lifecycle.state in {
+                ShadowPlanState.OPEN,
+                ShadowPlanState.REDUCED,
+            }:
+                self._repository.capture_realtime_cycle(plan_id=plan.id, facts=facts)
+            else:
+                self._repository.append_cycle_facts(plan_id=plan.id, facts=facts)
             observed += 1
         return ShadowObservationCycleResult(
             status=(
                 "FAILED_CLOSED"
-                if batch_incomplete or interval_incomplete or not observed
+                if (
+                    batch_incomplete
+                    or interval_incomplete
+                    or settlement_incomplete
+                    or not observed
+                )
                 else "COMPLETE"
             ),
-            observed=observed,
+            observed=observed + settled,
             pending=len(cursors),
         )
+
+    def _drain_pending_settlements(self, *, now: datetime) -> tuple[bool, int]:
+        pending = self._repository.pending_settlements(now=now)
+        if not pending:
+            return False, 0
+        if self._intervals is None:
+            return True, 0
+        cursors = {
+            cursor.plan.id: cursor
+            for cursor in self._repository.pending_plan_cursors(now=now)
+        }
+        incomplete = False
+        settled = 0
+        for raw in pending:
+            cursor = cursors.get(raw.plan_id)
+            if cursor is None:
+                incomplete = True
+                continue
+            facts = raw.facts
+            # Cap the provider request at the immutable realtime cutoff.  The
+            # settlement delay controls availability, never the interval end.
+            context = ShadowPlanCycleContext(
+                market_session=facts.market_session,
+                regular_window_started_at=facts.regular_window_started_at,
+                regular_window_ended_at=facts.evidence_cutoff_at,
+                data_eligible=facts.gates.data_eligible,
+                event_eligible=facts.gates.event_eligible,
+                research_eligible=facts.gates.research_eligible,
+                cash_eligible=facts.gates.cash_eligible,
+                exposure_eligible=facts.gates.exposure_eligible,
+                event_snapshot_current=facts.event_snapshot_current,
+                mandatory_event_exit_due=facts.mandatory_event_exit_due,
+                event_snapshot_source_at=facts.event_snapshot_source_at,
+                event_snapshot_hash=facts.event_snapshot_hash,
+            )
+            try:
+                evidence = self._intervals.interval_evidence(
+                    cursor=cursor,
+                    context=context,
+                    observed_until=now,
+                )
+            except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError):
+                incomplete = True
+                continue
+            if (
+                evidence is None
+                or evidence.cutoff_at != facts.evidence_cutoff_at
+                or evidence.market_coverage != "CONSOLIDATED_MINUTE"
+            ):
+                incomplete = True
+                continue
+            self._repository.finalize_cycle(
+                raw_cycle_id=raw.id,
+                settlement=ShadowIntervalSettlementFacts(
+                    settled_at=now,
+                    interval_started_at=evidence.started_at,
+                    interval_ended_at=evidence.cutoff_at,
+                    interval_low_trade=evidence.low_trade,
+                    interval_min_ask=evidence.min_ask,
+                    interval_min_ask_at=evidence.min_ask_at,
+                    interval_provider=evidence.provider,
+                    interval_feed=evidence.feed,
+                    interval_market_coverage=evidence.market_coverage,
+                    interval_page_hashes=evidence.page_hashes,
+                    interval_event_hashes=evidence.event_hashes,
+                    interval_event_count=evidence.event_count,
+                    interval_evidence_hash=evidence.evidence_hash,
+                ),
+            )
+            settled += 1
+        return incomplete, settled
 
 
 def _activation_observation(

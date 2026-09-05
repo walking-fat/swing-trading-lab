@@ -600,9 +600,75 @@ class PostgresShadowChallengerRepository:
             frozen_at=frozen_at,
         )
 
-    def nominate_program(self, nomination: ShadowNomination) -> FrozenShadowProgram:
+    def nominate_program(self, nomination: ShadowNomination) -> FrozenShadowProgram | None:
         program = nominate_shadow_program(nomination)
         with self._factory.begin() as session:
+            scope = (
+                "shadow-generation:"
+                f"{program.strategy_id}:{program.base_strategy_version}:"
+                f"{program.base_parameter_hash}"
+            )
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:scope, 0))"),
+                {"scope": scope},
+            )
+            existing = session.execute(
+                text(
+                    """
+                    SELECT program_hash FROM paper_shadow_challenger_programs
+                    WHERE hypothesis_id=:hypothesis_id AND source_trial_id=:source_trial_id
+                    """
+                ),
+                {
+                    "hypothesis_id": program.hypothesis_id,
+                    "source_trial_id": program.source_trial_id,
+                },
+            ).scalar_one_or_none()
+            if existing is not None:
+                if existing != program.program_hash:
+                    raise RuntimeError("Conflicting Shadow nomination already exists.")
+                return program
+            active_generation = session.execute(
+                text(
+                    """
+                    SELECT candidate.id
+                    FROM paper_shadow_challenger_programs candidate
+                    WHERE candidate.state='FROZEN'
+                      AND candidate.strategy_id=:strategy_id
+                      AND candidate.base_strategy_version=:base_strategy_version
+                      AND candidate.base_parameter_hash=:base_parameter_hash
+                      AND NOT EXISTS (
+                        SELECT 1 FROM paper_shadow_challenger_promotions promotion
+                        JOIN paper_shadow_challenger_assessments assessment
+                          ON assessment.id=promotion.assessment_id
+                        WHERE assessment.program_id=candidate.id
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM paper_shadow_challenger_assessments terminal
+                        WHERE terminal.program_id=candidate.id
+                          AND terminal.status='REJECTED'
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM paper_shadow_challenger_plans plan
+                        JOIN LATERAL (
+                          SELECT event.state
+                          FROM paper_shadow_challenger_lifecycle_events event
+                          WHERE event.shadow_plan_id=plan.id
+                          ORDER BY event.sequence DESC LIMIT 1
+                        ) latest ON true
+                        WHERE plan.program_id=candidate.id AND latest.state='INCOMPLETE'
+                      )
+                    LIMIT 1
+                    """
+                ),
+                {
+                    "strategy_id": program.strategy_id,
+                    "base_strategy_version": program.base_strategy_version,
+                    "base_parameter_hash": program.base_parameter_hash,
+                },
+            ).scalar_one_or_none()
+            if active_generation is not None:
+                return None
             inserted = session.execute(
                 text(
                     """
@@ -638,21 +704,7 @@ class PostgresShadowChallengerRepository:
                 },
             ).scalar_one_or_none()
             if inserted is None:
-                stored = session.execute(
-                    text(
-                        """
-                        SELECT program_hash FROM paper_shadow_challenger_programs
-                        WHERE hypothesis_id = :hypothesis_id
-                          AND source_trial_id = :source_trial_id
-                        """
-                    ),
-                    {
-                        "hypothesis_id": program.hypothesis_id,
-                        "source_trial_id": program.source_trial_id,
-                    },
-                ).scalar_one()
-                if stored != program.program_hash:
-                    raise RuntimeError("Conflicting Shadow nomination already exists.")
+                raise RuntimeError("Shadow nomination insert lost its Base-scoped lock.")
         return program
 
     def active_program(self) -> FrozenShadowProgram | None:
@@ -703,18 +755,7 @@ class PostgresShadowChallengerRepository:
                             SELECT 1
                             FROM paper_shadow_challenger_assessments terminal
                             WHERE terminal.program_id = program.id
-                              AND (
-                                terminal.status = 'REJECTED'
-                                OR terminal.reason_codes ?| ARRAY[
-                                  'SHADOW_PLAN_COVERAGE_INCOMPLETE',
-                                  'SHADOW_SESSION_COVERAGE_INCOMPLETE',
-                                  'SHADOW_SOURCE_IDENTITY_INVALID',
-                                  'SHADOW_FROZEN_SOURCE_IDENTITY_MISMATCH',
-                                  'SHADOW_OUTCOME_IDENTITY_MISMATCH',
-                                  'SHADOW_CONCURRENCY_AMBIGUOUS',
-                                  'SHADOW_OUTCOME_HASH_DUPLICATE'
-                                ]
-                              )
+                              AND terminal.status = 'REJECTED'
                           )
                         ORDER BY program.frozen_at DESC, program.id DESC
                         LIMIT 1
