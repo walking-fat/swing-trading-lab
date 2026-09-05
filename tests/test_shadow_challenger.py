@@ -6,6 +6,7 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
 from alembic import command
 from alembic.config import Config
 
@@ -285,7 +286,34 @@ def test_shadow_activation_reuses_production_wait_entry_and_permanent_cancel() -
     )
     assert entered.state is ShadowPlanState.OPEN
     assert entered.entry_price == Decimal("102")
+    assert entered.entry_at == fill_observation.activation.quote_at
+    assert entered.entry_at > pending.entry_decided_at
     assert entered.quantity == 10
+
+    missing_interval = _observation(
+        sequence=3,
+        received_at=NOW + timedelta(seconds=60),
+        last="100.7", bid="100.6", ask="100.8",
+        previous=pending.last_observation_hash,
+    )
+    unproven = apply_shadow_observation(
+        plan=plan, lifecycle=pending, observation=missing_interval, holding_session=0,
+    )
+    assert unproven.state is ShadowPlanState.INCOMPLETE
+    assert unproven.reason_codes == ("SHADOW_INTERVAL_EXECUTION_EVIDENCE_INCOMPLETE",)
+
+    missing_start = _observation(
+        sequence=3,
+        received_at=NOW + timedelta(seconds=60),
+        last="100.7", bid="100.6", ask="100.8",
+        previous=pending.last_observation_hash,
+        interval_start=pending.last_evidence_cutoff_at + timedelta(seconds=1),
+    )
+    uncovered = apply_shadow_observation(
+        plan=plan, lifecycle=pending, observation=missing_start, holding_session=0,
+    )
+    assert uncovered.state is ShadowPlanState.INCOMPLETE
+    assert uncovered.reason_codes == ("SHADOW_INTERVAL_EXECUTION_COVERAGE_GAP",)
 
     max_breach = _observation(
         sequence=2,
@@ -719,6 +747,153 @@ def test_missing_or_ambiguous_prospective_evidence_is_incomplete() -> None:
     assert not result.promotable
     assert "SHADOW_CONCURRENCY_AMBIGUOUS" in result.reason_codes
     assert "SHADOW_PLAN_COVERAGE_INCOMPLETE" in result.reason_codes
+
+
+def _zero_trade_promotion_context(*, sessions: int = 15) -> ShadowPromotionContext:
+    program = _program()
+    assessed_at = NOW + timedelta(days=30)
+    dates = tuple(program.holdout_started_on + timedelta(days=i) for i in range(sessions))
+    curve = (
+        ShadowEquityPoint(
+            observed_at=program.frozen_at,
+            equity=program.initial_equity,
+            source_hash=program.initial_checkpoint_hash,
+        ),
+        ShadowEquityPoint(
+            observed_at=assessed_at,
+            equity=program.initial_equity,
+            source_hash="e" * 64,
+        ),
+    )
+    return ShadowPromotionContext(
+        holdout_sessions=sessions,
+        expected_base_plan_ids=(),
+        expected_challenger_plan_ids=(),
+        expected_outcome_plan_ids=(),
+        terminal_plan_ids=(),
+        incomplete_plan_ids=(),
+        complete_session_dates=dates,
+        expected_session_dates=dates,
+        universe_release_hashes=(program.universe_release_hash,),
+        market_calendar_hash=program.market_calendar_hash,
+        planning_policy_hash=program.planning_policy_hash,
+        risk_envelope_hash=program.risk_envelope_hash,
+        current_risk_envelope_hash=program.risk_envelope_hash,
+        checkpoint_status="CLEAR",
+        checkpoint_observed_at=assessed_at,
+        real_paper_open_positions=0,
+        real_paper_nonterminal_entries=0,
+        circuit_breaker_open=False,
+        base_equity_curve=curve,
+        challenger_equity_curve=curve,
+    )
+
+
+@pytest.mark.parametrize("has_terminal_unfilled_plan", (False, True))
+def test_complete_zero_trade_window_rejects_and_can_end_generation(
+    has_terminal_unfilled_plan: bool,
+) -> None:
+    context = _zero_trade_promotion_context()
+    if has_terminal_unfilled_plan:
+        plan_id = uuid.uuid4()
+        context = replace(
+            context,
+            expected_challenger_plan_ids=(plan_id,),
+            terminal_plan_ids=(plan_id,),
+        )
+    result = assess_shadow_promotion(
+        program=_program(), outcomes=(), context=context, now=NOW + timedelta(days=30)
+    )
+    assert result.status == "REJECTED"
+    assert result.complete and not result.promotable
+    assert "SHADOW_CHALLENGER_TRADES_INSUFFICIENT" in result.reason_codes
+    assert "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE" in result.reason_codes
+
+
+@pytest.mark.parametrize("sessions", (1, 10))
+def test_zero_trade_generation_keeps_collecting_before_fixed_window(sessions: int) -> None:
+    result = assess_shadow_promotion(
+        program=_program(),
+        outcomes=(),
+        context=_zero_trade_promotion_context(sessions=sessions),
+        now=NOW + timedelta(days=30),
+    )
+    assert result.status == "INCOMPLETE"
+    assert not result.complete and not result.promotable
+    assert "SHADOW_HOLDOUT_SESSIONS_INSUFFICIENT" in result.reason_codes
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ("session", "nonterminal_plan", "incomplete_plan", "equity", "source", "frozen_risk"),
+)
+def test_zero_trade_window_requires_complete_evidence_before_rejection(missing: str) -> None:
+    context = _zero_trade_promotion_context()
+    plan_id = uuid.uuid4()
+    if missing == "session":
+        context = replace(context, complete_session_dates=context.complete_session_dates[:-1])
+    elif missing == "nonterminal_plan":
+        context = replace(context, expected_challenger_plan_ids=(plan_id,))
+    elif missing == "incomplete_plan":
+        context = replace(context, incomplete_plan_ids=(plan_id,))
+    elif missing == "equity":
+        context = replace(context, challenger_equity_curve=())
+    elif missing == "source":
+        context = replace(context, universe_release_hashes=())
+    else:
+        context = replace(context, risk_envelope_hash="d" * 64)
+    result = assess_shadow_promotion(
+        program=_program(), outcomes=(), context=context, now=NOW + timedelta(days=30)
+    )
+    assert result.status == "INCOMPLETE"
+    assert not result.complete and not result.promotable
+
+
+@pytest.mark.parametrize("otherwise_qualified", (False, True))
+@pytest.mark.parametrize("blocker", ("checkpoint", "positions", "entries", "circuit", "risk"))
+def test_switch_safety_blocks_promotion_but_not_completed_rejected_generation(
+    otherwise_qualified: bool, blocker: str
+) -> None:
+    context = _zero_trade_promotion_context()
+    outcomes = _outcomes(ShadowCohort.CHALLENGER, 12, "0.6") if otherwise_qualified else ()
+    context = replace(
+        context,
+        expected_challenger_plan_ids=tuple(item.plan_id for item in outcomes),
+        expected_outcome_plan_ids=tuple(item.plan_id for item in outcomes),
+        terminal_plan_ids=tuple(item.plan_id for item in outcomes),
+    )
+    if blocker == "checkpoint":
+        context = replace(context, checkpoint_status="UNAVAILABLE", checkpoint_observed_at=NOW)
+    elif blocker == "positions":
+        context = replace(context, real_paper_open_positions=1)
+    elif blocker == "entries":
+        context = replace(context, real_paper_nonterminal_entries=1)
+    elif blocker == "circuit":
+        context = replace(context, circuit_breaker_open=True)
+    else:
+        context = replace(context, current_risk_envelope_hash="d" * 64)
+    result = assess_shadow_promotion(
+        program=_program(), outcomes=outcomes, context=context, now=NOW + timedelta(days=30)
+    )
+    assert result.status == ("INCOMPLETE" if otherwise_qualified else "REJECTED")
+    assert result.complete is not otherwise_qualified
+    assert not result.promotable
+
+
+def test_complete_all_breakeven_window_rejects_undefined_profit_factor() -> None:
+    context = _zero_trade_promotion_context()
+    outcomes = _outcomes(ShadowCohort.CHALLENGER, 12, "0")
+    context = replace(
+        context,
+        expected_challenger_plan_ids=tuple(item.plan_id for item in outcomes),
+        expected_outcome_plan_ids=tuple(item.plan_id for item in outcomes),
+        terminal_plan_ids=tuple(item.plan_id for item in outcomes),
+    )
+    result = assess_shadow_promotion(
+        program=_program(), outcomes=outcomes, context=context, now=NOW + timedelta(days=30)
+    )
+    assert result.status == "REJECTED" and result.complete
+    assert "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE" in result.reason_codes
 
 
 def test_shadow_program_and_plan_cannot_receive_execution_authority() -> None:

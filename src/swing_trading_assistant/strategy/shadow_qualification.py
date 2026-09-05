@@ -579,6 +579,8 @@ def _activation_from_snapshot(value: Mapping[str, Any]) -> ActivationObservation
 
 
 def _raw_cycle_facts(row: Mapping[str, Any]) -> ShadowRawCycleFacts:
+    from swing_trading_assistant.strategy.shadow_repository import _entry_interval_from_row
+
     gates = dict(row["gate_snapshot"])
     health = dict(row["health_snapshot"])
     _require(
@@ -601,6 +603,7 @@ def _raw_cycle_facts(row: Mapping[str, Any]) -> ShadowRawCycleFacts:
         mandatory_event_exit_due=row["mandatory_event_exit_due"],
         event_snapshot_source_at=row["event_snapshot_source_at"],
         event_snapshot_hash=row["event_snapshot_hash"],
+        **_entry_interval_from_row(row),
     )
 
 
@@ -674,6 +677,8 @@ def observation_from_row(
             "worker_healthy",
             "broker_healthy",
             "reconciliation_healthy",
+            "event_snapshot_source_at",
+            "event_snapshot_hash",
         }
     }
     values.update(
@@ -685,6 +690,12 @@ def observation_from_row(
         cohort=ShadowCohort(row["cohort"]),
         interval_page_hashes=tuple(row["interval_page_hashes"]),
         interval_event_hashes=tuple(row["interval_event_hashes"]),
+        event_snapshot_source_at=(
+            None
+            if row["settlement_context"]["event_snapshot_source_at"] is None
+            else _datetime(row["settlement_context"]["event_snapshot_source_at"])
+        ),
+        event_snapshot_hash=row["settlement_context"]["event_snapshot_hash"],
     )
     observation = ShadowCycleObservation(**values)
     _require(
@@ -734,11 +745,16 @@ def observation_from_row(
     capture_state = ShadowPlanState(raw_cycle["lifecycle_state_at_capture"])
     delayed = capture_state in {ShadowPlanState.OPEN, ShadowPlanState.REDUCED}
     _require(
-        (delayed and observation.interval_complete)
+        (delayed and not raw.interval_complete and observation.interval_complete)
         or (
             not delayed
-            and not observation.interval_complete
             and observation.received_at == raw.received_at
+            and all(
+                getattr(observation, field.name) == getattr(raw, field.name)
+                for field in fields(ShadowRawCycleFacts)
+                if field.name.startswith("interval_")
+            )
+            and (not raw.interval_complete or capture_state is ShadowPlanState.ENTRY_PENDING)
         ),
         "Shadow settlement may only add delayed interval evidence and settled_at.",
     )

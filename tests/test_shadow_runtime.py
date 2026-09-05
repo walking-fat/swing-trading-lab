@@ -796,7 +796,7 @@ def test_shadow_observer_never_advances_pending_entry_without_interval_source() 
     assert repository.facts == []
 
 
-def test_open_shadow_cycle_freezes_realtime_facts_then_restart_drains_fixed_cutoff() -> None:
+def test_provider_and_runner_capture_nonminute_then_restart_drains_frozen_cutoff() -> None:
     capture_now = NOW + timedelta(seconds=30, microseconds=123456)
     previous_cutoff = NOW - timedelta(minutes=5)
     lifecycle = ShadowLifecycle(
@@ -830,12 +830,11 @@ def test_open_shadow_cycle_freezes_realtime_facts_then_restart_drains_fixed_cuto
         event_snapshot_current=True,
         mandatory_event_exit_due=False,
     )
-    intervals = _Intervals(
-        _interval_evidence(
-            started_at=previous_cutoff,
-            cutoff_at=NOW,
-            market_coverage="CONSOLIDATED_MINUTE",
-        )
+    alpaca = _HistoricalAlpaca()
+    massive = _HistoricalMassive()
+    intervals = ProviderShadowIntervalSource(  # type: ignore[arg-type]
+        alpaca=alpaca,
+        massive=massive,
     )
     first = ShadowObservationRunner(
         repository=repository,
@@ -847,20 +846,30 @@ def test_open_shadow_cycle_freezes_realtime_facts_then_restart_drains_fixed_cuto
 
     assert first.status == "COMPLETE"
     assert first.observed == 1
-    assert intervals.calls == 0
-    assert intervals.realtime_calls == 1
+    assert alpaca.trade_calls == [(previous_cutoff, NOW)]
+    assert alpaca.quote_calls == [(previous_cutoff, NOW)]
+    assert massive.calls == []
     assert repository.facts == []
     assert len(repository.pending_cycles) == 1
     raw = repository.pending_cycles[0].facts
     assert raw.evidence_cutoff_at == NOW
     assert raw.received_at == capture_now + timedelta(seconds=2)
     assert raw.interval_complete is False
+    assert raw.activation.last_trade_at == NOW - timedelta(seconds=1)
+    assert raw.checkpoint_hash == "5" * 64
 
+    restarted_alpaca = _HistoricalAlpaca()
+    restarted_massive = _HistoricalMassive()
     restarted = ShadowObservationRunner(
         repository=repository,
-        contexts=_Contexts(context),
+        contexts=_Contexts(
+            replace(context, event_eligible=False, mandatory_event_exit_due=True)
+        ),
         quotes=_Quotes(_snapshot(observed_at=NOW + timedelta(minutes=16))),
-        intervals=intervals,
+        intervals=ProviderShadowIntervalSource(  # type: ignore[arg-type]
+            alpaca=restarted_alpaca,
+            massive=restarted_massive,
+        ),
         clock=lambda: NOW + timedelta(minutes=17),
     ).run(now=NOW + timedelta(minutes=17), worker=_worker(checkpoint_hash="f" * 64))
 
@@ -872,9 +881,16 @@ def test_open_shadow_cycle_freezes_realtime_facts_then_restart_drains_fixed_cuto
     assert settled.evidence_cutoff_at == NOW
     assert settled.interval_ended_at == NOW
     assert settled.received_at == NOW + timedelta(minutes=17)
+    assert settled.interval_market_coverage == "CONSOLIDATED_MINUTE"
+    assert settled.interval_low_trade == Decimal("94")
     assert settled.checkpoint_hash == "5" * 64
     assert settled.gates.event_eligible is True
     assert settled.mandatory_event_exit_due is False
+    assert restarted_alpaca.trade_calls == [(previous_cutoff, NOW)]
+    assert restarted_alpaca.quote_calls == [(previous_cutoff, NOW)]
+    assert restarted_massive.calls == [
+        (previous_cutoff, NOW - timedelta(milliseconds=1))
+    ]
 
 
 def test_missing_consolidated_minute_keeps_one_pending_and_never_completes() -> None:

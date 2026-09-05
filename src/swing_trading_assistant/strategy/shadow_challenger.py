@@ -52,7 +52,7 @@ from swing_trading_assistant.portfolio_policy import (
 from swing_trading_assistant.strategy.champion_v1.models import TrendPullbackParameters
 
 SHADOW_SCHEMA_VERSION = "prospective-shadow-challenger-v1"
-SHADOW_EVALUATOR_VERSION = "trend-pullback-prospective-shadow-v1"
+SHADOW_EVALUATOR_VERSION = "trend-pullback-prospective-shadow-v2"
 SHADOW_NAMESPACE = uuid.UUID("ea762b3d-dc18-4f36-beb8-ab8505e6d2bb")
 MAX_OBSERVATION_GAP = timedelta(minutes=6)
 MAX_CHECKPOINT_AGE = timedelta(minutes=10)
@@ -1064,6 +1064,9 @@ def apply_shadow_observation(
             reason_codes=review.reasons,
         )
     if lifecycle.state is ShadowPlanState.ENTRY_PENDING:
+        interval_reasons = _interval_reasons(lifecycle, observation)
+        if interval_reasons:
+            return _incomplete(lifecycle, observation, interval_reasons)
         if (
             lifecycle.entry_decided_at is None
             or observation.activation.quote_at <= lifecycle.entry_decided_at
@@ -1085,7 +1088,9 @@ def apply_shadow_observation(
         return replace(
             lifecycle,
             state=ShadowPlanState.OPEN,
-            entry_at=observation.interval_min_ask_at,
+            # Eligibility above uses the latest quote, not the historical
+            # interval minimum: never backdate this fill to a different quote.
+            entry_at=observation.activation.quote_at,
             entry_price=entry,
             quantity=plan.paper_plan.quantity,
             remaining_quantity=plan.paper_plan.quantity,
@@ -1578,6 +1583,7 @@ def assess_shadow_promotion(
     }
     incomplete: list[str] = []
     rejected: list[str] = []
+    promotion_blocked: list[str] = []
     session_window_complete = bool(
         context.holdout_sessions == FIXED_HOLDOUT_SESSIONS
         and tuple(sorted(context.complete_session_dates))
@@ -1657,19 +1663,19 @@ def assess_shadow_promotion(
     if context.risk_envelope_hash != program.risk_envelope_hash:
         incomplete.append("SHADOW_FROZEN_RISK_ENVELOPE_MISMATCH")
     if context.current_risk_envelope_hash != program.risk_envelope_hash:
-        incomplete.append("SHADOW_CURRENT_RISK_ENVELOPE_CHANGED")
+        promotion_blocked.append("SHADOW_CURRENT_RISK_ENVELOPE_CHANGED")
     if (
         context.checkpoint_status != "CLEAR"
         or checkpoint_at > current
         or current - checkpoint_at > MAX_CHECKPOINT_AGE
     ):
-        incomplete.append("SHADOW_PROMOTION_REQUIRES_FRESH_CLEAR_CHECKPOINT")
+        promotion_blocked.append("SHADOW_PROMOTION_REQUIRES_FRESH_CLEAR_CHECKPOINT")
     if context.real_paper_open_positions != 0:
-        incomplete.append("SHADOW_PROMOTION_REQUIRES_ZERO_REAL_PAPER_POSITIONS")
+        promotion_blocked.append("SHADOW_PROMOTION_REQUIRES_ZERO_REAL_PAPER_POSITIONS")
     if context.real_paper_nonterminal_entries != 0:
-        incomplete.append("SHADOW_PROMOTION_REQUIRES_ZERO_REAL_PAPER_ENTRIES")
+        promotion_blocked.append("SHADOW_PROMOTION_REQUIRES_ZERO_REAL_PAPER_ENTRIES")
     if context.circuit_breaker_open:
-        incomplete.append("SHADOW_PROMOTION_BLOCKED_BY_CIRCUIT_BREAKER")
+        promotion_blocked.append("SHADOW_PROMOTION_BLOCKED_BY_CIRCUIT_BREAKER")
 
     challenger_average = challenger["average_r"]
     if challenger_average is not None and Decimal(str(challenger_average)) <= 0:
@@ -1678,7 +1684,11 @@ def assess_shadow_promotion(
     if challenger_pf is not None and Decimal(str(challenger_pf)) < MINIMUM_PROFIT_FACTOR:
         rejected.append("SHADOW_CHALLENGER_PROFIT_FACTOR_TOO_LOW")
     if challenger_pf is None and not bool(challenger["profit_factor_unbounded"]):
-        incomplete.append("SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE")
+        # A fully observed window with no gains or losses cannot become a valid
+        # sample by waiting longer. Missing evidence still takes precedence below.
+        (rejected if session_window_complete else incomplete).append(
+            "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE"
+        )
     challenger_dd = Decimal(str(challenger["portfolio_drawdown_r"]))
     base_dd = Decimal(str(base["portfolio_drawdown_r"]))
     if challenger_dd > MAXIMUM_DRAWDOWN_R:
@@ -1706,6 +1716,11 @@ def assess_shadow_promotion(
     elif rejected:
         status = "REJECTED"
         reasons = tuple(sorted(set(rejected)))
+    elif promotion_blocked:
+        # Switching safety can delay a passing Challenger, but must not keep a
+        # fully observed, rejected generation active indefinitely.
+        status = "INCOMPLETE"
+        reasons = tuple(sorted(set(promotion_blocked)))
     else:
         status = "QUALIFIED"
         reasons = ()

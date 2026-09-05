@@ -248,6 +248,29 @@ def _activation_from_snapshot(value: Mapping[str, Any]) -> ActivationObservation
     )
 
 
+def _entry_interval_from_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """Decode immutable entry evidence; pre-0028 rows retain empty interval facts."""
+    snapshot = row.get("entry_interval_snapshot", {})
+    if not isinstance(snapshot, Mapping):
+        raise ValueError("Stored Shadow entry interval is malformed.")
+    values = dict(snapshot)
+    expected = {
+        key for key in ShadowRawCycleFacts.__dataclass_fields__ if key.startswith("interval_")
+    }
+    if values and set(values) != expected:
+        raise ValueError("Stored Shadow entry interval fields are incomplete.")
+    for key in ("interval_started_at", "interval_ended_at", "interval_min_ask_at"):
+        if key in values:
+            values[key] = _json_datetime(values[key])
+    for key in ("interval_low_trade", "interval_min_ask"):
+        if key in values:
+            values[key] = Decimal(str(values[key]))
+    for key in ("interval_page_hashes", "interval_event_hashes"):
+        if key in values:
+            values[key] = tuple(values[key])
+    return values
+
+
 def _facts_from_raw_row(row: Mapping[str, Any]) -> ShadowRawCycleFacts:
     activation = row["activation_snapshot"]
     gates = row["gate_snapshot"]
@@ -270,6 +293,7 @@ def _facts_from_raw_row(row: Mapping[str, Any]) -> ShadowRawCycleFacts:
         mandatory_event_exit_due=bool(row["mandatory_event_exit_due"]),
         event_snapshot_source_at=row["event_snapshot_source_at"],
         event_snapshot_hash=row["event_snapshot_hash"],
+        **_entry_interval_from_row(row),
     )
 
 
@@ -284,6 +308,12 @@ def _pending_from_raw_row(row: Mapping[str, Any]) -> ShadowPendingSettlement:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _RawCycleReference:
+    id: uuid.UUID
+    raw_cycle_hash: str
+
+
 def _append_raw_cycle(
     session: Session,
     *,
@@ -291,9 +321,9 @@ def _append_raw_cycle(
     lifecycle: ShadowLifecycle,
     lifecycle_event_hash: str | None,
     facts: ShadowRawCycleFacts,
-) -> ShadowPendingSettlement:
-    if facts.interval_complete:
-        raise ValueError("Realtime Shadow capture cannot contain interval settlement.")
+) -> _RawCycleReference:
+    if facts.interval_complete and lifecycle.state is not ShadowPlanState.ENTRY_PENDING:
+        raise ValueError("Only an entry-pending raw cycle may contain immediate interval evidence.")
     if not (
         facts.regular_window_started_at <= facts.evidence_cutoff_at <= facts.regular_window_ended_at
         and facts.evidence_cutoff_at <= facts.received_at
@@ -335,7 +365,7 @@ def _append_raw_cycle(
         )
         if existing["raw_cycle_hash"] != expected_hash:
             raise RuntimeError("Conflicting Shadow realtime cycle already exists.")
-        return _pending_from_raw_row(dict(existing))
+        return _RawCycleReference(id=existing["id"], raw_cycle_hash=str(existing["raw_cycle_hash"]))
     latest = (
         session.execute(
             text(
@@ -367,7 +397,7 @@ def _append_raw_cycle(
                evidence_cutoff_at, captured_at, activation_snapshot,
                gate_snapshot, health_snapshot, checkpoint_hash,
                event_snapshot_current, mandatory_event_exit_due,
-               event_snapshot_source_at, event_snapshot_hash, complete)
+               event_snapshot_source_at, event_snapshot_hash, entry_interval_snapshot, complete)
             VALUES
               (:id, :shadow_plan_id, :sequence, :previous_raw_cycle_hash,
                :raw_cycle_hash, :program_hash, :cohort, :parameter_hash,
@@ -378,7 +408,8 @@ def _append_raw_cycle(
                CAST(:activation_snapshot AS jsonb), CAST(:gate_snapshot AS jsonb),
                CAST(:health_snapshot AS jsonb), :checkpoint_hash,
                :event_snapshot_current, :mandatory_event_exit_due,
-               :event_snapshot_source_at, :event_snapshot_hash, true)
+               :event_snapshot_source_at, :event_snapshot_hash,
+               CAST(:entry_interval_snapshot AS jsonb), true)
             """
         ),
         {
@@ -412,16 +443,14 @@ def _append_raw_cycle(
             "mandatory_event_exit_due": facts.mandatory_event_exit_due,
             "event_snapshot_source_at": facts.event_snapshot_source_at,
             "event_snapshot_hash": facts.event_snapshot_hash,
+            "entry_interval_snapshot": _json(
+                {key: value for key, value in asdict(facts).items() if key.startswith("interval_")}
+                if facts.interval_complete
+                else {}
+            ),
         },
     )
-    return ShadowPendingSettlement(
-        id=identifier,
-        plan_id=plan.id,
-        sequence=sequence,
-        previous_raw_cycle_hash=previous,
-        raw_cycle_hash=raw_hash,
-        facts=facts,
-    )
+    return _RawCycleReference(id=identifier, raw_cycle_hash=raw_hash)
 
 
 class PostgresShadowChallengerRepository:
@@ -1631,7 +1660,7 @@ class PostgresShadowChallengerRepository:
                 and unsettled["evidence_cutoff_at"] != facts.evidence_cutoff_at
             ):
                 raise RuntimeError("Shadow plan already has an unsettled realtime cycle.")
-            return _append_raw_cycle(
+            captured = _append_raw_cycle(
                 session,
                 plan=plan,
                 lifecycle=lifecycle,
@@ -1640,6 +1669,15 @@ class PostgresShadowChallengerRepository:
                 ),
                 facts=facts,
             )
+            raw_row = (
+                session.execute(
+                    text("SELECT * FROM paper_shadow_challenger_raw_cycles WHERE id=:id"),
+                    {"id": captured.id},
+                )
+                .mappings()
+                .one()
+            )
+            return _pending_from_raw_row(dict(raw_row))
 
     def pending_settlements(self, *, now: datetime) -> tuple[ShadowPendingSettlement, ...]:
         """Return immutable raw cycles awaiting a consolidated market envelope."""
@@ -1791,11 +1829,7 @@ class PostgresShadowChallengerRepository:
                     raise RuntimeError(
                         "Open Shadow lifecycle requires two-phase market settlement."
                     )
-                if facts.interval_complete:
-                    raise ValueError(
-                        "Immediate Shadow entry cycle cannot contain delayed interval facts."
-                    )
-                pending = _append_raw_cycle(
+                immediate = _append_raw_cycle(
                     session,
                     plan=plan,
                     lifecycle=lifecycle,
@@ -1804,8 +1838,8 @@ class PostgresShadowChallengerRepository:
                     ),
                     facts=facts,
                 )
-                raw_cycle_id = pending.id
-                raw_cycle_hash = pending.raw_cycle_hash
+                raw_cycle_id = immediate.id
+                raw_cycle_hash = immediate.raw_cycle_hash
             else:
                 raw_row = (
                     session.execute(
@@ -2067,8 +2101,8 @@ def _append_evaluation_row(
                parameter_hash, input_hash, decision_hash, status,
                decision_snapshot, source_bar_hashes, universe_release_hash,
                market_calendar_hash, paper_authority, live_authority, created_at)
-            SELECT :id, :program_id, :cohort, :instrument_id, :symbol,
-                   :signal_session, :parameter_hash, :input_hash, :decision_hash,
+            SELECT :id, :program_id, CAST(:cohort AS varchar), :instrument_id, :symbol,
+                   :signal_session, CAST(:parameter_hash AS varchar), :input_hash, :decision_hash,
                    :status, CAST(:decision_snapshot AS jsonb),
                    CAST(:source_bar_hashes AS jsonb), :universe_release_hash,
                    :market_calendar_hash, false, false, :created_at
@@ -2125,11 +2159,13 @@ def _append_plan_row(session: Session, plan: ShadowPlan, *, created_at: datetime
                planning_policy_hash, portfolio_policy_evidence, plan_snapshot,
                selection_rank, valid_from, expires_at,
                paper_authority, live_authority, created_at)
-            SELECT :id, :program_id, :cohort, :symbol, :signal_session,
-                   :strategy_version, :parameter_hash, :plan_decision_hash,
-                   :source_evaluation_id, :source_evaluation_hash,
-                   :universe_release_hash, :market_calendar_hash,
-                   :planning_policy_hash, CAST(:portfolio_policy_evidence AS jsonb),
+            SELECT :id, :program_id, CAST(:cohort AS varchar), CAST(:symbol AS varchar),
+                   :signal_session, :strategy_version, CAST(:parameter_hash AS varchar),
+                   :plan_decision_hash, :source_evaluation_id,
+                   CAST(:source_evaluation_hash AS varchar),
+                   CAST(:universe_release_hash AS varchar), CAST(:market_calendar_hash AS varchar),
+                   CAST(:planning_policy_hash AS varchar),
+                   CAST(:portfolio_policy_evidence AS jsonb),
                    CAST(:plan_snapshot AS jsonb), :selection_rank,
                    :valid_from, :expires_at, false, false, :created_at
             FROM paper_shadow_challenger_evaluations evaluation
@@ -2911,6 +2947,7 @@ def _append_outcome_if_closed(
         {
             "id": uuid.uuid5(uuid.NAMESPACE_URL, outcome_hash),
             **outcome_value,
+            "shadow_plan_id": plan.id,
             "source_event_hashes": _json(lifecycle.source_observation_hashes),
             "outcome_hash": outcome_hash,
             "created_at": lifecycle.exit_at,

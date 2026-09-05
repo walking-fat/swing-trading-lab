@@ -66,7 +66,12 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
 )
 from swing_trading_assistant.strategy.governance import PostgresHypothesisRepository
 from swing_trading_assistant.strategy.promotion import PostgresPaperStrategyGovernor
-from swing_trading_assistant.strategy.shadow_challenger import ShadowNomination
+from swing_trading_assistant.strategy.shadow_challenger import (
+    ShadowEquityPoint,
+    ShadowNomination,
+    ShadowPromotionContext,
+    assess_shadow_promotion,
+)
 from swing_trading_assistant.strategy.shadow_qualification import evidence_hash
 from swing_trading_assistant.strategy.shadow_repository import (
     PostgresShadowChallengerRepository,
@@ -248,60 +253,61 @@ def test_shadow_generation_is_base_locked_and_retries_only_after_terminal() -> N
             ),
             {"base_hash": base_hash},
         ).scalar_one() == 1
-    for day in (1, 10):
-        with engine.begin() as connection:
-            evidence_hash = hashlib.sha256(
-                f"incomplete:{day}:{created[0].id}".encode()
-            ).hexdigest()
-            connection.execute(
-                text(
-                    """
-                    INSERT INTO paper_shadow_challenger_assessments
-                      (id, program_id, evidence_cutoff, evidence_hash, status,
-                       reason_codes, metrics, source_outcome_hashes, complete,
-                       promotable, paper_authority, live_authority, created_at)
-                    VALUES
-                      (:id, :program_id, :cutoff, :evidence_hash, 'INCOMPLETE',
-                       '["SHADOW_SESSION_COVERAGE_INCOMPLETE"]'::jsonb,
-                       '{}'::jsonb, '[]'::jsonb, false, false, false, false,
-                       :cutoff)
-                    """
-                ),
-                {
-                    "id": uuid.uuid4(),
-                    "program_id": created[0].id,
-                    "cutoff": now + timedelta(days=day),
-                    "evidence_hash": evidence_hash,
-                },
-            )
-        assert (
-            repository.nominate_program(nomination(source_ids[loser_index])) is None
+    program = created[0]
+    for day, session_count in ((1, 1), (10, 10), (30, 15)):
+        cutoff = now + timedelta(days=day)
+        dates = tuple(
+            program.holdout_started_on + timedelta(days=index)
+            for index in range(session_count)
         )
-
-    with engine.begin() as connection:
-        terminal_hash = hashlib.sha256(
-            f"terminal:{created[0].id}".encode()
-        ).hexdigest()
-        connection.execute(
-            text(
-                """
-                INSERT INTO paper_shadow_challenger_assessments
-                  (id, program_id, evidence_cutoff, evidence_hash, status,
-                   reason_codes, metrics, source_outcome_hashes, complete,
-                   promotable, paper_authority, live_authority, created_at)
-                VALUES
-                  (:id, :program_id, :cutoff, :evidence_hash, 'REJECTED',
-                   '["SHADOW_CHALLENGER_TRADES_INSUFFICIENT"]'::jsonb,
-                   '{}'::jsonb, '[]'::jsonb, true, false, false, false, :cutoff)
-                """
+        flat_curve = (
+            ShadowEquityPoint(
+                observed_at=program.frozen_at,
+                equity=program.initial_equity,
+                source_hash=program.initial_checkpoint_hash,
             ),
-            {
-                "id": uuid.uuid4(),
-                "program_id": created[0].id,
-                "cutoff": now + timedelta(days=30),
-                "evidence_hash": terminal_hash,
-            },
+            ShadowEquityPoint(
+                observed_at=cutoff,
+                equity=program.initial_equity,
+                source_hash=hashlib.sha256(f"flat:{program.id}:{day}".encode()).hexdigest(),
+            ),
         )
+        assessment = assess_shadow_promotion(
+            program=program,
+            outcomes=(),
+            context=ShadowPromotionContext(
+                holdout_sessions=session_count,
+                expected_base_plan_ids=(),
+                expected_challenger_plan_ids=(),
+                expected_outcome_plan_ids=(),
+                terminal_plan_ids=(),
+                incomplete_plan_ids=(),
+                complete_session_dates=dates,
+                expected_session_dates=dates,
+                universe_release_hashes=(program.universe_release_hash,),
+                market_calendar_hash=program.market_calendar_hash,
+                planning_policy_hash=program.planning_policy_hash,
+                risk_envelope_hash=program.risk_envelope_hash,
+                current_risk_envelope_hash=program.risk_envelope_hash,
+                checkpoint_status="UNAVAILABLE",
+                checkpoint_observed_at=now,
+                real_paper_open_positions=1,
+                real_paper_nonterminal_entries=1,
+                circuit_breaker_open=True,
+                base_equity_curve=flat_curve,
+                challenger_equity_curve=flat_curve,
+            ),
+            now=cutoff,
+        )
+        assert assessment.status == ("REJECTED" if session_count == 15 else "INCOMPLETE")
+        assert assessment.complete is (session_count == 15)
+        assert not assessment.promotable
+        assert repository.persist_assessment(assessment)
+        if session_count < 15:
+            assert repository.nominate_program(nomination(source_ids[loser_index])) is None
+        else:
+            assert "SHADOW_CHALLENGER_TRADES_INSUFFICIENT" in assessment.reason_codes
+            assert "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE" in assessment.reason_codes
     assert repository.nominate_program(nomination(source_ids[loser_index])) is not None
     engine.dispose()
 
