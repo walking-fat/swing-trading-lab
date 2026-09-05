@@ -188,16 +188,25 @@ class _Repository:
         del plan, created_at
         return True
 
-    def persist_planning_batch(
+    def completed_planning_pair(
+        self, *, program_id: uuid.UUID, signal_session: date
+    ) -> None:
+        del program_id, signal_session
+        return None
+
+    def persist_planning_pair(
         self,
         *,
-        run: ShadowPlanningRun,
+        runs: tuple[ShadowPlanningRun, ...],
         evaluations: tuple[ShadowEvaluation, ...],
         plans: tuple[ShadowPlan, ...],
         created_at: datetime,
-    ) -> bool:
-        del run, evaluations, plans, created_at
-        return True
+    ) -> tuple[int, int]:
+        del runs, evaluations, created_at
+        return (
+            sum(plan.cohort is ShadowCohort.BASE for plan in plans),
+            sum(plan.cohort is ShadowCohort.CHALLENGER for plan in plans),
+        )
 
     def pending_plans(self, *, now: datetime) -> tuple[ShadowPlan, ...]:
         del now

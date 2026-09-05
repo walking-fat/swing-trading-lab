@@ -52,6 +52,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     capture_shadow_cycle_observation,
     nominate_shadow_program,
     shadow_canonical_json,
+    shadow_planning_run_id,
 )
 
 
@@ -380,9 +381,7 @@ def _valuation_snapshot_from_row(row: Mapping[str, Any]) -> dict[str, Any]:
         str(snapshot.get(key)) != str(row[key]) for key in ("program_id", "instrument_id")
     ):
         raise ValueError("Shadow valuation identity differs from its stored snapshot.")
-    if any(
-        _json_datetime(snapshot.get(key)) != row[key] for key in ("point_at", "queried_at")
-    ):
+    if any(_json_datetime(snapshot.get(key)) != row[key] for key in ("point_at", "queried_at")):
         raise ValueError("Shadow valuation timestamps differ from their stored snapshot.")
     if row["id"] != uuid.uuid5(uuid.NAMESPACE_URL, row["mark_hash"]):
         raise ValueError("Shadow valuation identifier differs from its evidence hash.")
@@ -1312,6 +1311,97 @@ class PostgresShadowChallengerRepository:
                 _append_plan_row(session, plan, created_at=created_at)
             return _append_planning_run_row(session, run, created_at=created_at)
 
+    def completed_planning_pair(
+        self,
+        *,
+        program_id: uuid.UUID,
+        signal_session: date,
+        session: Session | None = None,
+    ) -> (
+        tuple[tuple[ShadowPlanningRun, ...], tuple[ShadowEvaluation, ...], tuple[ShadowPlan, ...]]
+        | None
+    ):
+        """Return only a fully verified pair; immutable partial batches cannot be retried."""
+        from swing_trading_assistant.strategy.shadow_qualification import _read_planning_evidence
+
+        with self._factory() if session is None else nullcontext(session) as db:
+            # Serialize the multi-query read with pair publication so READ
+            # COMMITTED cannot combine pre-commit runs with post-commit rows.
+            db.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"shadow-planning-pair:{program_id}:{signal_session}"},
+            )
+            row = (
+                db.execute(
+                    text("SELECT * FROM paper_shadow_challenger_programs WHERE id=:id"),
+                    {"id": program_id},
+                )
+                .mappings()
+                .one()
+            )
+            program = _program_from_row(dict(row))
+            runs, evaluations, plans = _read_planning_evidence(db, program=program)
+            runs = tuple(run for run in runs if run.signal_session == signal_session)
+            evaluations = tuple(
+                item for item in evaluations if item.signal_session == signal_session
+            )
+            plans = tuple(plan for plan in plans if plan.signal_session == signal_session)
+            if not runs and not evaluations and not plans:
+                return None
+            _verify_planning_pair(program=program, runs=runs, evaluations=evaluations, plans=plans)
+            return runs, evaluations, plans
+
+    def persist_planning_pair(
+        self,
+        *,
+        runs: tuple[ShadowPlanningRun, ...],
+        evaluations: tuple[ShadowEvaluation, ...],
+        plans: tuple[ShadowPlan, ...],
+        created_at: datetime,
+    ) -> tuple[int, int]:
+        """Publish both cohorts atomically, including empty-plan days and concurrent retries."""
+        if len(runs) != 2:
+            raise ValueError("Shadow planning requires a complete BASE/CHALLENGER pair.")
+        program_id, signal_session = runs[0].program_id, runs[0].signal_session
+        with self._factory.begin() as session:
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
+                {"key": f"shadow-planning-pair:{program_id}:{signal_session}"},
+            )
+            row = (
+                session.execute(
+                    text("SELECT * FROM paper_shadow_challenger_programs WHERE id=:id"),
+                    {"id": program_id},
+                )
+                .mappings()
+                .one()
+            )
+            program = _program_from_row(dict(row))
+            _verify_planning_pair(program=program, runs=runs, evaluations=evaluations, plans=plans)
+            completed = self.completed_planning_pair(
+                program_id=program_id, signal_session=signal_session, session=session
+            )
+            if completed is not None:
+                stored_runs, stored_evaluations, stored_plans = completed
+                if _planning_source_hash(runs, evaluations) != _planning_source_hash(
+                    stored_runs, stored_evaluations
+                ):
+                    raise RuntimeError("Completed Shadow pair has different immutable sources.")
+                plans = stored_plans
+            else:
+                for run in runs:
+                    for evaluation in evaluations:
+                        if evaluation.cohort is run.cohort:
+                            _append_evaluation_row(session, evaluation, created_at=created_at)
+                    for plan in plans:
+                        if plan.cohort is run.cohort:
+                            _append_plan_row(session, plan, created_at=created_at)
+                    _append_planning_run_row(session, run, created_at=created_at)
+            return (
+                sum(plan.cohort is ShadowCohort.BASE for plan in plans),
+                sum(plan.cohort is ShadowCohort.CHALLENGER for plan in plans),
+            )
+
     def equity_curves(
         self,
         *,
@@ -1357,8 +1447,7 @@ class PostgresShadowChallengerRepository:
                 ).mappings()
             }
         observations = {
-            (row["shadow_plan_id"], row["evidence_cutoff_at"])
-            for row in inputs["observation_rows"]
+            (row["shadow_plan_id"], row["evidence_cutoff_at"]) for row in inputs["observation_rows"]
         }
         closes = {row["close_at"] for row in inputs["market_rows"]}
         # The moving assessment cutoff is not a durable risk point. It is only
@@ -1381,8 +1470,10 @@ class PostgresShadowChallengerRepository:
                 if (plan["id"], point) in observations or key in existing:
                     continue
                 requests[key] = ShadowValuationRequest(
-                    program_id=program.id, instrument_id=plan["instrument_id"],
-                    symbol=plan["symbol"], point_at=point,
+                    program_id=program.id,
+                    instrument_id=plan["instrument_id"],
+                    symbol=plan["symbol"],
+                    point_at=point,
                 )
         return tuple(sorted(requests.values(), key=lambda item: (item.point_at, item.symbol)))
 
@@ -1398,10 +1489,15 @@ class PostgresShadowChallengerRepository:
                             :mark_hash, CAST(:snapshot AS jsonb))
                     ON CONFLICT (program_id, instrument_id, point_at) DO NOTHING RETURNING id
                 """),
-                {"id": uuid.uuid5(uuid.NAMESPACE_URL, mark.mark_hash),
-                 "program_id": mark.program_id, "instrument_id": mark.instrument_id,
-                 "point_at": mark.point_at, "queried_at": mark.queried_at,
-                 "mark_hash": mark.mark_hash, "snapshot": _json(asdict(mark))},
+                {
+                    "id": uuid.uuid5(uuid.NAMESPACE_URL, mark.mark_hash),
+                    "program_id": mark.program_id,
+                    "instrument_id": mark.instrument_id,
+                    "point_at": mark.point_at,
+                    "queried_at": mark.queried_at,
+                    "mark_hash": mark.mark_hash,
+                    "snapshot": _json(asdict(mark)),
+                },
             ).scalar_one_or_none()
         return inserted is not None
 
@@ -2433,6 +2529,100 @@ def _append_plan_row(session: Session, plan: ShadowPlan, *, created_at: datetime
         if stored != plan.paper_plan.decision_hash:
             raise RuntimeError("Conflicting Shadow plan already exists.")
     return inserted is not None
+
+
+def _verify_planning_pair(
+    *,
+    program: FrozenShadowProgram,
+    runs: tuple[ShadowPlanningRun, ...],
+    evaluations: tuple[ShadowEvaluation, ...],
+    plans: tuple[ShadowPlan, ...],
+) -> None:
+    from swing_trading_assistant.strategy.shadow_qualification import (
+        verify_evaluation_identity,
+        verify_plan_identity,
+    )
+
+    if (
+        len(runs) != 2
+        or {run.cohort for run in runs} != {ShadowCohort.BASE, ShadowCohort.CHALLENGER}
+        or len({run.signal_session for run in runs}) != 1
+        or len({item.id for item in evaluations}) != len(evaluations)
+        or len({plan.id for plan in plans}) != len(plans)
+    ):
+        raise RuntimeError("Shadow planning pair is incomplete or duplicated.")
+    day = runs[0].signal_session
+    if any(
+        item.program_id != program.id or item.signal_session != day for item in evaluations
+    ) or any(plan.program.id != program.id or plan.signal_session != day for plan in plans):
+        raise RuntimeError("Shadow planning pair contains foreign evidence.")
+    for run in runs:
+        local_evaluations = sorted(
+            (item for item in evaluations if item.cohort is run.cohort),
+            key=lambda item: item.symbol,
+        )
+        local_plans = sorted(
+            (plan for plan in plans if plan.cohort is run.cohort),
+            key=lambda plan: plan.selection_rank,
+        )
+        if (
+            run.program_id != program.id
+            or not program.holdout_started_on <= day <= program.holdout_planning_ends_on
+            or run.id
+            != shadow_planning_run_id(program_id=program.id, cohort=run.cohort, signal_session=day)
+            or run.market_calendar_hash != program.market_calendar_hash
+            or run.planning_policy_hash != program.planning_policy_hash
+            or run.universe_release_hash != runs[0].universe_release_hash
+            or run.expected_symbols != runs[0].expected_symbols
+            or run.sensor_bar_hashes != runs[0].sensor_bar_hashes
+            or tuple(item.symbol for item in local_evaluations) != run.expected_symbols
+            or tuple(item.decision_hash for item in local_evaluations) != run.evaluation_hashes
+            or tuple(plan.paper_plan.decision_hash for plan in local_plans)
+            != run.selected_plan_hashes
+            or tuple(plan.selection_rank for plan in local_plans)
+            != tuple(range(1, len(local_plans) + 1))
+            or {plan.source_evaluation_id for plan in local_plans}
+            != {item.id for item in local_evaluations if item.status == "ACCEPTED"}
+        ):
+            raise RuntimeError("Shadow planning pair manifest does not match its evidence.")
+        by_id = {item.id: item for item in local_evaluations}
+        for evaluation in local_evaluations:
+            verify_evaluation_identity(program=program, run=run, evaluation=evaluation)
+        for plan in local_plans:
+            verify_plan_identity(
+                program=program, plan=plan, evaluation=by_id[plan.source_evaluation_id]
+            )
+
+
+def _planning_source_hash(
+    runs: tuple[ShadowPlanningRun, ...], evaluations: tuple[ShadowEvaluation, ...]
+) -> str:
+    """Ignore retry wall-clock/ledger outputs, but retain immutable candidate sources."""
+    return _hash_json(
+        {
+            "runs": [
+                {
+                    "cohort": run.cohort.value,
+                    "session": run.signal_session,
+                    "universe": run.universe_release_hash,
+                    "sensors": run.sensor_bar_hashes,
+                    "symbols": run.expected_symbols,
+                }
+                for run in sorted(runs, key=lambda run: run.cohort)
+            ],
+            "evaluations": [
+                {
+                    "id": str(item.id),
+                    "input_hash": item.input_hash,
+                    "source": item.decision_snapshot["source_strategy_evaluation"],
+                    "universe": cast(Mapping[str, Any], item.decision_snapshot["evaluation"])[
+                        "decision_snapshot"
+                    ]["universe"],
+                }
+                for item in sorted(evaluations, key=lambda item: (item.cohort, item.symbol))
+            ],
+        }
+    )
 
 
 def _append_planning_run_row(

@@ -224,14 +224,21 @@ class ShadowRepository(Protocol):
 
     def append_plan(self, plan: ShadowPlan, *, created_at: datetime) -> bool: ...
 
-    def persist_planning_batch(
+    def completed_planning_pair(
+        self, *, program_id: uuid.UUID, signal_session: date
+    ) -> (
+        tuple[tuple[ShadowPlanningRun, ...], tuple[ShadowEvaluation, ...], tuple[ShadowPlan, ...]]
+        | None
+    ): ...
+
+    def persist_planning_pair(
         self,
         *,
-        run: ShadowPlanningRun,
+        runs: tuple[ShadowPlanningRun, ...],
         evaluations: tuple[ShadowEvaluation, ...],
         plans: tuple[ShadowPlan, ...],
         created_at: datetime,
-    ) -> bool: ...
+    ) -> tuple[int, int]: ...
 
     def planning_commitments(
         self,
@@ -712,6 +719,41 @@ class ShadowClosePlanner:
         signal_session = inputs.history_sessions[-1].session_date
         if signal_session > program.holdout_planning_ends_on:
             return ShadowClosePlanResult(status="IDLE")
+        completed = self._repository.completed_planning_pair(
+            program_id=program.id, signal_session=signal_session
+        )
+        if completed is not None:
+            runs, evaluations, plans = completed
+            if any(
+                run.expected_symbols != tuple(sorted(inputs.symbols))
+                or run.universe_release_hash != inputs.universe_release_hash
+                for run in runs
+            ):
+                raise RuntimeError("Completed Shadow pair has different source population.")
+            for evaluation in evaluations:
+                source = inputs.source_evaluations[evaluation.symbol]
+                snapshot = evaluation.decision_snapshot
+                features = snapshot["evaluation"]
+                if not isinstance(features, Mapping):
+                    raise RuntimeError("Completed Shadow pair source context is malformed.")
+                decision = features["decision_snapshot"]
+                if not isinstance(decision, Mapping):
+                    raise RuntimeError("Completed Shadow pair source context is malformed.")
+                universe = decision["universe"]
+                if (
+                    evaluation.instrument_id != source.instrument_id
+                    or snapshot["source_strategy_evaluation"]
+                    != {"id": str(source.evaluation_id), "decision_hash": source.decision_hash}
+                    or not isinstance(universe, Mapping)
+                    or universe["version"] != inputs.universe_version
+                    or universe["bucket"] != inputs.universe_buckets[evaluation.symbol]
+                ):
+                    raise RuntimeError("Completed Shadow pair has different immutable sources.")
+            return ShadowClosePlanResult(
+                status="COMPLETE",
+                base_plans=sum(plan.cohort is ShadowCohort.BASE for plan in plans),
+                challenger_plans=sum(plan.cohort is ShadowCohort.CHALLENGER for plan in plans),
+            )
 
         challenger_parameters = TrendPullbackParameters.from_mapping(program.challenger_parameters)
         challenger_release = StrategyRelease(
@@ -721,7 +763,9 @@ class ShadowClosePlanner:
             code_hash=inputs.base_release.code_hash,
             parameters=challenger_parameters,
         )
-        counts: dict[ShadowCohort, int] = {}
+        paired_runs: list[ShadowPlanningRun] = []
+        paired_evaluations: list[ShadowEvaluation] = []
+        paired_plans: list[ShadowPlan] = []
         for cohort, release in (
             (ShadowCohort.BASE, inputs.base_release),
             (ShadowCohort.CHALLENGER, challenger_release),
@@ -794,17 +838,19 @@ class ShadowClosePlanner:
                 ),
                 selected_plan_hashes=tuple(plan.paper_plan.decision_hash for plan in plans),
             )
-            self._repository.persist_planning_batch(
-                run=run,
-                evaluations=ordered_evaluations,
-                plans=plans,
-                created_at=now,
-            )
-            counts[cohort] = len(collector.plans)
+            paired_runs.append(run)
+            paired_evaluations.extend(ordered_evaluations)
+            paired_plans.extend(plans)
+        base_count, challenger_count = self._repository.persist_planning_pair(
+            runs=tuple(paired_runs),
+            evaluations=tuple(paired_evaluations),
+            plans=tuple(paired_plans),
+            created_at=now,
+        )
         return ShadowClosePlanResult(
             status="COMPLETE",
-            base_plans=counts[ShadowCohort.BASE],
-            challenger_plans=counts[ShadowCohort.CHALLENGER],
+            base_plans=base_count,
+            challenger_plans=challenger_count,
         )
 
 
