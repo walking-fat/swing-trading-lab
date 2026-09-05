@@ -6,13 +6,17 @@ from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import httpx
+import pytest
 
 from swing_trading_assistant.advisor import (
+    BOUNDARY_INSTRUCTIONS,
+    PROMPT_VERSION,
     AdvisorError,
     AdvisorInput,
     AdvisorReport,
     CandidateNote,
     OpenAIAdvisorClient,
+    _build_notification_facts,
     _build_owner_recommendation_artifact,
     _candidate_fact,
     _paper_performance_facts,
@@ -73,13 +77,23 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
                 "current_signal_session": "2026-09-02",
                 "lifetime_snapshot_at": "2026-09-03T20:00:00Z",
             },
-            "current_signal_session": {"evaluations": 2, "plans": 1},
+            "current_signal_session": {
+                "evaluations": 2,
+                "plans": 1,
+                "entries": 0,
+                "fills": 0,
+                "closed_trades": 0,
+            },
             "lifetime_snapshot": {"evaluations": 14, "plans": 3},
             "sample_sufficient_for_strategy_change": sufficient,
         },
         "candidate_population": {
             "complete_count": 2,
-            "status_counts": {"ACCEPTED": 1, "REJECTED": 1},
+            "status_counts": {
+                "ACCEPTED": 1,
+                "QUARANTINED": 0,
+                "REJECTED": 1,
+            },
         },
         "notable_candidate_evaluations": [
             {"symbol": "VGT", "deterministic_status": "ACCEPTED"},
@@ -87,6 +101,7 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
         ],
         "rejection_summary": {"total": 1, "reason_counts": {"NO_SETUP": 1}},
         "owner_recommendation_artifact": _empty_recommendation_snapshot(),
+        "open_internal_positions": [],
     }
 
 
@@ -99,6 +114,85 @@ def _source(*, sufficient: bool = False) -> AdvisorInput:
         source_set_hash="a" * 64,
         facts=_facts(sufficient=sufficient),
     )
+
+
+def test_notification_facts_are_bounded_deterministic_source_projection() -> None:
+    value = _build_notification_facts(_source()).as_json_value()
+
+    assert value == {
+        "schema_version": "daily-notification-facts-v1",
+        "signal_session": "2026-09-02",
+        "strategy_id": "champion_trend_pullback",
+        "strategy_version": "1.0.0",
+        "evaluations": 2,
+        "candidate_status_counts": {
+            "ACCEPTED": 1,
+            "CAPACITY_SKIPPED": 0,
+            "QUARANTINED": 0,
+            "REJECTED": 1,
+        },
+        "plans": 1,
+        "entries": 0,
+        "fills": 0,
+        "closed_trades": 0,
+        "open_paper_positions": 0,
+        "sample_sufficient_for_strategy_change": False,
+    }
+
+
+def test_notification_facts_preserve_quarantined_evaluations() -> None:
+    facts = _facts()
+    activity = facts["paper_activity"]
+    population = facts["candidate_population"]
+    assert isinstance(activity, dict)
+    assert isinstance(population, dict)
+    current = activity["current_signal_session"]
+    assert isinstance(current, dict)
+    current["evaluations"] = 3
+    population["complete_count"] = 3
+    population["status_counts"] = {
+        "ACCEPTED": 1,
+        "QUARANTINED": 1,
+        "REJECTED": 1,
+    }
+    source = AdvisorInput(
+        signal_session=date(2026, 9, 2),
+        as_of=datetime(2026, 9, 3, 20, 0, tzinfo=UTC),
+        strategy_id="champion_trend_pullback",
+        strategy_version="1.0.0",
+        source_set_hash="a" * 64,
+        facts=facts,
+    )
+
+    value = _build_notification_facts(source).as_json_value()
+
+    assert value["evaluations"] == 3
+    assert value["candidate_status_counts"] == {
+        "ACCEPTED": 1,
+        "CAPACITY_SKIPPED": 0,
+        "QUARANTINED": 1,
+        "REJECTED": 1,
+    }
+
+
+def test_notification_facts_reject_unknown_candidate_status() -> None:
+    facts = _facts()
+    population = facts["candidate_population"]
+    assert isinstance(population, dict)
+    status_counts = population["status_counts"]
+    assert isinstance(status_counts, dict)
+    status_counts["UNKNOWN_NEW_STATUS"] = 0
+    source = AdvisorInput(
+        signal_session=date(2026, 9, 2),
+        as_of=datetime(2026, 9, 3, 20, 0, tzinfo=UTC),
+        strategy_id="champion_trend_pullback",
+        strategy_version="1.0.0",
+        source_set_hash="a" * 64,
+        facts=facts,
+    )
+
+    with pytest.raises(AdvisorError, match="status is unsupported"):
+        _build_notification_facts(source)
 
 
 def _report_json(*, sufficient: bool = False) -> dict[str, object]:
@@ -176,6 +270,7 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert payload["store"] is False
     assert payload["text"]["format"]["strict"] is True
     instructions = payload["instructions"]
+    assert instructions == BOUNDARY_INSTRUCTIONS
     assert "never compare a current_signal_session detail count" in instructions
     assert "lifetime_snapshot total" in instructions
     assert "published_plans as the complete plan list" in instructions
@@ -184,6 +279,10 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert "email reader needs decisions and changes" in instructions
     assert "not an audit" in instructions
     assert "notable_candidate_evaluations" in instructions
+    assert "Never say owner approval is required" in instructions
+    assert "SIGNAL_STARVATION" in instructions
+    assert "Execution starvation is NOT_ASSESSABLE" in instructions
+    assert PROMPT_VERSION == "daily-paper-evidence-v10"
     assert report.response_id == "resp_advisor"
     assert report.sample_sufficient_for_strategy_change is False
 

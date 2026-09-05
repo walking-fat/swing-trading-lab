@@ -263,6 +263,7 @@ def _next_qualified_challenger(
                 WHERE trial.status = 'QUALIFIED'
                   AND trial.promotable = true
                   AND trial.complete = true
+                  AND trial.evaluator_version = :evaluator_version
                   AND hypothesis.complete = true
                   AND hypothesis.executable = false
                   AND hypothesis.base_strategy_id = :strategy_id
@@ -273,7 +274,34 @@ def _next_qualified_challenger(
                     FROM paper_strategy_activation_events activation
                     WHERE activation.trial_id = trial.id
                   )
-                ORDER BY trial.data_cutoff, trial.created_at, trial.id
+                  AND NOT EXISTS (
+                    SELECT 1
+                    FROM strategy_trials newer
+                    JOIN strategy_hypotheses newer_hypothesis
+                      ON newer_hypothesis.id = newer.hypothesis_id
+                    WHERE newer.evaluator_version = trial.evaluator_version
+                      AND newer_hypothesis.base_strategy_id =
+                            hypothesis.base_strategy_id
+                      AND newer_hypothesis.base_strategy_version =
+                            hypothesis.base_strategy_version
+                      AND newer_hypothesis.base_parameter_hash =
+                            hypothesis.base_parameter_hash
+                      AND newer_hypothesis.hypothesis->'parameters' =
+                            hypothesis.hypothesis->'parameters'
+                      AND (
+                        newer.data_cutoff > trial.data_cutoff
+                        OR (
+                          newer.data_cutoff = trial.data_cutoff
+                          AND newer.created_at > trial.created_at
+                        )
+                        OR (
+                          newer.data_cutoff = trial.data_cutoff
+                          AND newer.created_at = trial.created_at
+                          AND newer.id::text > trial.id::text
+                        )
+                      )
+                  )
+                ORDER BY trial.data_cutoff DESC, trial.created_at DESC, trial.id DESC
                 LIMIT 1
                 """
             ),
@@ -281,6 +309,7 @@ def _next_qualified_challenger(
                 "strategy_id": active["strategy_id"],
                 "strategy_version": active["version"],
                 "parameter_hash": active["parameter_hash"],
+                "evaluator_version": EVALUATOR_VERSION,
             },
         )
         .mappings()

@@ -26,6 +26,28 @@ from swing_trading_assistant.recommendations import (
 )
 
 
+def _notification_facts() -> dict[str, object]:
+    return {
+        "schema_version": "daily-notification-facts-v1",
+        "signal_session": "2042-01-02",
+        "strategy_id": "champion-v1",
+        "strategy_version": "1.1.0",
+        "evaluations": 100,
+        "candidate_status_counts": {
+            "ACCEPTED": 4,
+            "CAPACITY_SKIPPED": 1,
+            "QUARANTINED": 0,
+            "REJECTED": 95,
+        },
+        "plans": 4,
+        "entries": 0,
+        "fills": 0,
+        "closed_trades": 0,
+        "open_paper_positions": 0,
+        "sample_sufficient_for_strategy_change": False,
+    }
+
+
 class _Repository:
     def __init__(self, pending: PendingNotification | None) -> None:
         self.pending = pending
@@ -153,7 +175,7 @@ def test_smtp_failure_is_bounded_and_journaled_for_retry() -> None:
     assert not repository.sent
 
 
-def test_advisor_email_is_a_bounded_digest_not_an_execution_instruction() -> None:
+def test_missing_owner_artifact_suppresses_model_actions_but_keeps_facts() -> None:
     row: dict[str, Any] = {
         "signal_session": date(2042, 1, 2),
         "strategy_id": "champion-v1",
@@ -163,34 +185,85 @@ def test_advisor_email_is_a_bounded_digest_not_an_execution_instruction() -> Non
         "input_tokens": 123,
         "output_tokens": 456,
         "report": {
-            "executive_summary": "Evidence remains incomplete.",
-            "paper_activity_summary": "No fills.",
+            "executive_summary": "MODEL_EXEC_BUY size 50.",
+            "paper_activity_summary": "MODEL_ACTIVITY_SELL size 75.",
             "sample_sufficient_for_strategy_change": False,
             "candidate_notes": [
-                {"symbol": "AAA", "deterministic_status": "ACCEPTED"},
+                {
+                    "symbol": "AAA",
+                    "deterministic_status": "ACCEPTED",
+                    "observation": "MODEL_NOTE_BUY size 90.",
+                },
                 {"symbol": "BBB", "deterministic_status": "REJECTED"},
             ],
-            "strategy_observations": ["Observe more sessions."],
-            "risk_observations": [],
+            "strategy_observations": ["MODEL_STRATEGY_BUY."],
+            "risk_observations": ["MODEL_RISK_SELL."],
             "data_quality_observations": [
                 "Candidate population is complete.",
-                "One source mismatch requires review.",
+                "MODEL_DATA_BUY.",
             ],
-            "next_review_actions": ["Wait for evidence."],
+            "next_review_actions": ["MODEL_NEXT_SELL."],
+            "notification_facts": _notification_facts(),
         },
     }
     subject, body = render_advisor_email(row)
-    assert subject == "[Swing Paper] Daily brief — 2042-01-02"
+    assert subject.endswith("recommendations unavailable")
     assert "DECISION" in body
-    assert "PAPER PLANS / WATCHLIST" in body
-    assert "- AAA [ACCEPTED]" in body
-    assert "BBB" not in body
-    assert "Candidate population is complete" not in body
-    assert "One source mismatch requires review" in body
-    assert "Evidence gate: WAITING" in body
+    assert "RECOMMENDATIONS UNAVAILABLE" in body
+    assert (
+        "Evaluations: 100 total; accepted=4, capacity-skipped=1, "
+        "quarantined=0, rejected=95."
+    ) in body
+    assert "Paper lifecycle: plans=4, entry intents=0, fills=0, closed trades=0." in body
+    for injected in (
+        "MODEL_EXEC_BUY",
+        "MODEL_ACTIVITY_SELL",
+        "MODEL_NOTE_BUY",
+        "MODEL_STRATEGY_BUY",
+        "MODEL_RISK_SELL",
+        "MODEL_DATA_BUY",
+        "MODEL_NEXT_SELL",
+    ):
+        assert injected not in body
+    assert "AAA" not in body
+    assert "Signal evidence: COLLECTING" in body
+    assert "strict SIGNAL_STARVATION" in body
+    assert "Execution starvation: NOT_ASSESSABLE" in body
+    assert "strategy-conservatism conclusion" in body
+    assert "deterministic Paper Governor continues" in body
+    assert "Real-account execution remains MANUAL_ONLY" in body
     assert "Full evidence: private PostgreSQL/API" in body
     assert "Paper only" in body
     assert len(body) <= 4_000
+
+
+def test_unavailable_recommendations_show_quarantined_evaluation_count() -> None:
+    facts = _notification_facts()
+    facts["candidate_status_counts"] = {
+        "ACCEPTED": 3,
+        "CAPACITY_SKIPPED": 1,
+        "QUARANTINED": 1,
+        "REJECTED": 95,
+    }
+    row: dict[str, Any] = {
+        "signal_session": date(2042, 1, 2),
+        "strategy_id": "champion-v1",
+        "strategy_version": "1.1.0",
+        "model": "test-model",
+        "prompt_version": "prompt-v10",
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "report": {
+            "executive_summary": "MODEL_BUY must remain hidden.",
+            "notification_facts": facts,
+        },
+    }
+
+    subject, body = render_advisor_email(row)
+
+    assert subject.endswith("recommendations unavailable")
+    assert "quarantined=1" in body
+    assert "MODEL_BUY" not in body
 
 
 def test_advisor_email_uses_deterministic_ranked_manual_recommendations() -> None:
@@ -301,9 +374,17 @@ def test_advisor_email_downgrades_actionable_items_after_snapshot_expiry() -> No
         "input_tokens": 1,
         "output_tokens": 1,
         "report": {
-            "executive_summary": "BUY ENTRY now; AI prose cannot restore stale advice.",
+            "executive_summary": "MODEL_EXEC_BUY ENTRY now.",
+            "paper_activity_summary": "MODEL_ACTIVITY_SELL and size 99.",
             "sample_sufficient_for_strategy_change": False,
-            "candidate_notes": [],
+            "candidate_notes": [
+                {
+                    "symbol": "MODELNOTE",
+                    "deterministic_status": "ACCEPTED",
+                    "observation": "MODEL_NOTE_BUY size 66.",
+                    "uncertainties": ["MODEL_UNCERTAINTY_SELL."],
+                }
+            ],
             "owner_recommendations": {
                 "schema_version": "owner-recommendations-v1",
                 "generated_at": "2042-01-03T14:45:00Z",
@@ -337,22 +418,40 @@ def test_advisor_email_downgrades_actionable_items_after_snapshot_expiry() -> No
                     "exit_event_id": None,
                 }],
             },
-            "strategy_observations": [],
-            "risk_observations": [],
-            "data_quality_observations": [],
-            "next_review_actions": [],
+            "strategy_observations": ["MODEL_STRATEGY_HOLD with size 88."],
+            "risk_observations": ["MODEL_RISK_BUY."],
+            "data_quality_observations": ["MODEL_DATA_SELL."],
+            "next_review_actions": ["MODEL_NEXT_BUY."],
+            "strategy_change_rationale": "MODEL_RATIONALE_BUY.",
+            "notification_facts": _notification_facts(),
         },
     }
 
-    _, body = render_advisor_email(
+    subject, body = render_advisor_email(
         row,
         now=datetime(2042, 1, 3, 14, 55, tzinfo=UTC),
     )
 
-    assert "BUY ENTRY" not in body
-    assert "AI prose cannot restore stale advice" not in body
-    assert "EVIDENCE STALE" in body
+    for injected in (
+        "MODEL_EXEC_BUY",
+        "MODEL_ACTIVITY_SELL",
+        "MODEL_STRATEGY_HOLD",
+        "MODEL_RISK_BUY",
+        "MODEL_DATA_SELL",
+        "MODEL_NEXT_BUY",
+        "MODEL_NOTE_BUY",
+        "MODEL_UNCERTAINTY_SELL",
+        "MODEL_RATIONALE_BUY",
+    ):
+        assert injected not in body
+    assert subject.endswith("recommendations unavailable")
+    assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert "Current Paper evidence could not verify" in body
+    assert (
+        "Evaluations: 100 total; accepted=4, capacity-skipped=1, "
+        "quarantined=0, rejected=95."
+    ) in body
+    assert "Paper lifecycle: plans=4, entry intents=0, fills=0, closed trades=0." in body
 
 
 def test_invalid_owner_artifact_never_falls_back_to_actionable_legacy_digest() -> None:
@@ -370,15 +469,66 @@ def test_invalid_owner_artifact_never_falls_back_to_actionable_legacy_digest() -
                 {"symbol": "MODEL_ONLY", "deterministic_status": "ACCEPTED"}
             ],
             "owner_recommendations": {"schema_version": "invalid"},
+            "notification_facts": {"schema_version": "invalid"},
         },
     }
 
     subject, body = render_advisor_email(row)
 
-    assert subject == "[Swing Paper] Evidence stale — 2042-01-02"
-    assert "EVIDENCE STALE" in body
+    assert subject == (
+        "[Swing Paper] Daily brief — 2042-01-02 — recommendations unavailable"
+    )
+    assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert "BUY" not in body
     assert "MODEL_ONLY" not in body
+    assert "Evaluations:" not in body
+
+
+def test_unverified_empty_snapshot_keeps_non_actionable_paper_evidence() -> None:
+    row: dict[str, Any] = {
+        "signal_session": date(2042, 1, 2),
+        "strategy_id": "champion-v1",
+        "strategy_version": "1.1.0",
+        "model": "test-model",
+        "prompt_version": "prompt-v10",
+        "input_tokens": 1,
+        "output_tokens": 1,
+        "report": {
+            "executive_summary": "MODEL_EMPTY_BUY.",
+            "paper_activity_summary": "MODEL_EMPTY_SELL size 77.",
+            "sample_sufficient_for_strategy_change": False,
+            "candidate_notes": [],
+            "owner_recommendations": {
+                "schema_version": "owner-recommendations-v1",
+                "generated_at": "2042-01-03T14:45:00Z",
+                "valid_until": "2042-01-03T14:45:00Z",
+                "checkpoint_id": None,
+                "checkpoint_observed_at": None,
+                "checkpoint_actual_positions_hash": None,
+                "evidence_status": "UNVERIFIED",
+                "evidence_reasons": ["BROKER_CHECKPOINT_MISSING"],
+                "open_paper_positions": 0,
+                "nonterminal_current_session_plans": 0,
+                "capacity_skipped_setups": 0,
+                "ranking_rule": "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;STRATEGY_PRIORITY;SYMBOL",
+                "real_account_execution": "MANUAL_ONLY",
+                "real_account_sizing": "REFERENCE_ONLY",
+                "items": [],
+            },
+            "strategy_observations": ["MODEL_EMPTY_HOLD."],
+            "risk_observations": ["MODEL_EMPTY_RISK_BUY."],
+            "data_quality_observations": ["MODEL_EMPTY_DATA_SELL."],
+            "next_review_actions": ["MODEL_EMPTY_NEXT_BUY."],
+            "notification_facts": _notification_facts(),
+        },
+    }
+
+    _, body = render_advisor_email(row)
+
+    assert "RECOMMENDATIONS UNAVAILABLE" in body
+    assert "Evaluations: 100 total" in body
+    assert "Open Paper positions: 0." in body
+    assert "MODEL_EMPTY" not in body
 
 
 def test_delivery_revalidation_rejects_buy_after_plan_lifecycle_changes() -> None:

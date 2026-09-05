@@ -44,6 +44,7 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
     STRATEGY_ID,
     STRATEGY_VERSION,
 )
+from swing_trading_assistant.strategy.governance import PostgresHypothesisRepository
 from swing_trading_assistant.strategy.promotion import PostgresPaperStrategyGovernor
 from swing_trading_assistant.strategy.trials import PostgresTrialRepository
 from swing_trading_assistant.universe_discovery import (
@@ -348,6 +349,33 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
                    source_set_hash, trial_hash, status, reason_codes, metrics,
                    promotable, complete, created_at)
                 VALUES
+                  (:id, :hypothesis_id, 'trend-pullback-daily-replay-v1',
+                   '2049-12-30', :source_set_hash, :trial_hash, 'QUALIFIED',
+                   '[]'::jsonb, '{}'::jsonb, true, true, :created_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "hypothesis_id": hypothesis_id,
+                "source_set_hash": "7" * 64,
+                "trial_hash": "8" * 64,
+                "created_at": now - timedelta(seconds=1),
+            },
+        )
+        old_evaluator = PostgresPaperStrategyGovernor(factory).reconcile(
+            now=now - timedelta(milliseconds=500)
+        )
+        assert old_evaluator.action is None
+        assert old_evaluator.reason_codes == ("NO_QUALIFIED_CHALLENGER",)
+
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_trials
+                  (id, hypothesis_id, evaluator_version, data_cutoff,
+                   source_set_hash, trial_hash, status, reason_codes, metrics,
+                   promotable, complete, created_at)
+                VALUES
                   (:id, :hypothesis_id, :evaluator_version, '2049-12-31',
                    :source_set_hash, :trial_hash, 'QUALIFIED', '[]'::jsonb,
                    CAST(:metrics AS jsonb), true, true, :created_at)
@@ -367,6 +395,35 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
             strategy_promotion, "_switch_safety_reasons", lambda session, now: ()
         )
         governor = PostgresPaperStrategyGovernor(factory)
+        newer_verdict = connection.begin_nested()
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_trials
+                  (id, hypothesis_id, evaluator_version, data_cutoff,
+                   source_set_hash, trial_hash, status, reason_codes, metrics,
+                   promotable, complete, created_at)
+                VALUES
+                  (:id, :hypothesis_id, :evaluator_version, '2050-01-01',
+                   :source_set_hash, :trial_hash, 'REJECTED',
+                   '["LATEST_REPLAY_REJECTED"]'::jsonb, '{}'::jsonb,
+                   false, true, :created_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "hypothesis_id": hypothesis_id,
+                "evaluator_version": EVALUATOR_VERSION,
+                "source_set_hash": "8" * 64,
+                "trial_hash": "9" * 64,
+                "created_at": now + timedelta(seconds=1),
+            },
+        )
+        superseded = governor.reconcile(now=now + timedelta(seconds=2))
+        assert superseded.action is None
+        assert superseded.reason_codes == ("NO_QUALIFIED_CHALLENGER",)
+        newer_verdict.rollback()
+
         promoted = governor.reconcile(now=now + timedelta(minutes=1))
         assert promoted.action == "PROMOTED"
         assert promoted.strategy_version == f"paper-{trial_hash[:20]}"
@@ -485,6 +542,278 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
             "Real-account authority: DISABLED" in row.body
             for row in activation_emails
         )
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated local PostgreSQL integration service",
+)
+def test_signal_starvation_requires_ten_exact_complete_paper_populations() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(
+        bind=connection,
+        class_=Session,
+        expire_on_commit=False,
+        join_transaction_mode="create_savepoint",
+    )
+    repository = PostgresHypothesisRepository(factory)
+    strategy_version_id = uuid.uuid4()
+    report_id = uuid.uuid4()
+    recorded_at = datetime(2099, 1, 11, tzinfo=UTC)
+    symbols = tuple(f"SG{index:03d}" for index in range(100))
+    instrument_ids = {symbol: uuid.uuid4() for symbol in symbols}
+    signal_sessions = tuple(date(2099, 1, 1) + timedelta(days=index) for index in range(10))
+    try:
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status,
+                   activated_at)
+                VALUES
+                  (:id, 'signal_starvation_test', '1.0.0', :parameter_hash,
+                   :code_hash, 'ACTIVE', :activated_at)
+                """
+            ),
+            {
+                "id": strategy_version_id,
+                "parameter_hash": DEFAULT_PARAMETERS.parameter_hash,
+                "code_hash": "a" * 64,
+                "activated_at": recorded_at,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_parameter_sets
+                  (id, strategy_version_id, source_hypothesis_id,
+                   schema_version, family, parameter_hash, parameters, created_at)
+                VALUES
+                  (:id, :strategy_version_id, NULL,
+                   'trend-pullback-parameters-v1', 'trend_pullback_v1',
+                   :parameter_hash, CAST(:parameters AS jsonb), :created_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "strategy_version_id": strategy_version_id,
+                "parameter_hash": DEFAULT_PARAMETERS.parameter_hash,
+                "parameters": json.dumps(DEFAULT_PARAMETERS.as_json_value()),
+                "created_at": recorded_at,
+            },
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO instruments
+                  (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                VALUES
+                  (:id, :symbol, 'EQUITY_OR_ETF', 'US', 'USD', true, :created_at)
+                """
+            ),
+            [
+                {"id": instrument_ids[symbol], "symbol": symbol, "created_at": recorded_at}
+                for symbol in symbols
+            ],
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO universe_memberships
+                  (id, instrument_id, universe, effective_from, effective_through,
+                   review_status, reason, created_at)
+                VALUES
+                  (:id, :instrument_id, 'CORE', '2098-01-01', NULL, 'ACTIVE',
+                   'signal-starvation integration fixture', :created_at)
+                """
+            ),
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "instrument_id": instrument_ids[symbol],
+                    "created_at": recorded_at,
+                }
+                for symbol in symbols[:50]
+            ],
+        )
+        history_rows: list[dict[str, object]] = []
+        for symbol in symbols[:50]:
+            for index in range(252):
+                session_date = date(2098, 1, 1) + timedelta(days=index)
+                history_rows.append(
+                    {
+                        "id": uuid.uuid4(),
+                        "instrument_id": instrument_ids[symbol],
+                        "session_date": session_date,
+                        "observed_at": datetime.combine(
+                            session_date, datetime.min.time(), tzinfo=UTC
+                        ),
+                        "raw_hash": hashlib.sha256(
+                            f"starvation:{symbol}:{session_date}".encode()
+                        ).hexdigest(),
+                    }
+                )
+        connection.execute(
+            text(
+                """
+                INSERT INTO daily_bars
+                  (id, instrument_id, session_date, open, high, low, close, volume,
+                   provider, adjustment_basis, provider_timestamp, ingested_at,
+                   raw_content_hash, quality_status, is_complete)
+                VALUES
+                  (:id, :instrument_id, :session_date, 99, 101, 98, 100, 1000000,
+                   'starvation-test', 'split-adjusted', :observed_at, :observed_at,
+                   :raw_hash, 'VALID', true)
+                """
+            ),
+            history_rows,
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO market_sessions
+                  (session_date, open_at, close_at, source, calendar_version,
+                   ingested_at)
+                VALUES
+                  (:session_date, :open_at, :close_at, 'starvation-test',
+                   'starvation-v1', :ingested_at)
+                """
+            ),
+            [
+                {
+                    "session_date": session_date,
+                    "open_at": datetime.combine(
+                        session_date, datetime.min.time(), tzinfo=UTC
+                    ) + timedelta(hours=14),
+                    "close_at": datetime.combine(
+                        session_date, datetime.min.time(), tzinfo=UTC
+                    ) + timedelta(hours=21),
+                    "ingested_at": recorded_at,
+                }
+                for session_date in signal_sessions
+            ],
+        )
+        member_snapshot = {
+            "core_symbols": list(symbols[:50]),
+            "dynamic_members": [{"symbol": symbol} for symbol in symbols[50:]],
+        }
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_universe_releases
+                  (id, policy_version, signal_session, base_universe_version,
+                   target_size, core_count, dynamic_count, decision_hash,
+                   selection_snapshot, paper_authority, live_authority, complete,
+                   created_at)
+                VALUES
+                  (:id, 'paper-research-dynamic-100-v1', :signal_session,
+                   'starvation-test-v1', 100, 50, 50, :decision_hash,
+                   CAST(:snapshot AS jsonb), true, false, true, :created_at)
+                """
+            ),
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "signal_session": session_date,
+                    "decision_hash": hashlib.sha256(
+                        f"release:{session_date}".encode()
+                    ).hexdigest(),
+                    "snapshot": json.dumps(member_snapshot),
+                    "created_at": recorded_at,
+                }
+                for session_date in signal_sessions
+            ],
+        )
+        evaluation_rows: list[dict[str, object]] = []
+        missing_key = (signal_sessions[0], symbols[-1])
+        for session_date in signal_sessions:
+            for symbol in symbols:
+                if (session_date, symbol) == missing_key:
+                    continue
+                evaluation_rows.append(
+                    {
+                        "id": uuid.uuid4(),
+                        "instrument_id": instrument_ids[symbol],
+                        "strategy_version_id": strategy_version_id,
+                        "signal_session": session_date,
+                        "decision_hash": hashlib.sha256(
+                            f"evaluation:{session_date}:{symbol}".encode()
+                        ).hexdigest(),
+                        "created_at": recorded_at,
+                    }
+                )
+        evaluation_insert = text(
+            """
+            INSERT INTO strategy_evaluations
+              (id, instrument_id, strategy_version_id, signal_session, input_hash,
+               decision_hash, status, selected_pivot_session, rejection_reasons,
+               decision_snapshot, created_at)
+            VALUES
+              (:id, :instrument_id, :strategy_version_id, :signal_session,
+               :decision_hash, :decision_hash, 'REJECTED', NULL, '[]'::jsonb,
+               '{}'::jsonb, :created_at)
+            """
+        )
+        connection.execute(evaluation_insert, evaluation_rows)
+        connection.execute(
+            text(
+                """
+                INSERT INTO advisor_reports
+                  (id, signal_session, as_of, strategy_id, strategy_version,
+                   model, reasoning_effort, prompt_version, source_set_hash,
+                   report_hash, response_id, report, input_tokens, output_tokens,
+                   created_at)
+                VALUES
+                  (:id, :signal_session, :as_of, 'signal_starvation_test', '1.0.0',
+                   'test-model', 'medium', 'starvation-report-v1', :source_hash,
+                   :report_hash, :response_id, CAST(:report AS jsonb),
+                   1, 1, :created_at)
+                """
+            ),
+            {
+                "id": report_id,
+                "signal_session": signal_sessions[-1],
+                "as_of": recorded_at,
+                "source_hash": "b" * 64,
+                "report_hash": "c" * 64,
+                "response_id": f"starvation-report-{report_id}",
+                "report": json.dumps(
+                    {"sample_sufficient_for_strategy_change": False}
+                ),
+                "created_at": recorded_at,
+            },
+        )
+        assert repository.next_input(prompt_version="starvation-test-v2") is None
+
+        missing_session, missing_symbol = missing_key
+        connection.execute(
+            evaluation_insert,
+            {
+                "id": uuid.uuid4(),
+                "instrument_id": instrument_ids[missing_symbol],
+                "strategy_version_id": strategy_version_id,
+                "signal_session": missing_session,
+                "decision_hash": hashlib.sha256(
+                    f"evaluation:{missing_session}:{missing_symbol}".encode()
+                ).hexdigest(),
+                "created_at": recorded_at,
+            },
+        )
+        source = repository.next_input(prompt_version="starvation-test-v2")
+        assert source is not None
+        gate = source.evidence["deterministic_sample_gate"]
+        assert isinstance(gate, dict)
+        assert gate["mode"] == "SIGNAL_STARVATION_REPLAY"
+        assessment = gate["starvation_assessment"]
+        assert isinstance(assessment, dict)
+        assert assessment["signal_starvation"]["status"] == "STARVED"  # type: ignore[index]
+        assert assessment["execution_starvation"]["status"] == "NOT_ASSESSABLE"  # type: ignore[index]
     finally:
         outer.rollback()
         connection.close()
@@ -642,6 +971,25 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
         connection.execute(
             text(
                 """
+                INSERT INTO paper_strategy_activation_events
+                  (id, strategy_version_id, prior_strategy_version_id, trial_id,
+                   action, reason_codes, idempotency_key, paper_authority,
+                   live_authority, occurred_at)
+                VALUES
+                  (:id, :strategy_version_id, NULL, NULL, 'BASELINE', '[]'::jsonb,
+                   :idempotency_key, true, false, :occurred_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "strategy_version_id": strategy_version_id,
+                "idempotency_key": f"trial-baseline:{strategy_version_id}",
+                "occurred_at": now,
+            },
+        )
+        connection.execute(
+            text(
+                """
                 INSERT INTO advisor_reports
                   (id, signal_session, as_of, strategy_id, strategy_version,
                    model, reasoning_effort, prompt_version, source_set_hash,
@@ -691,6 +1039,28 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                 "created_at": now,
             },
         )
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_trials
+                  (id, hypothesis_id, evaluator_version, data_cutoff,
+                   source_set_hash, trial_hash, status, reason_codes, metrics,
+                   promotable, complete, created_at)
+                VALUES
+                  (:id, :hypothesis_id, :evaluator_version, '2045-01-01',
+                   :source_set_hash, :trial_hash, 'QUALIFIED', '[]'::jsonb,
+                   '{}'::jsonb, true, true, :created_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "hypothesis_id": hypothesis_id,
+                "evaluator_version": EVALUATOR_VERSION,
+                "source_set_hash": "5" * 64,
+                "trial_hash": "6" * 64,
+                "created_at": now - timedelta(days=1),
+            },
+        )
 
         source = repository.next_input(evaluator_version=EVALUATOR_VERSION)
         assert source is not None
@@ -704,13 +1074,79 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
         )
         assert repository.persist(source=source, trial=trial, created_at=now)
         assert not repository.persist(source=source, trial=trial, created_at=now)
+        duplicate_hypothesis_id = uuid.uuid4()
+        connection.execute(
+            text(
+                """
+                INSERT INTO strategy_hypotheses
+                  (id, source_report_id, schema_version, family,
+                   base_strategy_id, base_strategy_version,
+                   base_parameter_hash, model, reasoning_effort,
+                   prompt_version, source_set_hash, hypothesis_hash,
+                   response_id, hypothesis, input_tokens, output_tokens,
+                   complete, executable, created_at)
+                VALUES
+                  (:id, :source_report_id, '1.0', 'trend_pullback_v1',
+                   'trial_test', '1.0.0', :base_parameter_hash, 'test-model',
+                   'medium', 'trial-hypothesis-duplicate-v1', :source_set_hash,
+                   :hypothesis_hash, :response_id, CAST(:hypothesis AS jsonb),
+                   1, 1, true, false, :created_at)
+                """
+            ),
+            {
+                "id": duplicate_hypothesis_id,
+                "source_report_id": report_id,
+                "base_parameter_hash": DEFAULT_PARAMETERS.parameter_hash,
+                "source_set_hash": "3" * 64,
+                "hypothesis_hash": "4" * 64,
+                "response_id": f"hypothesis-{duplicate_hypothesis_id}",
+                "hypothesis": json.dumps({"parameters": challenger.as_json_value()}),
+                "created_at": now + timedelta(minutes=1),
+            },
+        )
+        # The deterministic verdict belongs to the exact parameter identity at
+        # this base/evaluator/cutoff, so duplicate prose cannot enqueue replay.
         assert repository.next_input(evaluator_version=EVALUATOR_VERSION) is None
+        next_session = date(2045, 1, 2) + timedelta(days=252)
+        connection.execute(
+            text(
+                """
+                INSERT INTO daily_bars
+                  (id, instrument_id, session_date, open, high, low, close,
+                   volume, provider, adjustment_basis, provider_timestamp,
+                   ingested_at, raw_content_hash, quality_status, is_complete)
+                VALUES
+                  (:id, :instrument_id, :session_date, 124.8, 125.6, 124.4, 125,
+                   1000000, 'trial-test', 'split-adjusted', :provider_timestamp,
+                   :ingested_at, :raw_content_hash, 'VALID', true)
+                """
+            ),
+            [
+                {
+                    "id": uuid.uuid4(),
+                    "instrument_id": instrument_id,
+                    "session_date": next_session,
+                    "provider_timestamp": datetime.combine(
+                        next_session, datetime.min.time(), tzinfo=UTC
+                    ),
+                    "ingested_at": now + timedelta(days=1),
+                    "raw_content_hash": hashlib.sha256(
+                        f"{symbol}:{next_session}".encode()
+                    ).hexdigest(),
+                }
+                for symbol, instrument_id in instrument_ids.items()
+            ],
+        )
+        matured = repository.next_input(evaluator_version=EVALUATOR_VERSION)
+        assert matured is not None
+        assert next(iter(matured.bars_by_symbol.values()))[-1].session == next_session
         stored = connection.execute(
             text(
                 """
                 SELECT status, promotable, complete,
                        jsonb_array_length(reason_codes)
                 FROM strategy_trials WHERE hypothesis_id = :hypothesis_id
+                ORDER BY data_cutoff DESC LIMIT 1
                 """
             ),
             {"hypothesis_id": hypothesis_id},
@@ -2098,6 +2534,25 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
                         "data_quality_observations": [],
                         "next_review_actions": [],
                         "sample_sufficient_for_strategy_change": False,
+                        "notification_facts": {
+                            "schema_version": "daily-notification-facts-v1",
+                            "signal_session": "2042-01-02",
+                            "strategy_id": "champion-v1",
+                            "strategy_version": "1.1.0",
+                            "evaluations": 1,
+                            "candidate_status_counts": {
+                                "ACCEPTED": 1,
+                                "CAPACITY_SKIPPED": 0,
+                                "QUARANTINED": 0,
+                                "REJECTED": 0,
+                            },
+                            "plans": 1,
+                            "entries": 0,
+                            "fills": 0,
+                            "closed_trades": 0,
+                            "open_paper_positions": 0,
+                            "sample_sufficient_for_strategy_change": False,
+                        },
                         "owner_recommendations": {
                             "schema_version": "owner-recommendations-v1",
                             "generated_at": observed_at.isoformat(),
@@ -2180,7 +2635,9 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
             {"notification_id": pending.id},
         ).one()
         assert (stored_subject, stored_body) == (pending.subject, pending.body)
-        assert "EVIDENCE STALE" in pending.body
+        assert "RECOMMENDATIONS UNAVAILABLE" in pending.body
+        assert "Evaluations: 1 total; accepted=1" in pending.body
+        assert "quarantined=0" in pending.body
         assert "BUY" not in pending.body
         assert "NOTIFYBUY" not in pending.body
         repository.mark_sent(notification=pending, now=observed_at)

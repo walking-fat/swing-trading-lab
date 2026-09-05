@@ -35,6 +35,7 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
 
 TRIAL_NAMESPACE = uuid.UUID("8d3f8080-604f-4bc6-b762-83cc9a330748")
 MAXIMUM_REPLAY_SESSIONS = 756
+MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE = 8
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +58,8 @@ class TrialCycleResult:
     trial_created: bool = False
     trial_hash: str | None = None
     promotable: bool = False
+    trials_created: int = 0
+    batch_limit_reached: bool = False
 
 
 class TrialRepository(Protocol):
@@ -79,9 +82,113 @@ class PostgresTrialRepository:
 
     def next_input(self, *, evaluator_version: str) -> TrialInput | None:
         with self._factory() as session:
-            rows = session.execute(
+            has_candidate = session.execute(
                 text(
                     """
+                    WITH active_paper AS (
+                      SELECT strategy.strategy_id, strategy.version,
+                             strategy.parameter_hash,
+                             activation.paper_authority,
+                             activation.live_authority
+                      FROM paper_strategy_activation_events activation
+                      JOIN strategy_versions strategy
+                        ON strategy.id = activation.strategy_version_id
+                      ORDER BY activation.occurred_at DESC, activation.id DESC
+                      LIMIT 1
+                    )
+                    SELECT EXISTS (
+                      SELECT 1
+                      FROM strategy_hypotheses hypothesis
+                      JOIN active_paper active
+                        ON active.strategy_id = hypothesis.base_strategy_id
+                       AND active.version = hypothesis.base_strategy_version
+                       AND active.parameter_hash = hypothesis.base_parameter_hash
+                      WHERE active.paper_authority = true
+                        AND active.live_authority = false
+                        AND (
+                          NOT EXISTS (
+                            SELECT 1
+                            FROM strategy_trials prior
+                            JOIN strategy_hypotheses prior_hypothesis
+                              ON prior_hypothesis.id = prior.hypothesis_id
+                            WHERE prior.evaluator_version = :evaluator_version
+                              AND prior_hypothesis.base_strategy_id =
+                                    hypothesis.base_strategy_id
+                              AND prior_hypothesis.base_strategy_version =
+                                    hypothesis.base_strategy_version
+                              AND prior_hypothesis.base_parameter_hash =
+                                    hypothesis.base_parameter_hash
+                              AND prior_hypothesis.hypothesis->'parameters' =
+                                    hypothesis.hypothesis->'parameters'
+                          )
+                          OR (
+                            COALESCE((
+                              SELECT qualified.status = 'INCOMPLETE'
+                                     OR (
+                                       qualified.status = 'QUALIFIED'
+                                       AND qualified.promotable = true
+                                     )
+                              FROM strategy_trials qualified
+                              JOIN strategy_hypotheses qualified_hypothesis
+                                ON qualified_hypothesis.id =
+                                   qualified.hypothesis_id
+                              WHERE qualified.evaluator_version = :evaluator_version
+                                AND qualified_hypothesis.base_strategy_id =
+                                      hypothesis.base_strategy_id
+                                AND qualified_hypothesis.base_strategy_version =
+                                      hypothesis.base_strategy_version
+                                AND qualified_hypothesis.base_parameter_hash =
+                                      hypothesis.base_parameter_hash
+                                AND qualified_hypothesis.hypothesis->'parameters' =
+                                      hypothesis.hypothesis->'parameters'
+                              ORDER BY qualified.data_cutoff DESC,
+                                       qualified.created_at DESC,
+                                       qualified.id DESC
+                              LIMIT 1
+                            ), false)
+                            AND NOT EXISTS (
+                              SELECT 1
+                              FROM paper_strategy_activation_events activation
+                              JOIN strategy_trials activated_trial
+                                ON activated_trial.id = activation.trial_id
+                              JOIN strategy_hypotheses activated_hypothesis
+                                ON activated_hypothesis.id =
+                                   activated_trial.hypothesis_id
+                              WHERE activated_hypothesis.base_strategy_id =
+                                      hypothesis.base_strategy_id
+                                AND activated_hypothesis.base_strategy_version =
+                                      hypothesis.base_strategy_version
+                                AND activated_hypothesis.base_parameter_hash =
+                                      hypothesis.base_parameter_hash
+                                AND activated_hypothesis.hypothesis->'parameters' =
+                                      hypothesis.hypothesis->'parameters'
+                            )
+                          )
+                        )
+                    )
+                    """
+                ),
+                {"evaluator_version": evaluator_version},
+            ).scalar_one()
+            if not has_candidate:
+                return None
+            bars_by_symbol, source_set_hash = _load_replay_bars(session)
+            data_cutoff = next(iter(bars_by_symbol.values()))[-1].session
+            row = (
+                session.execute(
+                    text(
+                        """
+                    WITH active_paper AS (
+                      SELECT strategy.strategy_id, strategy.version,
+                             strategy.parameter_hash,
+                             activation.paper_authority,
+                             activation.live_authority
+                      FROM paper_strategy_activation_events activation
+                      JOIN strategy_versions strategy
+                        ON strategy.id = activation.strategy_version_id
+                      ORDER BY activation.occurred_at DESC, activation.id DESC
+                      LIMIT 1
+                    )
                     SELECT hypothesis.id, hypothesis.hypothesis_hash,
                            hypothesis.base_strategy_id,
                            hypothesis.base_strategy_version,
@@ -90,41 +197,137 @@ class PostgresTrialRepository:
                            strategy.id AS strategy_version_id,
                            parameters.parameters AS base_parameters
                     FROM strategy_hypotheses hypothesis
+                    JOIN active_paper active
+                      ON active.strategy_id = hypothesis.base_strategy_id
+                     AND active.version = hypothesis.base_strategy_version
+                     AND active.parameter_hash = hypothesis.base_parameter_hash
                     JOIN strategy_versions strategy
                       ON strategy.strategy_id = hypothesis.base_strategy_id
                      AND strategy.version = hypothesis.base_strategy_version
                     LEFT JOIN strategy_parameter_sets parameters
                       ON parameters.strategy_version_id = strategy.id
-                    ORDER BY hypothesis.created_at, hypothesis.id
-                    LIMIT 25
+                    WHERE active.paper_authority = true
+                      AND active.live_authority = false
+                      AND (
+                            NOT EXISTS (
+                              SELECT 1
+                              FROM strategy_trials prior
+                              JOIN strategy_hypotheses prior_hypothesis
+                                ON prior_hypothesis.id = prior.hypothesis_id
+                              WHERE prior.evaluator_version = :evaluator_version
+                                AND prior_hypothesis.base_strategy_id =
+                                      hypothesis.base_strategy_id
+                                AND prior_hypothesis.base_strategy_version =
+                                      hypothesis.base_strategy_version
+                                AND prior_hypothesis.base_parameter_hash =
+                                      hypothesis.base_parameter_hash
+                                AND prior_hypothesis.hypothesis->'parameters' =
+                                      hypothesis.hypothesis->'parameters'
+                            )
+                            OR (
+                              COALESCE((
+                                SELECT qualified.status = 'INCOMPLETE'
+                                       OR (
+                                         qualified.status = 'QUALIFIED'
+                                         AND qualified.promotable = true
+                                       )
+                                FROM strategy_trials qualified
+                                JOIN strategy_hypotheses qualified_hypothesis
+                                  ON qualified_hypothesis.id =
+                                     qualified.hypothesis_id
+                                WHERE qualified.evaluator_version = :evaluator_version
+                                  AND qualified_hypothesis.base_strategy_id =
+                                        hypothesis.base_strategy_id
+                                  AND qualified_hypothesis.base_strategy_version =
+                                        hypothesis.base_strategy_version
+                                  AND qualified_hypothesis.base_parameter_hash =
+                                        hypothesis.base_parameter_hash
+                                  AND qualified_hypothesis.hypothesis->'parameters' =
+                                        hypothesis.hypothesis->'parameters'
+                                ORDER BY qualified.data_cutoff DESC,
+                                         qualified.created_at DESC,
+                                         qualified.id DESC
+                                LIMIT 1
+                              ), false)
+                              AND NOT EXISTS (
+                                SELECT 1
+                                FROM paper_strategy_activation_events activation
+                                JOIN strategy_trials activated_trial
+                                  ON activated_trial.id = activation.trial_id
+                                JOIN strategy_hypotheses activated_hypothesis
+                                  ON activated_hypothesis.id =
+                                     activated_trial.hypothesis_id
+                                WHERE activated_hypothesis.base_strategy_id =
+                                        hypothesis.base_strategy_id
+                                  AND activated_hypothesis.base_strategy_version =
+                                        hypothesis.base_strategy_version
+                                  AND activated_hypothesis.base_parameter_hash =
+                                        hypothesis.base_parameter_hash
+                                  AND activated_hypothesis.hypothesis->'parameters' =
+                                        hypothesis.hypothesis->'parameters'
+                              )
+                            )
+                          )
+                      AND NOT EXISTS (
+                        SELECT 1
+                        FROM strategy_trials current_trial
+                        JOIN strategy_hypotheses current_hypothesis
+                          ON current_hypothesis.id = current_trial.hypothesis_id
+                        WHERE current_trial.evaluator_version = :evaluator_version
+                          AND current_trial.data_cutoff = :data_cutoff
+                          AND current_hypothesis.base_strategy_id =
+                                hypothesis.base_strategy_id
+                          AND current_hypothesis.base_strategy_version =
+                                hypothesis.base_strategy_version
+                          AND current_hypothesis.base_parameter_hash =
+                                hypothesis.base_parameter_hash
+                          AND current_hypothesis.hypothesis->'parameters' =
+                                hypothesis.hypothesis->'parameters'
+                      )
+                    ORDER BY
+                      CASE WHEN EXISTS (
+                        SELECT 1
+                        FROM strategy_trials prior
+                        JOIN strategy_hypotheses prior_hypothesis
+                          ON prior_hypothesis.id = prior.hypothesis_id
+                        WHERE prior.evaluator_version = :evaluator_version
+                          AND prior_hypothesis.base_strategy_id =
+                                hypothesis.base_strategy_id
+                          AND prior_hypothesis.base_strategy_version =
+                                hypothesis.base_strategy_version
+                          AND prior_hypothesis.base_parameter_hash =
+                                hypothesis.base_parameter_hash
+                          AND prior_hypothesis.hypothesis->'parameters' =
+                                hypothesis.hypothesis->'parameters'
+                      ) THEN 1 ELSE 0 END,
+                      hypothesis.created_at,
+                      hypothesis.id
+                    LIMIT 1
                     """
-                )
-            ).mappings()
-            for row in rows:
-                source = self._build_input(session, dict(row))
-                data_cutoff = next(iter(source.bars_by_symbol.values()))[-1].session
-                exists = session.execute(
-                    text(
-                        """
-                        SELECT EXISTS (
-                          SELECT 1 FROM strategy_trials
-                          WHERE hypothesis_id = :hypothesis_id
-                            AND evaluator_version = :evaluator_version
-                            AND data_cutoff = :data_cutoff
-                        )
-                        """
                     ),
                     {
-                        "hypothesis_id": source.hypothesis_id,
                         "evaluator_version": evaluator_version,
                         "data_cutoff": data_cutoff,
                     },
-                ).scalar_one()
-                if not exists:
-                    return source
-        return None
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if row is None:
+                return None
+            return self._build_input(
+                dict(row),
+                bars_by_symbol=bars_by_symbol,
+                source_set_hash=source_set_hash,
+            )
 
-    def _build_input(self, session: Session, row: Mapping[str, Any]) -> TrialInput:
+    def _build_input(
+        self,
+        row: Mapping[str, Any],
+        *,
+        bars_by_symbol: Mapping[str, tuple[DailyBar, ...]],
+        source_set_hash: str,
+    ) -> TrialInput:
         base_parameters = _base_parameters(row)
         hypothesis = row["hypothesis"]
         if not isinstance(hypothesis, dict):
@@ -133,7 +336,6 @@ class PostgresTrialRepository:
         if not isinstance(proposed, dict):
             raise RuntimeError("Stored Challenger parameters are invalid.")
         challenger_parameters = TrendPullbackParameters.from_mapping(proposed)
-        bars_by_symbol, source_set_hash = _load_replay_bars(session)
         return TrialInput(
             hypothesis_id=_uuid(row["id"], "hypothesis id"),
             hypothesis_hash=_digest(row["hypothesis_hash"], "hypothesis hash"),
@@ -260,12 +462,61 @@ def run_trial_cycle(
             trial_created=created,
             trial_hash=_trial_record_hash(source, trial) if created else None,
             promotable=trial.promotable if created else False,
+            trials_created=1 if created else 0,
         )
     except Exception as error:
         return TrialCycleResult(
             "FAILED_CLOSED",
             (f"STRATEGY_TRIAL_{type(error).__name__.upper()}",),
         )
+
+
+def run_trial_batch(
+    *,
+    settings: Settings,
+    repository: TrialRepository,
+    now: datetime,
+    limit: int = MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE,
+) -> TrialCycleResult:
+    """Drain a bounded number of pending hypotheses without polling delay."""
+    if limit <= 0:
+        raise ValueError("Trial batch limit must be positive.")
+    created: list[TrialCycleResult] = []
+    for _ in range(limit):
+        result = run_trial_cycle(settings=settings, repository=repository, now=now)
+        if result.status == "COMPLETE":
+            created.append(result)
+            continue
+        if result.status == "FAILED_CLOSED":
+            return TrialCycleResult(
+                status="FAILED_CLOSED",
+                reason_codes=result.reason_codes,
+                trial_created=bool(created),
+                trial_hash=created[-1].trial_hash if created else None,
+                promotable=any(item.promotable for item in created),
+                trials_created=len(created),
+            )
+        if not created:
+            return result
+        last = created[-1]
+        return TrialCycleResult(
+            status="COMPLETE",
+            reason_codes=last.reason_codes,
+            trial_created=True,
+            trial_hash=last.trial_hash,
+            promotable=any(item.promotable for item in created),
+            trials_created=len(created),
+        )
+    last = created[-1]
+    return TrialCycleResult(
+        status="COMPLETE",
+        reason_codes=last.reason_codes,
+        trial_created=True,
+        trial_hash=last.trial_hash,
+        promotable=any(item.promotable for item in created),
+        trials_created=len(created),
+        batch_limit_reached=True,
+    )
 
 
 def run_trial_loop(

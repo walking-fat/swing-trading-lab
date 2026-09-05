@@ -18,7 +18,7 @@ from swing_trading_assistant.strategy.champion_v1 import (
     evaluate,
 )
 
-EVALUATOR_VERSION = "trend-pullback-daily-replay-v1"
+EVALUATOR_VERSION = "trend-pullback-daily-replay-v2"
 MINIMUM_HISTORY_SESSIONS = 252
 STRATEGY_LOOKBACK_SESSIONS = 210
 ENTRY_WINDOW_SESSIONS = 2
@@ -182,8 +182,7 @@ def evaluate_challenger(
     for index, fold in enumerate(challenger.walk_forward_folds, start=1):
         if fold.trades == 0 or fold.average_r is None or fold.average_r <= 0:
             rejected.append(f"WALK_FORWARD_FOLD_{index}_NOT_POSITIVE")
-    allowed_drawdown = base.all_periods.maximum_drawdown * Decimal("1.10") + Decimal("0.02")
-    if challenger.all_periods.maximum_drawdown > allowed_drawdown:
+    if challenger.all_periods.maximum_drawdown > base.all_periods.maximum_drawdown:
         rejected.append("MAXIMUM_DRAWDOWN_DEGRADED")
     if (
         base.all_periods.opportunities_per_session > 0
@@ -487,9 +486,11 @@ def _compare_period(
     if (
         challenger.average_r is not None
         and base.average_r is not None
-        and challenger.average_r < base.average_r - Decimal("0.05")
+        and challenger.average_r < base.average_r
     ):
         reasons.append(f"{prefix}_AVERAGE_R_DEGRADED")
+    if challenger.maximum_drawdown > base.maximum_drawdown:
+        reasons.append(f"{prefix}_DRAWDOWN_DEGRADED")
 
 
 def _price(value: Decimal) -> Decimal:

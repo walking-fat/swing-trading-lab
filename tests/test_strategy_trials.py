@@ -9,7 +9,9 @@ from swing_trading_assistant.config import Settings
 from swing_trading_assistant.strategy.backtest import ChallengerTrial
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS, DailyBar
 from swing_trading_assistant.strategy.trials import (
+    MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE,
     TrialInput,
+    run_trial_batch,
     run_trial_cycle,
     run_trial_loop,
 )
@@ -79,6 +81,25 @@ class _Repository:
         return self.created
 
 
+class _QueueRepository:
+    def __init__(self, sources: list[TrialInput]) -> None:
+        self.sources = sources
+        self.persisted: list[TrialInput] = []
+
+    def next_input(self, *, evaluator_version: str) -> TrialInput | None:
+        assert evaluator_version
+        return self.sources[0] if self.sources else None
+
+    def persist(
+        self, *, source: TrialInput, trial: ChallengerTrial, created_at: datetime
+    ) -> bool:
+        assert created_at == NOW
+        assert trial.evaluator_version
+        assert source is self.sources.pop(0)
+        self.persisted.append(source)
+        return True
+
+
 def test_trial_cycle_replays_and_persists_fail_closed_verdict() -> None:
     repository = _Repository(_source())
 
@@ -145,3 +166,31 @@ def test_trial_loop_emits_bounded_heartbeat() -> None:
     assert len(emitted) == 1
     assert "NO_PENDING_STRATEGY_HYPOTHESIS" in emitted[0]
     assert "secret" not in emitted[0]
+
+
+def test_trial_batch_drains_multiple_pending_hypotheses_without_polling_delay() -> None:
+    repository = _QueueRepository([_source(), _source(), _source()])
+
+    result = run_trial_batch(
+        settings=_settings(), repository=repository, now=NOW
+    )
+
+    assert result.status == "COMPLETE"
+    assert result.trials_created == 3
+    assert result.trial_created
+    assert not result.batch_limit_reached
+    assert len(repository.persisted) == 3
+
+
+def test_trial_batch_stops_at_a_hard_bound_and_reports_remaining_work() -> None:
+    repository = _QueueRepository(
+        [_source() for _ in range(MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE + 1)]
+    )
+
+    result = run_trial_batch(
+        settings=_settings(), repository=repository, now=NOW
+    )
+
+    assert result.trials_created == MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE
+    assert result.batch_limit_reached
+    assert len(repository.sources) == 1

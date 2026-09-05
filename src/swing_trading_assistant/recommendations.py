@@ -6,7 +6,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 
@@ -130,6 +130,45 @@ class RecommendationSnapshot(_StrictModel):
         return self.model_dump(mode="json")
 
 
+class CandidateStatusCounts(_StrictModel):
+    ACCEPTED: int = Field(ge=0, le=1_000_000)
+    CAPACITY_SKIPPED: int = Field(ge=0, le=1_000_000)
+    QUARANTINED: int = Field(ge=0, le=1_000_000)
+    REJECTED: int = Field(ge=0, le=1_000_000)
+
+
+class DailyNotificationFacts(_StrictModel):
+    """Bounded deterministic counts safe to show when advice is unavailable."""
+
+    schema_version: Literal["daily-notification-facts-v1"]
+    signal_session: date
+    strategy_id: str = Field(min_length=1, max_length=128)
+    strategy_version: str = Field(min_length=1, max_length=64)
+    evaluations: int = Field(ge=0, le=1_000_000)
+    candidate_status_counts: CandidateStatusCounts
+    plans: int = Field(ge=0, le=1_000_000)
+    entries: int = Field(ge=0, le=1_000_000)
+    fills: int = Field(ge=0, le=1_000_000)
+    closed_trades: int = Field(ge=0, le=1_000_000)
+    open_paper_positions: int = Field(ge=0, le=1_000_000)
+    sample_sufficient_for_strategy_change: bool
+
+    @model_validator(mode="after")
+    def _validate_counts(self) -> DailyNotificationFacts:
+        statuses = self.candidate_status_counts
+        if self.evaluations != (
+            statuses.ACCEPTED
+            + statuses.CAPACITY_SKIPPED
+            + statuses.QUARANTINED
+            + statuses.REJECTED
+        ):
+            raise ValueError("notification candidate counts are inconsistent")
+        return self
+
+    def as_json_value(self) -> dict[str, Any]:
+        return self.model_dump(mode="json")
+
+
 def parse_recommendation_snapshot(value: object) -> RecommendationSnapshot:
     try:
         return RecommendationSnapshot.model_validate_json(
@@ -138,6 +177,17 @@ def parse_recommendation_snapshot(value: object) -> RecommendationSnapshot:
     except (TypeError, ValueError) as error:
         raise RecommendationContractError(
             "Owner recommendation snapshot is invalid."
+        ) from error
+
+
+def parse_daily_notification_facts(value: object) -> DailyNotificationFacts:
+    try:
+        return DailyNotificationFacts.model_validate_json(
+            json.dumps(value), strict=True
+        )
+    except (TypeError, ValueError) as error:
+        raise RecommendationContractError(
+            "Daily notification facts are invalid."
         ) from error
 
 

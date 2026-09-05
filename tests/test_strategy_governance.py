@@ -1,19 +1,23 @@
 from __future__ import annotations
 
 import uuid
+from contextlib import nullcontext
 from datetime import UTC, datetime
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.governance import (
-    BOOTSTRAP_MINIMUM_EVALUATED_SYMBOLS,
     BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS,
+    PostgresHypothesisRepository,
     run_hypothesis_cycle,
 )
 from swing_trading_assistant.strategy.hypothesis import (
     HypothesisInput,
     ParameterChange,
     StrategyHypothesis,
+)
+from swing_trading_assistant.strategy.signal_starvation import (
+    MINIMUM_SIGNAL_STARVATION_SESSIONS,
 )
 
 NOW = datetime(2026, 9, 4, 7, 0, tzinfo=UTC)
@@ -79,6 +83,7 @@ class _Repository:
         self.source = source
         self.created = created
         self.persisted = False
+        self.duplicate_attempt_recorded = False
 
     def next_input(self, *, prompt_version: str) -> HypothesisInput | None:
         assert prompt_version
@@ -87,6 +92,9 @@ class _Repository:
     def persist(self, **_: object) -> bool:
         self.persisted = True
         return self.created
+
+    def record_duplicate_parameter_attempt(self, **_: object) -> None:
+        self.duplicate_attempt_recorded = True
 
 
 class _Client:
@@ -100,6 +108,31 @@ class _Client:
         return _hypothesis()
 
 
+class _ScalarResult:
+    def __init__(self, value: bool) -> None:
+        self.value = value
+
+    def scalar_one(self) -> bool:
+        return self.value
+
+
+class _DuplicatePersistSession:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, object]] = []
+
+    def execute(self, statement: object, parameters: object = None) -> _ScalarResult:
+        self.calls.append((str(statement), parameters))
+        return _ScalarResult(len(self.calls) == 2)
+
+
+class _DuplicatePersistFactory:
+    def __init__(self, session: _DuplicatePersistSession) -> None:
+        self.session = session
+
+    def begin(self) -> nullcontext[_DuplicatePersistSession]:
+        return nullcontext(self.session)
+
+
 def test_hypothesis_cycle_waits_for_deterministic_sample_gate() -> None:
     repository = _Repository(None)
     result = run_hypothesis_cycle(
@@ -111,9 +144,9 @@ def test_hypothesis_cycle_waits_for_deterministic_sample_gate() -> None:
     assert not repository.persisted
 
 
-def test_bootstrap_gate_requires_broad_history_and_evaluation_coverage() -> None:
+def test_bootstrap_gate_requires_broad_history_and_ten_complete_sessions() -> None:
     assert BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS == 50
-    assert BOOTSTRAP_MINIMUM_EVALUATED_SYMBOLS == 50
+    assert MINIMUM_SIGNAL_STARVATION_SESSIONS == 10
 
 
 def test_hypothesis_cycle_persists_non_executable_proposal() -> None:
@@ -126,6 +159,54 @@ def test_hypothesis_cycle_persists_non_executable_proposal() -> None:
     assert result.hypothesis_created
     assert result.input_tokens == 10
     assert repository.persisted
+
+
+def test_hypothesis_cycle_suppresses_an_already_tried_parameter_set() -> None:
+    source = _source()
+    hypothesis = _hypothesis()
+    source = HypothesisInput(
+        source_report_id=source.source_report_id,
+        source_report_hash=source.source_report_hash,
+        source_set_hash=source.source_set_hash,
+        base_strategy_id=source.base_strategy_id,
+        base_strategy_version=source.base_strategy_version,
+        base_parameter_hash=source.base_parameter_hash,
+        base_parameters=source.base_parameters,
+        evidence={
+            "deterministic_sample_gate": {
+                "tried_parameter_hashes": [hypothesis.parameters.parameter_hash]
+            }
+        },
+    )
+    repository = _Repository(source)
+
+    result = run_hypothesis_cycle(
+        settings=_settings(), repository=repository, client=_Client(), now=NOW
+    )
+
+    assert result.status == "IDLE"
+    assert result.reason_codes == ("HYPOTHESIS_PARAMETERS_ALREADY_TRIED",)
+    assert not repository.persisted
+    assert repository.duplicate_attempt_recorded
+
+
+def test_concurrent_parameter_duplicate_is_consumed_by_append_only_audit() -> None:
+    session = _DuplicatePersistSession()
+    repository = PostgresHypothesisRepository(  # type: ignore[arg-type]
+        _DuplicatePersistFactory(session)
+    )
+
+    created = repository.persist(
+        source=_source(),
+        hypothesis=_hypothesis(),
+        reasoning_effort="medium",
+        prompt_version="trend-pullback-hypothesis-v1",
+        created_at=NOW,
+    )
+
+    assert not created
+    assert len(session.calls) == 3
+    assert "STRATEGY_HYPOTHESIS_DUPLICATE_SUPPRESSED" in session.calls[-1][0]
 
 
 def test_hypothesis_cycle_fails_closed_without_leaking_error_text() -> None:

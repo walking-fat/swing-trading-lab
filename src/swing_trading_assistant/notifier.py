@@ -21,9 +21,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.recommendations import (
+    DailyNotificationFacts,
     RecommendationContractError,
     RecommendationSnapshot,
     effective_recommendation_snapshot,
+    parse_daily_notification_facts,
     parse_recommendation_snapshot,
     recommendation_snapshot_is_current,
 )
@@ -616,28 +618,56 @@ def render_advisor_email(
                 if now is not None
                 else persisted_snapshot
             )
-    if artifact_present and (
-        artifact_invalid
+    recommendations_unavailable = (
+        not artifact_present
+        or artifact_invalid
         or recommendations is None
         or recommendations.evidence_status != "VERIFIED"
-    ):
-        return _render_stale_advisor_email(row, signal_session=signal_session)
-    recommendation_lines = _format_owner_recommendations(recommendations, limit=8)
-    decision = (
-        _owner_recommendation_decision(recommendations)
-        if recommendation_lines
-        else _bounded_text(report.get("executive_summary"), 700)
     )
+    notification_facts = (
+        _validated_notification_facts(row, report)
+        if recommendations_unavailable
+        else None
+    )
+    if recommendations_unavailable and notification_facts is None:
+        return _render_minimal_unavailable_card(row, signal_session=signal_session)
+    recommendation_lines = (
+        []
+        if recommendations_unavailable
+        else _format_owner_recommendations(recommendations, limit=8)
+    )
+    if recommendations_unavailable:
+        decision = STALE_RECOMMENDATION_WARNING
+    elif recommendation_lines:
+        decision = _owner_recommendation_decision(recommendations)
+    else:
+        decision = _bounded_text(report.get("executive_summary"), 700)
     lines = [
         f"Swing Trading Assistant — daily Paper brief ({signal_session})",
         "",
         "DECISION",
-        "EVIDENCE STALE",
         decision,
         "",
-        "MANUAL RECOMMENDATIONS" if recommendation_lines else "PAPER PLANS / WATCHLIST",
+        (
+            "RECOMMENDATIONS UNAVAILABLE"
+            if recommendations_unavailable
+            else "MANUAL RECOMMENDATIONS"
+            if recommendation_lines
+            else "PAPER PLANS / WATCHLIST"
+        ),
     ]
-    if recommendation_lines:
+    if recommendations_unavailable:
+        assert notification_facts is not None
+        lines.extend(
+            (
+                "No actionable recommendation, sizing, or position instruction from "
+                "the persisted snapshot is included. A fresh reconciliation is required.",
+                "",
+                "DETERMINISTIC PAPER EVIDENCE",
+                *_format_notification_facts(notification_facts),
+            )
+        )
+    elif recommendation_lines:
         lines.append(
             "Paper-derived advice only. Paper quantities are reference-only; verify "
             "real holdings and size manually. The system cannot send real orders."
@@ -653,30 +683,34 @@ def render_advisor_email(
     else:
         lines.extend(_format_candidate_brief(actionable_notes))
 
-    strategy_items = _format_items(report.get("strategy_observations"), limit=2)
-    risk_items = _format_items(report.get("risk_observations"), limit=2)
-    data_items = _format_material_data_issues(
-        report.get("data_quality_observations"), limit=2
-    )
-    next_items = _format_numbered(report.get("next_review_actions"), limit=2)
-    if strategy_items:
-        lines.extend(("", "STRATEGY SIGNALS", *strategy_items))
-    if risk_items:
-        lines.extend(("", "RISKS / BLOCKERS", *risk_items))
-    if data_items:
-        lines.extend(("", "DATA ISSUES", *data_items))
-    if next_items:
-        lines.extend(("", "NEXT", *next_items))
-
-    gate = (
-        "READY"
-        if bool(report.get("sample_sufficient_for_strategy_change", False))
-        else "WAITING FOR SUFFICIENT CLOSED-PAPER EVIDENCE"
+    if not recommendations_unavailable:
+        strategy_items = _format_items(report.get("strategy_observations"), limit=2)
+        risk_items = _format_items(report.get("risk_observations"), limit=2)
+        data_items = _format_material_data_issues(
+            report.get("data_quality_observations"), limit=2
+        )
+        if strategy_items:
+            lines.extend(("", "STRATEGY SIGNALS", *strategy_items))
+        if risk_items:
+            lines.extend(("", "RISKS / BLOCKERS", *risk_items))
+        if data_items:
+            lines.extend(("", "DATA ISSUES", *data_items))
+    learning_lines = _paper_learning_lines(
+        notification_facts.sample_sufficient_for_strategy_change
+        if notification_facts is not None
+        else bool(report.get("sample_sufficient_for_strategy_change", False))
     )
     lines.extend(
         (
             "",
-            f"Evidence gate: {gate}",
+            "PAPER LEARNING",
+            *learning_lines,
+            "",
+            "AUTOMATED NEXT",
+            "The deterministic Paper Governor continues exploration, replay, "
+            "Champion/Challenger validation, promotion, and rollback under coded gates.",
+            "Real-account execution remains MANUAL_ONLY; no real order is authorized.",
+            "",
             f"System: {row['strategy_id']} {row['strategy_version']} · {row['model']} · "
             f"{row['input_tokens']} in / {row['output_tokens']} out tokens",
             "",
@@ -684,21 +718,70 @@ def render_advisor_email(
         )
     )
     body = "\n".join(lines)
+    subject_suffix = (
+        " — recommendations unavailable" if recommendations_unavailable else ""
+    )
     return (
-        f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session}",
+        f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session}{subject_suffix}",
         body[:MAX_ADVISOR_EMAIL_CHARACTERS],
     )
 
 
-def _render_stale_advisor_email(
+def _paper_learning_lines(sample_sufficient: bool) -> tuple[str, ...]:
+    if sample_sufficient:
+        signal_evidence = (
+            "Closed-trade evidence: READY. Autonomous Paper validation remains "
+            "subject to deterministic promotion and rollback gates."
+        )
+    else:
+        signal_evidence = (
+            "Signal evidence: COLLECTING. Deterministic bootstrap exploration and "
+            "replay continue; only the strict SIGNAL_STARVATION gate can qualify "
+            "a no-signal bootstrap path before closed-trade evidence matures."
+        )
+    return (
+        signal_evidence,
+        "Execution starvation: NOT_ASSESSABLE. Complete per-session execution-health "
+        "evidence is unavailable, so no strategy-conservatism conclusion is made.",
+    )
+
+
+def _validated_notification_facts(
+    row: Mapping[str, Any], report: Mapping[str, Any]
+) -> DailyNotificationFacts | None:
+    try:
+        facts = parse_daily_notification_facts(report.get("notification_facts"))
+    except RecommendationContractError:
+        return None
+    if (
+        facts.signal_session.isoformat() != str(row["signal_session"])
+        or facts.strategy_id != str(row["strategy_id"])
+        or facts.strategy_version != str(row["strategy_version"])
+    ):
+        return None
+    return facts
+
+
+def _format_notification_facts(facts: DailyNotificationFacts) -> tuple[str, ...]:
+    statuses = facts.candidate_status_counts
+    return (
+        f"Evaluations: {facts.evaluations} total; accepted={statuses.ACCEPTED}, "
+        f"capacity-skipped={statuses.CAPACITY_SKIPPED}, "
+        f"quarantined={statuses.QUARANTINED}, rejected={statuses.REJECTED}.",
+        f"Paper lifecycle: plans={facts.plans}, entry intents={facts.entries}, "
+        f"fills={facts.fills}, closed trades={facts.closed_trades}.",
+        f"Open Paper positions: {facts.open_paper_positions}.",
+    )
+
+
+def _render_minimal_unavailable_card(
     row: Mapping[str, Any], *, signal_session: str
 ) -> tuple[str, str]:
-    """Render no model-authored prose when recommendation evidence is unusable."""
     body = "\n".join(
         (
             f"Swing Trading Assistant — daily Paper brief ({signal_session})",
             "",
-            "EVIDENCE STALE",
+            "RECOMMENDATIONS UNAVAILABLE",
             STALE_RECOMMENDATION_WARNING,
             "",
             f"System: {row['strategy_id']} {row['strategy_version']} · {row['model']}",
@@ -707,7 +790,8 @@ def _render_stale_advisor_email(
         )
     )
     return (
-        f"{EMAIL_SUBJECT_PREFIX} Evidence stale — {signal_session}",
+        f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session} — "
+        "recommendations unavailable",
         body[:MAX_ADVISOR_EMAIL_CHARACTERS],
     )
 
@@ -887,13 +971,16 @@ def _bounded_text(value: object, limit: int = 4_000) -> str:
 def _render_email_html(body: str) -> str:
     section_headings = {
         "DECISION",
+        "RECOMMENDATIONS UNAVAILABLE",
+        "DETERMINISTIC PAPER EVIDENCE",
         "MANUAL RECOMMENDATIONS",
         "AI CONTEXT",
         "PAPER PLANS / WATCHLIST",
         "STRATEGY SIGNALS",
         "RISKS / BLOCKERS",
         "DATA ISSUES",
-        "NEXT",
+        "PAPER LEARNING",
+        "AUTOMATED NEXT",
     }
     rendered: list[str] = []
     open_list: str | None = None

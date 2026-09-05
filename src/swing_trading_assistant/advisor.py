@@ -33,6 +33,7 @@ from swing_trading_assistant.recommendations import (
     RECOMMENDATION_RANKING_RULE,
     RECOMMENDATION_SCHEMA_VERSION,
     RECOMMENDATION_SNAPSHOT_MAX_AGE,
+    DailyNotificationFacts,
     OwnerRecommendation,
     RecommendationContractError,
     RecommendationSnapshot,
@@ -40,7 +41,7 @@ from swing_trading_assistant.recommendations import (
     parse_recommendation_snapshot,
 )
 
-PROMPT_VERSION = "daily-paper-evidence-v9"
+PROMPT_VERSION = "daily-paper-evidence-v10"
 REPORT_SCHEMA_VERSION = "1.1"
 MINIMUM_CLOSED_PAPER_TRADES = 30
 MAX_REJECTED_FOCUS_CANDIDATES = 6
@@ -176,6 +177,17 @@ population. Keep each note to one concise observation and at most two material
 uncertainties. Return at most three concise items in each observation/action list;
 use an empty list when a section has no material information. Avoid repeating the
 same no-fill, manual-Live, or insufficient-sample statement across sections.
+
+Paper strategy evolution is autonomous but deterministic: the Paper Governor may
+promote or roll back Champion/Challenger versions only after its coded evidence,
+validation, safety, and rollback gates pass. Never say owner approval is required
+for a Paper strategy promotion. When closed-trade evidence is insufficient, say
+that deterministic bootstrap exploration and replay continue; do not say all
+strategy review must wait for closed trades. SIGNAL_STARVATION is a strict absence
+of accepted/capacity-skipped signals across complete 100-symbol research sessions.
+It is not EXECUTION_STARVATION. Execution starvation is NOT_ASSESSABLE without
+complete per-session execution-health evidence and must not be described as a
+conservative-strategy finding. Real-account execution remains MANUAL_ONLY.
 
 Evidence scopes are explicit: never compare a current_signal_session detail count
 with a lifetime_snapshot total or describe that difference as missing data. Treat
@@ -771,7 +783,8 @@ class PostgresAdvisorRepository:
             "strategy": {
                 "strategy_id": latest["strategy_id"],
                 "version": latest["strategy_version"],
-                "promotion_authority": "OWNER_REVIEW_REQUIRED",
+                "paper_promotion_authority": "AUTONOMOUS_DETERMINISTIC_GOVERNOR",
+                "real_account_execution": "MANUAL_ONLY",
             },
             "paper_activity": activity,
             "candidate_population": {
@@ -806,6 +819,7 @@ class PostgresAdvisorRepository:
                 ),
                 "llm_can_submit_orders": False,
                 "llm_can_change_or_promote_strategy": False,
+                "deterministic_paper_governor_can_promote_and_rollback": True,
                 "real_account_execution": "MANUAL_ONLY",
             },
         }
@@ -828,7 +842,8 @@ class PostgresAdvisorRepository:
         prompt_version: str,
         created_at: datetime,
     ) -> bool:
-        report_value = _report_value(report)
+        notification_facts = _build_notification_facts(source)
+        report_value = _report_value(report, notification_facts=notification_facts)
         report_hash = _hash_json(report_value)
         report_id = uuid.uuid5(
             uuid.UUID("e449e412-a648-49c4-9e64-08f78f463cff"),
@@ -1743,13 +1758,70 @@ def _validated_report(
     )
 
 
-def _report_value(report: AdvisorReport) -> dict[str, Any]:
+def _report_value(
+    report: AdvisorReport, *, notification_facts: DailyNotificationFacts
+) -> dict[str, Any]:
     value = asdict(report)
     for key in ("response_id", "model", "input_tokens", "output_tokens"):
         value.pop(key)
     if report.owner_recommendations is not None:
         value["owner_recommendations"] = report.owner_recommendations.as_json_value()
+    value["notification_facts"] = notification_facts.as_json_value()
     return value
+
+
+def _build_notification_facts(source: AdvisorInput) -> DailyNotificationFacts:
+    activity = source.facts.get("paper_activity")
+    population = source.facts.get("candidate_population")
+    positions = source.facts.get("open_internal_positions")
+    if not isinstance(activity, Mapping) or not isinstance(population, Mapping):
+        raise AdvisorError("Deterministic notification activity facts are invalid.")
+    current = activity.get("current_signal_session")
+    status_counts = population.get("status_counts")
+    sufficient = activity.get("sample_sufficient_for_strategy_change")
+    if (
+        not isinstance(current, Mapping)
+        or not isinstance(status_counts, Mapping)
+        or not isinstance(positions, list)
+        or not isinstance(sufficient, bool)
+    ):
+        raise AdvisorError("Deterministic notification facts are incomplete.")
+    supported_statuses = {
+        "ACCEPTED",
+        "CAPACITY_SKIPPED",
+        "QUARANTINED",
+        "REJECTED",
+    }
+    if any(status not in supported_statuses for status in status_counts):
+        raise AdvisorError("Deterministic notification status is unsupported.")
+    try:
+        return DailyNotificationFacts.model_validate(
+            {
+                "schema_version": "daily-notification-facts-v1",
+                "signal_session": source.signal_session,
+                "strategy_id": source.strategy_id,
+                "strategy_version": source.strategy_version,
+                "evaluations": current.get("evaluations"),
+                "candidate_status_counts": {
+                    status: status_counts.get(status, 0)
+                    for status in (
+                        "ACCEPTED",
+                        "CAPACITY_SKIPPED",
+                        "QUARANTINED",
+                        "REJECTED",
+                    )
+                },
+                "plans": current.get("plans"),
+                "entries": current.get("entries"),
+                "fills": current.get("fills"),
+                "closed_trades": current.get("closed_trades"),
+                "open_paper_positions": len(positions),
+                "sample_sufficient_for_strategy_change": sufficient,
+            },
+            strict=True,
+        )
+    except ValueError as error:
+        raise AdvisorError("Deterministic notification facts are invalid.") from error
 
 
 def _validated_owner_recommendations(

@@ -20,7 +20,7 @@ from swing_trading_assistant.strategy.trials import (
     TrialCycleResult,
     TrialRepository,
     build_trial_runtime,
-    run_trial_cycle,
+    run_trial_batch,
 )
 
 
@@ -38,7 +38,7 @@ def run_governor_cycle(
     strategy_governor: PaperStrategyGovernor,
     now: datetime,
 ) -> GovernorCycleResult:
-    trial = run_trial_cycle(settings=settings, repository=trial_repository, now=now)
+    trial = run_trial_batch(settings=settings, repository=trial_repository, now=now)
     activation = run_strategy_activation_cycle(
         settings=settings, governor=strategy_governor, now=now
     )
