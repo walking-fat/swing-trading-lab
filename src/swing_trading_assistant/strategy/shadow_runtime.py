@@ -340,85 +340,11 @@ class ProviderShadowIntervalSource:
         )
         if ended_at <= started_at:
             return None
-        return self._alpaca_evidence(
+        return self._read_evidence(
             cursor=cursor,
             started_at=started_at,
             ended_at=ended_at,
-        )
-
-    def _alpaca_evidence(
-        self,
-        *,
-        cursor: ShadowCycleCursor,
-        started_at: datetime,
-        ended_at: datetime,
-    ) -> ShadowIntervalEvidence | None:
-        symbol = cursor.plan.paper_plan.symbol
-        try:
-            trades = self._alpaca.interval_trades(
-                (symbol,), start=started_at, end=ended_at
-            )
-            quotes = self._alpaca.interval_quotes(
-                (symbol,), start=started_at, end=ended_at
-            )
-        except (AlpacaMarketDataError, ValueError) as error:
-            raise ShadowIntervalEvidenceError(
-                "Shadow Alpaca interval evidence is unavailable."
-            ) from error
-        symbol_trades = trades.trades[symbol]
-        symbol_quotes = quotes.quotes[symbol]
-        if not symbol_trades or not symbol_quotes:
-            return None
-        latest_trade = symbol_trades[-1]
-        latest_quote = symbol_quotes[-1]
-        min_ask_quote = min(symbol_quotes, key=lambda item: (item.ask, item.quote_at))
-        low_trade = min(item.price for item in symbol_trades)
-        page_hashes = (*trades.page_hashes, *quotes.page_hashes)
-        event_hashes = (
-            _canonical_hash({"kind": "TRADES", "source_hash": trades.source_hash}),
-            _canonical_hash({"kind": "QUOTES", "source_hash": quotes.source_hash}),
-        )
-        event_count = len(symbol_trades) + len(symbol_quotes)
-        if not 0 < len(page_hashes) <= 48:
-            return None
-        snapshot = AlpacaActivationSnapshot(
-            symbol=symbol,
-            feed=trades.feed,
-            bid=latest_quote.bid,
-            ask=latest_quote.ask,
-            last_trade=latest_trade.price,
-            quote_at=latest_quote.quote_at,
-            trade_at=latest_trade.trade_at,
-            quote_conditions=latest_quote.conditions,
-            trade_conditions=latest_trade.conditions,
-        )
-        evidence_hash = shadow_interval_evidence_hash(
-            provider="ALPACA_MARKET_DATA",
-            feed=trades.feed,
-            market_coverage="IEX" if trades.feed == "iex" else "CONSOLIDATED",
-            requested_start=started_at,
-            requested_end=ended_at,
-            page_hashes=page_hashes,
-            event_hashes=event_hashes,
-            event_count=event_count,
-            low_trade=low_trade,
-            min_ask=min_ask_quote.ask,
-            min_ask_at=min_ask_quote.quote_at,
-        )
-        return ShadowIntervalEvidence(
-            snapshot=snapshot,
-            cutoff_at=ended_at,
-            started_at=started_at,
-            low_trade=low_trade,
-            min_ask=min_ask_quote.ask,
-            min_ask_at=min_ask_quote.quote_at,
-            provider="ALPACA_MARKET_DATA",
-            feed=trades.feed,
-            market_coverage="IEX" if trades.feed == "iex" else "CONSOLIDATED",
-            page_hashes=page_hashes,
-            event_hashes=event_hashes,
-            event_count=event_count,
-            evidence_hash=evidence_hash,
+            consolidated_minutes=False,
         )
 
     def interval_evidence(
@@ -455,6 +381,22 @@ class ProviderShadowIntervalSource:
         ended_at = min(ended_at, context.regular_window_ended_at)
         if ended_at <= started_at:
             return None
+        return self._read_evidence(
+            cursor=cursor,
+            started_at=started_at,
+            ended_at=ended_at,
+            consolidated_minutes=is_position,
+        )
+
+    def _read_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        started_at: datetime,
+        ended_at: datetime,
+        consolidated_minutes: bool,
+    ) -> ShadowIntervalEvidence | None:
+        """Read a fixed interval, optionally adding delayed minute coverage."""
         symbol = cursor.plan.paper_plan.symbol
         try:
             trades = self._alpaca.interval_trades(
@@ -484,7 +426,7 @@ class ProviderShadowIntervalSource:
             _canonical_hash({"kind": "QUOTES", "source_hash": quotes.source_hash}),
         )
         event_count = len(symbol_trades) + len(symbol_quotes)
-        if is_position:
+        if consolidated_minutes:
             # Query complete minute envelopes ending before the settled cutoff.
             # The first envelope may include pre-interval trades and therefore
             # only makes the synthetic Challenger result more conservative.
@@ -557,7 +499,6 @@ class ProviderShadowIntervalSource:
             event_count=event_count,
             evidence_hash=evidence_hash,
         )
-
 
 
 def _completed_minute_boundary(value: datetime) -> datetime:
@@ -1295,6 +1236,13 @@ class ShadowObservationRunner:
                 ),
                 kill_switch_engaged=worker.kill_switch_engaged,
             )
+            # Positions freeze raw facts first; only entry evidence is complete
+            # at capture time. Delayed position fields are supplied on settlement.
+            entry_interval = (
+                interval
+                if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
+                else None
+            )
             facts = ShadowRawCycleFacts(
                 market_session=context.market_session,
                 regular_window_started_at=context.regular_window_started_at,
@@ -1316,81 +1264,42 @@ class ShadowObservationRunner:
                 event_snapshot_source_at=context.event_snapshot_source_at,
                 event_snapshot_hash=context.event_snapshot_hash,
                 interval_started_at=(
-                    interval.started_at
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.started_at if entry_interval is not None else None
                 ),
                 interval_ended_at=(
-                    interval.cutoff_at
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.cutoff_at if entry_interval is not None else None
                 ),
                 interval_low_trade=(
-                    interval.low_trade
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.low_trade if entry_interval is not None else None
                 ),
                 interval_min_ask=(
-                    interval.min_ask
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.min_ask if entry_interval is not None else None
                 ),
                 interval_min_ask_at=(
-                    interval.min_ask_at
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.min_ask_at if entry_interval is not None else None
                 ),
                 interval_provider=(
-                    interval.provider
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.provider if entry_interval is not None else None
                 ),
                 interval_feed=(
-                    interval.feed
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.feed if entry_interval is not None else None
                 ),
                 interval_market_coverage=(
-                    interval.market_coverage
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.market_coverage if entry_interval is not None else None
                 ),
                 interval_page_hashes=(
-                    interval.page_hashes
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else ()
+                    entry_interval.page_hashes if entry_interval is not None else ()
                 ),
                 interval_event_hashes=(
-                    interval.event_hashes
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else ()
+                    entry_interval.event_hashes if entry_interval is not None else ()
                 ),
                 interval_event_count=(
-                    interval.event_count
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else 0
+                    entry_interval.event_count if entry_interval is not None else 0
                 ),
                 interval_evidence_hash=(
-                    interval.evidence_hash
-                    if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                    else None
+                    entry_interval.evidence_hash if entry_interval is not None else None
                 ),
-                interval_complete=(
-                    cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                    and interval is not None
-                ),
+                interval_complete=entry_interval is not None,
             )
             if cursor.lifecycle.state in {
                 ShadowPlanState.OPEN,
