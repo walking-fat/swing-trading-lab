@@ -42,7 +42,6 @@ from swing_trading_assistant.strategy.shadow_challenger import (
 )
 
 if TYPE_CHECKING:
-    from swing_trading_assistant.strategy.shadow_planning_replay import verify_planning_run
     from swing_trading_assistant.strategy.shadow_repository import (
         PostgresShadowChallengerRepository,
         QualifiedShadowPromotion,
@@ -70,6 +69,7 @@ def qualified_for_promotion(
     now: datetime,
 ) -> QualifiedShadowPromotion | None:
     """Revalidate a terminal prospective experiment inside the governor's locks."""
+    from swing_trading_assistant.strategy.shadow_planning_replay import verify_planning_run
     from swing_trading_assistant.strategy.shadow_repository import (
         QualifiedShadowPromotion,
         _program_from_row,

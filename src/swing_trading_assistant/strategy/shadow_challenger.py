@@ -1477,6 +1477,67 @@ class ShadowOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class ShadowValuationRequest:
+    """One missing historical price, independent of execution observations."""
+
+    program_id: uuid.UUID
+    instrument_id: uuid.UUID
+    symbol: str
+    point_at: datetime
+
+    def __post_init__(self) -> None:
+        _aware(self.point_at, "valuation point_at")
+        if (
+            self.program_id.int == 0
+            or self.instrument_id.int == 0
+            or not self.symbol
+            or len(self.symbol) > 16
+            or self.symbol != self.symbol.strip().upper()
+        ):
+            raise ValueError("Shadow valuation request identity is invalid.")
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowValuationMark:
+    program_id: uuid.UUID
+    instrument_id: uuid.UUID
+    symbol: str
+    point_at: datetime
+    price: Decimal
+    trade_at: datetime
+    requested_start: datetime
+    requested_end: datetime
+    provider: str
+    feed: str
+    page_hashes: tuple[str, ...]
+    source_hash: str
+    queried_at: datetime
+
+    def __post_init__(self) -> None:
+        ShadowValuationRequest(self.program_id, self.instrument_id, self.symbol, self.point_at)
+        for key in ("trade_at", "requested_start", "requested_end", "queried_at"):
+            _aware(getattr(self, key), f"valuation {key}")
+        _digest(self.source_hash, "valuation source_hash")
+        for page_hash in self.page_hashes:
+            _digest(page_hash, "valuation page_hash")
+        if (
+            not self.price.is_finite()
+            or self.price <= 0
+            or self.requested_start != self.point_at - timedelta(seconds=60)
+            or self.requested_end != self.point_at
+            or not self.requested_start <= self.trade_at <= self.point_at <= self.queried_at
+            or self.provider != "ALPACA_MARKET_DATA"
+            or self.feed not in {"iex", "sip"}
+            or not 0 < len(self.page_hashes) <= 64
+        ):
+            raise ValueError("Shadow historical valuation evidence is invalid.")
+
+    @property
+    def mark_hash(self) -> str:
+        return _hash(asdict(self))
+
+
+@dataclass(frozen=True, slots=True)
 class ShadowEquityPoint:
     observed_at: datetime
     equity: Decimal
@@ -1779,8 +1840,7 @@ def _cohort_metrics(
     portfolio_return = (
         None
         if len(equity_curve) < 2
-        else (equity_curve[-1].equity - equity_curve[0].equity)
-        / equity_curve[0].equity
+        else (equity_curve[-1].equity - equity_curve[0].equity) / equity_curve[0].equity
     )
     return {
         "trades": len(values),

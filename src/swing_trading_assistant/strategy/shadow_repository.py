@@ -46,6 +46,8 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowPromotionAssessment,
     ShadowPromotionContext,
     ShadowRawCycleFacts,
+    ShadowValuationMark,
+    ShadowValuationRequest,
     apply_shadow_observation,
     capture_shadow_cycle_observation,
     nominate_shadow_program,
@@ -78,6 +80,94 @@ def _json_datetime(value: object) -> datetime:
     return parsed.astimezone(UTC)
 
 
+def _equity_point_plan_states(
+    *,
+    program: FrozenShadowProgram,
+    evidence_cutoff: datetime,
+    market_rows: tuple[Mapping[str, Any], ...],
+    plan_rows: tuple[Mapping[str, Any], ...],
+    event_rows: tuple[Mapping[str, Any], ...],
+    observation_rows: tuple[Mapping[str, Any], ...],
+) -> dict[
+    datetime,
+    tuple[tuple[Mapping[str, Any], Mapping[str, Any] | None], ...],
+]:
+    """Share exact historical portfolio points between mark collection and replay."""
+    events_by_plan: dict[uuid.UUID, list[tuple[datetime, Mapping[str, Any]]]] = {}
+    cutoffs = {
+        program.frozen_at,
+        evidence_cutoff,
+        *(row["close_at"] for row in market_rows),
+        *(row["evidence_cutoff_at"] for row in observation_rows),
+    }
+    for event in event_rows:
+        if event["occurred_at"] > evidence_cutoff:
+            continue
+        data = event["event_data"]
+        if not isinstance(data, Mapping):
+            raise ValueError("Shadow equity lifecycle evidence is malformed.")
+        raw_cutoff = data.get("last_evidence_cutoff_at")
+        effective_at = event["occurred_at"] if raw_cutoff is None else _json_datetime(raw_cutoff)
+        events_by_plan.setdefault(event["shadow_plan_id"], []).append((effective_at, event))
+        if event["state"] in {"OPEN", "REDUCED", "CLOSED"}:
+            cutoffs.add(effective_at)
+    result: dict[
+        datetime,
+        tuple[tuple[Mapping[str, Any], Mapping[str, Any] | None], ...],
+    ] = {}
+    for point_at in sorted(
+        point for point in cutoffs if program.frozen_at <= point <= evidence_cutoff
+    ):
+        point_plans: list[tuple[Mapping[str, Any], Mapping[str, Any] | None]] = []
+        for plan in plan_rows:
+            if plan["created_at"] > point_at:
+                continue
+            available = (
+                (effective_at, event)
+                for effective_at, event in events_by_plan.get(plan["id"], ())
+                if effective_at <= point_at
+            )
+            latest = max(
+                available,
+                key=lambda item: (item[0], item[1]["sequence"]),
+                default=None,
+            )
+            point_plans.append((plan, None if latest is None else latest[1]))
+        result[point_at] = tuple(point_plans)
+    return result
+
+
+def _validated_valuation_mark(
+    row: Mapping[str, Any],
+    *,
+    program: FrozenShadowProgram,
+    evidence_cutoff: datetime,
+) -> ShadowValuationMark:
+    """Decode typed or JSON evidence and recheck its immutable identity."""
+    mark = ShadowValuationMark(
+        program_id=uuid.UUID(str(row["program_id"])),
+        instrument_id=uuid.UUID(str(row["instrument_id"])),
+        symbol=str(row["symbol"]),
+        point_at=_json_datetime(row["point_at"]),
+        price=Decimal(str(row["price"])),
+        trade_at=_json_datetime(row["trade_at"]),
+        requested_start=_json_datetime(row["requested_start"]),
+        requested_end=_json_datetime(row["requested_end"]),
+        provider=str(row["provider"]),
+        feed=str(row["feed"]),
+        page_hashes=tuple(row["page_hashes"]),
+        source_hash=str(row["source_hash"]),
+        queried_at=_json_datetime(row["queried_at"]),
+    )
+    if (
+        mark.program_id != program.id
+        or mark.queried_at > evidence_cutoff
+        or mark.mark_hash != row["mark_hash"]
+    ):
+        raise ValueError("Shadow valuation identity, cutoff or hash mismatch.")
+    return mark
+
+
 def _build_equity_curves(
     *,
     program: FrozenShadowProgram,
@@ -87,24 +177,23 @@ def _build_equity_curves(
     event_rows: tuple[Mapping[str, Any], ...],
     observation_rows: tuple[Mapping[str, Any], ...],
     mark_rows: tuple[Mapping[str, Any], ...],
+    valuation_rows: tuple[Mapping[str, Any], ...] = (),
 ) -> tuple[tuple[ShadowEquityPoint, ...], tuple[ShadowEquityPoint, ...]]:
     """Calculate paired point-in-time cohort equity from immutable sources."""
     market_by_close = {row["close_at"]: row for row in market_rows}
-    cutoffs = tuple(
-        sorted(
-            {
-                program.frozen_at,
-                evidence_cutoff,
-                *(row["close_at"] for row in market_rows),
-                *(row["evidence_cutoff_at"] for row in observation_rows),
-            }
+    try:
+        point_plans = _equity_point_plan_states(
+            program=program,
+            evidence_cutoff=evidence_cutoff,
+            market_rows=market_rows,
+            plan_rows=plan_rows,
+            event_rows=event_rows,
+            observation_rows=observation_rows,
         )
-    )
-    if len(cutoffs) < 2:
+    except ValueError:
         return (), ()
-    events_by_plan: dict[uuid.UUID, list[Mapping[str, Any]]] = {}
-    for row in event_rows:
-        events_by_plan.setdefault(row["shadow_plan_id"], []).append(row)
+    if len(point_plans) < 2:
+        return (), ()
     observations: dict[tuple[uuid.UUID, datetime], Mapping[str, Any]] = {}
     for row in observation_rows:
         key = (row["shadow_plan_id"], row["evidence_cutoff_at"])
@@ -112,24 +201,15 @@ def _build_equity_curves(
             return (), ()
         observations[key] = row
     marks = {(row["instrument_id"], row["session_date"]): row for row in mark_rows}
-    plans = {
-        cohort: tuple(row for row in plan_rows if row["cohort"] == cohort.value)
-        for cohort in ShadowCohort
-    }
-
-    def latest_event(plan_id: uuid.UUID, point_at: datetime) -> Mapping[str, Any] | None:
-        selected: Mapping[str, Any] | None = None
-        for event in events_by_plan.get(plan_id, []):
-            event_data = event["event_data"]
-            if not isinstance(event_data, Mapping):
-                return None
-            raw_cutoff = event_data.get("last_evidence_cutoff_at")
-            effective_at = (
-                event["occurred_at"] if raw_cutoff is None else _json_datetime(raw_cutoff)
-            )
-            if effective_at <= point_at:
-                selected = event
-        return selected
+    try:
+        valuations = {
+            (uuid.UUID(str(row["instrument_id"])), _json_datetime(row["point_at"])): row
+            for row in valuation_rows
+        }
+    except (KeyError, TypeError, ValueError):
+        return (), ()
+    if len(valuations) != len(valuation_rows):
+        return (), ()
 
     def curve_for(cohort: ShadowCohort) -> tuple[ShadowEquityPoint, ...]:
         curve: list[ShadowEquityPoint] = [
@@ -139,15 +219,16 @@ def _build_equity_curves(
                 source_hash=program.initial_checkpoint_hash,
             )
         ]
-        for point_at in cutoffs[1:]:
+        for point_at, states in point_plans.items():
+            if point_at == program.frozen_at:
+                continue
             realized_pnl = Decimal("0")
             unrealized_pnl = Decimal("0")
             components: list[dict[str, object]] = []
             session_row = market_by_close.get(point_at)
-            for plan in plans[cohort]:
-                if plan["created_at"] > point_at:
+            for plan, event in states:
+                if plan["cohort"] != cohort.value:
                     continue
-                event = latest_event(plan["id"], point_at)
                 state = "WAITING" if event is None else str(event["state"])
                 event_hash = None if event is None else str(event["event_hash"])
                 event_data = {} if event is None else event["event_data"]
@@ -172,11 +253,12 @@ def _build_equity_curves(
                     entry_price = Decimal(str(entry_price_raw))
                     remaining = int(remaining_raw)
                     exact_observation = observations.get((plan["id"], point_at))
-                    if exact_observation is None:
-                        return ()
+                    observation_hash: object = None
+                    interval_evidence_hash: object = None
                     if session_row is not None:
                         if (
-                            exact_observation["interval_complete"] is not True
+                            exact_observation is None
+                            or exact_observation["interval_complete"] is not True
                             or exact_observation["interval_evidence_hash"] is None
                         ):
                             return ()
@@ -186,13 +268,34 @@ def _build_equity_curves(
                         mark_price = Decimal(str(mark["close"]))
                         mark_hash = str(mark["raw_content_hash"])
                         mark_source_at = mark["source_at"]
-                    else:
+                    elif exact_observation is not None:
                         activation = exact_observation["activation_snapshot"]
                         if not isinstance(activation, Mapping):
                             return ()
                         mark_price = Decimal(str(activation["last_trade"]))
                         mark_hash = str(exact_observation["observation_hash"])
                         mark_source_at = activation["last_trade_at"]
+                    else:
+                        # An unrelated plan may change at a different second.
+                        # Its portfolio point needs an actual historical price,
+                        # never a carried mark from a previous 16-minute cycle.
+                        valuation = valuations.get((plan["instrument_id"], point_at))
+                        if valuation is None:
+                            return ()
+                        try:
+                            validated = _validated_valuation_mark(
+                                valuation, program=program, evidence_cutoff=evidence_cutoff
+                            )
+                        except (ArithmeticError, KeyError, TypeError, ValueError):
+                            return ()
+                        if validated.symbol != plan.get("symbol", validated.symbol):
+                            return ()
+                        mark_price = validated.price
+                        mark_hash = validated.mark_hash
+                        mark_source_at = validated.trade_at
+                    if exact_observation is not None:
+                        observation_hash = exact_observation["observation_hash"]
+                        interval_evidence_hash = exact_observation["interval_evidence_hash"]
                     unrealized_pnl += Decimal(remaining) * (mark_price - entry_price)
                     component.update(
                         {
@@ -201,8 +304,8 @@ def _build_equity_curves(
                             "mark_price": mark_price,
                             "mark_hash": mark_hash,
                             "mark_source_at": mark_source_at,
-                            "observation_hash": exact_observation["observation_hash"],
-                            "interval_evidence_hash": exact_observation["interval_evidence_hash"],
+                            "observation_hash": observation_hash,
+                            "interval_evidence_hash": interval_evidence_hash,
                         }
                     )
                 components.append(component)
@@ -269,6 +372,21 @@ def _entry_interval_from_row(row: Mapping[str, Any]) -> dict[str, Any]:
         if key in values:
             values[key] = tuple(values[key])
     return values
+
+
+def _valuation_snapshot_from_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    snapshot = row["mark_snapshot"]
+    if not isinstance(snapshot, Mapping) or any(
+        str(snapshot.get(key)) != str(row[key]) for key in ("program_id", "instrument_id")
+    ):
+        raise ValueError("Shadow valuation identity differs from its stored snapshot.")
+    if any(
+        _json_datetime(snapshot.get(key)) != row[key] for key in ("point_at", "queried_at")
+    ):
+        raise ValueError("Shadow valuation timestamps differ from their stored snapshot.")
+    if row["id"] != uuid.uuid5(uuid.NAMESPACE_URL, row["mark_hash"]):
+        raise ValueError("Shadow valuation identifier differs from its evidence hash.")
+    return {**snapshot, "mark_hash": row["mark_hash"]}
 
 
 def _facts_from_raw_row(row: Mapping[str, Any]) -> ShadowRawCycleFacts:
@@ -1201,12 +1319,100 @@ class PostgresShadowChallengerRepository:
         cutoff: datetime,
         session: Session | None = None,
     ) -> tuple[tuple[ShadowEquityPoint, ...], tuple[ShadowEquityPoint, ...]]:
-        """Rebuild synchronized BASE/CHALLENGER portfolio MTM curves.
+        """Rebuild equity only from exact observations or frozen historical marks."""
+        with self._factory() if session is None else nullcontext(session) as db_session:
+            inputs = self._equity_inputs(program_id=program_id, cutoff=cutoff, session=db_session)
+            if inputs is None:
+                return (), ()
+            rows = db_session.execute(
+                text("""
+                    SELECT * FROM paper_shadow_challenger_valuation_marks
+                    WHERE program_id=:id AND queried_at <= :cutoff AND point_at <= :cutoff
+                    ORDER BY point_at, instrument_id
+                """),
+                {"id": program_id, "cutoff": cutoff},
+            ).mappings()
+            marks = tuple(_valuation_snapshot_from_row(dict(row)) for row in rows)
+        return _build_equity_curves(
+            **inputs,
+            valuation_rows=marks,
+        )
 
-        Every open position needs an exact observation at each intraday cohort
-        cutoff and complete interval evidence at each session close. Missing
-        evidence returns empty curves so promotion fails closed.
-        """
+    def pending_valuation_requests(self, *, now: datetime) -> tuple[ShadowValuationRequest, ...]:
+        """Recover missing historical marks even after execution plans are terminal."""
+        program = self.active_program()
+        if program is None:
+            return ()
+        with self._factory() as session:
+            inputs = self._equity_inputs(program_id=program.id, cutoff=now, session=session)
+            if inputs is None:
+                return ()
+            existing = {
+                (row["instrument_id"], row["point_at"])
+                for row in session.execute(
+                    text("""SELECT instrument_id, point_at
+                            FROM paper_shadow_challenger_valuation_marks
+                            WHERE program_id=:id"""),
+                    {"id": program.id},
+                ).mappings()
+            }
+        observations = {
+            (row["shadow_plan_id"], row["evidence_cutoff_at"])
+            for row in inputs["observation_rows"]
+        }
+        closes = {row["close_at"] for row in inputs["market_rows"]}
+        # The moving assessment cutoff is not a durable risk point. It is only
+        # markable when a persisted observation already identifies that time.
+        durable_points = {point for _, point in observations}
+        for row in inputs["event_rows"]:
+            value = row["event_data"].get("last_evidence_cutoff_at")
+            durable_points.add(row["occurred_at"] if value is None else _json_datetime(value))
+        states = _equity_point_plan_states(
+            **{key: value for key, value in inputs.items() if key != "mark_rows"}
+        )
+        requests: dict[tuple[uuid.UUID, datetime], ShadowValuationRequest] = {}
+        for point, plans in states.items():
+            if point in closes or point not in durable_points:
+                continue
+            for plan, event in plans:
+                if event is None or event["state"] not in {"OPEN", "REDUCED"}:
+                    continue
+                key = (plan["instrument_id"], point)
+                if (plan["id"], point) in observations or key in existing:
+                    continue
+                requests[key] = ShadowValuationRequest(
+                    program_id=program.id, instrument_id=plan["instrument_id"],
+                    symbol=plan["symbol"], point_at=point,
+                )
+        return tuple(sorted(requests.values(), key=lambda item: (item.point_at, item.symbol)))
+
+    def append_valuation_mark(self, mark: ShadowValuationMark) -> bool:
+        """Freeze a source-bound valuation without advancing an execution state."""
+        with self._factory.begin() as session:
+            inserted = session.execute(
+                text("""
+                    INSERT INTO paper_shadow_challenger_valuation_marks
+                      (id, program_id, instrument_id, point_at, queried_at,
+                       mark_hash, mark_snapshot)
+                    VALUES (:id, :program_id, :instrument_id, :point_at, :queried_at,
+                            :mark_hash, CAST(:snapshot AS jsonb))
+                    ON CONFLICT (program_id, instrument_id, point_at) DO NOTHING RETURNING id
+                """),
+                {"id": uuid.uuid5(uuid.NAMESPACE_URL, mark.mark_hash),
+                 "program_id": mark.program_id, "instrument_id": mark.instrument_id,
+                 "point_at": mark.point_at, "queried_at": mark.queried_at,
+                 "mark_hash": mark.mark_hash, "snapshot": _json(asdict(mark))},
+            ).scalar_one_or_none()
+        return inserted is not None
+
+    def _equity_inputs(
+        self,
+        *,
+        program_id: uuid.UUID,
+        cutoff: datetime,
+        session: Session | None = None,
+    ) -> dict[str, Any] | None:
+        """Load the same point-in-time inputs for valuation discovery and replay."""
         if cutoff.tzinfo is None or cutoff.utcoffset() is None:
             raise ValueError("Shadow equity-curve cutoff must be timezone-aware.")
         current = cutoff.astimezone(UTC)
@@ -1221,7 +1427,7 @@ class PostgresShadowChallengerRepository:
                 .one_or_none()
             )
             if program_row is None:
-                return (), ()
+                return None
             program = _program_from_row(dict(program_row))
             market_rows = tuple(
                 db_session.execute(
@@ -1241,7 +1447,7 @@ class PostgresShadowChallengerRepository:
                 db_session.execute(
                     text(
                         """
-                        SELECT plan.id, plan.cohort, plan.created_at,
+                        SELECT plan.id, plan.cohort, plan.created_at, plan.symbol,
                                evaluation.instrument_id
                         FROM paper_shadow_challenger_plans plan
                         JOIN paper_shadow_challenger_evaluations evaluation
@@ -1334,15 +1540,15 @@ class PostgresShadowChallengerRepository:
                     {"started": program.holdout_started_on, "cutoff": current},
                 ).mappings()
             )
-        return _build_equity_curves(
-            program=program,
-            evidence_cutoff=current,
-            market_rows=tuple(dict(row) for row in market_rows),
-            plan_rows=tuple(dict(row) for row in plan_rows),
-            event_rows=tuple(dict(row) for row in event_rows),
-            observation_rows=tuple(dict(row) for row in observation_rows),
-            mark_rows=tuple(dict(row) for row in mark_rows),
-        )
+        return {
+            "program": program,
+            "evidence_cutoff": current,
+            "market_rows": tuple(dict(row) for row in market_rows),
+            "plan_rows": tuple(dict(row) for row in plan_rows),
+            "event_rows": tuple(dict(row) for row in event_rows),
+            "observation_rows": tuple(dict(row) for row in observation_rows),
+            "mark_rows": tuple(dict(row) for row in mark_rows),
+        }
 
     def assessment_input(
         self, *, program_id: uuid.UUID, now: datetime, session: Session | None = None

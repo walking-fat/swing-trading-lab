@@ -37,6 +37,8 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowPlanningRun,
     ShadowPlanState,
     ShadowRawCycleFacts,
+    ShadowValuationMark,
+    ShadowValuationRequest,
     shadow_interval_evidence_hash,
     shadow_plan_id,
     shadow_program_id,
@@ -139,8 +141,7 @@ def _plan() -> ShadowPlan:
             symbol="XYZ",
             bucket="core_technology",
             sessions=tuple(
-                (date(2026, 1, 1) + timedelta(days=index)).isoformat()
-                for index in range(61)
+                (date(2026, 1, 1) + timedelta(days=index)).isoformat() for index in range(61)
             ),
             closes=tuple(Decimal(100 + index) for index in range(61)),
             bar_content_hashes=tuple(f"{index:064x}" for index in range(61)),
@@ -149,6 +150,14 @@ def _plan() -> ShadowPlan:
 
 
 class _Repository:
+    def pending_valuation_requests(self, *, now: datetime) -> tuple[ShadowValuationRequest, ...]:
+        del now
+        return ()
+
+    def append_valuation_mark(self, mark: ShadowValuationMark) -> bool:
+        del mark
+        return True
+
     def __init__(
         self,
         plans: tuple[ShadowPlan, ...],
@@ -204,10 +213,7 @@ class _Repository:
             ShadowPlanState.INCOMPLETE,
         }:
             return ()
-        return tuple(
-            ShadowCycleCursor(plan=plan, lifecycle=self.lifecycle)
-            for plan in self.plans
-        )
+        return tuple(ShadowCycleCursor(plan=plan, lifecycle=self.lifecycle) for plan in self.plans)
 
     def expire_waiting_plans(self, *, now: datetime) -> int:
         del now
@@ -237,9 +243,7 @@ class _Repository:
         self.pending_cycles.append(pending)
         return pending
 
-    def pending_settlements(
-        self, *, now: datetime
-    ) -> tuple[ShadowPendingSettlement, ...]:
+    def pending_settlements(self, *, now: datetime) -> tuple[ShadowPendingSettlement, ...]:
         del now
         return tuple(self.pending_cycles)
 
@@ -274,9 +278,7 @@ class _Repository:
             self.finalized = True
         return self.lifecycle
 
-    def assessment_input(
-        self, *, program_id: uuid.UUID, now: datetime
-    ) -> None:
+    def assessment_input(self, *, program_id: uuid.UUID, now: datetime) -> None:
         del program_id, now
         return None
 
@@ -289,9 +291,7 @@ class _Contexts:
     def __init__(self, context: ShadowPlanCycleContext | None) -> None:
         self.context = context
 
-    def context_for_plan(
-        self, *, plan: ShadowPlan, now: datetime
-    ) -> ShadowPlanCycleContext | None:
+    def context_for_plan(self, *, plan: ShadowPlan, now: datetime) -> ShadowPlanCycleContext | None:
         del plan, now
         return self.context
 
@@ -301,9 +301,7 @@ class _TimestampContexts:
         self.event_deadline = event_deadline
         self.calls: list[datetime] = []
 
-    def context_for_plan(
-        self, *, plan: ShadowPlan, now: datetime
-    ) -> ShadowPlanCycleContext:
+    def context_for_plan(self, *, plan: ShadowPlan, now: datetime) -> ShadowPlanCycleContext:
         del plan
         self.calls.append(now)
         return ShadowPlanCycleContext(
@@ -325,15 +323,19 @@ class _Quotes:
         self.snapshot = snapshot
         self.calls = 0
 
-    def activation_snapshots(
-        self, symbols: Sequence[str]
-    ) -> dict[str, AlpacaActivationSnapshot]:
+    def activation_snapshots(self, symbols: Sequence[str]) -> dict[str, AlpacaActivationSnapshot]:
         self.calls += 1
         assert symbols == ("XYZ",)
         return {"XYZ": self.snapshot}
 
 
 class _Intervals:
+    def valuation_marks(
+        self, *, requests: Sequence[ShadowValuationRequest], queried_at: datetime
+    ) -> tuple[ShadowValuationMark, ...]:
+        del requests, queried_at
+        return ()
+
     def __init__(
         self,
         evidence: ShadowIntervalEvidence | None,
@@ -446,9 +448,7 @@ class _HistoricalMassive:
     ) -> MassiveMinuteBarsResponse:
         assert symbol == "XYZ"
         self.calls.append((start, end))
-        minute_end = (end + timedelta(milliseconds=1)).replace(
-            second=0, microsecond=0
-        )
+        minute_end = (end + timedelta(milliseconds=1)).replace(second=0, microsecond=0)
         starts: list[datetime] = []
         current = start
         while current < minute_end:
@@ -815,9 +815,7 @@ def test_provider_and_runner_capture_nonminute_then_restart_drains_frozen_cutoff
         confirmed_stop=Decimal("95"),
         source_observation_hashes=("a" * 64,),
     )
-    repository = _Repository(
-        (_plan(),), lifecycle=lifecycle, close_on_finalize=True
-    )
+    repository = _Repository((_plan(),), lifecycle=lifecycle, close_on_finalize=True)
     context = ShadowPlanCycleContext(
         market_session=NOW.date(),
         regular_window_started_at=NOW - timedelta(minutes=30),
@@ -862,9 +860,7 @@ def test_provider_and_runner_capture_nonminute_then_restart_drains_frozen_cutoff
     restarted_massive = _HistoricalMassive()
     restarted = ShadowObservationRunner(
         repository=repository,
-        contexts=_Contexts(
-            replace(context, event_eligible=False, mandatory_event_exit_due=True)
-        ),
+        contexts=_Contexts(replace(context, event_eligible=False, mandatory_event_exit_due=True)),
         quotes=_Quotes(_snapshot(observed_at=NOW + timedelta(minutes=16))),
         intervals=ProviderShadowIntervalSource(  # type: ignore[arg-type]
             alpaca=restarted_alpaca,
@@ -888,9 +884,7 @@ def test_provider_and_runner_capture_nonminute_then_restart_drains_frozen_cutoff
     assert settled.mandatory_event_exit_due is False
     assert restarted_alpaca.trade_calls == [(previous_cutoff, NOW)]
     assert restarted_alpaca.quote_calls == [(previous_cutoff, NOW)]
-    assert restarted_massive.calls == [
-        (previous_cutoff, NOW - timedelta(milliseconds=1))
-    ]
+    assert restarted_massive.calls == [(previous_cutoff, NOW - timedelta(milliseconds=1))]
 
 
 def test_missing_consolidated_minute_keeps_one_pending_and_never_completes() -> None:
@@ -1141,23 +1135,17 @@ def test_shadow_context_uses_authoritative_session_and_post_close_settlement() -
     )
 
     regular = source.context_for_plan(plan=_plan(), now=NOW)
-    post_close = source.context_for_plan(
-        plan=_plan(), now=datetime(2026, 9, 8, 20, 20, tzinfo=UTC)
-    )
+    post_close = source.context_for_plan(plan=_plan(), now=datetime(2026, 9, 8, 20, 20, tzinfo=UTC))
 
     assert regular is not None
     assert regular.market_session == date(2026, 9, 8)
-    assert regular.regular_window_started_at == datetime(
-        2026, 9, 8, 13, 30, tzinfo=UTC
-    )
+    assert regular.regular_window_started_at == datetime(2026, 9, 8, 13, 30, tzinfo=UTC)
     assert regular.regular_window_ended_at == datetime(2026, 9, 8, 20, 0, tzinfo=UTC)
     assert regular.event_snapshot_source_at == NOW
     assert regular.event_snapshot_hash is not None
     assert post_close is not None
     assert post_close.market_session == date(2026, 9, 8)
-    assert post_close.event_snapshot_source_at == datetime(
-        2026, 9, 8, 20, 0, tzinfo=UTC
-    )
+    assert post_close.event_snapshot_source_at == datetime(2026, 9, 8, 20, 0, tzinfo=UTC)
     assert post_close.event_snapshot_hash is not None
 
 
@@ -1169,14 +1157,8 @@ def test_shadow_context_writes_nothing_on_holiday_or_after_settlement() -> None:
     )
 
     assert (
-        source.context_for_plan(
-            plan=_plan(), now=datetime(2026, 9, 7, 14, 0, tzinfo=UTC)
-        )
-        is None
+        source.context_for_plan(plan=_plan(), now=datetime(2026, 9, 7, 14, 0, tzinfo=UTC)) is None
     )
     assert (
-        source.context_for_plan(
-            plan=_plan(), now=datetime(2026, 9, 8, 20, 31, tzinfo=UTC)
-        )
-        is None
+        source.context_for_plan(plan=_plan(), now=datetime(2026, 9, 8, 20, 31, tzinfo=UTC)) is None
     )

@@ -11,12 +11,14 @@ from __future__ import annotations
 import hashlib
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Protocol
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.execution.paper import (
@@ -60,6 +62,8 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowPromotionAssessment,
     ShadowPromotionContext,
     ShadowRawCycleFacts,
+    ShadowValuationMark,
+    ShadowValuationRequest,
     assess_shadow_promotion,
     shadow_canonical_json,
     shadow_evaluation_id,
@@ -170,8 +174,7 @@ class ShadowPlanCycleContext:
             if source_at > end or self.event_snapshot_hash is None:
                 raise ValueError("Shadow event snapshot identity is invalid.")
             if len(self.event_snapshot_hash) != 64 or any(
-                character not in "0123456789abcdef"
-                for character in self.event_snapshot_hash
+                character not in "0123456789abcdef" for character in self.event_snapshot_hash
             ):
                 raise ValueError("Shadow event snapshot identity is invalid.")
 
@@ -207,11 +210,15 @@ class ShadowIntervalEvidence:
 
 
 class ShadowRepository(Protocol):
+    def pending_valuation_requests(
+        self, *, now: datetime
+    ) -> tuple[ShadowValuationRequest, ...]: ...
+
+    def append_valuation_mark(self, mark: ShadowValuationMark) -> bool: ...
+
     def next_nomination(self, *, now: datetime) -> ShadowNomination | None: ...
 
-    def nominate_program(
-        self, nomination: ShadowNomination
-    ) -> FrozenShadowProgram | None: ...
+    def nominate_program(self, nomination: ShadowNomination) -> FrozenShadowProgram | None: ...
 
     def active_program(self) -> FrozenShadowProgram | None: ...
 
@@ -249,9 +256,7 @@ class ShadowRepository(Protocol):
         self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
     ) -> ShadowPendingSettlement: ...
 
-    def pending_settlements(
-        self, *, now: datetime
-    ) -> tuple[ShadowPendingSettlement, ...]: ...
+    def pending_settlements(self, *, now: datetime) -> tuple[ShadowPendingSettlement, ...]: ...
 
     def finalize_cycle(
         self,
@@ -280,6 +285,10 @@ class ShadowBatchQuoteSource(Protocol):
 
 
 class ShadowIntervalSource(Protocol):
+    def valuation_marks(
+        self, *, requests: Sequence[ShadowValuationRequest], queried_at: datetime
+    ) -> tuple[ShadowValuationMark, ...]: ...
+
     def realtime_evidence(
         self,
         *,
@@ -307,13 +316,65 @@ class ProviderShadowIntervalSource:
         massive: MassiveClient,
         consolidated_settlement_delay: timedelta = CONSOLIDATED_MINUTE_SETTLEMENT_DELAY,
     ) -> None:
-        if not timedelta(minutes=1) <= consolidated_settlement_delay <= timedelta(
-            minutes=30
-        ):
+        if not timedelta(minutes=1) <= consolidated_settlement_delay <= timedelta(minutes=30):
             raise ValueError("Shadow consolidated settlement delay is invalid.")
         self._alpaca = alpaca
         self._massive = massive
         self._settlement_delay = consolidated_settlement_delay
+
+    def valuation_marks(
+        self, *, requests: Sequence[ShadowValuationRequest], queried_at: datetime
+    ) -> tuple[ShadowValuationMark, ...]:
+        """Read exact historical prices without advancing an execution lifecycle."""
+        if not requests:
+            return ()
+        point = requests[0].point_at
+        symbols = tuple(dict.fromkeys(request.symbol for request in requests))
+        if len(symbols) > MAX_SHADOW_SYMBOLS_PER_CYCLE or any(
+            request.point_at != point for request in requests
+        ):
+            raise ValueError("Shadow valuations require one bounded historical point per batch.")
+        queried = _aware(queried_at, "valuation queried_at")
+        if queried < point:
+            raise ValueError("Shadow valuation cannot query a future point.")
+        start = point - timedelta(seconds=60)
+        response = self._alpaca.interval_trades(symbols, start=start, end=point)
+        if (
+            not response.complete
+            or response.started_at != start
+            or response.ended_at != point
+            or set(response.symbols) != set(symbols)
+            or response.page_count != len(response.page_hashes)
+        ):
+            return ()
+        marks = []
+        for request in requests:
+            trades = response.trades.get(request.symbol, ())
+            if not trades or any(
+                trade.symbol != request.symbol
+                or not start <= _aware(trade.trade_at, "valuation trade_at") <= point
+                for trade in trades
+            ):
+                continue
+            latest = max(trades, key=lambda trade: (trade.trade_at, trade.trade_id))
+            marks.append(
+                ShadowValuationMark(
+                    program_id=request.program_id,
+                    instrument_id=request.instrument_id,
+                    symbol=request.symbol,
+                    point_at=point,
+                    price=latest.price,
+                    trade_at=latest.trade_at,
+                    requested_start=start,
+                    requested_end=point,
+                    provider="ALPACA_MARKET_DATA",
+                    feed=response.feed,
+                    page_hashes=response.page_hashes,
+                    source_hash=response.source_hash,
+                    queried_at=queried,
+                )
+            )
+        return tuple(marks)
 
     def realtime_evidence(
         self,
@@ -329,9 +390,7 @@ class ProviderShadowIntervalSource:
             ShadowPlanState.REDUCED,
         }:
             return None
-        ended_at = min(
-            _completed_minute_boundary(observed), context.regular_window_ended_at
-        )
+        ended_at = min(_completed_minute_boundary(observed), context.regular_window_ended_at)
         started_at = (
             cursor.lifecycle.last_evidence_cutoff_at
             if cursor.lifecycle.last_evidence_cutoff_at is not None
@@ -399,12 +458,8 @@ class ProviderShadowIntervalSource:
         """Read a fixed interval, optionally adding delayed minute coverage."""
         symbol = cursor.plan.paper_plan.symbol
         try:
-            trades = self._alpaca.interval_trades(
-                (symbol,), start=started_at, end=ended_at
-            )
-            quotes = self._alpaca.interval_quotes(
-                (symbol,), start=started_at, end=ended_at
-            )
+            trades = self._alpaca.interval_trades((symbol,), start=started_at, end=ended_at)
+            quotes = self._alpaca.interval_quotes((symbol,), start=started_at, end=ended_at)
         except (AlpacaMarketDataError, ValueError) as error:
             raise ShadowIntervalEvidenceError(
                 "Shadow Alpaca interval evidence is unavailable."
@@ -453,9 +508,7 @@ class ProviderShadowIntervalSource:
             page_hashes = (*page_hashes, minute.response_hash)
             event_hashes = (
                 *event_hashes,
-                _canonical_hash(
-                    {"kind": "CONSOLIDATED_MINUTE", "source_hash": minute.source_hash}
-                ),
+                _canonical_hash({"kind": "CONSOLIDATED_MINUTE", "source_hash": minute.source_hash}),
             )
             event_count += len(minute.bars)
         if not 0 < len(page_hashes) <= 48:
@@ -532,11 +585,7 @@ class PostgresShadowSourceEvaluationReader:
         symbols: tuple[str, ...],
         universe_buckets: Mapping[str, str],
     ) -> Mapping[str, ShadowSourceEvaluation] | None:
-        if (
-            len(symbols) != 100
-            or len(set(symbols)) != 100
-            or set(universe_buckets) != set(symbols)
-        ):
+        if len(symbols) != 100 or len(set(symbols)) != 100 or set(universe_buckets) != set(symbols):
             return None
         with self._factory.begin() as session:
             release_rows = tuple(
@@ -617,9 +666,7 @@ class PostgresShadowSourceEvaluationReader:
             symbol = str(row["symbol"])
             decision_snapshot = row["decision_snapshot"]
             features = (
-                decision_snapshot.get("features")
-                if isinstance(decision_snapshot, dict)
-                else None
+                decision_snapshot.get("features") if isinstance(decision_snapshot, dict) else None
             )
             universe = features.get("universe") if isinstance(features, dict) else None
             if (
@@ -666,9 +713,7 @@ class ShadowClosePlanner:
         if signal_session > program.holdout_planning_ends_on:
             return ShadowClosePlanResult(status="IDLE")
 
-        challenger_parameters = TrendPullbackParameters.from_mapping(
-            program.challenger_parameters
-        )
+        challenger_parameters = TrendPullbackParameters.from_mapping(program.challenger_parameters)
         challenger_release = StrategyRelease(
             strategy_id=program.strategy_id,
             version=f"shadow-{program.challenger_parameter_hash[:20]}",
@@ -698,9 +743,7 @@ class ShadowClosePlanner:
                 planning_policy_hash=program.planning_policy_hash,
                 commitments=commitments,
             )
-            summary = ChampionDailyWorkflow(
-                inputs.source, collector, release=release
-            ).run(
+            summary = ChampionDailyWorkflow(inputs.source, collector, release=release).run(
                 symbols=inputs.symbols,
                 universe_version=inputs.universe_version,
                 universe_buckets=inputs.universe_buckets,
@@ -727,12 +770,9 @@ class ShadowClosePlanner:
             if summary.quarantined or summary.submission_attempted:
                 return ShadowClosePlanResult(status="FAILED_CLOSED")
             ordered_evaluations = tuple(
-                collector.evaluations[symbol]
-                for symbol in sorted(collector.evaluations)
+                collector.evaluations[symbol] for symbol in sorted(collector.evaluations)
             )
-            plans = tuple(
-                sorted(collector.plans, key=lambda plan: plan.selection_rank)
-            )
+            plans = tuple(sorted(collector.plans, key=lambda plan: plan.selection_rank))
             run = ShadowPlanningRun(
                 id=shadow_planning_run_id(
                     program_id=program.id,
@@ -752,9 +792,7 @@ class ShadowClosePlanner:
                 evaluation_hashes=tuple(
                     evaluation.decision_hash for evaluation in ordered_evaluations
                 ),
-                selected_plan_hashes=tuple(
-                    plan.paper_plan.decision_hash for plan in plans
-                ),
+                selected_plan_hashes=tuple(plan.paper_plan.decision_hash for plan in plans),
             )
             self._repository.persist_planning_batch(
                 run=run,
@@ -1049,8 +1087,51 @@ class ShadowObservationRunner:
         self._quotes = quotes
         self._intervals = intervals
         self._clock = clock
+        self._valuation_offset = 0
 
-    def run(
+    def run(self, *, now: datetime, worker: ShadowWorkerEvidence) -> ShadowObservationCycleResult:
+        result = self._run_execution(now=now, worker=worker)
+        # Missing valuation stays pending and blocks equity qualification without
+        # changing the already-completed execution result.
+        with suppress(SQLAlchemyError, ValueError):
+            self._drain_valuations(now=_aware(self._clock(), "valuation query time"))
+        return result
+
+    def _drain_valuations(self, *, now: datetime) -> None:
+        requests = self._repository.pending_valuation_requests(now=now)
+        if not requests or self._intervals is None:
+            return
+        offset = self._valuation_offset % len(requests)
+        requests = (*requests[offset:], *requests[:offset])
+        groups: dict[datetime, list[ShadowValuationRequest]] = {}
+        for request in requests[:MAX_SHADOW_PLANS_PER_CYCLE]:
+            groups.setdefault(request.point_at, []).append(request)
+        batches = 0
+        for group in groups.values():
+            for offset in range(0, len(group), MAX_SHADOW_SYMBOLS_PER_CYCLE):
+                if batches >= 2:
+                    return
+                batches += 1
+                batch = group[offset : offset + MAX_SHADOW_SYMBOLS_PER_CYCLE]
+                self._valuation_offset += len(batch)
+                try:
+                    marks = self._intervals.valuation_marks(requests=batch, queried_at=now)
+                except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError):
+                    continue
+                identities = {
+                    (request.program_id, request.instrument_id, request.symbol, request.point_at)
+                    for request in batch
+                }
+                for mark in marks:
+                    if (
+                        mark.program_id,
+                        mark.instrument_id,
+                        mark.symbol,
+                        mark.point_at,
+                    ) in identities:
+                        self._repository.append_valuation_mark(mark)
+
+    def _run_execution(
         self, *, now: datetime, worker: ShadowWorkerEvidence
     ) -> ShadowObservationCycleResult:
         started_at = _aware(now, "now")
@@ -1062,9 +1143,7 @@ class ShadowObservationRunner:
                 observed=settled,
             )
         if len(cursors) > MAX_SHADOW_PLANS_PER_CYCLE:
-            return ShadowObservationCycleResult(
-                status="FAILED_CLOSED", pending=len(cursors)
-            )
+            return ShadowObservationCycleResult(status="FAILED_CLOSED", pending=len(cursors))
         contexts: dict[uuid.UUID, ShadowPlanCycleContext] = {}
         for cursor in cursors:
             plan = cursor.plan
@@ -1087,8 +1166,7 @@ class ShadowObservationRunner:
         if not actionable:
             return ShadowObservationCycleResult(status="IDLE", pending=len(cursors))
         unsettled_plan_ids = {
-            pending.plan_id
-            for pending in self._repository.pending_settlements(now=started_at)
+            pending.plan_id for pending in self._repository.pending_settlements(now=started_at)
         }
         waiting = tuple(
             cursor
@@ -1096,9 +1174,7 @@ class ShadowObservationRunner:
             if cursor.lifecycle.state is ShadowPlanState.WAITING
             and cursor.plan.id not in unsettled_plan_ids
         )
-        symbols = tuple(
-            dict.fromkeys(cursor.plan.paper_plan.symbol for cursor in waiting)
-        )
+        symbols = tuple(dict.fromkeys(cursor.plan.paper_plan.symbol for cursor in waiting))
         snapshots: dict[str, AlpacaActivationSnapshot] = {}
         batch_incomplete = False
         try:
@@ -1122,9 +1198,7 @@ class ShadowObservationRunner:
                     if set(single) == {symbol}:
                         snapshots[symbol] = single[symbol]
         except (AlpacaMarketDataError, ValueError):
-            return ShadowObservationCycleResult(
-                status="FAILED_CLOSED", pending=len(cursors)
-            )
+            return ShadowObservationCycleResult(status="FAILED_CLOSED", pending=len(cursors))
         interval_evidence: dict[uuid.UUID, ShadowIntervalEvidence] = {}
         interval_incomplete = False
         for cursor in actionable:
@@ -1174,9 +1248,7 @@ class ShadowObservationRunner:
             interval_evidence[cursor.plan.id] = evidence
         received_at = _aware(self._clock(), "shadow receive time")
         if not timedelta(0) <= received_at - started_at <= MAX_SHADOW_RECEIVE_DELAY:
-            return ShadowObservationCycleResult(
-                status="FAILED_CLOSED", pending=len(cursors)
-            )
+            return ShadowObservationCycleResult(status="FAILED_CLOSED", pending=len(cursors))
         observed = 0
         for cursor in actionable:
             plan = cursor.plan
@@ -1193,14 +1265,8 @@ class ShadowObservationRunner:
             interval = interval_evidence.get(plan.id)
             if cursor.lifecycle.state is not ShadowPlanState.WAITING and interval is None:
                 continue
-            snapshot = (
-                snapshots[plan.paper_plan.symbol]
-                if interval is None
-                else interval.snapshot
-            )
-            evidence_cutoff_at = (
-                received_at if interval is None else interval.cutoff_at
-            )
+            snapshot = snapshots[plan.paper_plan.symbol] if interval is None else interval.snapshot
+            evidence_cutoff_at = received_at if interval is None else interval.cutoff_at
             try:
                 activation = _activation_observation(
                     snapshot=snapshot,
@@ -1239,9 +1305,7 @@ class ShadowObservationRunner:
             # Positions freeze raw facts first; only entry evidence is complete
             # at capture time. Delayed position fields are supplied on settlement.
             entry_interval = (
-                interval
-                if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING
-                else None
+                interval if cursor.lifecycle.state is ShadowPlanState.ENTRY_PENDING else None
             )
             facts = ShadowRawCycleFacts(
                 market_session=context.market_session,
@@ -1272,18 +1336,12 @@ class ShadowObservationRunner:
                 interval_low_trade=(
                     entry_interval.low_trade if entry_interval is not None else None
                 ),
-                interval_min_ask=(
-                    entry_interval.min_ask if entry_interval is not None else None
-                ),
+                interval_min_ask=(entry_interval.min_ask if entry_interval is not None else None),
                 interval_min_ask_at=(
                     entry_interval.min_ask_at if entry_interval is not None else None
                 ),
-                interval_provider=(
-                    entry_interval.provider if entry_interval is not None else None
-                ),
-                interval_feed=(
-                    entry_interval.feed if entry_interval is not None else None
-                ),
+                interval_provider=(entry_interval.provider if entry_interval is not None else None),
+                interval_feed=(entry_interval.feed if entry_interval is not None else None),
                 interval_market_coverage=(
                     entry_interval.market_coverage if entry_interval is not None else None
                 ),
@@ -1313,10 +1371,7 @@ class ShadowObservationRunner:
             status=(
                 "FAILED_CLOSED"
                 if (
-                    batch_incomplete
-                    or interval_incomplete
-                    or settlement_incomplete
-                    or not observed
+                    batch_incomplete or interval_incomplete or settlement_incomplete or not observed
                 )
                 else "COMPLETE"
             ),
@@ -1331,8 +1386,7 @@ class ShadowObservationRunner:
         if self._intervals is None:
             return True, 0
         cursors = {
-            cursor.plan.id: cursor
-            for cursor in self._repository.pending_plan_cursors(now=now)
+            cursor.plan.id: cursor for cursor in self._repository.pending_plan_cursors(now=now)
         }
         incomplete = False
         settled = 0
@@ -1435,9 +1489,7 @@ class ShadowAssessmentRunner:
         program = self._repository.active_program()
         if program is None:
             return None
-        assessment_input = self._repository.assessment_input(
-            program_id=program.id, now=current
-        )
+        assessment_input = self._repository.assessment_input(program_id=program.id, now=current)
         if assessment_input is None:
             return None
         outcomes, context = assessment_input
@@ -1470,8 +1522,7 @@ class ShadowGovernanceRunner:
         current = _aware(now, "now")
         nomination = self._repository.next_nomination(now=current)
         nominated = (
-            nomination is not None
-            and self._repository.nominate_program(nomination) is not None
+            nomination is not None and self._repository.nominate_program(nomination) is not None
         )
         expired = self._repository.expire_waiting_plans(now=current)
         assessed = self._assessment.run(now=current) is not None

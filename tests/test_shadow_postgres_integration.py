@@ -15,11 +15,15 @@ from sqlalchemy.orm import sessionmaker
 from test_shadow_qualification import _execution_fixture
 
 from swing_trading_assistant.strategy.shadow_challenger import (
+    ShadowCohort,
     ShadowEvaluation,
     ShadowIntervalSettlementFacts,
     ShadowPlanState,
     ShadowRawCycleFacts,
+    ShadowValuationMark,
+    shadow_evaluation_id,
     shadow_interval_evidence_hash,
+    shadow_plan_id,
 )
 from swing_trading_assistant.strategy.shadow_qualification import (
     ShadowEvidenceError,
@@ -182,7 +186,7 @@ def _interval(start, end, *, delayed=False):
     return values
 
 
-def test_repository_entry_fill_restart_settlement_and_strict_replay() -> None:
+def test_repository_entry_fill_restart_settlement_and_strict_replay(monkeypatch) -> None:
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     with engine.connect() as connection, connection.begin() as transaction:
         plan, observation = _execution_fixture()
@@ -366,5 +370,84 @@ def test_repository_entry_fill_restart_settlement_and_strict_replay() -> None:
                 events=events,
                 claims=claims,
             )
+        # A second, finally canceled cohort plan contributes a legitimate
+        # asynchronous point while the first plan is OPEN. Exercise actual DB
+        # discovery -> immutable mark -> portfolio rebuild, not a permissive fake.
+        other_evaluation = replace(
+            evaluation,
+            id=shadow_evaluation_id(
+                program_id=plan.program.id, cohort=ShadowCohort.CHALLENGER,
+                instrument_id=evaluation.instrument_id, signal_session=evaluation.signal_session,
+            ),
+            cohort=ShadowCohort.CHALLENGER,
+            parameter_hash=plan.program.challenger_parameter_hash,
+        )
+        other_plan = replace(
+            plan,
+            id=shadow_plan_id(
+                program_id=plan.program.id, cohort=ShadowCohort.CHALLENGER,
+                decision_hash=plan.paper_plan.decision_hash,
+            ),
+            cohort=ShadowCohort.CHALLENGER,
+            parameter_hash=plan.program.challenger_parameter_hash,
+            source_evaluation_id=other_evaluation.id,
+        )
+        assert repository.append_evaluation(
+            other_evaluation, created_at=plan.program.frozen_at + timedelta(seconds=1)
+        )
+        assert repository.append_plan(
+            other_plan, created_at=plan.program.frozen_at + timedelta(seconds=2)
+        )
+        middle = fill_at + timedelta(seconds=30)
+        companion = replace(
+            base, evidence_cutoff_at=middle, received_at=middle + timedelta(seconds=1),
+            activation=replace(
+                base.activation, observed_at=middle, quote_at=middle, last_trade_at=middle,
+            ),
+        )
+        assert repository.append_cycle_facts(
+            plan_id=other_plan.id, facts=companion
+        ).state is ShadowPlanState.WAITING
+        assert repository.append_cycle_facts(
+            plan_id=other_plan.id,
+            facts=replace(
+                companion, evidence_cutoff_at=cutoff,
+                received_at=cutoff + timedelta(seconds=1),
+                activation=replace(
+                    companion.activation, observed_at=cutoff, quote_at=cutoff,
+                    last_trade_at=cutoff, last_trade=Decimal("101"),
+                    bid=Decimal("100.99"), ask=Decimal("101.01"),
+                ),
+            ),
+        ).state is ShadowPlanState.CANCELED
+        assert repository.equity_curves(program_id=plan.program.id, cutoff=settlement_at)[0] == ()
+        # Authority selection is tested separately; all valuation discovery SQL,
+        # lifecycle inputs, mark writes and equity reads below are real.
+        monkeypatch.setattr(repository, "active_program", lambda: plan.program)
+        requests = repository.pending_valuation_requests(now=settlement_at)
+        assert len(requests) == 1 and requests[0].point_at == middle
+        mark = ShadowValuationMark(
+            **asdict(requests[0]), price=Decimal("120"), trade_at=middle - timedelta(seconds=1),
+            requested_start=middle - timedelta(seconds=60), requested_end=middle,
+            provider="ALPACA_MARKET_DATA", feed="iex", page_hashes=("9" * 64,),
+            source_hash="8" * 64, queried_at=settlement_at,
+        )
+        assert repository.append_valuation_mark(mark)
+        assert not repository.append_valuation_mark(mark)
+        assert repository.pending_valuation_requests(now=settlement_at) == ()
+        curves = repository.equity_curves(program_id=plan.program.id, cutoff=settlement_at)
+        assert curves[0] and curves[1]
+        at_middle = next(point for point in curves[0] if point.observed_at == middle)
+        assert at_middle.equity == plan.program.initial_equity + (
+            Decimal(opened.remaining_quantity) * (mark.price - opened.entry_price)
+        )
+        assert repository.equity_curves(
+            program_id=plan.program.id, cutoff=settlement_at - timedelta(microseconds=1)
+        )[0] == ()  # The later-fetched mark cannot rewrite an earlier assessment.
+        with pytest.raises(DBAPIError), connection.begin_nested():
+            connection.execute(text(
+                "UPDATE paper_shadow_challenger_valuation_marks "
+                "SET mark_snapshot='{}'::jsonb WHERE program_id=:id"
+            ), {"id": plan.program.id})
         transaction.rollback()
     engine.dispose()

@@ -42,6 +42,34 @@ def upgrade() -> None:
             existing_nullable=False,
         )
 
+    op.create_table(
+        "paper_shadow_challenger_valuation_marks",
+        sa.Column("id", sa.Uuid(), primary_key=True),
+        sa.Column("program_id", sa.Uuid(), sa.ForeignKey(
+            "paper_shadow_challenger_programs.id", ondelete="RESTRICT"
+        ), nullable=False),
+        sa.Column("instrument_id", sa.Uuid(), sa.ForeignKey(
+            "instruments.id", ondelete="RESTRICT"
+        ), nullable=False),
+        sa.Column("point_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("queried_at", sa.DateTime(timezone=True), nullable=False),
+        sa.Column("mark_hash", sa.String(64), nullable=False, unique=True),
+        sa.Column("mark_snapshot", postgresql.JSONB(), nullable=False),
+        sa.UniqueConstraint("program_id", "instrument_id", "point_at"),
+        sa.CheckConstraint("point_at <= queried_at"),
+        sa.CheckConstraint("mark_hash ~ '^[0-9a-f]{64}$'"),
+        sa.CheckConstraint("jsonb_typeof(mark_snapshot) = 'object'"),
+    )
+    for operation, level, suffix in (
+        ("UPDATE OR DELETE", "ROW", "append_only"),
+        ("TRUNCATE", "STATEMENT", "no_truncate"),
+    ):
+        op.execute(
+            f"CREATE TRIGGER shadow_valuation_marks_{suffix} BEFORE {operation} "
+            "ON paper_shadow_challenger_valuation_marks "
+            f"FOR EACH {level} EXECUTE FUNCTION prevent_m2_journal_mutation()"
+        )
+
 
 def downgrade() -> None:
     raise RuntimeError(
