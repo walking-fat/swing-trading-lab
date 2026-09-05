@@ -32,7 +32,7 @@ EXPECTED_GATES = {
     },
     "governor": {
         "STRATEGY_TRIAL_ENABLED": "true",
-        "STRATEGY_ACTIVATION_ENABLED": "false",
+        "STRATEGY_ACTIVATION_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",

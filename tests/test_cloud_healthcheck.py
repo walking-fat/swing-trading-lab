@@ -36,15 +36,18 @@ def test_planner_cannot_hold_order_submission_authority() -> None:
     )
 
 
-def test_governor_has_database_only_trial_authority() -> None:
+def test_governor_has_paper_activation_but_no_broker_authority() -> None:
     expected = {
         "STRATEGY_TRIAL_ENABLED": "true",
-        "STRATEGY_ACTIVATION_ENABLED": "false",
+        "STRATEGY_ACTIVATION_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",
     }
     assert _gates_match("governor", expected)
+    assert not _gates_match("governor", {**expected, "STRATEGY_ACTIVATION_ENABLED": "false"})
+    assert not _gates_match("governor", {**expected, "LIVE_EXECUTION_ENABLED": "true"})
+    assert not _gates_match("governor", {**expected, "PROVIDER_CONNECTIVITY_ENABLED": "true"})
     assert not _gates_match("governor", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"})
     assert _runtime_report_healthy(
         "governor",
