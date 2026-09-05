@@ -119,6 +119,7 @@ class PaperCyclePreflight:
     bootstrap_clear: bool = False
     broker_observed_at: datetime | None = None
     checkpoint_id: UUID | None = None
+    checkpoint_hash: str | None = None
     known_terminal_recent_orders_snapshot_hash: str | None = None
     recent_order_semantic_snapshot_hash: str | None = None
     known_open_orders_snapshot_hash: str | None = None
@@ -133,11 +134,13 @@ class PaperCyclePreflight:
     reason_codes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
-        if any(
-            not code or len(code) > 96 or not code.isascii()
-            for code in self.reason_codes
-        ):
+        if any(not code or len(code) > 96 or not code.isascii() for code in self.reason_codes):
             raise ValueError("Paper preflight reason codes are invalid.")
+        if self.checkpoint_hash is not None and (
+            len(self.checkpoint_hash) != 64
+            or any(value not in "0123456789abcdef" for value in self.checkpoint_hash)
+        ):
+            raise ValueError("Paper preflight checkpoint hash is invalid.")
 
     @property
     def safe_for_new_entry(self) -> bool:
@@ -500,12 +503,21 @@ class PaperWorkerRuntime:
     exit_observations: PaperExitObservationSource | None = None
     exit_application_workflow: PaperExitApplicationRunner | None = None
     exit_initializer: PaperExitInitializer | None = None
+    shadow_observer: ShadowObservationSource | None = None
     safety: PaperRuntimeSafety = PaperRuntimeSafety()
     close_callback: Callable[[], None] | None = None
 
     def close(self) -> None:
         if self.close_callback is not None:
             self.close_callback()
+
+
+class ShadowObservationSource(Protocol):
+    """Authority-free observer invoked from an already reconciled Paper cycle."""
+
+    def observe(self, *, preflight: PaperCyclePreflight, now: datetime) -> None: ...
+
+    def record_failure(self, *, observed_at: datetime) -> None: ...
 
 
 class WorkerRuntimeFactory(Protocol):
@@ -749,6 +761,8 @@ def _run_paper_cycle(
             )
         gates = _execution_gates(settings, preflight)
 
+    _observe_shadow(runtime=runtime, preflight=preflight, now=now)
+
     if not exit_result.stable:
         return _with_exit_result(
             _report(
@@ -871,12 +885,26 @@ def _run_paper_cycle(
             ),
             exit_result,
         )
+    activation_delay = observation.observed_at - now
+    if not timedelta(0) <= activation_delay <= MAX_PREFLIGHT_AGE:
+        return _with_exit_result(
+            WorkerCycleReport(
+                mode=WorkerMode.PAPER.value,
+                status=WorkerCycleStatus.FAILED_CLOSED.value,
+                reason_codes=("CLAIMED_ACTIVATION_RECEIVE_TIME_INVALID",),
+                recovered_intents=0,
+                claimed_new_intent=True,
+                submission_attempted=False,
+                review_states=(claimed.execution.state.value,),
+            ),
+            exit_result,
+        )
     result = runtime.execution_workflow.activate(
         plan=claimed.plan,
         execution=claimed.execution,
         gates=gates,
         approval=approval,
-        now=now,
+        now=observation.observed_at,
         regular_session_open=preflight.market_session_open,
         activation_observation=observation,
     )
@@ -894,6 +922,24 @@ def _run_paper_cycle(
         ),
         exit_result,
     )
+
+
+def _observe_shadow(
+    *, runtime: PaperWorkerRuntime, preflight: PaperCyclePreflight, now: datetime
+) -> None:
+    observer = runtime.shadow_observer
+    if observer is None:
+        return
+    try:
+        observer.observe(preflight=preflight, now=now)
+    except Exception:
+        # Shadow evidence grants no execution authority and must never interrupt
+        # the real Paper safety path.  Its concrete adapter durably records the
+        # failure so an evidence outage is visible and remains fail-closed.
+        try:
+            observer.record_failure(observed_at=now)
+        except Exception:
+            return
 
 
 def _run_exit_supervision(
@@ -934,6 +980,7 @@ def _run_exit_supervision(
             statuses.append(ExitApplicationStatus.BLOCKED.value)
             codes.append("EXIT_FACTS_INCOMPLETE_OR_STALE")
             continue
+        observation_now = facts.observation.observed_at
         observation_codes = application.record_broker_observations(
             broker_snapshot=facts.broker_snapshot,
             observed_at=facts.observation.broker_observed_at,
@@ -960,7 +1007,7 @@ def _run_exit_supervision(
                 dispatches=work.dispatches,
                 broker_snapshot=facts.broker_snapshot,
                 gates=gates,
-                now=now,
+                now=observation_now,
             )
             broker_calls += recovered.broker_calls
             if recovered.status is not ExitApplicationStatus.APPLIED:
@@ -982,7 +1029,7 @@ def _run_exit_supervision(
             transition=transition,
             broker_snapshot=facts.broker_snapshot,
             gates=gates,
-            now=now,
+            now=observation_now,
         )
         broker_calls += applied.broker_calls
         states[-1] = applied.exit.phase.value
@@ -1026,15 +1073,17 @@ def _exit_facts_are_current(
         or not snapshot.complete
     ):
         return False
+    receive_delay = observation.observed_at - now
+    if not timedelta(0) <= receive_delay <= MAX_PREFLIGHT_AGE:
+        return False
     for observed_at in (
-        observation.observed_at,
         observation.broker_observed_at,
         snapshot.observed_at,
         observation.last_trade_at,
     ):
         if observed_at.tzinfo is None or observed_at.utcoffset() is None:
             return False
-        age = now - observed_at
+        age = observation.observed_at - observed_at
         if not timedelta(0) <= age <= MAX_EXIT_FACT_AGE:
             return False
     return True
@@ -1142,9 +1191,7 @@ def _preflight_reason_codes(preflight: PaperCyclePreflight, now: datetime) -> tu
     reasons: list[str] = []
     if not preflight.account_complete:
         reasons.append("ACCOUNT_SNAPSHOT_INCOMPLETE")
-    if not preflight.account_eligible or paper_account_policy_reason_codes(
-        preflight.account
-    ):
+    if not preflight.account_eligible or paper_account_policy_reason_codes(preflight.account):
         reasons.append("ACCOUNT_POLICY_BLOCKED")
     if not preflight.market_session_open:
         reasons.append("MARKET_SESSION_CLOSED")
@@ -1206,12 +1253,17 @@ def run_worker_loop(
     if poll_seconds <= 0:
         raise ValueError("poll_seconds must be positive.")
     completed = 0
-    while max_cycles is None or completed < max_cycles:
-        report = run_worker_cycle(settings=settings, factory=factory, now=clock())
-        emit(json.dumps(asdict(report), sort_keys=True))
-        completed += 1
-        if max_cycles is None or completed < max_cycles:
-            sleep(poll_seconds)
+    try:
+        while max_cycles is None or completed < max_cycles:
+            report = run_worker_cycle(settings=settings, factory=factory, now=clock())
+            emit(json.dumps(asdict(report), sort_keys=True))
+            completed += 1
+            if max_cycles is None or completed < max_cycles:
+                sleep(poll_seconds)
+    finally:
+        close = getattr(factory, "close", None)
+        if callable(close):
+            close()
 
 
 def main() -> None:

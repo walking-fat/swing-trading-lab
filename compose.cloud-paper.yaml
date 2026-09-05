@@ -47,7 +47,7 @@ services:
   governor:
     environment:
       STRATEGY_TRIAL_ENABLED: "true"
-      STRATEGY_ACTIVATION_ENABLED: "true"
+      STRATEGY_ACTIVATION_ENABLED: "false"
       STRATEGY_TRIAL_POLL_SECONDS: "900"
       ADVISOR_ANALYSIS_ENABLED: "false"
       OPENAI_RESEARCH_ENABLED: "false"

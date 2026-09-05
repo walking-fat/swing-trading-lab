@@ -2,6 +2,10 @@
 
 from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
+    AlpacaIntervalQuote,
+    AlpacaIntervalQuotes,
+    AlpacaIntervalTrade,
+    AlpacaIntervalTrades,
     AlpacaMarketDataClient,
     AlpacaMarketDataError,
 )
@@ -16,6 +20,8 @@ from swing_trading_assistant.providers.massive import (
     MassiveDailyBarsResponse,
     MassiveError,
     MassiveFullMarketSnapshotResponse,
+    MassiveMinuteBar,
+    MassiveMinuteBarsResponse,
     MassiveTickerProfile,
     MassiveTickerReferenceResponse,
     MassiveTickerType,
@@ -23,6 +29,10 @@ from swing_trading_assistant.providers.massive import (
 
 __all__ = [
     "AlpacaActivationSnapshot",
+    "AlpacaIntervalQuote",
+    "AlpacaIntervalQuotes",
+    "AlpacaIntervalTrade",
+    "AlpacaIntervalTrades",
     "AlpacaMarketDataClient",
     "AlpacaMarketDataError",
     "AlphaVantageEarningsClient",
@@ -33,6 +43,8 @@ __all__ = [
     "MassiveDailyBarsResponse",
     "MassiveError",
     "MassiveFullMarketSnapshotResponse",
+    "MassiveMinuteBar",
+    "MassiveMinuteBarsResponse",
     "MassiveTickerProfile",
     "MassiveTickerReferenceResponse",
     "MassiveTickerType",

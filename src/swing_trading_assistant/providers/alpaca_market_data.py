@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -28,6 +31,67 @@ class AlpacaActivationSnapshot:
     trade_at: datetime
     quote_conditions: tuple[str, ...]
     trade_conditions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class AlpacaIntervalTrade:
+    symbol: str
+    trade_id: int
+    exchange: str
+    price: Decimal
+    size: int
+    trade_at: datetime
+    conditions: tuple[str, ...]
+    tape: str
+
+
+@dataclass(frozen=True, slots=True)
+class AlpacaIntervalTrades:
+    """Completely paginated inclusive interval from one pinned Alpaca feed."""
+
+    symbols: tuple[str, ...]
+    feed: str
+    started_at: datetime
+    ended_at: datetime
+    trades: dict[str, tuple[AlpacaIntervalTrade, ...]]
+    page_count: int
+    page_hashes: tuple[str, ...]
+    source_hash: str
+    complete: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class AlpacaIntervalQuote:
+    symbol: str
+    ask_exchange: str
+    ask: Decimal
+    ask_size: int
+    bid_exchange: str
+    bid: Decimal
+    bid_size: int
+    quote_at: datetime
+    conditions: tuple[str, ...]
+    tape: str
+
+
+@dataclass(frozen=True, slots=True)
+class AlpacaIntervalQuotes:
+    """Completely paginated inclusive quote interval from one pinned Alpaca feed."""
+
+    symbols: tuple[str, ...]
+    feed: str
+    started_at: datetime
+    ended_at: datetime
+    quotes: dict[str, tuple[AlpacaIntervalQuote, ...]]
+    page_count: int
+    page_hashes: tuple[str, ...]
+    source_hash: str
+    complete: bool = True
+
+
+_MAX_INTERVAL = timedelta(days=1)
+_MAX_INTERVAL_PAGES = 64
+_INTERVAL_PAGE_SIZE = 10_000
 
 
 class AlpacaMarketDataClient:
@@ -68,11 +132,312 @@ class AlpacaMarketDataClient:
         normalized_symbol = symbol.strip().upper()
         if not _SYMBOL.fullmatch(normalized_symbol):
             raise ValueError("Invalid equity symbol.")
-        try:
-            response = self._client.get(
-                f"/v2/stocks/{normalized_symbol}/snapshot",
-                params={"feed": self._feed, "currency": "USD"},
+        payload = self._request_payload(
+            f"/v2/stocks/{normalized_symbol}/snapshot",
+            params={"feed": self._feed, "currency": "USD"},
+        )
+        return _parse_snapshot(payload, symbol=normalized_symbol, feed=self._feed)
+
+    def activation_snapshots(self, symbols: Sequence[str]) -> dict[str, AlpacaActivationSnapshot]:
+        """Read one strict, complete multi-symbol activation snapshot.
+
+        A partial provider response is not useful as execution-coverage evidence,
+        so every requested symbol must be present exactly once and fully typed.
+        The single-symbol method remains the final fresh recheck before a claim.
+        """
+        normalized = tuple(symbol.strip().upper() for symbol in symbols)
+        if (
+            not normalized
+            or len(normalized) > 24
+            or len(set(normalized)) != len(normalized)
+            or any(not _SYMBOL.fullmatch(symbol) for symbol in normalized)
+        ):
+            raise ValueError("Batch activation symbols must be 1-24 unique equities.")
+        payload = self._request_payload(
+            "/v2/stocks/snapshots",
+            params={
+                "symbols": ",".join(normalized),
+                "feed": self._feed,
+                "currency": "USD",
+            },
+        )
+        if set(payload) != set(normalized):
+            raise AlpacaMarketDataError("Alpaca batch snapshot response is incomplete.")
+        return {
+            symbol: _parse_snapshot(
+                _object(payload[symbol], symbol), symbol=symbol, feed=self._feed
             )
+            for symbol in normalized
+        }
+
+    def interval_trades(
+        self,
+        symbols: Sequence[str],
+        *,
+        start: datetime,
+        end: datetime,
+    ) -> AlpacaIntervalTrades:
+        """Read every trade in Alpaca's documented inclusive time interval."""
+        normalized = tuple(symbol.strip().upper() for symbol in symbols)
+        started_at = _aware_utc(start, "start")
+        ended_at = _aware_utc(end, "end")
+        if (
+            not normalized
+            or len(normalized) > 24
+            or len(set(normalized)) != len(normalized)
+            or any(not _SYMBOL.fullmatch(symbol) for symbol in normalized)
+            or started_at > ended_at
+            or ended_at - started_at > _MAX_INTERVAL
+        ):
+            raise ValueError("Historical trade interval is invalid.")
+        collected: dict[str, list[AlpacaIntervalTrade]] = {
+            symbol: [] for symbol in normalized
+        }
+        seen_trade_keys: set[tuple[str, int]] = set()
+        seen_page_tokens: set[str] = set()
+        page_token: str | None = None
+        page_count = 0
+        page_hashes: list[str] = []
+        for _ in range(_MAX_INTERVAL_PAGES):
+            params = {
+                "symbols": ",".join(normalized),
+                "start": _rfc3339(started_at),
+                "end": _rfc3339(ended_at),
+                "limit": str(_INTERVAL_PAGE_SIZE),
+                "feed": self._feed,
+                "currency": "USD",
+                "sort": "asc",
+            }
+            if page_token is not None:
+                params["page_token"] = page_token
+            payload = self._request_payload("/v2/stocks/trades", params=params)
+            page_count += 1
+            page_hashes.append(_payload_hash(payload))
+            raw_trades = payload.get("trades")
+            if not isinstance(raw_trades, dict):
+                raise AlpacaMarketDataError("Alpaca historical trades response is invalid.")
+            if any(symbol not in normalized for symbol in raw_trades):
+                raise AlpacaMarketDataError("Alpaca historical trades response is invalid.")
+            for symbol, values in raw_trades.items():
+                if not isinstance(values, list):
+                    raise AlpacaMarketDataError(
+                        "Alpaca historical trades response is invalid."
+                    )
+                for value in values:
+                    trade = _parse_interval_trade(value, symbol=symbol)
+                    if not started_at <= trade.trade_at <= ended_at:
+                        raise AlpacaMarketDataError(
+                            "Alpaca historical trade is outside the requested interval."
+                        )
+                    key = (symbol, trade.trade_id)
+                    if key in seen_trade_keys:
+                        raise AlpacaMarketDataError(
+                            "Alpaca historical trades pagination overlaps."
+                        )
+                    seen_trade_keys.add(key)
+                    collected[symbol].append(trade)
+            next_token = payload.get("next_page_token")
+            if next_token is None:
+                break
+            if (
+                not isinstance(next_token, str)
+                or not next_token
+                or next_token in seen_page_tokens
+            ):
+                raise AlpacaMarketDataError(
+                    "Alpaca historical trades pagination is ambiguous."
+                )
+            seen_page_tokens.add(next_token)
+            page_token = next_token
+        else:
+            raise AlpacaMarketDataError("Alpaca historical trades pagination is incomplete.")
+        ordered: dict[str, tuple[AlpacaIntervalTrade, ...]] = {}
+        for symbol in normalized:
+            values = tuple(collected[symbol])
+            if values != tuple(sorted(values, key=lambda item: (item.trade_at, item.trade_id))):
+                raise AlpacaMarketDataError("Alpaca historical trades are not ordered.")
+            ordered[symbol] = values
+        source = {
+            "schema_version": "alpaca-interval-trades-v1",
+            "symbols": normalized,
+            "feed": self._feed,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "trades": {
+                symbol: [
+                    {
+                        "trade_id": item.trade_id,
+                        "exchange": item.exchange,
+                        "price": str(item.price),
+                        "size": item.size,
+                        "trade_at": item.trade_at,
+                        "conditions": item.conditions,
+                        "tape": item.tape,
+                    }
+                    for item in values
+                ]
+                for symbol, values in ordered.items()
+            },
+            "page_count": page_count,
+            "page_hashes": page_hashes,
+            "complete": True,
+        }
+        source_hash = hashlib.sha256(
+            json.dumps(source, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        return AlpacaIntervalTrades(
+            symbols=normalized,
+            feed=self._feed,
+            started_at=started_at,
+            ended_at=ended_at,
+            trades=ordered,
+            page_count=page_count,
+            page_hashes=tuple(page_hashes),
+            source_hash=source_hash,
+        )
+
+    def interval_quotes(
+        self,
+        symbols: Sequence[str],
+        *,
+        start: datetime,
+        end: datetime,
+    ) -> AlpacaIntervalQuotes:
+        """Read every quote in Alpaca's documented inclusive time interval."""
+        normalized = tuple(symbol.strip().upper() for symbol in symbols)
+        started_at = _aware_utc(start, "start")
+        ended_at = _aware_utc(end, "end")
+        if (
+            not normalized
+            or len(normalized) > 24
+            or len(set(normalized)) != len(normalized)
+            or any(not _SYMBOL.fullmatch(symbol) for symbol in normalized)
+            or started_at > ended_at
+            or ended_at - started_at > _MAX_INTERVAL
+        ):
+            raise ValueError("Historical quote interval is invalid.")
+        collected: dict[str, list[AlpacaIntervalQuote]] = {
+            symbol: [] for symbol in normalized
+        }
+        seen_quote_keys: set[tuple[object, ...]] = set()
+        seen_page_tokens: set[str] = set()
+        page_token: str | None = None
+        page_count = 0
+        page_hashes: list[str] = []
+        for _ in range(_MAX_INTERVAL_PAGES):
+            params = {
+                "symbols": ",".join(normalized),
+                "start": _rfc3339(started_at),
+                "end": _rfc3339(ended_at),
+                "limit": str(_INTERVAL_PAGE_SIZE),
+                "feed": self._feed,
+                "currency": "USD",
+                "sort": "asc",
+            }
+            if page_token is not None:
+                params["page_token"] = page_token
+            payload = self._request_payload("/v2/stocks/quotes", params=params)
+            page_count += 1
+            page_hashes.append(_payload_hash(payload))
+            raw_quotes = payload.get("quotes")
+            if not isinstance(raw_quotes, dict):
+                raise AlpacaMarketDataError("Alpaca historical quotes response is invalid.")
+            if any(symbol not in normalized for symbol in raw_quotes):
+                raise AlpacaMarketDataError("Alpaca historical quotes response is invalid.")
+            for symbol, values in raw_quotes.items():
+                if not isinstance(values, list):
+                    raise AlpacaMarketDataError(
+                        "Alpaca historical quotes response is invalid."
+                    )
+                for value in values:
+                    quote = _parse_interval_quote(value, symbol=symbol)
+                    if not started_at <= quote.quote_at <= ended_at:
+                        raise AlpacaMarketDataError(
+                            "Alpaca historical quote is outside the requested interval."
+                        )
+                    key = (
+                        symbol,
+                        quote.quote_at,
+                        quote.ask_exchange,
+                        quote.ask,
+                        quote.ask_size,
+                        quote.bid_exchange,
+                        quote.bid,
+                        quote.bid_size,
+                        quote.conditions,
+                        quote.tape,
+                    )
+                    if key in seen_quote_keys:
+                        raise AlpacaMarketDataError(
+                            "Alpaca historical quotes pagination overlaps."
+                        )
+                    seen_quote_keys.add(key)
+                    collected[symbol].append(quote)
+            next_token = payload.get("next_page_token")
+            if next_token is None:
+                break
+            if (
+                not isinstance(next_token, str)
+                or not next_token
+                or next_token in seen_page_tokens
+            ):
+                raise AlpacaMarketDataError(
+                    "Alpaca historical quotes pagination is ambiguous."
+                )
+            seen_page_tokens.add(next_token)
+            page_token = next_token
+        else:
+            raise AlpacaMarketDataError("Alpaca historical quotes pagination is incomplete.")
+        ordered: dict[str, tuple[AlpacaIntervalQuote, ...]] = {}
+        for symbol in normalized:
+            values = tuple(collected[symbol])
+            if values != tuple(sorted(values, key=lambda item: item.quote_at)):
+                raise AlpacaMarketDataError("Alpaca historical quotes are not ordered.")
+            ordered[symbol] = values
+        source = {
+            "schema_version": "alpaca-interval-quotes-v1",
+            "symbols": normalized,
+            "feed": self._feed,
+            "started_at": started_at,
+            "ended_at": ended_at,
+            "quotes": {
+                symbol: [
+                    {
+                        "ask_exchange": item.ask_exchange,
+                        "ask": str(item.ask),
+                        "ask_size": item.ask_size,
+                        "bid_exchange": item.bid_exchange,
+                        "bid": str(item.bid),
+                        "bid_size": item.bid_size,
+                        "quote_at": item.quote_at,
+                        "conditions": item.conditions,
+                        "tape": item.tape,
+                    }
+                    for item in values
+                ]
+                for symbol, values in ordered.items()
+            },
+            "page_count": page_count,
+            "page_hashes": page_hashes,
+            "complete": True,
+        }
+        source_hash = hashlib.sha256(
+            json.dumps(source, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        return AlpacaIntervalQuotes(
+            symbols=normalized,
+            feed=self._feed,
+            started_at=started_at,
+            ended_at=ended_at,
+            quotes=ordered,
+            page_count=page_count,
+            page_hashes=tuple(page_hashes),
+            source_hash=source_hash,
+        )
+
+    def _request_payload(self, path: str, *, params: dict[str, str]) -> dict[str, Any]:
+        try:
+            response = self._client.get(path, params=params)
         except httpx.HTTPError:
             raise AlpacaMarketDataError("Alpaca market-data request failed.") from None
         if response.is_error:
@@ -85,26 +450,113 @@ class AlpacaMarketDataClient:
             raise AlpacaMarketDataError("Alpaca market-data response is invalid.") from None
         if not isinstance(payload, dict):
             raise AlpacaMarketDataError("Alpaca market-data response is invalid.")
-        response_symbol = payload.get("symbol")
-        if response_symbol is not None and response_symbol != normalized_symbol:
-            raise ValueError("Alpaca snapshot symbol does not match the request.")
-        quote = _object(payload.get("latestQuote"), "latestQuote")
-        trade = _object(payload.get("latestTrade"), "latestTrade")
-        bid = _positive_decimal(quote.get("bp"), "latestQuote.bp")
-        ask = _positive_decimal(quote.get("ap"), "latestQuote.ap")
-        if ask <= bid:
-            raise ValueError("Alpaca latest quote must have ask greater than bid.")
-        return AlpacaActivationSnapshot(
-            symbol=normalized_symbol,
-            feed=self._feed,
-            bid=bid,
-            ask=ask,
-            last_trade=_positive_decimal(trade.get("p"), "latestTrade.p"),
-            quote_at=_timestamp(quote.get("t"), "latestQuote.t"),
-            trade_at=_timestamp(trade.get("t"), "latestTrade.t"),
-            quote_conditions=_conditions(quote.get("c"), "latestQuote.c"),
-            trade_conditions=_conditions(trade.get("c"), "latestTrade.c"),
-        )
+        return dict(payload)
+
+
+def _parse_snapshot(payload: dict[str, Any], *, symbol: str, feed: str) -> AlpacaActivationSnapshot:
+    response_symbol = payload.get("symbol")
+    if response_symbol is not None and response_symbol != symbol:
+        raise ValueError("Alpaca snapshot symbol does not match the request.")
+    quote = _object(payload.get("latestQuote"), "latestQuote")
+    trade = _object(payload.get("latestTrade"), "latestTrade")
+    bid = _positive_decimal(quote.get("bp"), "latestQuote.bp")
+    ask = _positive_decimal(quote.get("ap"), "latestQuote.ap")
+    if ask <= bid:
+        raise ValueError("Alpaca latest quote must have ask greater than bid.")
+    return AlpacaActivationSnapshot(
+        symbol=symbol,
+        feed=feed,
+        bid=bid,
+        ask=ask,
+        last_trade=_positive_decimal(trade.get("p"), "latestTrade.p"),
+        quote_at=_timestamp(quote.get("t"), "latestQuote.t"),
+        trade_at=_timestamp(trade.get("t"), "latestTrade.t"),
+        quote_conditions=_conditions(quote.get("c"), "latestQuote.c"),
+        trade_conditions=_conditions(trade.get("c"), "latestTrade.c"),
+    )
+
+
+def _payload_hash(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+
+def _parse_interval_trade(value: Any, *, symbol: str) -> AlpacaIntervalTrade:
+    trade = _object(value, "trade")
+    trade_id = trade.get("i")
+    size = trade.get("s")
+    exchange = trade.get("x")
+    tape = trade.get("z")
+    if (
+        type(trade_id) is not int
+        or trade_id < 0
+        or type(size) is not int
+        or size <= 0
+        or not isinstance(exchange, str)
+        or not exchange
+        or not isinstance(tape, str)
+        or not tape
+    ):
+        raise ValueError("Alpaca historical trade identity is invalid.")
+    return AlpacaIntervalTrade(
+        symbol=symbol,
+        trade_id=trade_id,
+        exchange=exchange,
+        price=_positive_decimal(trade.get("p"), "trade.p"),
+        size=size,
+        trade_at=_timestamp(trade.get("t"), "trade.t").astimezone(UTC),
+        conditions=_conditions(trade.get("c"), "trade.c"),
+        tape=tape,
+    )
+
+
+def _parse_interval_quote(value: Any, *, symbol: str) -> AlpacaIntervalQuote:
+    quote = _object(value, "quote")
+    ask_exchange = quote.get("ax")
+    bid_exchange = quote.get("bx")
+    ask_size = quote.get("as")
+    bid_size = quote.get("bs")
+    tape = quote.get("z")
+    if (
+        not isinstance(ask_exchange, str)
+        or not ask_exchange
+        or not isinstance(bid_exchange, str)
+        or not bid_exchange
+        or type(ask_size) is not int
+        or ask_size <= 0
+        or type(bid_size) is not int
+        or bid_size <= 0
+        or not isinstance(tape, str)
+        or not tape
+    ):
+        raise ValueError("Alpaca historical quote identity is invalid.")
+    bid = _positive_decimal(quote.get("bp"), "quote.bp")
+    ask = _positive_decimal(quote.get("ap"), "quote.ap")
+    if ask <= bid:
+        raise ValueError("Alpaca historical quote must have ask greater than bid.")
+    return AlpacaIntervalQuote(
+        symbol=symbol,
+        ask_exchange=ask_exchange,
+        ask=ask,
+        ask_size=ask_size,
+        bid_exchange=bid_exchange,
+        bid=bid,
+        bid_size=bid_size,
+        quote_at=_timestamp(quote.get("t"), "quote.t"),
+        conditions=_conditions(quote.get("c"), "quote.c"),
+        tape=tape,
+    )
+
+
+def _aware_utc(value: datetime, name: str) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware.")
+    return value.astimezone(UTC)
+
+
+def _rfc3339(value: datetime) -> str:
+    return value.isoformat().replace("+00:00", "Z")
 
 
 def _object(value: Any, name: str) -> dict[str, Any]:

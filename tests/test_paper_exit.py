@@ -454,6 +454,39 @@ def test_after_hours_emits_no_target_or_runner_sell() -> None:
     assert transition.commands == ()
 
 
+def test_ps_009_protective_exit_partial_then_flat_closes_without_another_sell() -> None:
+    plan = _plan()
+    pending = apply_exit_observation(
+        _frozen_exit(plan),
+        plan,
+        _observation(
+            plan=plan,
+            observed_at=NOW + timedelta(seconds=1),
+            position=2,
+            protective_triggered=True,
+            last_trade=Decimal("89"),
+        ),
+    )
+    assert pending.exit.phase is PaperExitPhase.PROTECTIVE_EXIT_PENDING
+    assert pending.commands == ()
+    closed = apply_exit_observation(
+        pending.exit,
+        plan,
+        _observation(
+            plan=plan,
+            observed_at=NOW + timedelta(seconds=2),
+            position=0,
+            stop=None,
+            protective_triggered=True,
+            last_trade=Decimal("88"),
+        ),
+    )
+    assert closed.exit.phase is PaperExitPhase.CLOSED
+    assert closed.discrepancy_codes == ()
+    assert closed.commands == ()
+    assert apply_exit_observation(closed.exit, plan, _observation(plan=plan)).exit == closed.exit
+
+
 def test_full_exit_requires_its_immutable_order_id_before_position_can_fall() -> None:
     plan = _plan()
     frozen = _frozen_exit(plan)

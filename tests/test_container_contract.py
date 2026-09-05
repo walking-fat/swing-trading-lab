@@ -15,6 +15,13 @@ def test_ps_034_container_release_assets_and_nonroot_cache_policy() -> None:
     assert "python -m ruff check --no-cache ." in compose
     assert "python -m mypy --cache-dir=/tmp/mypy-cache" in compose
 
+    dockerignore = (ROOT / ".dockerignore").read_text().splitlines()
+    gitignore = (ROOT / ".gitignore").read_text().splitlines()
+    for excluded in (".env.*", "backups", "*.dump"):
+        assert excluded in dockerignore
+    for excluded in ("backups/", "*.dump"):
+        assert excluded in gitignore
+
 
 def test_ps_041_worker_has_a_process_restart_contract() -> None:
     compose = (ROOT / "compose.yaml").read_text()
@@ -118,6 +125,30 @@ def test_alpha_vantage_key_is_available_only_to_the_paper_worker() -> None:
         )[0]
         assert 'ALPHA_VANTAGE_API_KEY: ""' in block
     assert "ALPHA_VANTAGE_API_KEY" not in worker
+
+
+def test_service_credentials_are_minimized_by_role() -> None:
+    compose = (ROOT / "compose.yaml").read_text()
+    migrate = compose.split("  migrate:\n", maxsplit=1)[1].split(
+        "\n  api:\n", maxsplit=1
+    )[0]
+    worker = compose.split("  worker:\n", maxsplit=1)[1].split(
+        "\n  planner:\n", maxsplit=1
+    )[0]
+    planner = compose.split("  planner:\n", maxsplit=1)[1].split(
+        "\n  advisor:\n", maxsplit=1
+    )[0]
+
+    for credential in (
+        "MASSIVE_API_KEY",
+        "ALPHA_VANTAGE_API_KEY",
+        "ALPACA_PAPER_API_KEY",
+        "ALPACA_PAPER_API_SECRET",
+        "OPENAI_API_KEY",
+    ):
+        assert f'{credential}: ""' in migrate
+    assert 'OPENAI_API_KEY: ""' in worker
+    assert 'OPENAI_API_KEY: ""' in planner
 
 
 def test_host_healthcheck_uses_independent_root_email_alert_wrapper() -> None:

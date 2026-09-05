@@ -1,0 +1,890 @@
+from __future__ import annotations
+
+import uuid
+from collections.abc import Sequence
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+
+from swing_trading_assistant.paper_worker_runtime import ProviderShadowPlanContextSource
+from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
+from swing_trading_assistant.portfolio_policy import PortfolioPolicyEvidence
+from swing_trading_assistant.providers.alpaca_market_data import (
+    AlpacaActivationSnapshot,
+    AlpacaIntervalQuote,
+    AlpacaIntervalQuotes,
+    AlpacaIntervalTrade,
+    AlpacaIntervalTrades,
+)
+from swing_trading_assistant.providers.alpha_vantage import AlphaVantageEarningsEvent
+from swing_trading_assistant.providers.massive import (
+    MassiveMinuteBar,
+    MassiveMinuteBarsResponse,
+    MassiveTickerProfile,
+    MassiveTickerType,
+)
+from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.strategy.champion_v1.models import DEFAULT_PARAMETERS
+from swing_trading_assistant.strategy.shadow_challenger import (
+    FrozenShadowProgram,
+    ShadowCohort,
+    ShadowCycleCursor,
+    ShadowEvaluation,
+    ShadowLifecycle,
+    ShadowPlan,
+    ShadowPlanningRun,
+    ShadowPlanState,
+    ShadowRawCycleFacts,
+    shadow_interval_evidence_hash,
+    shadow_plan_id,
+    shadow_program_id,
+)
+from swing_trading_assistant.strategy.shadow_runtime import (
+    ProviderShadowIntervalSource,
+    ShadowGovernanceRunner,
+    ShadowIntervalEvidence,
+    ShadowObservationRunner,
+    ShadowPlanCycleContext,
+    ShadowWorkerEvidence,
+)
+
+NOW = datetime(2026, 9, 8, 14, 0, tzinfo=UTC)
+BASE_HASH = DEFAULT_PARAMETERS.parameter_hash
+CHALLENGER_PARAMETERS = replace(DEFAULT_PARAMETERS, confirmation_minimum=3)
+CHALLENGER_HASH = CHALLENGER_PARAMETERS.parameter_hash
+
+
+def _plan() -> ShadowPlan:
+    hypothesis_id = uuid.UUID("10000000-0000-0000-0000-000000000001")
+    trial_id = uuid.UUID("20000000-0000-0000-0000-000000000002")
+    program = FrozenShadowProgram(
+        id=shadow_program_id(hypothesis_id=hypothesis_id, source_trial_id=trial_id),
+        hypothesis_id=hypothesis_id,
+        source_trial_id=trial_id,
+        strategy_id="champion_trend_pullback",
+        base_strategy_version="1.3.0",
+        base_parameter_hash=BASE_HASH,
+        challenger_parameter_hash=CHALLENGER_HASH,
+        challenger_parameters=CHALLENGER_PARAMETERS.as_json_value(),
+        risk_envelope_hash="c" * 64,
+        universe_release_hash="d" * 64,
+        market_calendar_hash="e" * 64,
+        planning_policy_hash="f" * 64,
+        historical_evidence_hash="1" * 64,
+        initial_checkpoint_hash="9" * 64,
+        initial_equity=Decimal("100000"),
+        initial_cash=Decimal("100000"),
+        initial_buying_power=Decimal("100000"),
+        holdout_started_on=date(2026, 9, 4),
+        holdout_planning_ends_on=date(2026, 9, 24),
+        frozen_at=datetime(2026, 9, 3, 20, tzinfo=UTC),
+    )
+    paper = PaperTradePlan(
+        strategy_id=program.strategy_id,
+        strategy_version="1.3.0",
+        portfolio="CHAMPION_PAPER",
+        symbol="XYZ",
+        side="BUY_LONG",
+        effective_regime=Regime.GREEN,
+        portfolio_equity=Decimal("100000"),
+        settled_unreserved_cash=Decimal("100000"),
+        risk_budget=Decimal("250"),
+        notional_cap=Decimal("10000"),
+        sizing_risk_per_share=Decimal("5"),
+        quantity=10,
+        entry_order_type="BOUNDED_MARKETABLE_LIMIT",
+        entry_trigger=Decimal("100"),
+        maximum_entry=Decimal("102"),
+        initial_stop=Decimal("95"),
+        pullback_low=Decimal("94"),
+        planned_risk=Decimal("70"),
+        maximum_notional=Decimal("1020"),
+        valid_from=NOW - timedelta(minutes=15),
+        expires_at=NOW + timedelta(hours=6),
+        exit_lifecycle=ExitLifecycle(
+            initial_protection="GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL",
+            initial_stop="95",
+            pullback_low="94",
+            first_target_r_multiple="1.50",
+            first_reduction_fraction="0.50_FLOOR",
+            runner_floor="ACTUAL_ENTRY",
+            runner_trailing_atr_multiple="2.00",
+            fixed_atr14="2",
+            time_exit_holding_day=10,
+            after_hours_disabled=True,
+        ),
+        setup_key="champion_trend_pullback:1.3.0:XYZ:2026-09-04:2026-09-05",
+        decision_hash="2" * 64,
+    )
+    return ShadowPlan(
+        id=shadow_plan_id(
+            program_id=program.id,
+            cohort=ShadowCohort.BASE,
+            decision_hash=paper.decision_hash,
+        ),
+        program=program,
+        cohort=ShadowCohort.BASE,
+        parameter_hash=program.base_parameter_hash,
+        signal_session=date(2026, 9, 4),
+        selection_rank=1,
+        paper_plan=paper,
+        source_evaluation_id=uuid.UUID("30000000-0000-0000-0000-000000000003"),
+        source_evaluation_hash="3" * 64,
+        universe_release_hash="4" * 64,
+        market_calendar_hash=program.market_calendar_hash,
+        planning_policy_hash=program.planning_policy_hash,
+        portfolio_policy_evidence=PortfolioPolicyEvidence(
+            symbol="XYZ",
+            bucket="core_technology",
+            sessions=tuple(
+                (date(2026, 1, 1) + timedelta(days=index)).isoformat()
+                for index in range(61)
+            ),
+            closes=tuple(Decimal(100 + index) for index in range(61)),
+            bar_content_hashes=tuple(f"{index:064x}" for index in range(61)),
+        ),
+    )
+
+
+class _Repository:
+    def __init__(
+        self,
+        plans: tuple[ShadowPlan, ...],
+        lifecycle: ShadowLifecycle | None = None,
+        expired_plans: int = 0,
+    ) -> None:
+        self.plans = plans
+        self.lifecycle = lifecycle or ShadowLifecycle()
+        self.expired_plans = expired_plans
+        self.facts: list[ShadowRawCycleFacts] = []
+
+    def next_nomination(self, *, now: datetime) -> None:
+        del now
+        return None
+
+    def nominate_program(self, nomination: object) -> FrozenShadowProgram | None:
+        del nomination
+        return None
+
+    def active_program(self) -> FrozenShadowProgram | None:
+        return self.plans[0].program if self.plans else None
+
+    def append_plan(self, plan: ShadowPlan, *, created_at: datetime) -> bool:
+        del plan, created_at
+        return True
+
+    def persist_planning_batch(
+        self,
+        *,
+        run: ShadowPlanningRun,
+        evaluations: tuple[ShadowEvaluation, ...],
+        plans: tuple[ShadowPlan, ...],
+        created_at: datetime,
+    ) -> bool:
+        del run, evaluations, plans, created_at
+        return True
+
+    def pending_plans(self, *, now: datetime) -> tuple[ShadowPlan, ...]:
+        del now
+        return self.plans
+
+    def pending_plan_cursors(self, *, now: datetime) -> tuple[ShadowCycleCursor, ...]:
+        del now
+        return tuple(
+            ShadowCycleCursor(plan=plan, lifecycle=self.lifecycle)
+            for plan in self.plans
+        )
+
+    def expire_waiting_plans(self, *, now: datetime) -> int:
+        del now
+        return self.expired_plans
+
+    def append_cycle_facts(
+        self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
+    ) -> ShadowLifecycle:
+        assert plan_id == self.plans[0].id
+        self.facts.append(facts)
+        return ShadowLifecycle()
+
+    def assessment_input(
+        self, *, program_id: uuid.UUID, now: datetime
+    ) -> None:
+        del program_id, now
+        return None
+
+    def persist_assessment(self, assessment: object) -> bool:
+        del assessment
+        return True
+
+
+class _Contexts:
+    def __init__(self, context: ShadowPlanCycleContext | None) -> None:
+        self.context = context
+
+    def context_for_plan(
+        self, *, plan: ShadowPlan, now: datetime
+    ) -> ShadowPlanCycleContext | None:
+        del plan, now
+        return self.context
+
+
+class _TimestampContexts:
+    def __init__(self, *, event_deadline: datetime) -> None:
+        self.event_deadline = event_deadline
+        self.calls: list[datetime] = []
+
+    def context_for_plan(
+        self, *, plan: ShadowPlan, now: datetime
+    ) -> ShadowPlanCycleContext:
+        del plan
+        self.calls.append(now)
+        return ShadowPlanCycleContext(
+            market_session=NOW.date(),
+            regular_window_started_at=NOW - timedelta(minutes=30),
+            regular_window_ended_at=NOW + timedelta(hours=6),
+            data_eligible=True,
+            event_eligible=now < self.event_deadline,
+            research_eligible=True,
+            cash_eligible=True,
+            exposure_eligible=True,
+            event_snapshot_current=True,
+            mandatory_event_exit_due=now >= self.event_deadline,
+        )
+
+
+class _Quotes:
+    def __init__(self, snapshot: AlpacaActivationSnapshot) -> None:
+        self.snapshot = snapshot
+        self.calls = 0
+
+    def activation_snapshots(
+        self, symbols: Sequence[str]
+    ) -> dict[str, AlpacaActivationSnapshot]:
+        self.calls += 1
+        assert symbols == ("XYZ",)
+        return {"XYZ": self.snapshot}
+
+
+class _Intervals:
+    def __init__(self, evidence: ShadowIntervalEvidence | None) -> None:
+        self.evidence = evidence
+        self.calls = 0
+
+    def interval_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        context: ShadowPlanCycleContext,
+        observed_until: datetime,
+    ) -> ShadowIntervalEvidence | None:
+        del cursor, context, observed_until
+        self.calls += 1
+        return self.evidence
+
+
+class _HistoricalAlpaca:
+    def __init__(self) -> None:
+        self.trade_calls: list[tuple[datetime, datetime]] = []
+        self.quote_calls: list[tuple[datetime, datetime]] = []
+
+    def interval_trades(
+        self,
+        symbols: Sequence[str],
+        *,
+        start: datetime,
+        end: datetime,
+    ) -> AlpacaIntervalTrades:
+        assert tuple(symbols) == ("XYZ",)
+        self.trade_calls.append((start, end))
+        item = AlpacaIntervalTrade(
+            symbol="XYZ",
+            trade_id=1,
+            exchange="V",
+            price=Decimal("99.5"),
+            size=10,
+            trade_at=end - timedelta(seconds=1),
+            conditions=("@",),
+            tape="C",
+        )
+        return AlpacaIntervalTrades(
+            symbols=("XYZ",),
+            feed="iex",
+            started_at=start,
+            ended_at=end,
+            trades={"XYZ": (item,)},
+            page_count=1,
+            page_hashes=("6" * 64,),
+            source_hash="7" * 64,
+        )
+
+    def interval_quotes(
+        self,
+        symbols: Sequence[str],
+        *,
+        start: datetime,
+        end: datetime,
+    ) -> AlpacaIntervalQuotes:
+        assert tuple(symbols) == ("XYZ",)
+        self.quote_calls.append((start, end))
+        item = AlpacaIntervalQuote(
+            symbol="XYZ",
+            ask_exchange="V",
+            ask=Decimal("100.1"),
+            ask_size=2,
+            bid_exchange="V",
+            bid=Decimal("100"),
+            bid_size=3,
+            quote_at=end - timedelta(seconds=2),
+            conditions=("R",),
+            tape="C",
+        )
+        return AlpacaIntervalQuotes(
+            symbols=("XYZ",),
+            feed="iex",
+            started_at=start,
+            ended_at=end,
+            quotes={"XYZ": (item,)},
+            page_count=1,
+            page_hashes=("8" * 64,),
+            source_hash="9" * 64,
+        )
+
+
+class _HistoricalMassive:
+    def __init__(self, *, omit_last: bool = False) -> None:
+        self.omit_last = omit_last
+        self.calls: list[tuple[datetime, datetime]] = []
+
+    def minute_bars_response(
+        self, symbol: str, *, start: datetime, end: datetime
+    ) -> MassiveMinuteBarsResponse:
+        assert symbol == "XYZ"
+        self.calls.append((start, end))
+        minute_end = (end + timedelta(milliseconds=1)).replace(
+            second=0, microsecond=0
+        )
+        starts: list[datetime] = []
+        current = start
+        while current < minute_end:
+            starts.append(current)
+            current += timedelta(minutes=1)
+        if self.omit_last:
+            starts = starts[:-1]
+        bars = tuple(
+            MassiveMinuteBar(
+                started_at=value,
+                open=Decimal("100"),
+                high=Decimal("101"),
+                low=Decimal("94" if index == 0 else "99"),
+                close=Decimal("100"),
+                volume=Decimal("1000"),
+                vwap=Decimal("100"),
+                transactions=10,
+            )
+            for index, value in enumerate(starts)
+        )
+        return MassiveMinuteBarsResponse(
+            symbol="XYZ",
+            status="DELAYED",
+            requested_started_at=start,
+            requested_ended_at=end,
+            bars=bars,
+            source_scope="CONSOLIDATED_MINUTE_ENVELOPE_CONSERVATIVE",
+            response_hash="a" * 64,
+            source_hash="b" * 64,
+        )
+
+
+def _worker(*, checkpoint_hash: str | None = "5" * 64) -> ShadowWorkerEvidence:
+    return ShadowWorkerEvidence(
+        account_complete=True,
+        account_eligible=True,
+        reconciliation_complete=True,
+        reconciliation_clear=True,
+        bootstrap_clear=True,
+        cash_eligible=True,
+        exposure_eligible=True,
+        broker_policy_eligible=True,
+        kill_switch_engaged=False,
+        checkpoint_hash=checkpoint_hash,
+    )
+
+
+def _snapshot(*, observed_at: datetime = NOW - timedelta(seconds=1)) -> AlpacaActivationSnapshot:
+    return AlpacaActivationSnapshot(
+        symbol="XYZ",
+        feed="iex",
+        bid=Decimal("100.1"),
+        ask=Decimal("100.2"),
+        last_trade=Decimal("100.15"),
+        quote_at=observed_at,
+        trade_at=observed_at,
+        quote_conditions=("R",),
+        trade_conditions=("@",),
+    )
+
+
+def _interval_evidence(
+    *,
+    started_at: datetime,
+    cutoff_at: datetime,
+    market_coverage: str = "IEX",
+) -> ShadowIntervalEvidence:
+    snapshot = _snapshot(observed_at=cutoff_at)
+    page_hashes = ("6" * 64, "7" * 64)
+    event_hashes = ("8" * 64, "9" * 64)
+    low_trade = Decimal("99.5")
+    min_ask = Decimal("100.1")
+    min_ask_at = cutoff_at - timedelta(seconds=1)
+    evidence_hash = shadow_interval_evidence_hash(
+        provider="ALPACA_MARKET_DATA",
+        feed="iex",
+        market_coverage=market_coverage,
+        requested_start=started_at,
+        requested_end=cutoff_at,
+        page_hashes=page_hashes,
+        event_hashes=event_hashes,
+        event_count=2,
+        low_trade=low_trade,
+        min_ask=min_ask,
+        min_ask_at=min_ask_at,
+    )
+    return ShadowIntervalEvidence(
+        snapshot=snapshot,
+        cutoff_at=cutoff_at,
+        started_at=started_at,
+        low_trade=low_trade,
+        min_ask=min_ask,
+        min_ask_at=min_ask_at,
+        provider="ALPACA_MARKET_DATA",
+        feed="iex",
+        market_coverage=market_coverage,
+        page_hashes=page_hashes,
+        event_hashes=event_hashes,
+        event_count=2,
+        evidence_hash=evidence_hash,
+    )
+
+
+def test_shadow_observer_records_actual_gates_and_never_receives_a_broker() -> None:
+    plan = _plan()
+    repository = _Repository((plan,))
+    quotes = _Quotes(_snapshot())
+    runner = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(
+            ShadowPlanCycleContext(
+                market_session=NOW.date(),
+                regular_window_started_at=NOW - timedelta(minutes=30),
+                regular_window_ended_at=NOW + timedelta(hours=6),
+                data_eligible=True,
+                event_eligible=True,
+                research_eligible=True,
+                cash_eligible=True,
+                exposure_eligible=True,
+                event_snapshot_current=True,
+                mandatory_event_exit_due=False,
+            )
+        ),
+        quotes=quotes,
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+
+    result = runner.run(now=NOW, worker=_worker())
+
+    assert result.status == "COMPLETE"
+    assert result.observed == 1
+    assert quotes.calls == 1
+    assert len(repository.facts) == 1
+    facts = repository.facts[0]
+    assert facts.checkpoint_hash == "5" * 64
+    assert facts.gates.paper_order_submission_enabled is False
+    assert facts.gates.live_execution_enabled is False
+    assert facts.gates.reconciliation_clean is True
+
+
+def test_shadow_observer_off_session_performs_zero_quote_reads_and_writes() -> None:
+    repository = _Repository((_plan(),))
+    quotes = _Quotes(_snapshot())
+    runner = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(None),
+        quotes=quotes,
+        clock=lambda: NOW,
+    )
+
+    result = runner.run(now=NOW, worker=_worker())
+
+    assert result.status == "IDLE"
+    assert result.observed == 0
+    assert quotes.calls == 0
+    assert repository.facts == []
+
+
+def test_shadow_observer_missing_checkpoint_fails_closed_without_evidence() -> None:
+    repository = _Repository((_plan(),))
+    runner = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(
+            ShadowPlanCycleContext(
+                market_session=NOW.date(),
+                regular_window_started_at=NOW - timedelta(minutes=30),
+                regular_window_ended_at=NOW + timedelta(hours=6),
+                data_eligible=True,
+                event_eligible=True,
+                research_eligible=True,
+                cash_eligible=True,
+                exposure_eligible=True,
+                event_snapshot_current=True,
+                mandatory_event_exit_due=False,
+            )
+        ),
+        quotes=_Quotes(_snapshot()),
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+
+    result = runner.run(now=NOW, worker=_worker(checkpoint_hash=None))
+
+    assert result.status == "FAILED_CLOSED"
+    assert result.observed == 0
+    assert repository.facts == []
+
+
+def test_shadow_observer_rejects_future_provider_fact() -> None:
+    repository = _Repository((_plan(),))
+    runner = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(
+            ShadowPlanCycleContext(
+                market_session=NOW.date(),
+                regular_window_started_at=NOW - timedelta(minutes=30),
+                regular_window_ended_at=NOW + timedelta(hours=6),
+                data_eligible=True,
+                event_eligible=True,
+                research_eligible=True,
+                cash_eligible=True,
+                exposure_eligible=True,
+                event_snapshot_current=True,
+                mandatory_event_exit_due=False,
+            )
+        ),
+        quotes=_Quotes(_snapshot(observed_at=NOW + timedelta(seconds=3))),
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+
+    result = runner.run(now=NOW, worker=_worker())
+
+    assert result.status == "FAILED_CLOSED"
+    assert result.observed == 0
+    assert repository.facts == []
+
+
+def test_shadow_observer_binds_exact_post_decision_interval_cursor() -> None:
+    last_cutoff = NOW - timedelta(minutes=5)
+    lifecycle = ShadowLifecycle(
+        state=ShadowPlanState.ENTRY_PENDING,
+        last_sequence=1,
+        last_observation_hash="a" * 64,
+        last_received_at=last_cutoff,
+        last_evidence_cutoff_at=last_cutoff,
+        last_provider_trade_at=last_cutoff,
+        entry_decided_at=last_cutoff,
+        source_observation_hashes=("a" * 64,),
+    )
+    repository = _Repository((_plan(),), lifecycle=lifecycle)
+    intervals = _Intervals(
+        _interval_evidence(
+            started_at=last_cutoff,
+            cutoff_at=NOW - timedelta(seconds=1),
+        )
+    )
+    quotes = _Quotes(_snapshot())
+    runner = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(
+            ShadowPlanCycleContext(
+                market_session=NOW.date(),
+                regular_window_started_at=NOW - timedelta(minutes=30),
+                regular_window_ended_at=NOW + timedelta(hours=6),
+                data_eligible=True,
+                event_eligible=True,
+                research_eligible=True,
+                cash_eligible=True,
+                exposure_eligible=True,
+                event_snapshot_current=True,
+                mandatory_event_exit_due=False,
+            )
+        ),
+        quotes=quotes,
+        intervals=intervals,
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+
+    result = runner.run(now=NOW, worker=_worker())
+
+    assert result.status == "COMPLETE"
+    assert result.observed == 1
+    assert quotes.calls == 0
+    assert intervals.calls == 1
+    facts = repository.facts[0]
+    assert facts.evidence_cutoff_at == NOW - timedelta(seconds=1)
+    assert facts.received_at == NOW + timedelta(seconds=2)
+    assert facts.interval_started_at == last_cutoff
+    assert facts.interval_ended_at == NOW - timedelta(seconds=1)
+    assert facts.interval_market_coverage == "IEX"
+    assert facts.interval_event_count == 2
+
+
+def test_shadow_observer_resolves_event_gate_at_delayed_evidence_cutoff() -> None:
+    last_cutoff = NOW - timedelta(minutes=5)
+    lifecycle = ShadowLifecycle(
+        state=ShadowPlanState.ENTRY_PENDING,
+        last_sequence=1,
+        last_observation_hash="a" * 64,
+        last_received_at=last_cutoff,
+        last_evidence_cutoff_at=last_cutoff,
+        last_provider_trade_at=last_cutoff,
+        entry_decided_at=last_cutoff,
+        source_observation_hashes=("a" * 64,),
+    )
+    repository = _Repository((_plan(),), lifecycle=lifecycle)
+    contexts = _TimestampContexts(event_deadline=NOW - timedelta(milliseconds=500))
+    runner = ShadowObservationRunner(
+        repository=repository,
+        contexts=contexts,
+        quotes=_Quotes(_snapshot()),
+        intervals=_Intervals(
+            _interval_evidence(
+                started_at=last_cutoff,
+                cutoff_at=NOW - timedelta(seconds=1),
+            )
+        ),
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+
+    result = runner.run(now=NOW, worker=_worker())
+
+    assert result.status == "COMPLETE"
+    assert contexts.calls == [NOW, NOW - timedelta(seconds=1)]
+    assert repository.facts[0].mandatory_event_exit_due is False
+    assert repository.facts[0].gates.event_eligible is True
+
+
+def test_shadow_observer_never_advances_pending_entry_without_interval_source() -> None:
+    last_cutoff = NOW - timedelta(minutes=5)
+    lifecycle = ShadowLifecycle(
+        state=ShadowPlanState.ENTRY_PENDING,
+        last_sequence=1,
+        last_observation_hash="a" * 64,
+        last_received_at=last_cutoff,
+        last_evidence_cutoff_at=last_cutoff,
+        last_provider_trade_at=last_cutoff,
+        entry_decided_at=last_cutoff,
+        source_observation_hashes=("a" * 64,),
+    )
+    repository = _Repository((_plan(),), lifecycle=lifecycle)
+    runner = ShadowObservationRunner(
+        repository=repository,
+        contexts=_Contexts(
+            ShadowPlanCycleContext(
+                market_session=NOW.date(),
+                regular_window_started_at=NOW - timedelta(minutes=30),
+                regular_window_ended_at=NOW + timedelta(hours=6),
+                data_eligible=True,
+                event_eligible=True,
+                research_eligible=True,
+                cash_eligible=True,
+                exposure_eligible=True,
+                event_snapshot_current=True,
+                mandatory_event_exit_due=False,
+            )
+        ),
+        quotes=_Quotes(_snapshot()),
+        clock=lambda: NOW + timedelta(seconds=2),
+    )
+
+    result = runner.run(now=NOW, worker=_worker())
+
+    assert result.status == "FAILED_CLOSED"
+    assert result.observed == 0
+    assert repository.facts == []
+
+
+def test_shadow_governance_runs_expiry_without_any_execution_adapter() -> None:
+    repository = _Repository((_plan(),), expired_plans=2)
+
+    result = ShadowGovernanceRunner(repository).run(now=NOW)
+
+    assert result.status == "COMPLETE"
+    assert result.nominated is False
+    assert result.expired_plans == 2
+    assert result.assessed is False
+
+
+def test_interval_source_uses_iex_only_for_post_decision_entry_marketability() -> None:
+    last_cutoff = NOW - timedelta(minutes=5)
+    cursor = ShadowCycleCursor(
+        plan=_plan(),
+        lifecycle=ShadowLifecycle(
+            state=ShadowPlanState.ENTRY_PENDING,
+            last_evidence_cutoff_at=last_cutoff,
+            last_provider_trade_at=last_cutoff,
+            entry_decided_at=last_cutoff,
+        ),
+    )
+    alpaca = _HistoricalAlpaca()
+    massive = _HistoricalMassive()
+    source = ProviderShadowIntervalSource(  # type: ignore[arg-type]
+        alpaca=alpaca,
+        massive=massive,
+    )
+    context = ShadowPlanCycleContext(
+        market_session=NOW.date(),
+        regular_window_started_at=NOW - timedelta(minutes=30),
+        regular_window_ended_at=NOW + timedelta(hours=6),
+        data_eligible=True,
+        event_eligible=True,
+        research_eligible=True,
+        cash_eligible=True,
+        exposure_eligible=True,
+        event_snapshot_current=True,
+        mandatory_event_exit_due=False,
+    )
+
+    evidence = source.interval_evidence(
+        cursor=cursor,
+        context=context,
+        observed_until=NOW,
+    )
+
+    assert evidence is not None
+    assert evidence.market_coverage == "IEX"
+    assert evidence.started_at == last_cutoff
+    assert evidence.cutoff_at == NOW
+    assert evidence.event_count == 2
+    assert len(evidence.event_hashes) == 2
+    assert massive.calls == []
+
+
+def test_open_interval_requires_every_consolidated_minute_and_uses_worst_low() -> None:
+    last_cutoff = NOW - timedelta(minutes=20)
+    cursor = ShadowCycleCursor(
+        plan=_plan(),
+        lifecycle=ShadowLifecycle(
+            state=ShadowPlanState.OPEN,
+            last_evidence_cutoff_at=last_cutoff,
+            last_provider_trade_at=last_cutoff,
+            entry_at=last_cutoff,
+            entry_price=Decimal("102"),
+            quantity=10,
+            remaining_quantity=10,
+            synthetic_position_quantity=10,
+            confirmed_stop=Decimal("95"),
+        ),
+    )
+    context = ShadowPlanCycleContext(
+        market_session=NOW.date(),
+        regular_window_started_at=NOW - timedelta(minutes=30),
+        regular_window_ended_at=NOW + timedelta(hours=6),
+        data_eligible=True,
+        event_eligible=True,
+        research_eligible=True,
+        cash_eligible=True,
+        exposure_eligible=True,
+        event_snapshot_current=True,
+        mandatory_event_exit_due=False,
+    )
+    alpaca = _HistoricalAlpaca()
+    complete = ProviderShadowIntervalSource(  # type: ignore[arg-type]
+        alpaca=alpaca,
+        massive=_HistoricalMassive(),
+    ).interval_evidence(cursor=cursor, context=context, observed_until=NOW)
+    incomplete = ProviderShadowIntervalSource(  # type: ignore[arg-type]
+        alpaca=_HistoricalAlpaca(),
+        massive=_HistoricalMassive(omit_last=True),
+    ).interval_evidence(cursor=cursor, context=context, observed_until=NOW)
+
+    assert complete is not None
+    assert complete.market_coverage == "CONSOLIDATED_MINUTE"
+    assert complete.cutoff_at == NOW - timedelta(minutes=16)
+    assert complete.low_trade == Decimal("94")
+    assert complete.event_count == 6
+    assert len(complete.event_hashes) == 3
+    assert incomplete is None
+
+
+class _ShadowCalendar:
+    def calendar(self, start: date, end: date) -> list[dict[str, str]]:
+        del start, end
+        return [
+            {"date": value.isoformat(), "open": "09:30", "close": "16:00"}
+            for value in (
+                date(2026, 9, 8),
+                date(2026, 9, 9),
+                date(2026, 9, 10),
+                date(2026, 9, 11),
+                date(2026, 9, 14),
+            )
+        ]
+
+
+class _ShadowEvents:
+    def ticker_profile(self, symbol: str, *, as_of: date) -> MassiveTickerProfile:
+        del as_of
+        return MassiveTickerProfile(
+            symbol=symbol,
+            ticker_type=MassiveTickerType.ETF,
+            active=True,
+            market="stocks",
+            locale="us",
+            currency="USD",
+        )
+
+    def earnings_events(
+        self, symbol: str, *, start: date, end: date
+    ) -> tuple[AlphaVantageEarningsEvent, ...]:
+        del symbol, start, end
+        return ()
+
+
+def test_shadow_context_uses_authoritative_session_and_post_close_settlement() -> None:
+    source = ProviderShadowPlanContextSource(
+        calendar=_ShadowCalendar(),
+        profiles=_ShadowEvents(),
+        earnings=_ShadowEvents(),
+    )
+
+    regular = source.context_for_plan(plan=_plan(), now=NOW)
+    post_close = source.context_for_plan(
+        plan=_plan(), now=datetime(2026, 9, 8, 20, 20, tzinfo=UTC)
+    )
+
+    assert regular is not None
+    assert regular.market_session == date(2026, 9, 8)
+    assert regular.regular_window_started_at == datetime(
+        2026, 9, 8, 13, 30, tzinfo=UTC
+    )
+    assert regular.regular_window_ended_at == datetime(2026, 9, 8, 20, 0, tzinfo=UTC)
+    assert post_close is not None
+    assert post_close.market_session == date(2026, 9, 8)
+
+
+def test_shadow_context_writes_nothing_on_holiday_or_after_settlement() -> None:
+    source = ProviderShadowPlanContextSource(
+        calendar=_ShadowCalendar(),
+        profiles=_ShadowEvents(),
+        earnings=_ShadowEvents(),
+    )
+
+    assert (
+        source.context_for_plan(
+            plan=_plan(), now=datetime(2026, 9, 7, 14, 0, tzinfo=UTC)
+        )
+        is None
+    )
+    assert (
+        source.context_for_plan(
+            plan=_plan(), now=datetime(2026, 9, 8, 20, 31, tzinfo=UTC)
+        )
+        is None
+    )

@@ -27,6 +27,10 @@ class AlpacaPaperAmbiguousSubmission(AlpacaPaperError):
     """The POST may have reached Alpaca and must be reconciled by client ID."""
 
 
+class AlpacaPaperOrderNotFound(AlpacaPaperError):
+    """A broker or client order lookup definitively returned HTTP 404."""
+
+
 class PaperOrderSide(StrEnum):
     BUY = "buy"
     SELL = "sell"
@@ -236,9 +240,7 @@ class AlpacaPaperClient:
 
     def account(self) -> AlpacaPaperAccount:
         """Read a typed policy snapshot without retaining account identifiers."""
-        return _parse_account(
-            self._request_object("GET", "/v2/account", action="read account")
-        )
+        return _parse_account(self._request_object("GET", "/v2/account", action="read account"))
 
     def clock(self) -> dict[str, Any]:
         return self._request_object("GET", "/v2/clock", action="read clock")
@@ -274,10 +276,19 @@ class AlpacaPaperClient:
             raise AlpacaPaperError(
                 f"Alpaca Paper submit order failed with HTTP {response.status_code}."
             )
-        result = _response_json(response, "submit order")
-        broker_order = _parse_order(result)
+        try:
+            result = _response_json(response, "submit order")
+            broker_order = _parse_order(result)
+        except AlpacaPaperError:
+            raise AlpacaPaperAmbiguousSubmission(
+                "Alpaca Paper submission returned unverifiable evidence; "
+                "reconcile by client order ID."
+            ) from None
         if broker_order.client_order_id != expected_client_order_id:
-            raise AlpacaPaperError("Alpaca Paper submit response identity is invalid.")
+            raise AlpacaPaperAmbiguousSubmission(
+                "Alpaca Paper submission returned unverifiable identity; "
+                "reconcile by client order ID."
+            )
         if (
             broker_order.symbol != payload["symbol"]
             or broker_order.quantity != Decimal(str(payload["qty"]))
@@ -287,7 +298,10 @@ class AlpacaPaperClient:
             or broker_order.limit_price != _optional_payload_decimal(payload.get("limit_price"))
             or broker_order.stop_price != _optional_payload_decimal(payload.get("stop_price"))
         ):
-            raise AlpacaPaperError("Alpaca Paper submit response order details are invalid.")
+            raise AlpacaPaperAmbiguousSubmission(
+                "Alpaca Paper submission returned unverifiable details; "
+                "reconcile by client order ID."
+            )
         return broker_order
 
     def cancel_order(self, broker_order_id: str) -> None:
@@ -306,7 +320,12 @@ class AlpacaPaperClient:
 
     def get_order(self, broker_order_id: str) -> AlpacaPaperOrder:
         order_id = _broker_order_id(broker_order_id)
-        payload = self._request_object("GET", f"/v2/orders/{order_id}", action="get order")
+        payload = self._request_object(
+            "GET",
+            f"/v2/orders/{order_id}",
+            action="get order",
+            order_not_found=True,
+        )
         order = _parse_order(payload)
         if order.broker_order_id != order_id:
             raise AlpacaPaperError("Alpaca Paper get-order response identity is invalid.")
@@ -320,6 +339,7 @@ class AlpacaPaperClient:
             "/v2/orders:by_client_order_id",
             action="get order by client ID",
             params={"client_order_id": normalized},
+            order_not_found=True,
         )
         order = _parse_order(payload)
         if order.client_order_id != normalized:
@@ -414,8 +434,15 @@ class AlpacaPaperClient:
         *,
         action: str,
         params: QueryParams | None = None,
+        order_not_found: bool = False,
     ) -> dict[str, Any]:
-        payload = self._request_json(method, path, action=action, params=params)
+        payload = self._request_json(
+            method,
+            path,
+            action=action,
+            params=params,
+            order_not_found=order_not_found,
+        )
         if not isinstance(payload, dict):
             raise AlpacaPaperError(f"Alpaca Paper {action} response is invalid.")
         return dict(payload)
@@ -427,11 +454,14 @@ class AlpacaPaperClient:
         *,
         action: str,
         params: QueryParams | None = None,
+        order_not_found: bool = False,
     ) -> Any:
         try:
             response = self._client.request(method, path, params=params)
         except httpx.HTTPError:
             raise AlpacaPaperError(f"Alpaca Paper {action} request failed.") from None
+        if order_not_found and response.status_code == 404:
+            raise AlpacaPaperOrderNotFound(f"Alpaca Paper {action} found no matching order.")
         if response.is_error:
             raise AlpacaPaperError(
                 f"Alpaca Paper {action} failed with HTTP {response.status_code}."
@@ -534,9 +564,7 @@ def _parse_account(payload: Any) -> AlpacaPaperAccount:
         raise AlpacaPaperError("Alpaca Paper account response is invalid.")
     try:
         status = _bounded_nonempty_string(payload["status"], "status", maximum=64).upper()
-        currency = _bounded_nonempty_string(
-            payload["currency"], "currency", maximum=8
-        ).upper()
+        currency = _bounded_nonempty_string(payload["currency"], "currency", maximum=8).upper()
         trading_blocked = _strict_bool(payload["trading_blocked"])
         account_blocked = _strict_bool(payload["account_blocked"])
         trade_suspended_by_user = _strict_bool(payload["trade_suspended_by_user"])

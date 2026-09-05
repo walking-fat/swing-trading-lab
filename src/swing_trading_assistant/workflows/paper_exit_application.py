@@ -21,6 +21,7 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperError,
     AlpacaPaperFill,
     AlpacaPaperOrder,
+    AlpacaPaperOrderNotFound,
     PaperOrderRequest,
     PaperOrderSide,
     PaperOrderType,
@@ -57,6 +58,8 @@ class ExitDispatchOutcome(StrEnum):
     REJECTED = "REJECTED"
     UNKNOWN = "UNKNOWN"
     LOOKUP_ACKNOWLEDGED = "LOOKUP_ACKNOWLEDGED"
+    LOOKUP_CONFIRMED_ABSENT = "LOOKUP_CONFIRMED_ABSENT"
+    LOOKUP_CONFIRMED_REJECTED = "LOOKUP_CONFIRMED_REJECTED"
     LOOKUP_UNRESOLVED = "LOOKUP_UNRESOLVED"
 
 
@@ -309,9 +312,7 @@ class PaperExitApplicationWorkflow:
                 0,
             )
         if not actions:
-            return PaperExitApplicationResult(
-                transition.exit, ExitApplicationStatus.APPLIED, (), 0
-            )
+            return PaperExitApplicationResult(transition.exit, ExitApplicationStatus.APPLIED, (), 0)
         if not gates.open:
             return PaperExitApplicationResult(
                 transition.exit,
@@ -321,19 +322,59 @@ class PaperExitApplicationWorkflow:
             )
 
         broker_calls = 0
+        working_snapshot = broker_snapshot
+        protective_cancel_confirmed = False
         for dispatch in dispatches:
             if not dispatch.should_dispatch and not dispatch.requires_lookup:
                 continue
             ok, calls, code = self._apply_dispatch(dispatch, now)
             broker_calls += calls
             if not ok:
-                return self._quarantine(
-                    plan,
-                    transition.exit,
-                    [code],
-                    now,
-                    broker_calls,
+                if (
+                    protective_cancel_confirmed
+                    and dispatch.action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
+                    and code
+                    in {
+                        "EXIT_SUBMISSION_REJECTED",
+                        "EXIT_SUBMISSION_CONFIRMED_REJECTED",
+                    }
+                ):
+                    return self._apply_emergency_fallback(
+                        plan=plan,
+                        failed_transition=transition,
+                        broker_snapshot=working_snapshot,
+                        gates=gates,
+                        now=now,
+                        prior_broker_calls=broker_calls,
+                    )
+                if _dispatch_failure_requires_quarantine(code):
+                    return self._quarantine(
+                        plan,
+                        transition.exit,
+                        [code],
+                        now,
+                        broker_calls,
+                    )
+                return self._blocked(transition.exit, code, broker_calls)
+            if dispatch.action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+                identity = dispatch.action.cancel_identity
+                assert identity is not None
+                if identity.side is not PaperOrderSide.SELL:
+                    continue
+                updated_snapshot = _snapshot_after_confirmed_cancel(
+                    working_snapshot,
+                    identity,
                 )
+                if updated_snapshot is None:
+                    return self._quarantine(
+                        plan,
+                        transition.exit,
+                        ["CONFIRMED_CANCEL_NOT_IN_BROKER_SNAPSHOT"],
+                        now,
+                        broker_calls,
+                    )
+                working_snapshot = updated_snapshot
+                protective_cancel_confirmed = True
         return PaperExitApplicationResult(
             transition.exit, ExitApplicationStatus.APPLIED, (), broker_calls
         )
@@ -374,27 +415,19 @@ class PaperExitApplicationWorkflow:
 
         available = broker_snapshot.available_long_quantity
         open_sells = broker_snapshot.aggregate_open_sell_quantity
-        open_broker_ids = {
-            order.broker_order_id for order in broker_snapshot.protective_orders
-        }
-        open_client_ids = {
-            order.client_order_id for order in broker_snapshot.protective_orders
-        }
+        open_broker_ids = {order.broker_order_id for order in broker_snapshot.protective_orders}
+        open_client_ids = {order.client_order_id for order in broker_snapshot.protective_orders}
         broker_calls = 0
         for dispatch in dispatches:
             action = dispatch.action
             if not dispatch.should_dispatch and not dispatch.requires_lookup:
                 continue
             request = action.request
-            if (
-                action.kind is ExitBrokerActionKind.SUBMIT_MARKET_SELL
-                and dispatch.should_dispatch
-            ):
+            if action.kind is ExitBrokerActionKind.SUBMIT_MARKET_SELL and dispatch.should_dispatch:
                 assert request is not None
                 if (
                     request.quantity > available
-                    or open_sells + request.quantity
-                    > broker_snapshot.position_quantity
+                    or open_sells + request.quantity > broker_snapshot.position_quantity
                 ):
                     return self._quarantine(
                         plan,
@@ -403,10 +436,7 @@ class PaperExitApplicationWorkflow:
                         now,
                         broker_calls,
                     )
-            if (
-                action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
-                and dispatch.should_dispatch
-            ):
+            if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL and dispatch.should_dispatch:
                 assert request is not None
                 if request.quantity > available:
                     return self._quarantine(
@@ -420,13 +450,28 @@ class PaperExitApplicationWorkflow:
             ok, calls, code = self._apply_dispatch(dispatch, now)
             broker_calls += calls
             if not ok:
-                return self._quarantine(
-                    plan,
-                    transition.exit,
-                    [code],
-                    now,
-                    broker_calls,
-                )
+                if action.kind is not ExitBrokerActionKind.CANCEL_ORDER and code in {
+                    "EXIT_SUBMISSION_REJECTED",
+                    "EXIT_SUBMISSION_CONFIRMED_ABSENT",
+                    "EXIT_SUBMISSION_CONFIRMED_REJECTED",
+                }:
+                    return self._apply_emergency_fallback(
+                        plan=plan,
+                        failed_transition=transition,
+                        broker_snapshot=broker_snapshot,
+                        gates=gates,
+                        now=now,
+                        prior_broker_calls=broker_calls,
+                    )
+                if _dispatch_failure_requires_quarantine(code):
+                    return self._quarantine(
+                        plan,
+                        transition.exit,
+                        [code],
+                        now,
+                        broker_calls,
+                    )
+                return self._blocked(transition.exit, code, broker_calls)
             if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
                 identity = action.cancel_identity
                 assert identity is not None
@@ -447,6 +492,87 @@ class PaperExitApplicationWorkflow:
             transition.exit, ExitApplicationStatus.APPLIED, (), broker_calls
         )
 
+    def _apply_emergency_fallback(
+        self,
+        *,
+        plan: PaperTradePlan,
+        failed_transition: PaperExitTransition,
+        broker_snapshot: PaperExitBrokerSnapshot,
+        gates: PaperExitApplicationGates,
+        now: datetime,
+        prior_broker_calls: int,
+    ) -> PaperExitApplicationResult:
+        """Durably close a position whose replacement protection is confirmed absent."""
+        failed_command = failed_transition.commands[0]
+        if failed_command.kind is PaperExitCommandKind.EMERGENCY_EXIT:
+            return self._blocked(
+                failed_transition.exit,
+                "EMERGENCY_EXIT_SUBMISSION_UNRESOLVED",
+                prior_broker_calls,
+            )
+        fallback = _emergency_exit_transition(
+            failed_transition.exit,
+            broker_snapshot,
+        )
+        if fallback is None:
+            return self._blocked(
+                failed_transition.exit,
+                "EMERGENCY_EXIT_FRESH_CAPACITY_UNAVAILABLE",
+                prior_broker_calls,
+            )
+        codes = _application_codes(
+            plan,
+            failed_transition.exit,
+            fallback,
+            broker_snapshot,
+            now,
+            require_regular_session=True,
+            validate_current_command_capacity=True,
+        )
+        actions: tuple[ExitBrokerAction, ...] = ()
+        if not codes:
+            actions, action_codes = _actions_for(
+                plan,
+                fallback.exit,
+                fallback.commands[0],
+                broker_snapshot,
+            )
+            codes.extend(action_codes)
+        if codes:
+            return self._blocked(
+                failed_transition.exit,
+                codes[0],
+                prior_broker_calls,
+            )
+        dispatches = self._journal.journal_transition(
+            plan=plan,
+            transition=fallback,
+            actions=actions,
+            recorded_at=now,
+        )
+        if tuple(item.action for item in dispatches) != actions:
+            return self._quarantine(
+                plan,
+                fallback.exit,
+                ["JOURNALED_EMERGENCY_EXIT_ACTION_MISMATCH"],
+                now,
+                prior_broker_calls,
+            )
+        broker_calls = prior_broker_calls
+        for dispatch in dispatches:
+            if not dispatch.should_dispatch and not dispatch.requires_lookup:
+                continue
+            ok, calls, code = self._apply_dispatch(dispatch, now)
+            broker_calls += calls
+            if not ok:
+                return self._blocked(fallback.exit, code, broker_calls)
+        return PaperExitApplicationResult(
+            fallback.exit,
+            ExitApplicationStatus.APPLIED,
+            ("PROTECTIVE_REPLACEMENT_FAILED_EMERGENCY_EXIT",),
+            broker_calls,
+        )
+
     def _apply_dispatch(
         self,
         dispatch: JournaledExitDispatch,
@@ -454,9 +580,7 @@ class PaperExitApplicationWorkflow:
     ) -> tuple[bool, int, str]:
         if dispatch.requires_lookup:
             return self._lookup_dispatch(dispatch, now)
-        if not self._journal.mark_dispatch_sent(
-            dispatch_id=dispatch.dispatch_id, sent_at=now
-        ):
+        if not self._journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=now):
             return self._lookup_dispatch(dispatch, now)
         action = dispatch.action
         if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
@@ -527,6 +651,14 @@ class PaperExitApplicationWorkflow:
         assert identity is not None
         try:
             order = self._broker.get_order(identity.broker_order_id)
+        except AlpacaPaperOrderNotFound:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_CONFIRMED_ABSENT,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return True, prior_calls + 1, ""
         except AlpacaPaperError:
             self._journal.record_dispatch_outcome(
                 dispatch_id=dispatch.dispatch_id,
@@ -575,6 +707,14 @@ class PaperExitApplicationWorkflow:
         expected_client_id = client_order_id_for(action.request.idempotency_key)
         try:
             order = self._broker.get_order_by_client_order_id(expected_client_id)
+        except AlpacaPaperOrderNotFound:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_CONFIRMED_ABSENT,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, 1, "EXIT_SUBMISSION_CONFIRMED_ABSENT"
         except AlpacaPaperError:
             self._journal.record_dispatch_outcome(
                 dispatch_id=dispatch.dispatch_id,
@@ -584,6 +724,17 @@ class PaperExitApplicationWorkflow:
             )
             return False, 1, "EXIT_SUBMISSION_LOOKUP_UNKNOWN"
         if not _submitted_order_matches(action, order):
+            if (
+                _submission_identity_matches(action, order)
+                and _status(order.status) is AlpacaOrderStatusClass.TERMINAL_UNFILLED
+            ):
+                self._journal.record_dispatch_outcome(
+                    dispatch_id=dispatch.dispatch_id,
+                    outcome=ExitDispatchOutcome.LOOKUP_CONFIRMED_REJECTED,
+                    broker_order=order,
+                    recorded_at=now,
+                )
+                return False, 1, "EXIT_SUBMISSION_CONFIRMED_REJECTED"
             self._journal.record_dispatch_outcome(
                 dispatch_id=dispatch.dispatch_id,
                 outcome=ExitDispatchOutcome.LOOKUP_UNRESOLVED,
@@ -598,6 +749,19 @@ class PaperExitApplicationWorkflow:
             recorded_at=now,
         )
         return True, 1, ""
+
+    @staticmethod
+    def _blocked(
+        exit: PaperExit,
+        code: str,
+        broker_calls: int,
+    ) -> PaperExitApplicationResult:
+        return PaperExitApplicationResult(
+            exit,
+            ExitApplicationStatus.BLOCKED,
+            (code,),
+            broker_calls,
+        )
 
     def _quarantine(
         self,
@@ -665,9 +829,7 @@ def _application_codes(
         and snapshot.observed_at.utcoffset() is not None
     )
     if not snapshot_time_valid or not (
-        0
-        <= (now - snapshot.observed_at).total_seconds()
-        <= _BROKER_FACT_MAX_AGE.total_seconds()
+        0 <= (now - snapshot.observed_at).total_seconds() <= _BROKER_FACT_MAX_AGE.total_seconds()
     ):
         codes.append("EXIT_BROKER_SNAPSHOT_STALE")
     quantities = (
@@ -676,8 +838,7 @@ def _application_codes(
         snapshot.aggregate_open_sell_quantity,
     )
     if any(
-        isinstance(value, bool) or not isinstance(value, int) or value < 0
-        for value in quantities
+        isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in quantities
     ):
         codes.append("EXIT_BROKER_QUANTITY_INVALID")
     elif (
@@ -702,6 +863,14 @@ def _application_codes(
             )
         )
     return list(dict.fromkeys(codes))
+
+
+def _dispatch_failure_requires_quarantine(code: str) -> bool:
+    return code in {
+        "EXIT_CANCEL_IDENTITY_MISMATCH",
+        "EXIT_SUBMISSION_RESPONSE_MISMATCH",
+        "EXIT_SUBMISSION_LOOKUP_MISMATCH",
+    }
 
 
 def _predecessor_codes(
@@ -785,17 +954,38 @@ def _predecessor_codes(
     codes: list[str] = []
     if current.phase not in allowed[previous.phase]:
         codes.append("EXIT_PREDECESSOR_PHASE_MISMATCH")
-    if previous.frozen_entry_fills and (
-        current.frozen_entry_fills != previous.frozen_entry_fills
-    ):
+    if previous.frozen_entry_fills and (current.frozen_entry_fills != previous.frozen_entry_fills):
         codes.append("EXIT_PREDECESSOR_FROZEN_FILLS_CHANGED")
     if (
         previous.last_observed_at is not None
         and current.last_observed_at is not None
-        and current.last_observed_at <= previous.last_observed_at
+        and (
+            current.last_observed_at < previous.last_observed_at
+            or (
+                current.last_observed_at == previous.last_observed_at
+                and not _same_observation_emergency_fallback(previous, transition)
+            )
+        )
     ):
         codes.append("EXIT_PREDECESSOR_OBSERVATION_NOT_ADVANCED")
     return codes
+
+
+def _same_observation_emergency_fallback(
+    previous: PaperExit,
+    transition: PaperExitTransition,
+) -> bool:
+    return (
+        previous.phase
+        in {
+            PaperExitPhase.FIRST_REDUCTION_PENDING,
+            PaperExitPhase.RUNNER_STOP_PENDING,
+        }
+        and transition.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+        and len(transition.commands) == 1
+        and transition.commands[0].kind is PaperExitCommandKind.EMERGENCY_EXIT
+        and transition.exit.pending_command_id == transition.commands[0].command_id
+    )
 
 
 def _recovery_chain_codes(
@@ -840,9 +1030,7 @@ def _recovery_chain_codes(
         for index, action in enumerate(actions)
         if action.kind is not ExitBrokerActionKind.CANCEL_ORDER
     ]
-    if submit_indexes and submit_indexes != list(
-        range(submit_indexes[0], len(actions))
-    ):
+    if submit_indexes and submit_indexes != list(range(submit_indexes[0], len(actions))):
         codes.append("RECOVERED_EXIT_ACTION_ORDER_INVALID")
     for action in actions:
         if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
@@ -894,14 +1082,10 @@ def _recovery_chain_codes(
             codes.append("RECOVERED_MARKET_ACTION_INVALID")
 
     cancel_actions = tuple(
-        action
-        for action in actions
-        if action.kind is ExitBrokerActionKind.CANCEL_ORDER
+        action for action in actions if action.kind is ExitBrokerActionKind.CANCEL_ORDER
     )
     residual_stops = tuple(
-        action
-        for action in actions[:-1]
-        if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
+        action for action in actions[:-1] if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
     )
     released_quantity = sum(
         action.cancel_identity.quantity - action.cancel_identity.filled_quantity
@@ -909,14 +1093,10 @@ def _recovery_chain_codes(
         if action.cancel_identity is not None
     )
     restored_quantity = sum(
-        action.request.quantity
-        for action in residual_stops
-        if action.request is not None
+        action.request.quantity for action in residual_stops if action.request is not None
     )
     if command.kind is not PaperExitCommandKind.CANCEL_ENTRY_REMAINDER:
-        if released_quantity - restored_quantity != (
-            command.required_protective_release_quantity
-        ):
+        if released_quantity - restored_quantity != (command.required_protective_release_quantity):
             codes.append("RECOVERED_EXIT_RELEASE_QUANTITY_MISMATCH")
         if len(residual_stops) > 1:
             codes.append("RECOVERED_EXIT_RESIDUAL_PROTECTION_INVALID")
@@ -1033,20 +1213,15 @@ def _command_codes(
             or command.stop_price is not None
             or (
                 validate_current_capacity
-                and command.maximum_aggregate_sell_quantity
-                != snapshot.position_quantity
+                and command.maximum_aggregate_sell_quantity != snapshot.position_quantity
             )
         ):
             codes.append("ENTRY_CANCEL_COMMAND_INVALID")
-    elif (
-        command.reduce_only is not True
-        or (
-            validate_current_capacity
-            and (
-                command.quantity > snapshot.position_quantity
-                or command.maximum_aggregate_sell_quantity
-                != snapshot.position_quantity
-            )
+    elif command.reduce_only is not True or (
+        validate_current_capacity
+        and (
+            command.quantity > snapshot.position_quantity
+            or command.maximum_aggregate_sell_quantity != snapshot.position_quantity
         )
     ):
         codes.append("EXIT_REDUCE_ONLY_BOUNDARY_INVALID")
@@ -1071,6 +1246,87 @@ def _actions_for(
     if command.kind is PaperExitCommandKind.CANCEL_ENTRY_REMAINDER:
         return _entry_cancel_actions(plan, exit, command, snapshot)
     return _sell_actions(command, snapshot)
+
+
+def _emergency_exit_transition(
+    current: PaperExit,
+    snapshot: PaperExitBrokerSnapshot,
+) -> PaperExitTransition | None:
+    """Create one deterministic full-exit fallback from fresh broker capacity."""
+    quantity = snapshot.position_quantity
+    release = snapshot.aggregate_open_sell_quantity
+    if (
+        isinstance(quantity, bool)
+        or not isinstance(quantity, int)
+        or quantity <= 0
+        or isinstance(release, bool)
+        or not isinstance(release, int)
+        or release < 0
+        or snapshot.available_long_quantity + release < quantity
+    ):
+        return None
+    key = ":".join(
+        (
+            "paper-exit",
+            current.plan_decision_hash,
+            PaperExitCommandKind.EMERGENCY_EXIT.value,
+            str(quantity),
+            str(release),
+            "none",
+        )
+    )
+    command = PaperExitCommand(
+        command_id=client_order_id_for(key),
+        idempotency_key=key,
+        kind=PaperExitCommandKind.EMERGENCY_EXIT,
+        symbol=current.symbol,
+        quantity=quantity,
+        reduce_only=True,
+        stop_price=None,
+        required_protective_release_quantity=release,
+        maximum_aggregate_sell_quantity=quantity,
+    )
+    return PaperExitTransition(
+        replace(
+            current,
+            phase=PaperExitPhase.FULL_EXIT_PENDING,
+            pending_runner_stop=None,
+            pending_command_id=command.command_id,
+            pending_full_exit_kind=PaperExitCommandKind.EMERGENCY_EXIT,
+            pending_full_exit_quantity=quantity,
+            last_broker_position_quantity=quantity,
+            last_observed_at=snapshot.observed_at,
+        ),
+        (command,),
+    )
+
+
+def _snapshot_after_confirmed_cancel(
+    snapshot: PaperExitBrokerSnapshot,
+    identity: ExitOrderIdentity,
+) -> PaperExitBrokerSnapshot | None:
+    """Project one broker-confirmed cancel onto the same fresh snapshot."""
+    matching = tuple(
+        order
+        for order in snapshot.protective_orders
+        if order.broker_order_id == identity.broker_order_id
+        and order.client_order_id == identity.client_order_id
+    )
+    if len(matching) != 1 or not _order_matches_identity(matching[0], identity):
+        return None
+    released = identity.quantity - identity.filled_quantity
+    if released < 0 or released > snapshot.aggregate_open_sell_quantity:
+        return None
+    return replace(
+        snapshot,
+        available_long_quantity=snapshot.available_long_quantity + released,
+        aggregate_open_sell_quantity=snapshot.aggregate_open_sell_quantity - released,
+        protective_orders=tuple(
+            order
+            for order in snapshot.protective_orders
+            if order.broker_order_id != identity.broker_order_id
+        ),
+    )
 
 
 def _entry_cancel_actions(
@@ -1147,21 +1403,12 @@ def _sell_actions(
     if total != snapshot.aggregate_open_sell_quantity:
         return (), ["OPEN_SELL_FACTS_INCOMPLETE"]
     release = command.required_protective_release_quantity
-    if (
-        isinstance(release, bool)
-        or not isinstance(release, int)
-        or release < 0
-        or release > total
-    ):
+    if isinstance(release, bool) or not isinstance(release, int) or release < 0 or release > total:
         return (), ["PROTECTIVE_RELEASE_INVALID"]
     if command.quantity > snapshot.available_long_quantity + release:
         return (), ["EXIT_SELL_EXCEEDS_RELEASED_CAPACITY"]
     if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
-        if (
-            release == 0
-            or release != total
-            or command.quantity != snapshot.position_quantity
-        ):
+        if release == 0 or release != total or command.quantity != snapshot.position_quantity:
             return (), ["RUNNER_STOP_REPLACEMENT_INVALID"]
         selected = sorted(rows, key=lambda item: item[0].broker_order_id)
     else:
@@ -1257,9 +1504,7 @@ def _sell_actions(
     return tuple(actions), []
 
 
-def _identity(
-    order: AlpacaPaperOrder, quantity: int, filled_quantity: int
-) -> ExitOrderIdentity:
+def _identity(order: AlpacaPaperOrder, quantity: int, filled_quantity: int) -> ExitOrderIdentity:
     return ExitOrderIdentity(
         order.broker_order_id,
         order.client_order_id,
@@ -1302,6 +1547,15 @@ def _submitted_order_matches(action: ExitBrokerAction, order: AlpacaPaperOrder) 
         return False
     if request.order_type is PaperOrderType.STOP and filled != 0:
         return False
+    return _submission_identity_matches(action, order)
+
+
+def _submission_identity_matches(
+    action: ExitBrokerAction,
+    order: AlpacaPaperOrder,
+) -> bool:
+    request = action.request
+    assert request is not None
     return (
         order.client_order_id == client_order_id_for(request.idempotency_key)
         and order.symbol == request.symbol

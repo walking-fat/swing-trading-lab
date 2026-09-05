@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -20,6 +21,7 @@ from swing_trading_assistant.execution import PaperExitPhase, new_paper_exit
 from swing_trading_assistant.paper_exit_observation import (
     PostgresEmergencyExitStateSource,
     PostgresPaperExitObservationSource,
+    _complete_order_fill_history,
     _first_reduction_id,
 )
 from swing_trading_assistant.paper_worker_runtime import PostgresPaperRuntimeFactory
@@ -212,6 +214,7 @@ class Broker:
         self.calendar_calls = 0
         self.order_calls = 0
         self.fill_calls = 0
+        self.fill_requests: list[tuple[str | None, str | None]] = []
         self.position_calls = 0
         self.orders = (
             _order(
@@ -262,9 +265,31 @@ class Broker:
         self.order_calls += 1
         return self.orders
 
-    def list_fill_activities(self, **_: object) -> tuple[AlpacaPaperFill, ...]:
+    def list_fill_activities(
+        self,
+        *,
+        broker_order_id: str | None = None,
+        page_size: int = 100,
+        direction: str = "desc",
+        page_token: str | None = None,
+    ) -> tuple[AlpacaPaperFill, ...]:
         self.fill_calls += 1
-        return self.fills
+        assert direction == "asc"
+        self.fill_requests.append((broker_order_id, page_token))
+        rows = tuple(
+            fill
+            for fill in self.fills
+            if broker_order_id is None or fill.broker_order_id == broker_order_id
+        )
+        start = 0
+        if page_token is not None:
+            matching = tuple(
+                index for index, fill in enumerate(rows) if fill.activity_id == page_token
+            )
+            if len(matching) != 1:
+                return ()
+            start = matching[0] + 1
+        return rows[start : start + page_size]
 
     def list_positions(self) -> tuple[AlpacaPaperPosition, ...]:
         self.position_calls += 1
@@ -356,6 +381,8 @@ def _source(
     market: Market,
     events: Events,
     emergency: Emergency | None = None,
+    *,
+    clock: Callable[[], datetime] = lambda: NOW,
 ) -> PostgresPaperExitObservationSource:
     return PostgresPaperExitObservationSource(
         object(),  # type: ignore[arg-type]
@@ -364,6 +391,7 @@ def _source(
         events,  # type: ignore[arg-type]
         events,  # type: ignore[arg-type]
         emergency_state=emergency or Emergency(),
+        clock=clock,
     )
 
 
@@ -541,6 +569,67 @@ def test_ps_032_prior_plan_terminal_orders_do_not_block_current_exit() -> None:
     # activity, while only current-plan fills cross the persistence boundary.
     assert facts.broker_snapshot.recent_orders == broker.orders
     assert facts.broker_snapshot.recent_fills == (broker.fills[-1],)
+    assert broker.fill_requests == [("entry-order", None)]
+
+
+def test_exact_order_fill_history_paginates_beyond_one_hundred_fills() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    started = datetime(2026, 9, 1, 14, 0, tzinfo=UTC)
+    broker.fills = tuple(
+        replace(
+            _fill(
+                broker_id="entry-order",
+                activity_id=f"entry-fill-{index:03d}",
+                side=PaperOrderSide.BUY,
+                quantity="1",
+            ),
+            transaction_at=started + timedelta(microseconds=index),
+        )
+        for index in range(101)
+    )
+
+    fills = _complete_order_fill_history(
+        broker,
+        symbol=plan.symbol,
+        broker_order_ids=("entry-order",),
+    )
+
+    assert fills == broker.fills
+    assert broker.fill_requests == [
+        ("entry-order", None),
+        ("entry-order", "entry-fill-099"),
+    ]
+
+
+def test_exact_order_fill_history_fails_closed_when_pagination_does_not_advance() -> None:
+    plan = _plan()
+    broker = Broker(plan)
+    broker.fills = tuple(
+        _fill(
+            broker_id="entry-order",
+            activity_id=f"entry-fill-{index:03d}",
+            side=PaperOrderSide.BUY,
+            quantity="1",
+        )
+        for index in range(100)
+    )
+
+    def stalled_page(**_: object) -> tuple[AlpacaPaperFill, ...]:
+        broker.fill_calls += 1
+        return broker.fills
+
+    broker.list_fill_activities = stalled_page  # type: ignore[method-assign]
+
+    assert (
+        _complete_order_fill_history(
+            broker,
+            symbol=plan.symbol,
+            broker_order_ids=("entry-order",),
+        )
+        is None
+    )
+    assert broker.fill_calls == 2
 
 
 def test_ps_032_terminal_manual_order_is_retained_for_journal_rejection() -> None:
@@ -671,6 +760,58 @@ def test_exit_source_fails_closed_on_saturation_fractional_or_stale_facts() -> N
     )
 
 
+def test_exit_source_uses_receive_time_after_market_read() -> None:
+    plan = _plan()
+    market = Market()
+    provider_at = NOW + timedelta(seconds=1.9)
+    received_at = NOW + timedelta(seconds=2)
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=provider_at,
+        trade_at=provider_at,
+    )
+
+    facts = _source(
+        Broker(plan),
+        market,
+        Events(),
+        clock=lambda: received_at,
+    ).facts_for_exit(plan=plan, exit=new_paper_exit(plan), now=NOW)
+
+    assert facts is not None
+    assert facts.observation.observed_at == received_at
+    assert facts.observation.broker_observed_at == received_at
+    assert facts.broker_snapshot.observed_at == received_at
+
+
+@pytest.mark.parametrize(
+    "provider_offset",
+    (timedelta(milliseconds=100), timedelta(seconds=-6)),
+)
+def test_exit_source_rejects_future_or_stale_market_at_receive_time(
+    provider_offset: timedelta,
+) -> None:
+    plan = _plan()
+    market = Market()
+    received_at = NOW + timedelta(seconds=2)
+    provider_at = received_at + provider_offset
+    market.snapshot = replace(
+        market.snapshot,
+        quote_at=provider_at,
+        trade_at=provider_at,
+    )
+
+    assert (
+        _source(
+            Broker(plan),
+            market,
+            Events(),
+            clock=lambda: received_at,
+        ).facts_for_exit(plan=plan, exit=new_paper_exit(plan), now=NOW)
+        is None
+    )
+
+
 def test_exit_source_rejects_a_snapshot_that_took_too_long_to_assemble(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -719,11 +860,12 @@ def test_exit_source_caches_slow_facts_but_keeps_market_reads_fresh() -> None:
     broker = Broker(plan)
     market = Market()
     events = Events()
-    source = _source(broker, market, events)
+    later = NOW + timedelta(seconds=30)
+    receive_times = iter((NOW, NOW, later, later))
+    source = _source(broker, market, events, clock=lambda: next(receive_times))
     exit = new_paper_exit(plan)
 
     assert source.facts_for_exit(plan=plan, exit=exit, now=NOW) is not None
-    later = NOW + timedelta(seconds=30)
     market.snapshot = replace(
         market.snapshot,
         quote_at=later - timedelta(seconds=1),
@@ -745,9 +887,11 @@ def test_exit_source_refreshes_slow_facts_at_event_decision_boundary() -> None:
     broker = Broker(plan)
     market = Market()
     events = Events()
-    source = _source(broker, market, events)
     exit = new_paper_exit(plan)
     before = datetime(2026, 9, 2, 19, 44, 59, tzinfo=UTC)
+    boundary = before + timedelta(seconds=1)
+    receive_times = iter((before, before, boundary, boundary))
+    source = _source(broker, market, events, clock=lambda: next(receive_times))
     market.snapshot = replace(
         market.snapshot,
         quote_at=before - timedelta(seconds=1),
@@ -755,7 +899,6 @@ def test_exit_source_refreshes_slow_facts_at_event_decision_boundary() -> None:
     )
     assert source.facts_for_exit(plan=plan, exit=exit, now=before) is not None
 
-    boundary = before + timedelta(seconds=1)
     market.snapshot = replace(
         market.snapshot,
         quote_at=boundary - timedelta(seconds=1),
@@ -784,9 +927,12 @@ def test_exit_source_refreshes_at_new_complete_close_and_never_uses_expired_cach
             "v": 100001,
         },
     )
-    source = _source(broker, market, events)
     exit = new_paper_exit(plan)
     before = datetime(2026, 9, 2, 20, 19, 59, tzinfo=UTC)
+    boundary = before + timedelta(seconds=1)
+    expired = boundary + timedelta(minutes=5)
+    receive_times = iter((before, before, boundary, boundary, expired, expired))
+    source = _source(broker, market, events, clock=lambda: next(receive_times))
     market.snapshot = replace(
         market.snapshot,
         quote_at=before - timedelta(seconds=1),
@@ -796,7 +942,6 @@ def test_exit_source_refreshes_at_new_complete_close_and_never_uses_expired_cach
     assert first is not None
     assert first.observation.highest_complete_close == Decimal("102")
 
-    boundary = before + timedelta(seconds=1)
     market.snapshot = replace(
         market.snapshot,
         quote_at=boundary - timedelta(seconds=1),
@@ -808,7 +953,6 @@ def test_exit_source_refreshes_at_new_complete_close_and_never_uses_expired_cach
     assert broker.calendar_calls == 2
     assert events.daily_calls == 2
 
-    expired = boundary + timedelta(minutes=5)
     market.snapshot = replace(
         market.snapshot,
         quote_at=expired - timedelta(seconds=1),
@@ -898,6 +1042,9 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plan = _plan()
+    later = NOW + timedelta(seconds=30)
+    receive_times = iter((NOW, NOW, later, later))
+    monkeypatch.setattr(observation_module, "_utc_now", lambda: next(receive_times))
     brokers: list[Broker] = []
     markets: list[Market] = []
     events: list[Events] = []
@@ -986,7 +1133,6 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
     assert events[1] is not events[0]
     assert not brokers[1].closed and not markets[1].closed and not events[1].closed
     assert not earnings_clients[1].closed
-    later = NOW + timedelta(seconds=30)
     markets[1].snapshot = replace(
         markets[1].snapshot,
         quote_at=later - timedelta(seconds=1),

@@ -8,15 +8,17 @@ strictly gated by the explicit Paper safety settings.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from contextlib import suppress
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.brokers import (
@@ -29,6 +31,7 @@ from swing_trading_assistant.brokers import (
 from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.execution import (
+    ApprovalStatus,
     CommandKind,
     EligibilityOutcome,
     ExecutionApproval,
@@ -36,6 +39,14 @@ from swing_trading_assistant.execution import (
     PaperExecutionGates,
     check_plan_eligibility,
     new_paper_execution,
+)
+from swing_trading_assistant.execution_starvation import (
+    CycleExecutionHealth,
+    PlanActivationObservation,
+    PlanExecutionEvidenceCollector,
+    PostgresExecutionDiagnosticFailureSink,
+    PostgresExecutionStarvationAssessor,
+    PostgresPlanExecutionBucketSink,
 )
 from swing_trading_assistant.ingestion import (
     BarIngestionError,
@@ -47,6 +58,7 @@ from swing_trading_assistant.paper_account_policy import (
 from swing_trading_assistant.paper_exit_observation import (
     PaperExitSlowFactsCache,
     PostgresPaperExitObservationSource,
+    mandatory_event_exit_from_providers,
 )
 from swing_trading_assistant.persistence import (
     BrokerCheckpointResult,
@@ -91,6 +103,7 @@ from swing_trading_assistant.providers import (
 from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
     AlpacaMarketDataClient,
+    AlpacaMarketDataError,
 )
 from swing_trading_assistant.strategy.champion_v1.identity import (
     CODE_HASH as CHAMPION_CODE_HASH,
@@ -101,6 +114,16 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
 from swing_trading_assistant.strategy.champion_v1.models import (
     PARAMETER_SCHEMA_VERSION,
     TrendPullbackParameters,
+)
+from swing_trading_assistant.strategy.shadow_challenger import ShadowPlan
+from swing_trading_assistant.strategy.shadow_repository import (
+    PostgresShadowChallengerRepository,
+)
+from swing_trading_assistant.strategy.shadow_runtime import (
+    ProviderShadowIntervalSource,
+    ShadowObservationRunner,
+    ShadowPlanCycleContext,
+    ShadowWorkerEvidence,
 )
 from swing_trading_assistant.worker import (
     PaperCyclePreflight,
@@ -132,6 +155,8 @@ from swing_trading_assistant.workflows.paper_exit_application import (
 )
 
 _RECENT_ORDER_LOOKBACK = timedelta(days=7)
+_IDLE_RECONCILIATION_MIN_INTERVAL = timedelta(minutes=5)
+_PENDING_QUOTE_RECEIVE_MAX_DELAY = timedelta(seconds=60)
 _EVENT_CALENDAR_LOOKAHEAD = timedelta(days=14)
 _NEW_YORK = ZoneInfo("America/New_York")
 _CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
@@ -150,6 +175,15 @@ _ACTIVE_PLAN_STATES = frozenset(
         "PROTECTED",
     }
 )
+
+
+@runtime_checkable
+class BatchActivationQuoteSource(Protocol):
+    def activation_snapshots(
+        self, symbols: tuple[str, ...]
+    ) -> dict[str, AlpacaActivationSnapshot]: ...
+
+
 _TERMINAL_INTENT_STATES = frozenset({"CLOSED", "REJECTED", "EXPIRED", "CANCELED", "QUARANTINED"})
 _PLAN_SNAPSHOT_FIELDS = frozenset(
     {
@@ -265,6 +299,27 @@ SELECT id, symbol, asset_type, currency, is_active
 FROM instruments
 WHERE is_active = true AND asset_type = 'EQUITY_OR_ETF'
 ORDER BY symbol, id
+"""
+
+PAPER_RECONCILIATION_PORTFOLIO_SQL = """
+SELECT id, portfolio_key, environment, broker, execution_mode, policy_version
+FROM portfolios
+WHERE portfolio_key = 'CHAMPION_PAPER'
+"""
+
+LATEST_PAPER_RECONCILIATION_CHECKPOINT_SQL = """
+SELECT checkpoint.status, checkpoint.broker, checkpoint.broker_observed_at,
+       snapshot.is_complete AS position_snapshot_complete,
+       snapshot.broker AS position_snapshot_broker,
+       snapshot.broker_observed_at AS position_snapshot_observed_at
+FROM paper_broker_checkpoints checkpoint
+JOIN portfolios portfolio ON portfolio.id = checkpoint.portfolio_id
+JOIN paper_position_snapshots snapshot
+  ON snapshot.id = checkpoint.position_snapshot_id
+ AND snapshot.portfolio_id = checkpoint.portfolio_id
+WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
+ORDER BY checkpoint.broker_observed_at DESC, checkpoint.id DESC
+LIMIT 1
 """
 
 CANDIDATE_BAR_LINEAGE_SQL = """
@@ -420,30 +475,47 @@ class PaperBootstrapInputs:
     expected_positions: Mapping[UUID, Decimal] | None = None
     portfolio_commitment_snapshot_hash: str | None = None
     market_session_open: bool | None = None
+    market_session_open_at: datetime | None = None
+    market_session_close_at: datetime | None = None
     data_eligible: bool | None = None
     event_eligible: bool | None = None
     research_eligible: bool | None = None
     exposure_eligible: bool | None = None
     kill_switch_engaged: bool = True
+    checkpoint_refresh_due: bool = True
+
+    @property
+    def checkpoint_complete(self) -> bool:
+        required = (
+            self.instrument_ids,
+            self.expected_positions,
+            self.portfolio_commitment_snapshot_hash,
+        )
+        return (
+            isinstance(self.portfolio_id, UUID)
+            and self.portfolio_id.int != 0
+            and all(value is not None for value in required)
+        )
 
     @property
     def complete(self) -> bool:
         required = (
             self.candidate_plan,
-            self.instrument_ids,
-            self.expected_positions,
-            self.portfolio_commitment_snapshot_hash,
             self.market_session_open,
             self.data_eligible,
             self.event_eligible,
             self.research_eligible,
             self.exposure_eligible,
         )
-        return all(value is not None for value in required)
+        return self.checkpoint_complete and all(value is not None for value in required)
 
 
 class PaperBootstrapInputSource(Protocol):
     def inputs_for_cycle(self, *, now: datetime) -> PaperBootstrapInputs | None: ...
+
+
+class PaperCheckpointRefreshPolicy(Protocol):
+    def refresh_due(self, *, now: datetime) -> bool: ...
 
 
 class PaperCandidateContextSource(Protocol):
@@ -601,9 +673,18 @@ class VerifiedCandidateProviderContext:
     complete: bool
     market_session_open: bool
     event_eligible: bool
+    market_session_open_at: datetime | None = None
+    market_session_close_at: datetime | None = None
 
     def __post_init__(self) -> None:
         _require_aware(self.observed_at)
+        if self.market_session_open:
+            if self.market_session_open_at is None or self.market_session_close_at is None:
+                raise ValueError("Open market context requires exact session boundaries.")
+            _require_aware(self.market_session_open_at)
+            _require_aware(self.market_session_close_at)
+            if not self.market_session_open_at <= self.observed_at <= self.market_session_close_at:
+                raise ValueError("Market context is outside its exact session boundaries.")
         if not self.symbol or any(
             not isinstance(value, bool)
             for value in (self.complete, self.market_session_open, self.event_eligible)
@@ -688,14 +769,169 @@ class ProviderPaperCandidateContextSource:
             TypeError,
         ):
             return None
+        current_session = next(
+            (session for session in sessions if session.open_at <= now <= session.close_at),
+            None,
+        )
         return VerifiedCandidateProviderContext(
             symbol=symbol,
             observed_at=now,
             complete=True,
-            market_session_open=any(
-                session.open_at <= now <= session.close_at for session in sessions
-            ),
+            market_session_open=current_session is not None,
+            market_session_open_at=(current_session.open_at if current_session else None),
+            market_session_close_at=(current_session.close_at if current_session else None),
             event_eligible=event.eligible,
+        )
+
+
+class ProviderShadowPlanContextSource:
+    """Resolve exact regular-session and event facts for a Shadow plan cycle."""
+
+    def __init__(
+        self,
+        *,
+        calendar: CandidateCalendarSource,
+        profiles: CandidateProfileSource,
+        earnings: CandidateEarningsSource,
+        post_close_settlement: timedelta = timedelta(minutes=30),
+    ) -> None:
+        if not timedelta(minutes=16) <= post_close_settlement <= timedelta(hours=1):
+            raise ValueError("Shadow post-close settlement window is invalid.")
+        self._calendar = calendar
+        self._profiles = profiles
+        self._earnings = earnings
+        self._post_close_settlement = post_close_settlement
+
+    def context_for_plan(
+        self, *, plan: ShadowPlan, now: datetime
+    ) -> ShadowPlanCycleContext | None:
+        _require_aware(now)
+        symbol = plan.paper_plan.symbol.strip().upper()
+        try:
+            sessions = normalize_market_calendar(
+                self._calendar.calendar(
+                    (now - timedelta(days=30)).date(),
+                    (now + _EVENT_CALENDAR_LOOKAHEAD).date(),
+                )
+            )
+            active = next(
+                (
+                    session
+                    for session in sessions
+                    if session.open_at <= now <= session.close_at
+                ),
+                None,
+            )
+            settled = tuple(
+                session
+                for session in sessions
+                if session.close_at < now
+                and now <= session.close_at + self._post_close_settlement
+            )
+            current = active or (settled[-1] if settled else None)
+            if current is None:
+                return None
+            evidence_at = min(now, current.close_at)
+            upcoming = tuple(
+                session for session in sessions if session.close_at >= evidence_at
+            )
+            if len(upcoming) < 5:
+                return None
+            profile_value = self._profiles.ticker_profile(
+                symbol, as_of=evidence_at.astimezone(_NEW_YORK).date()
+            )
+            profile = instrument_event_profile_from_massive(
+                profile_value,
+                observed_at=evidence_at,
+            )
+            earnings = None
+            if profile_value.ticker_type is not MassiveTickerType.ETF:
+                earnings = earnings_calendar_from_alpha_vantage(
+                    symbol,
+                    self._earnings.earnings_events(
+                        symbol,
+                        start=upcoming[0].session_date,
+                        end=upcoming[4].session_date,
+                    ),
+                    observed_at=evidence_at,
+                )
+            event = evaluate_event_eligibility(
+                symbol=symbol,
+                profile=profile,
+                earnings=earnings,
+                next_sessions=upcoming,
+                now=evidence_at,
+            )
+            mandatory_exit = mandatory_event_exit_from_providers(
+                self._profiles,
+                self._earnings,
+                symbol,
+                sessions,
+                evidence_at,
+            )
+        except (
+            AlpacaPaperError,
+            AlphaVantageError,
+            BarIngestionError,
+            MassiveError,
+            ValueError,
+            TypeError,
+        ):
+            return None
+        if mandatory_exit is None:
+            return None
+        return ShadowPlanCycleContext(
+            market_session=current.session_date,
+            regular_window_started_at=current.open_at,
+            regular_window_ended_at=current.close_at,
+            # Plan lineage and research policy are revalidated by the immutable
+            # Shadow repository; portfolio capacity is independently claimed
+            # against the frozen cohort ledger in that same transaction.
+            data_eligible=True,
+            event_eligible=event.eligible,
+            research_eligible=True,
+            cash_eligible=True,
+            exposure_eligible=True,
+            event_snapshot_current=True,
+            mandatory_event_exit_due=mandatory_exit,
+        )
+
+
+class PostgresShadowObservationAdapter:
+    """Non-authoritative worker hook with durable, deduplicated failure markers."""
+
+    def __init__(
+        self,
+        *,
+        runner: ShadowObservationRunner,
+        failure_sink: PostgresExecutionDiagnosticFailureSink,
+    ) -> None:
+        self._runner = runner
+        self._failure_sink = failure_sink
+
+    def observe(self, *, preflight: PaperCyclePreflight, now: datetime) -> None:
+        result = self._runner.run(
+            now=now,
+            worker=ShadowWorkerEvidence(
+                account_complete=preflight.account_complete,
+                account_eligible=preflight.account_eligible,
+                reconciliation_complete=preflight.reconciliation_complete,
+                reconciliation_clear=preflight.reconciliation_clear,
+                bootstrap_clear=preflight.bootstrap_clear,
+                cash_eligible=preflight.cash_eligible,
+                exposure_eligible=preflight.exposure_eligible,
+                broker_policy_eligible=preflight.broker_policy_eligible,
+                kill_switch_engaged=preflight.kill_switch_engaged,
+                checkpoint_hash=preflight.checkpoint_hash,
+            ),
+        )
+        if result.status == "FAILED_CLOSED":
+            raise RuntimeError("Shadow observation evidence failed closed.")
+
+    def record_failure(self, *, observed_at: datetime) -> None:
+        self._failure_sink.record(
+            failure_code="SHADOW_EVIDENCE_FAILED_CLOSED",
+            observed_at=observed_at,
         )
 
 
@@ -753,6 +989,8 @@ class VerifiedPaperCandidateContextSource:
             expected_positions=commitment.positions,
             portfolio_commitment_snapshot_hash=commitment.snapshot_hash,
             market_session_open=provider.market_session_open,
+            market_session_open_at=provider.market_session_open_at,
+            market_session_close_at=provider.market_session_close_at,
             data_eligible=database.data_lineage_fresh,
             event_eligible=provider.event_eligible,
             research_eligible=database.research_eligible,
@@ -762,33 +1000,461 @@ class VerifiedPaperCandidateContextSource:
 
 
 class PostgresPendingPlanInputSource:
-    """Select the first hash-verified pending plan before creating a checkpoint."""
+    """Select an actionable hash-verified plan without head-of-line blocking."""
 
     def __init__(
         self,
         *,
         repository: PaperWorkerRepository,
         context: PaperCandidateContextSource,
-        limit: int = 25,
+        quote_source: ActivationQuoteSource | None = None,
+        idle: PaperBootstrapInputSource | None = None,
+        refresh_policy: PaperCheckpointRefreshPolicy | None = None,
+        evidence: PlanExecutionEvidenceCollector | None = None,
+        starvation_assessor: PostgresExecutionStarvationAssessor | None = None,
+        diagnostic_failure_recorder: Callable[..., None] | None = None,
+        clock: Callable[[], datetime] | None = None,
+        limit: int = 24,
     ) -> None:
-        if not 1 <= limit <= 1000:
-            raise ValueError("Pending-plan limit must be between 1 and 1000.")
+        if not 1 <= limit <= 24:
+            raise ValueError("Pending-plan limit must be between 1 and 24.")
         self._repository = repository
         self._context = context
+        self._quote_source = quote_source
+        self._idle = idle
+        self._refresh_policy = refresh_policy
+        self._evidence = evidence
+        self._starvation_assessor = starvation_assessor
+        self._diagnostic_failure_recorder = diagnostic_failure_recorder
+        self._clock = clock or _utc_now
         self._limit = limit
+        self._active_cycle_started_at: datetime | None = None
 
     def inputs_for_cycle(self, *, now: datetime) -> PaperBootstrapInputs | None:
         _require_aware(now)
+        self._active_cycle_started_at = now
+        if self._evidence is not None:
+            try:
+                self._evidence.begin_cycle(started_at=now)
+            except (SQLAlchemyError, RuntimeError, ValueError) as error:
+                self._record_diagnostic_failure(error=error, observed_at=now)
+        if self._starvation_assessor is not None:
+            try:
+                self._starvation_assessor.assess_and_persist(
+                    as_of=now,
+                )
+            except (SQLAlchemyError, RuntimeError, ValueError) as error:
+                self._record_diagnostic_failure(error=error, observed_at=now)
         pending = self._repository.list_pending_entry_plans(now=now, limit=self._limit)
         if not pending:
-            return None
+            return None if self._idle is None else self._idle.inputs_for_cycle(now=now)
+        first_verified: PaperBootstrapInputs | None = None
+        first_gate_eligible: PaperBootstrapInputs | None = None
+        verified: list[tuple[PendingEntryPlan, PaperBootstrapInputs]] = []
         for candidate in pending:
             plan = candidate.paper_trade_plan
             inputs = self._context.inputs_for_candidate(plan=plan, now=now)
             if inputs is not None and inputs.candidate_plan == plan:
-                return inputs
+                first_verified = first_verified or inputs
+                if not _entry_refresh_requires_broker(inputs):
+                    self._record_observation(
+                        candidate=candidate,
+                        inputs=inputs,
+                        snapshot=None,
+                        received_at=now,
+                        outcome="BLOCKED",
+                        reason_codes=("PLAN_CONTEXT_GATES_BLOCKED",),
+                    )
+                    continue
+                first_gate_eligible = first_gate_eligible or inputs
+                verified.append((candidate, inputs))
+            else:
+                self._record_observation(
+                    candidate=candidate,
+                    inputs=None,
+                    snapshot=None,
+                    received_at=now,
+                    outcome="ERROR",
+                    reason_codes=("PLAN_CONTEXT_UNAVAILABLE",),
+                )
+        actionable: PaperBootstrapInputs | None = None
+        if (
+            verified
+            and self._quote_source is not None
+            and isinstance(self._quote_source, BatchActivationQuoteSource)
+        ):
+            received_at = self._clock()
+            batch_failed = False
+            try:
+                symbols = tuple(candidate.paper_trade_plan.symbol for candidate, _ in verified)
+                snapshots = self._quote_source.activation_snapshots(symbols)
+                received_at = self._clock()
+                receive_delay = received_at - now
+                if (
+                    set(snapshots) != set(symbols)
+                    or any(snapshots[symbol].symbol != symbol for symbol in symbols)
+                    or received_at.tzinfo is None
+                    or received_at.utcoffset() is None
+                    or not (timedelta(0) <= receive_delay <= _PENDING_QUOTE_RECEIVE_MAX_DELAY)
+                ):
+                    raise ValueError("Batch activation receive time is invalid.")
+            except (AlpacaMarketDataError, ValueError):
+                snapshots = {}
+                batch_failed = True
+            if batch_failed:
+                # The aggregate evidence remains explicitly incomplete, while
+                # bounded single-symbol hints keep one bad snapshot from
+                # head-of-line blocking a different actionable plan.
+                for candidate, inputs in verified:
+                    self._record_observation(
+                        candidate=candidate,
+                        inputs=inputs,
+                        snapshot=None,
+                        received_at=received_at,
+                        outcome="ERROR",
+                        reason_codes=("BATCH_ACTIVATION_QUOTE_UNAVAILABLE",),
+                    )
+                for candidate, inputs in verified:
+                    if _pending_plan_is_actionable(
+                        plan=candidate.paper_trade_plan,
+                        inputs=inputs,
+                        quote_source=self._quote_source,
+                        clock=self._clock,
+                        now=now,
+                    ):
+                        actionable = inputs
+                        break
+            else:
+                for candidate, inputs in verified:
+                    snapshot = snapshots[candidate.paper_trade_plan.symbol]
+                    review = _pending_plan_review(
+                        plan=candidate.paper_trade_plan,
+                        inputs=inputs,
+                        snapshot=snapshot,
+                        received_at=received_at,
+                    )
+                    self._record_observation(
+                        candidate=candidate,
+                        inputs=inputs,
+                        snapshot=snapshot,
+                        received_at=received_at,
+                        outcome=_execution_evidence_outcome(review.outcome),
+                        reason_codes=review.reasons,
+                    )
+                    if actionable is None and review.outcome in {
+                        EligibilityOutcome.ELIGIBLE,
+                        EligibilityOutcome.CANCEL_PERMANENTLY,
+                    }:
+                        actionable = inputs
+        else:
+            for candidate, inputs in verified:
+                if self._quote_source is None or _pending_plan_is_actionable(
+                    plan=candidate.paper_trade_plan,
+                    inputs=inputs,
+                    quote_source=self._quote_source,
+                    clock=self._clock,
+                    now=now,
+                ):
+                    actionable = actionable or inputs
+                    break
+        if actionable is not None:
+            return actionable
+        selected = first_gate_eligible or first_verified
+        if selected is not None:
+            if (
+                not _entry_refresh_requires_broker(selected)
+                and self._refresh_policy is not None
+                and not self._refresh_policy.refresh_due(now=now)
+            ):
+                return replace(selected, checkpoint_refresh_due=False)
+            return selected
         raise PaperRuntimeUnavailable(
             "Pending Paper plans exist but none has a verified execution context."
+        )
+
+    def _record_diagnostic_failure(self, *, error: Exception, observed_at: datetime) -> None:
+        if self._diagnostic_failure_recorder is None:
+            return
+        failure_code = f"EXECUTION_EVIDENCE_{type(error).__name__.upper()}"
+        with suppress(SQLAlchemyError, RuntimeError, ValueError):
+            self._diagnostic_failure_recorder(
+                failure_code=failure_code,
+                observed_at=observed_at,
+            )
+
+    def _record_observation(
+        self,
+        *,
+        candidate: PendingEntryPlan,
+        inputs: PaperBootstrapInputs | None,
+        snapshot: AlpacaActivationSnapshot | None,
+        received_at: datetime,
+        outcome: str,
+        reason_codes: tuple[str, ...],
+    ) -> None:
+        if (
+            self._evidence is None
+            or inputs is None
+            or inputs.market_session_open is not True
+            or inputs.market_session_open_at is None
+            or inputs.market_session_close_at is None
+        ):
+            return
+        plan = candidate.paper_trade_plan
+        expected_start, expected_end = _execution_evidence_window(
+            plan=plan,
+            inputs=inputs,
+            received_at=received_at,
+        )
+        self._evidence.observe(
+            PlanActivationObservation(
+                trade_plan_id=candidate.trade_plan_id,
+                plan_decision_hash=plan.decision_hash,
+                strategy_id=plan.strategy_id,
+                strategy_version=plan.strategy_version,
+                symbol=plan.symbol,
+                market_session=received_at.astimezone(_NEW_YORK).date(),
+                expected_window_started_at=expected_start,
+                expected_window_ended_at=expected_end,
+                cycle_started_at=self._evidence_cycle_started_at(received_at),
+                cycle_received_at=received_at,
+                provider_quote_at=(snapshot.quote_at if snapshot is not None else None),
+                provider_trade_at=(snapshot.trade_at if snapshot is not None else None),
+                feed=snapshot.feed if snapshot is not None else None,
+                bid=snapshot.bid if snapshot is not None else None,
+                ask=snapshot.ask if snapshot is not None else None,
+                last_trade=snapshot.last_trade if snapshot is not None else None,
+                outcome=outcome,
+                reason_codes=reason_codes,
+                market_session_open=(inputs.market_session_open is True if inputs else False),
+                data_eligible=(inputs.data_eligible is True if inputs else False),
+                event_eligible=(inputs.event_eligible is True if inputs else False),
+                research_eligible=(inputs.research_eligible is True if inputs else False),
+                exposure_eligible=(inputs.exposure_eligible is True if inputs else False),
+                kill_switch_disengaged=(not inputs.kill_switch_engaged if inputs else False),
+            )
+        )
+
+    def _evidence_cycle_started_at(self, received_at: datetime) -> datetime:
+        del received_at
+        # The collector validates this against the active cycle; the pending
+        # source owns that cycle and retains the exact caller timestamp here.
+        if self._active_cycle_started_at is None:
+            raise ValueError("Execution evidence cycle has not started.")
+        return self._active_cycle_started_at
+
+
+def _pending_plan_review(
+    *,
+    plan: PaperTradePlan,
+    inputs: PaperBootstrapInputs,
+    snapshot: AlpacaActivationSnapshot,
+    received_at: datetime,
+) -> Any:
+    observation = activation_observation_from_alpaca(
+        snapshot,
+        observed_at=received_at,
+        regular_session_open=inputs.market_session_open is True,
+    )
+    return check_plan_eligibility(
+        plan=plan,
+        execution=new_paper_execution(plan),
+        gates=PaperExecutionGates(
+            provider_connectivity_enabled=True,
+            paper_order_submission_enabled=True,
+            live_execution_enabled=False,
+            data_eligible=inputs.data_eligible is True,
+            event_eligible=inputs.event_eligible is True,
+            research_eligible=inputs.research_eligible is True,
+            cash_eligible=True,
+            exposure_eligible=inputs.exposure_eligible is True,
+            broker_policy_eligible=True,
+            reconciliation_clean=True,
+            kill_switch_engaged=inputs.kill_switch_engaged,
+        ),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        observation=observation,
+        now=received_at,
+    )
+
+
+def _execution_evidence_window(
+    *,
+    plan: PaperTradePlan,
+    inputs: PaperBootstrapInputs,
+    received_at: datetime,
+) -> tuple[datetime, datetime]:
+    observed = received_at.astimezone(UTC)
+    minute = observed.minute - observed.minute % 5
+    bucket_start = observed.replace(minute=minute, second=0, microsecond=0)
+    bucket_end = bucket_start + timedelta(minutes=5)
+    assert inputs.market_session_open_at is not None
+    assert inputs.market_session_close_at is not None
+    expected_start = max(bucket_start, plan.valid_from, inputs.market_session_open_at)
+    expected_end = min(bucket_end, plan.expires_at, inputs.market_session_close_at)
+    if expected_start >= expected_end:
+        raise ValueError("Plan observation is outside its exact activation window.")
+    return expected_start, expected_end
+
+
+def _execution_evidence_outcome(outcome: EligibilityOutcome) -> str:
+    if outcome is EligibilityOutcome.ELIGIBLE:
+        return "ELIGIBLE"
+    if outcome is EligibilityOutcome.CANCEL_PERMANENTLY:
+        return "CANCEL"
+    if outcome is EligibilityOutcome.WAIT:
+        return "WAIT"
+    return "BLOCKED"
+
+
+def _pending_plan_is_actionable(
+    *,
+    plan: PaperTradePlan,
+    inputs: PaperBootstrapInputs,
+    quote_source: ActivationQuoteSource,
+    clock: Callable[[], datetime],
+    now: datetime,
+) -> bool:
+    """Use a read-only quote hint to prioritize eligible or terminal plans.
+
+    The real preflight and atomic claim repeat every check with fresh evidence;
+    this helper grants no authority and only prevents a waiting plan from
+    starving a later plan in the same polling cycle.
+    """
+    try:
+        snapshot = quote_source.activation_snapshot(plan.symbol)
+        received_at = clock()
+        if received_at.tzinfo is None or received_at.utcoffset() is None:
+            return False
+        receive_delay = received_at - now
+        if not timedelta(0) <= receive_delay <= _PENDING_QUOTE_RECEIVE_MAX_DELAY:
+            return False
+        observation = activation_observation_from_alpaca(
+            snapshot,
+            observed_at=received_at,
+            regular_session_open=inputs.market_session_open is True,
+        )
+        review = check_plan_eligibility(
+            plan=plan,
+            execution=new_paper_execution(plan),
+            gates=PaperExecutionGates(
+                provider_connectivity_enabled=True,
+                paper_order_submission_enabled=True,
+                live_execution_enabled=False,
+                data_eligible=inputs.data_eligible is True,
+                event_eligible=inputs.event_eligible is True,
+                research_eligible=inputs.research_eligible is True,
+                cash_eligible=True,
+                exposure_eligible=inputs.exposure_eligible is True,
+                broker_policy_eligible=True,
+                reconciliation_clean=True,
+                kill_switch_engaged=inputs.kill_switch_engaged,
+            ),
+            approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+            observation=observation,
+            now=received_at,
+        )
+    except (AlpacaMarketDataError, ValueError):
+        return False
+    return review.outcome in {
+        EligibilityOutcome.ELIGIBLE,
+        EligibilityOutcome.CANCEL_PERMANENTLY,
+    }
+
+
+class PostgresPaperReconciliationInputSource:
+    """Load only durable portfolio facts needed for an idle broker checkpoint."""
+
+    def __init__(
+        self,
+        *,
+        factory: sessionmaker[Session],
+        commitments: PortfolioCommitmentSource,
+    ) -> None:
+        self._factory = factory
+        self._commitments = commitments
+
+    def inputs_for_cycle(self, *, now: datetime) -> PaperBootstrapInputs | None:
+        _require_aware(now)
+        refresh_due = self.refresh_due(now=now)
+        try:
+            with self._factory.begin() as session:
+                session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                portfolios = tuple(
+                    session.execute(text(PAPER_RECONCILIATION_PORTFOLIO_SQL)).mappings().all()
+                )
+                instruments = tuple(
+                    session.execute(text(CANDIDATE_ACTIVE_INSTRUMENTS_SQL)).mappings().all()
+                )
+        except Exception:
+            return None
+        if len(portfolios) != 1:
+            return None
+        portfolio = portfolios[0]
+        try:
+            portfolio_valid = (
+                portfolio["portfolio_key"] == _CHAMPION_PORTFOLIO
+                and portfolio["environment"] == "PAPER"
+                and portfolio["broker"] == "ALPACA_PAPER"
+                and portfolio["execution_mode"] == "JOURNAL_FIRST"
+                and portfolio["policy_version"] == _CHAMPION_POLICY_VERSION
+            )
+        except (KeyError, TypeError):
+            return None
+        if not portfolio_valid:
+            return None
+        try:
+            portfolio_id = _uuid(portfolio["id"])
+            instrument_ids = _reconciliation_instrument_mapping(instruments)
+            if instrument_ids is None:
+                return None
+            commitment = self._commitments.portfolio_commitment(portfolio_id=portfolio_id)
+        except (KeyError, TypeError, ValueError, ArithmeticError):
+            return None
+        if (
+            not commitment.complete
+            or commitment.portfolio_id != portfolio_id
+            or any(
+                instrument_id not in frozenset(instrument_ids.values())
+                for instrument_id in commitment.positions
+            )
+        ):
+            return None
+        return PaperBootstrapInputs(
+            portfolio_id=portfolio_id,
+            instrument_ids=instrument_ids,
+            expected_positions=commitment.positions,
+            portfolio_commitment_snapshot_hash=commitment.snapshot_hash,
+            kill_switch_engaged=False,
+            checkpoint_refresh_due=refresh_due,
+        )
+
+    def refresh_due(self, *, now: datetime) -> bool:
+        """Refresh at most every five minutes unless validity cannot be proved."""
+        _require_aware(now)
+        try:
+            with self._factory.begin() as session:
+                session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+                rows = tuple(
+                    session.execute(text(LATEST_PAPER_RECONCILIATION_CHECKPOINT_SQL))
+                    .mappings()
+                    .all()
+                )
+        except Exception:
+            return True
+        if len(rows) != 1:
+            return True
+        checkpoint = rows[0]
+        observed_at = checkpoint.get("broker_observed_at")
+        return not (
+            checkpoint.get("status") == "CLEAR"
+            and checkpoint.get("broker") == "ALPACA_PAPER"
+            and checkpoint.get("position_snapshot_complete") is True
+            and checkpoint.get("position_snapshot_broker") == "ALPACA_PAPER"
+            and checkpoint.get("position_snapshot_observed_at") == observed_at
+            and isinstance(observed_at, datetime)
+            and observed_at <= now
+            and now < observed_at + _IDLE_RECONCILIATION_MIN_INTERVAL
         )
 
 
@@ -882,6 +1548,7 @@ class PostgresPaperPreflightAdapter:
         repository: PaperWorkerRepository,
         bootstrap: PaperBootstrapWorkflow,
         inputs: PaperBootstrapInputSource,
+        evidence: PlanExecutionEvidenceCollector | None = None,
         freshness_seconds: int = 60,
     ) -> None:
         if not 1 <= freshness_seconds <= 300:
@@ -889,6 +1556,7 @@ class PostgresPaperPreflightAdapter:
         self._repository = repository
         self._bootstrap = bootstrap
         self._inputs = inputs
+        self._evidence = evidence
         self._freshness_seconds = freshness_seconds
 
     def run_preflight(self, *, now: datetime) -> PaperCyclePreflight:
@@ -899,54 +1567,40 @@ class PostgresPaperPreflightAdapter:
                 kill_switch_engaged=False,
                 reason_codes=("NO_PENDING_PLAN",),
             )
-        if not inputs.complete:
+        if not inputs.checkpoint_complete:
             return PaperCyclePreflight(reason_codes=("PREFLIGHT_INPUT_INCOMPLETE",))
 
         plan = inputs.candidate_plan
         instrument_ids = inputs.instrument_ids
         expected_positions = inputs.expected_positions
-        assert plan is not None
         assert instrument_ids is not None
         assert expected_positions is not None
-        assert inputs.market_session_open is not None
-        assert inputs.data_eligible is not None
-        assert inputs.event_eligible is not None
-        assert inputs.research_eligible is not None
-        assert inputs.exposure_eligible is not None
 
-        # Entry reconciliation is intentionally skipped outside the market
-        # session. Exit recovery/supervision has already run before preflight;
-        # reporting only the closed-session fact prevents unobserved default
-        # account/checkpoint fields from masquerading as an operational outage.
-        if not inputs.market_session_open:
-            reasons = ["MARKET_SESSION_CLOSED"]
-            if inputs.kill_switch_engaged:
-                reasons.append("KILL_SWITCH_ENGAGED")
+        # Broker truth is useful outside an entry window.  Keep every entry gate
+        # fail-closed, but still take the same account/position/order reads and
+        # persist their correlated checkpoint for owner recommendation freshness.
+        market_session_open = inputs.market_session_open is True
+        data_eligible = inputs.data_eligible is True
+        event_eligible = inputs.event_eligible is True
+        research_eligible = inputs.research_eligible is True
+        exposure_eligible = inputs.exposure_eligible is True
+        reasons: list[str] = []
+        if plan is None:
+            reasons.append("NO_PENDING_PLAN")
+        elif not market_session_open:
+            reasons.append("MARKET_SESSION_CLOSED")
+        if inputs.kill_switch_engaged:
+            reasons.append("KILL_SWITCH_ENGAGED")
+        if not inputs.checkpoint_refresh_due:
             return PaperCyclePreflight(
                 candidate_plan=plan,
-                market_session_open=False,
+                market_session_open=market_session_open,
+                data_eligible=data_eligible,
+                event_eligible=event_eligible,
+                research_eligible=research_eligible,
+                exposure_eligible=exposure_eligible,
                 kill_switch_engaged=inputs.kill_switch_engaged,
                 reason_codes=tuple(reasons),
-            )
-
-        if not all(
-            (
-                inputs.market_session_open,
-                inputs.data_eligible,
-                inputs.event_eligible,
-                inputs.research_eligible,
-                inputs.exposure_eligible,
-                not inputs.kill_switch_engaged,
-            )
-        ):
-            return PaperCyclePreflight(
-                candidate_plan=plan,
-                market_session_open=inputs.market_session_open,
-                data_eligible=inputs.data_eligible,
-                event_eligible=inputs.event_eligible,
-                research_eligible=inputs.research_eligible,
-                exposure_eligible=inputs.exposure_eligible,
-                kill_switch_engaged=inputs.kill_switch_engaged,
             )
 
         known_after = now - _RECENT_ORDER_LOOKBACK
@@ -959,12 +1613,13 @@ class PostgresPaperPreflightAdapter:
         if not known_orders.complete:
             return PaperCyclePreflight(
                 candidate_plan=plan,
-                market_session_open=inputs.market_session_open,
-                data_eligible=inputs.data_eligible,
-                event_eligible=inputs.event_eligible,
-                research_eligible=inputs.research_eligible,
-                exposure_eligible=inputs.exposure_eligible,
+                market_session_open=market_session_open,
+                data_eligible=data_eligible,
+                event_eligible=event_eligible,
+                research_eligible=research_eligible,
+                exposure_eligible=exposure_eligible,
                 kill_switch_engaged=inputs.kill_switch_engaged,
+                reason_codes=tuple(reasons),
             )
         known_open_orders = self._repository.list_known_open_orders(
             portfolio_id=inputs.portfolio_id,
@@ -974,12 +1629,13 @@ class PostgresPaperPreflightAdapter:
         if not known_open_orders.complete:
             return PaperCyclePreflight(
                 candidate_plan=plan,
-                market_session_open=inputs.market_session_open,
-                data_eligible=inputs.data_eligible,
-                event_eligible=inputs.event_eligible,
-                research_eligible=inputs.research_eligible,
-                exposure_eligible=inputs.exposure_eligible,
+                market_session_open=market_session_open,
+                data_eligible=data_eligible,
+                event_eligible=event_eligible,
+                research_eligible=research_eligible,
+                exposure_eligible=exposure_eligible,
                 kill_switch_engaged=inputs.kill_switch_engaged,
+                reason_codes=tuple(reasons),
             )
         inverse_instruments = {
             instrument_id: symbol for symbol, instrument_id in instrument_ids.items()
@@ -1019,12 +1675,13 @@ class PostgresPaperPreflightAdapter:
         if account is None:
             return PaperCyclePreflight(
                 candidate_plan=plan,
-                market_session_open=inputs.market_session_open,
-                data_eligible=inputs.data_eligible,
-                event_eligible=inputs.event_eligible,
-                research_eligible=inputs.research_eligible,
-                exposure_eligible=inputs.exposure_eligible,
+                market_session_open=market_session_open,
+                data_eligible=data_eligible,
+                event_eligible=event_eligible,
+                research_eligible=research_eligible,
+                exposure_eligible=exposure_eligible,
                 kill_switch_engaged=inputs.kill_switch_engaged,
+                reason_codes=tuple(reasons),
             )
 
         positions = _position_lines(report.snapshot.positions, instrument_ids)
@@ -1034,13 +1691,14 @@ class PostgresPaperPreflightAdapter:
                 candidate_plan=plan,
                 account_complete=report.snapshot.account_read_complete,
                 account_eligible=report.account_policy_eligible,
-                market_session_open=inputs.market_session_open,
+                market_session_open=market_session_open,
                 broker_observed_at=report.snapshot.observed_at,
-                data_eligible=inputs.data_eligible,
-                event_eligible=inputs.event_eligible,
-                research_eligible=inputs.research_eligible,
-                exposure_eligible=inputs.exposure_eligible,
+                data_eligible=data_eligible,
+                event_eligible=event_eligible,
+                research_eligible=research_eligible,
+                exposure_eligible=exposure_eligible,
                 kill_switch_engaged=inputs.kill_switch_engaged,
+                reason_codes=tuple(reasons),
             )
 
         checkpoint = self._repository.record_pre_entry_checkpoint(
@@ -1084,14 +1742,17 @@ class PostgresPaperPreflightAdapter:
                 known_open_orders_are_complete=known_open_orders.complete,
                 known_open_orders_snapshot_hash=known_open_orders.snapshot_hash,
                 portfolio_commitment_snapshot_hash=(inputs.portfolio_commitment_snapshot_hash),
-                required_notional=plan.maximum_notional,
+                required_notional=(plan.maximum_notional if plan is not None else Decimal("0")),
                 broker_observed_at=report.snapshot.observed_at,
                 recorded_at=now,
                 idempotency_key=(
-                    "paper-pre-entry:"
+                    ("paper-pre-entry:" if plan is not None else "paper-read-only-reconciliation:")
                     + canonical_hash(
                         {
-                            "decision_hash": plan.decision_hash,
+                            "purpose": (
+                                "PRE_ENTRY" if plan is not None else "READ_ONLY_RECONCILIATION"
+                            ),
+                            "decision_hash": (plan.decision_hash if plan is not None else None),
                             "observed_at": now,
                             "known_open_orders_snapshot_hash": (known_open_orders.snapshot_hash),
                             "portfolio_commitment_snapshot_hash": (
@@ -1113,16 +1774,31 @@ class PostgresPaperPreflightAdapter:
             and checkpoint.portfolio_commitment_snapshot_hash
             == inputs.portfolio_commitment_snapshot_hash
         )
-        cash_eligible = (
+        cash_eligible = plan is not None and (
             account.cash >= plan.maximum_notional
             and account.non_marginable_buying_power >= plan.maximum_notional
         )
+        if self._evidence is not None:
+            self._evidence.mark_cycle_health(
+                CycleExecutionHealth(
+                    broker_healthy=(
+                        report.snapshot.account_read_complete
+                        and report.snapshot.positions_read_complete
+                        and report.snapshot.open_orders_read_complete
+                        and report.snapshot.open_orders_page_complete
+                        and report.snapshot.recent_orders_read_complete
+                        and report.snapshot.recent_orders_page_complete
+                    ),
+                    reconciliation_healthy=checkpoint_clear,
+                    checkpoint_hash=checkpoint.checkpoint_hash,
+                )
+            )
         return PaperCyclePreflight(
             account=account,
             candidate_plan=plan,
             account_complete=report.snapshot.account_read_complete,
             account_eligible=report.account_policy_eligible,
-            market_session_open=inputs.market_session_open,
+            market_session_open=market_session_open,
             reconciliation_complete=True,
             reconciliation_clear=(
                 checkpoint.status == "CLEAR"
@@ -1136,17 +1812,19 @@ class PostgresPaperPreflightAdapter:
             bootstrap_clear=checkpoint_clear,
             broker_observed_at=report.snapshot.observed_at,
             checkpoint_id=checkpoint.checkpoint_id,
+            checkpoint_hash=checkpoint.checkpoint_hash,
             known_terminal_recent_orders_snapshot_hash=known_orders.snapshot_hash,
             recent_order_semantic_snapshot_hash=recent_semantic_hash,
             known_open_orders_snapshot_hash=known_open_orders.snapshot_hash,
             portfolio_commitment_snapshot_hash=(inputs.portfolio_commitment_snapshot_hash),
-            data_eligible=inputs.data_eligible,
-            event_eligible=inputs.event_eligible,
-            research_eligible=inputs.research_eligible,
+            data_eligible=data_eligible,
+            event_eligible=event_eligible,
+            research_eligible=research_eligible,
             cash_eligible=cash_eligible,
-            exposure_eligible=inputs.exposure_eligible,
+            exposure_eligible=exposure_eligible,
             broker_policy_eligible=report.account_policy_eligible,
             kill_switch_engaged=inputs.kill_switch_engaged,
+            reason_codes=tuple(reasons),
         )
 
 
@@ -1158,13 +1836,17 @@ class PostgresTriggeredClaimAdapter:
         *,
         repository: PaperWorkerRepository,
         quote_source: ActivationQuoteSource,
+        evidence: PlanExecutionEvidenceCollector | None = None,
         reconciliation_max_age_seconds: int = 60,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         if not 1 <= reconciliation_max_age_seconds <= 300:
             raise ValueError("Reconciliation age must be between 1 and 300 seconds.")
         self._repository = repository
         self._quote_source = quote_source
+        self._evidence = evidence
         self._reconciliation_max_age_seconds = reconciliation_max_age_seconds
+        self._clock = clock or _utc_now
 
     def claim_next(
         self,
@@ -1189,9 +1871,19 @@ class PostgresTriggeredClaimAdapter:
         ):
             return None
         snapshot = self._quote_source.activation_snapshot(candidate_plan.symbol)
+        received_at = self._clock()
+        if received_at.tzinfo is None or received_at.utcoffset() is None:
+            return None
+        receive_age = received_at - now
+        if (
+            not timedelta(0)
+            <= receive_age
+            <= timedelta(seconds=self._reconciliation_max_age_seconds)
+        ):
+            return None
         observation = activation_observation_from_alpaca(
             snapshot,
-            observed_at=now,
+            observed_at=received_at,
             regular_session_open=regular_session_open,
         )
         execution = new_paper_execution(candidate_plan)
@@ -1201,9 +1893,23 @@ class PostgresTriggeredClaimAdapter:
             gates=gates,
             approval=approval,
             observation=observation,
-            now=now,
+            now=received_at,
         )
-        evidence = _activation_evidence(candidate_plan, snapshot, now)
+        if self._evidence is not None:
+            self._evidence.replace_with_authoritative(
+                plan_decision_hash=candidate_plan.decision_hash,
+                cycle_received_at=received_at,
+                provider_quote_at=snapshot.quote_at,
+                provider_trade_at=snapshot.trade_at,
+                feed=snapshot.feed,
+                bid=snapshot.bid,
+                ask=snapshot.ask,
+                last_trade=snapshot.last_trade,
+                outcome=_execution_evidence_outcome(eligibility.outcome),
+                reason_codes=eligibility.reasons,
+            )
+            self._evidence.mark_cycle_health(CycleExecutionHealth(worker_healthy=True))
+        evidence = _activation_evidence(candidate_plan, snapshot, received_at)
         evidence_hash = canonical_hash(evidence)
         if eligibility.outcome is EligibilityOutcome.CANCEL_PERMANENTLY:
             self._repository.cancel_pending_entry_plan(
@@ -1211,7 +1917,7 @@ class PostgresTriggeredClaimAdapter:
                 reason_codes=eligibility.reasons,
                 activation_evidence=evidence,
                 activation_evidence_hash=evidence_hash,
-                canceled_at=now,
+                canceled_at=received_at,
             )
             return None
         if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
@@ -1225,7 +1931,7 @@ class PostgresTriggeredClaimAdapter:
             portfolio_commitment_snapshot_hash=portfolio_commitment_snapshot_hash,
             activation_evidence_hash=evidence_hash,
             initial_execution=execution,
-            activated_at=now,
+            activated_at=received_at,
             submission_enabled=submission_enabled,
             reconciliation_max_age_seconds=self._reconciliation_max_age_seconds,
         )
@@ -1313,6 +2019,8 @@ class PostgresPaperRuntimeFactory:
         alpha_vantage_builder: AlphaVantageClientBuilder = AlphaVantageEarningsClient,
         alpha_vantage_cache: AlphaVantageEarningsCalendarCache | None = None,
         exit_slow_cache: PaperExitSlowFactsCache | None = None,
+        execution_evidence: PlanExecutionEvidenceCollector | None = None,
+        execution_starvation_assessor: PostgresExecutionStarvationAssessor | None = None,
     ) -> None:
         self._candidate_database_builder = candidate_database_builder
         self._exit_observation_builder = exit_observation_builder
@@ -1323,6 +2031,8 @@ class PostgresPaperRuntimeFactory:
         self._alpha_vantage_builder = alpha_vantage_builder
         self._alpha_vantage_cache = alpha_vantage_cache or AlphaVantageEarningsCalendarCache()
         self._exit_slow_cache = exit_slow_cache or PaperExitSlowFactsCache()
+        self._execution_evidence = execution_evidence
+        self._execution_starvation_assessor = execution_starvation_assessor
 
     def create_paper(
         self, settings: Settings, *, order_submission_enabled: bool
@@ -1384,6 +2094,16 @@ class PostgresPaperRuntimeFactory:
                     settings.alpha_vantage_base_url,
                 )
             repository = PostgresPaperExecutionRepository(factory)
+            shadow_repository = PostgresShadowChallengerRepository(factory)
+            diagnostic_failures = PostgresExecutionDiagnosticFailureSink(factory)
+            if self._execution_starvation_assessor is None:
+                self._execution_starvation_assessor = PostgresExecutionStarvationAssessor(factory)
+            execution_starvation_assessor = self._execution_starvation_assessor
+            if self._execution_evidence is None:
+                self._execution_evidence = PlanExecutionEvidenceCollector(
+                    PostgresPlanExecutionBucketSink(factory)
+                )
+            execution_evidence = self._execution_evidence
             entry_journal = PostgresPaperExecutionJournal(factory)
             exit_journal = PostgresPaperExitJournal(factory)
             provider_context = ProviderPaperCandidateContextSource(
@@ -1396,9 +2116,19 @@ class PostgresPaperRuntimeFactory:
                 provider=provider_context,
                 commitments=repository,
             )
+            reconciliation_inputs = PostgresPaperReconciliationInputSource(
+                factory=factory,
+                commitments=repository,
+            )
             pending = PostgresPendingPlanInputSource(
                 repository=repository,
                 context=context,
+                quote_source=market_data,
+                idle=reconciliation_inputs,
+                refresh_policy=reconciliation_inputs,
+                evidence=execution_evidence,
+                starvation_assessor=execution_starvation_assessor,
+                diagnostic_failure_recorder=diagnostic_failures.record,
             )
             exit_observations: PaperExitObservationSource
             if self._exit_observation_builder is PostgresPaperExitObservationSource:
@@ -1423,11 +2153,13 @@ class PostgresPaperRuntimeFactory:
                     repository=repository,
                     bootstrap=PaperBootstrapWorkflow(alpaca),
                     inputs=pending,
+                    evidence=execution_evidence,
                 ),
                 recovery=PostgresPaperRecoveryAdapter(repository),
                 claims=PostgresTriggeredClaimAdapter(
                     repository=repository,
                     quote_source=market_data,
+                    evidence=execution_evidence,
                 ),
                 execution_workflow=PaperExecutionWorkflow(
                     journal=entry_journal,
@@ -1441,6 +2173,22 @@ class PostgresPaperRuntimeFactory:
                     broker=alpaca,
                 ),
                 exit_initializer=exit_journal,
+                shadow_observer=PostgresShadowObservationAdapter(
+                    runner=ShadowObservationRunner(
+                        repository=shadow_repository,
+                        contexts=ProviderShadowPlanContextSource(
+                            calendar=alpaca,
+                            profiles=massive,
+                            earnings=alpha_vantage,
+                        ),
+                        quotes=market_data,
+                        intervals=ProviderShadowIntervalSource(
+                            alpaca=market_data,
+                            massive=massive,
+                        ),
+                    ),
+                    failure_sink=diagnostic_failures,
+                ),
                 safety=POSTGRES_SUPERVISOR_SAFETY,
                 close_callback=lambda: _close_paper_resources(
                     factory, alpaca, market_data, massive, alpha_vantage
@@ -1450,6 +2198,11 @@ class PostgresPaperRuntimeFactory:
             _close_paper_resources(factory, alpaca, market_data, massive, alpha_vantage)
             raise
         return runtime
+
+    def close(self) -> None:
+        """Discard process-local partial buckets without poisoning a restart."""
+        if self._execution_evidence is not None:
+            self._execution_evidence.abandon_open_buckets()
 
 
 # These capabilities describe an assembly that supplies the required typed exit
@@ -1625,9 +2378,7 @@ def _evaluation_identity_is_verified(
     selection = _object_mapping(evaluation["portfolio_selection"])
     limits = _object_mapping(selection["limits"])
     correlations = _object_mapping(selection["pairwise_correlations"])
-    parameters = TrendPullbackParameters.from_mapping(
-        _object_mapping(row["strategy_parameters"])
-    )
+    parameters = TrendPullbackParameters.from_mapping(_object_mapping(row["strategy_parameters"]))
     if (
         not _valid_hash(evaluation_hash)
         or canonical_hash(evaluation) != evaluation_hash
@@ -1961,6 +2712,45 @@ def _position_lines(
     return tuple(lines)
 
 
+def _reconciliation_instrument_mapping(
+    rows: tuple[RowMapping, ...],
+) -> dict[str, UUID] | None:
+    mapping: dict[str, UUID] = {}
+    instrument_ids: set[UUID] = set()
+    try:
+        for row in rows:
+            symbol = str(row["symbol"])
+            instrument_id = _uuid(row["id"])
+            if (
+                not symbol
+                or symbol != symbol.strip().upper()
+                or row["asset_type"] != "EQUITY_OR_ETF"
+                or row["currency"] != "USD"
+                or row["is_active"] is not True
+                or symbol in mapping
+                or instrument_id in instrument_ids
+            ):
+                return None
+            mapping[symbol] = instrument_id
+            instrument_ids.add(instrument_id)
+    except (KeyError, TypeError, ValueError):
+        return None
+    return mapping
+
+
+def _entry_refresh_requires_broker(inputs: PaperBootstrapInputs) -> bool:
+    return inputs.complete and all(
+        (
+            inputs.market_session_open,
+            inputs.data_eligible,
+            inputs.event_eligible,
+            inputs.research_eligible,
+            inputs.exposure_eligible,
+            not inputs.kill_switch_engaged,
+        )
+    )
+
+
 def _paper_exit_recovery_work(item: RecoverablePaperExit) -> PaperExitRecoveryWork:
     if item.exit != item.transition.exit:
         raise ValueError("Recovered exit snapshot conflicts with its transition.")
@@ -1971,6 +2761,7 @@ def _paper_exit_recovery_work(item: RecoverablePaperExit) -> PaperExitRecoveryWo
         dispatches=item.dispatches,
         exit_event_version=item.exit_event_version,
     )
+
 
 def _activation_evidence(
     plan: PaperTradePlan, snapshot: AlpacaActivationSnapshot, observed_at: datetime
@@ -2009,6 +2800,10 @@ def _validate_claim(
 def _require_aware(value: datetime) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError("Paper worker adapter timestamp must be timezone-aware.")
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 
 def _close_paper_resources(

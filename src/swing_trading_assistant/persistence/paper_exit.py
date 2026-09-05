@@ -146,6 +146,10 @@ WHERE command.trade_plan_id = :trade_plan_id
   AND (
     latest.event_type IS NULL
     OR latest.event_type IN ('SENT', 'REJECTED', 'UNKNOWN', 'ERROR')
+    OR (
+      latest.event_type = 'LOOKUP_CONFIRMED_ABSENT'
+      AND action.action_kind <> 'CANCEL_ORDER'
+    )
   )
 ORDER BY command.created_at, command.id, action.action_sequence
 """
@@ -154,6 +158,10 @@ ALL_EVENT_EXIT_DISPATCHES_SQL = OUTSTANDING_EXIT_DISPATCHES_SQL.replace(
     "  AND (\n"
     "    latest.event_type IS NULL\n"
     "    OR latest.event_type IN ('SENT', 'REJECTED', 'UNKNOWN', 'ERROR')\n"
+    "    OR (\n"
+    "      latest.event_type = 'LOOKUP_CONFIRMED_ABSENT'\n"
+    "      AND action.action_kind <> 'CANCEL_ORDER'\n"
+    "    )\n"
     "  )\n",
     "",
 )
@@ -342,8 +350,7 @@ class PostgresPaperExitJournal:
                     or not isinstance(replay["action_hashes"], list | tuple)
                     or tuple(replay["action_hashes"]) != action_hashes
                     or not isinstance(replay["discrepancy_codes"], list | tuple)
-                    or tuple(replay["discrepancy_codes"])
-                    != transition.discrepancy_codes
+                    or tuple(replay["discrepancy_codes"]) != transition.discrepancy_codes
                 ):
                     raise PersistenceConflict(
                         "Paper exit replay changed commands, actions, or discrepancies."
@@ -468,10 +475,7 @@ class PostgresPaperExitJournal:
             attempt_id = row["attempt_id"]
             if broker_order is not None:
                 owner_intent_id = session.execute(
-                    text(
-                        "SELECT id FROM order_intents "
-                        "WHERE client_order_id = :client_order_id"
-                    ),
+                    text("SELECT id FROM order_intents WHERE client_order_id = :client_order_id"),
                     {"client_order_id": broker_order.client_order_id},
                 ).scalar_one_or_none()
                 if owner_intent_id is None:
@@ -497,6 +501,7 @@ class PostgresPaperExitJournal:
                 "UNKNOWN": frozenset(
                     {
                         "UNKNOWN",
+                        "REJECTED",
                         "LOOKUP_CONFIRMED_ORDER",
                         "LOOKUP_CONFIRMED_ABSENT",
                         "ERROR",
@@ -505,6 +510,23 @@ class PostgresPaperExitJournal:
                 "ERROR": frozenset(
                     {
                         "UNKNOWN",
+                        "REJECTED",
+                        "LOOKUP_CONFIRMED_ORDER",
+                        "LOOKUP_CONFIRMED_ABSENT",
+                        "ERROR",
+                    }
+                ),
+                "REJECTED": frozenset(
+                    {
+                        "REJECTED",
+                        "LOOKUP_CONFIRMED_ORDER",
+                        "LOOKUP_CONFIRMED_ABSENT",
+                        "ERROR",
+                    }
+                ),
+                "LOOKUP_CONFIRMED_ABSENT": frozenset(
+                    {
+                        "REJECTED",
                         "LOOKUP_CONFIRMED_ORDER",
                         "LOOKUP_CONFIRMED_ABSENT",
                         "ERROR",
@@ -677,10 +699,10 @@ class PostgresPaperExitJournal:
                 command_hashes = row["command_hashes"]
                 action_hashes = row["action_hashes"]
                 discrepancy_codes = row["discrepancy_codes"]
-                if not isinstance(command_hashes, list | tuple) or not isinstance(
-                    action_hashes, list | tuple
-                ) or not isinstance(
-                    discrepancy_codes, list | tuple
+                if (
+                    not isinstance(command_hashes, list | tuple)
+                    or not isinstance(action_hashes, list | tuple)
+                    or not isinstance(discrepancy_codes, list | tuple)
                 ):
                     raise PersistenceConflict("Stored Paper exit transition is invalid.")
                 verified_transition_hash = canonical_hash(
@@ -773,9 +795,7 @@ class PostgresPaperExitJournal:
                     _hydrate_exit_dispatch(item, plan, allow_terminal=True)
                     for item in dispatch_rows
                 )
-                _validate_transition_actions(
-                    commands, tuple(item.action for item in dispatches)
-                )
+                _validate_transition_actions(commands, tuple(item.action for item in dispatches))
                 recovered.append(
                     RecoverablePaperExit(
                         trade_plan_id=row["id"],
@@ -822,14 +842,8 @@ def _latest_exit_event(session: Session, plan_id: uuid.UUID) -> RowMapping | Non
     )
 
 
-def _verify_exit_event_chain(
-    session: Session, plan_id: uuid.UUID, plan: PaperTradePlan
-) -> None:
-    rows = (
-        session.execute(text(EXIT_EVENT_CHAIN_SQL), {"trade_plan_id": plan_id})
-        .mappings()
-        .all()
-    )
+def _verify_exit_event_chain(session: Session, plan_id: uuid.UUID, plan: PaperTradePlan) -> None:
+    rows = session.execute(text(EXIT_EVENT_CHAIN_SQL), {"trade_plan_id": plan_id}).mappings().all()
     previous_hash: str | None = None
     for expected_version, row in enumerate(rows, start=1):
         exit = _hydrate_exit(row["exit_snapshot"], str(row["exit_hash"]), plan)
@@ -869,9 +883,7 @@ def _verify_exit_event_chain(
                 text(EXIT_EVENT_ACTION_HASHES_SQL), {"exit_event_id": row["id"]}
             ).scalars()
         )
-        if stored_commands != tuple(command_hashes) or stored_actions != tuple(
-            action_hashes
-        ):
+        if stored_commands != tuple(command_hashes) or stored_actions != tuple(action_hashes):
             raise PersistenceConflict("Stored Paper exit event members do not verify.")
         previous_hash = str(row["exit_hash"])
 
@@ -1481,7 +1493,10 @@ def _hydrate_exit_dispatch(
         raise PersistenceConflict("Stored Paper exit dispatch columns conflict.")
     latest = str(row["latest_attempt_event"]) if row["latest_attempt_event"] else None
     return _dispatch_value(
-        row["dispatch_id"], action, latest, str(row["outbox_state"]),
+        row["dispatch_id"],
+        action,
+        latest,
+        str(row["outbox_state"]),
         allow_terminal=allow_terminal,
     )
 
@@ -1511,8 +1526,7 @@ def _hydrate_event_command(row: RowMapping, plan: PaperTradePlan) -> PaperExitCo
         or command.quantity != int(row["quantity"])
         or command.required_protective_release_quantity
         != int(row["required_protective_release_quantity"])
-        or command.maximum_aggregate_sell_quantity
-        != int(row["maximum_aggregate_sell_quantity"])
+        or command.maximum_aggregate_sell_quantity != int(row["maximum_aggregate_sell_quantity"])
         or command.symbol != plan.symbol
         or _command_plan_hash(command.idempotency_key) != plan.decision_hash
     ):
@@ -1533,6 +1547,13 @@ def _dispatch_value(
             raise PersistenceConflict("Unsent Paper exit dispatch is not PENDING.")
         should_dispatch, requires_lookup = True, False
     elif latest in {"SENT", "REJECTED", "UNKNOWN", "ERROR"}:
+        should_dispatch, requires_lookup = False, True
+    elif (
+        latest == "LOOKUP_CONFIRMED_ABSENT" and action.kind is not ExitBrokerActionKind.CANCEL_ORDER
+    ):
+        # A confirmed-absent submission is not a safe terminal state. Keeping it
+        # lookup-only makes a crash between this observation and the durable
+        # emergency-exit journal recoverable on the next worker cycle.
         should_dispatch, requires_lookup = False, True
     elif allow_terminal and latest in {
         "ACKNOWLEDGED",
@@ -1569,12 +1590,8 @@ def _validate_transition_actions(
         raise PersistenceConflict("Paper exit actions contain duplicate identities.")
     for action in actions:
         _validate_exit_action(action, command)
-    cancels = tuple(
-        item for item in actions if item.kind is ExitBrokerActionKind.CANCEL_ORDER
-    )
-    submits = tuple(
-        item for item in actions if item.kind is not ExitBrokerActionKind.CANCEL_ORDER
-    )
+    cancels = tuple(item for item in actions if item.kind is ExitBrokerActionKind.CANCEL_ORDER)
+    submits = tuple(item for item in actions if item.kind is not ExitBrokerActionKind.CANCEL_ORDER)
     if actions[: len(cancels)] != cancels:
         raise PersistenceConflict("Paper exit cancel actions must precede submit actions.")
     if command.kind is PaperExitCommandKind.CANCEL_ENTRY_REMAINDER:
@@ -1611,11 +1628,7 @@ def _validate_transition_actions(
     elif restore:
         raise PersistenceConflict("Paper exit contains an unnecessary protective restore.")
     if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
-        if (
-            final.kind is not ExitBrokerActionKind.SUBMIT_STOP_SELL
-            or not cancels
-            or residual != 0
-        ):
+        if final.kind is not ExitBrokerActionKind.SUBMIT_STOP_SELL or not cancels or residual != 0:
             raise PersistenceConflict("Runner stop command does not finish with a stop sell.")
     elif final.kind is not ExitBrokerActionKind.SUBMIT_MARKET_SELL:
         raise PersistenceConflict("Paper exit command does not finish with a market sell.")
@@ -1706,9 +1719,7 @@ def _validate_exit_action(action: ExitBrokerAction, command: PaperExitCommand) -
         raise PersistenceConflict("Paper exit stop action has an invalid price.")
 
 
-def _action_idempotency_key(
-    action: ExitBrokerAction, command: PaperExitCommand
-) -> str:
+def _action_idempotency_key(action: ExitBrokerAction, command: PaperExitCommand) -> str:
     if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
         identity = action.cancel_identity
         if identity is None:
@@ -1799,7 +1810,13 @@ def _validate_exit_transition(
     if (
         previous.last_observed_at is not None
         and transition.exit.last_observed_at is not None
-        and transition.exit.last_observed_at <= previous.last_observed_at
+        and transition.exit.last_observed_at < previous.last_observed_at
+    ):
+        raise PersistenceConflict("Paper exit observations must advance monotonically.")
+    if (
+        previous.last_observed_at is not None
+        and transition.exit.last_observed_at == previous.last_observed_at
+        and not _same_observation_emergency_fallback(previous, transition)
     ):
         raise PersistenceConflict("Paper exit observations must advance monotonically.")
     for command in transition.commands:
@@ -1811,6 +1828,23 @@ def _validate_exit_transition(
         ):
             raise PersistenceConflict("Paper exit command is not bound to the transition.")
         _validate_command_phase(transition.exit, command)
+
+
+def _same_observation_emergency_fallback(
+    previous: PaperExit,
+    transition: PaperExitTransition,
+) -> bool:
+    return (
+        previous.phase
+        in {
+            PaperExitPhase.FIRST_REDUCTION_PENDING,
+            PaperExitPhase.RUNNER_STOP_PENDING,
+        }
+        and transition.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+        and len(transition.commands) == 1
+        and transition.commands[0].kind is PaperExitCommandKind.EMERGENCY_EXIT
+        and transition.exit.pending_command_id == transition.commands[0].command_id
+    )
 
 
 def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
@@ -2022,6 +2056,8 @@ def _outcome_event_type(outcome: ExitDispatchOutcome) -> str:
         "REJECTED": "REJECTED",
         "UNKNOWN": "UNKNOWN",
         "LOOKUP_ACKNOWLEDGED": "LOOKUP_CONFIRMED_ORDER",
+        "LOOKUP_CONFIRMED_ABSENT": "LOOKUP_CONFIRMED_ABSENT",
+        "LOOKUP_CONFIRMED_REJECTED": "REJECTED",
         "LOOKUP_UNRESOLVED": "ERROR",
     }
     try:

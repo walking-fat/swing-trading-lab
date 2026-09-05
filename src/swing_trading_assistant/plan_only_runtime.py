@@ -186,9 +186,7 @@ class ChampionRepositoryBuilder(Protocol):
 
 
 class PlanOnlyRepository(ChampionRepository, Protocol):
-    def has_processed_discovery(
-        self, *, signal_session: date, discovery_version: str
-    ) -> bool: ...
+    def has_processed_discovery(self, *, signal_session: date, discovery_version: str) -> bool: ...
 
     def persist_discovery(
         self,
@@ -262,6 +260,26 @@ class PaperRuntimeFactory(Protocol):
     ) -> PaperWorkerRuntime: ...
 
 
+class ShadowCloseCoordinator(Protocol):
+    def run(
+        self,
+        *,
+        source: DailyBarsSource,
+        base_release: StrategyRelease,
+        symbols: tuple[str, ...],
+        universe_version: str,
+        universe_buckets: Mapping[str, str],
+        universe_release_hash: str,
+        history_sessions: tuple[MarketSession, ...],
+        activation_sessions: tuple[MarketSession, MarketSession],
+        now: datetime,
+    ) -> object: ...
+
+
+class ShadowCloseCoordinatorBuilder(Protocol):
+    def __call__(self, settings: Settings) -> ShadowCloseCoordinator: ...
+
+
 def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
     """Parse reviewed universe and capital facts without permissive defaults."""
     manifest_path = env.get("CORE_UNIVERSE_MANIFEST", "").strip()
@@ -271,9 +289,7 @@ def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
             raise ConfigurationError(
                 "Configure either CORE_UNIVERSE_MANIFEST or CORE_UNIVERSE_SYMBOLS, not both."
             )
-        symbols, universe_version, universe_buckets = _load_universe_manifest(
-            Path(manifest_path)
-        )
+        symbols, universe_version, universe_buckets = _load_universe_manifest(Path(manifest_path))
     else:
         if not raw_symbols:
             raise ConfigurationError(
@@ -317,6 +333,7 @@ class ChampionPlanOnlyRunner:
         workflow_builder: ChampionWorkflowBuilder,
         authority: PaperStrategyAuthority,
         cadence: ProcessLocalPlanOnlyCadence,
+        shadow_coordinator: ShadowCloseCoordinator | None = None,
     ) -> None:
         self._settings = settings
         self._inputs = inputs
@@ -326,6 +343,7 @@ class ChampionPlanOnlyRunner:
         self._workflow_builder = workflow_builder
         self._authority = authority
         self._cadence = cadence
+        self._shadow_coordinator = shadow_coordinator
 
     def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult:
         _require_plan_only_settings(self._settings)
@@ -398,12 +416,16 @@ class ChampionPlanOnlyRunner:
                     raise RuntimeError("Universe discovery evidence conflicted.")
                 discovery_source_count = discovery.source_count
                 discovery_nominated = len(discovery.nominations)
-            work_items = repository.pending_universe_enrichments(
-                signal_session=signal_session,
-                discovery_version=DISCOVERY_VERSION,
-                assessment_version=ASSESSMENT_VERSION,
-                limit=ENRICHMENT_BATCH_SIZE,
-            ) if self._settings.universe_discovery_enabled else ()
+            work_items = (
+                repository.pending_universe_enrichments(
+                    signal_session=signal_session,
+                    discovery_version=DISCOVERY_VERSION,
+                    assessment_version=ASSESSMENT_VERSION,
+                    limit=ENRICHMENT_BATCH_SIZE,
+                )
+                if self._settings.universe_discovery_enabled
+                else ()
+            )
             discovery_assessed = 0
             for work in work_items:
                 profile_response = massive.ticker_reference_response(
@@ -449,6 +471,7 @@ class ChampionPlanOnlyRunner:
                     discovery_pending=enrichment_pending,
                 )
 
+            universe_release_hash: str | None = None
             if self._settings.universe_discovery_enabled:
                 universe = repository.resolve_paper_research_universe(
                     signal_session=signal_session,
@@ -461,9 +484,8 @@ class ChampionPlanOnlyRunner:
                 )
                 target_symbols = universe.symbols
                 target_buckets = dict(universe.buckets)
-                universe_version = (
-                    f"{PAPER_RESEARCH_UNIVERSE_POLICY}:{universe.decision_hash[:12]}"
-                )
+                universe_version = f"{PAPER_RESEARCH_UNIVERSE_POLICY}:{universe.decision_hash[:12]}"
+                universe_release_hash = universe.decision_hash
             else:
                 target_symbols = self._inputs.symbols
                 target_buckets = dict(self._inputs.universe_buckets)
@@ -478,15 +500,17 @@ class ChampionPlanOnlyRunner:
                 )
             )
             if unprocessed_symbols:
-                workflow = self._workflow_builder(
-                    massive, repository, release=release
-                )
+                # Recompute the whole immutable daily population after a
+                # partial crash. Ranking and portfolio selection are global;
+                # selecting only the unprocessed suffix could publish a second
+                # independent set of plans. Persistence remains idempotent for
+                # outcomes already committed before the crash.
+                source = _MemoizedDailyBarsSource(massive)
+                workflow = self._workflow_builder(source, repository, release=release)
                 summary = workflow.run(
-                    symbols=unprocessed_symbols,
+                    symbols=target_symbols,
                     universe_version=universe_version,
-                    universe_buckets={
-                        symbol: target_buckets[symbol] for symbol in unprocessed_symbols
-                    },
+                    universe_buckets=target_buckets,
                     history_sessions=history,
                     activation_sessions=activation,
                     portfolio=self._inputs.portfolio,
@@ -495,7 +519,7 @@ class ChampionPlanOnlyRunner:
                 _validate_champion_summary(
                     summary,
                     signal_session=signal_session,
-                    expected_evaluations=len(unprocessed_symbols),
+                    expected_evaluations=len(target_symbols),
                 )
                 evaluated = summary.evaluated
                 published = (
@@ -503,6 +527,26 @@ class ChampionPlanOnlyRunner:
                     if summary.published_plan_hashes
                     else int(summary.published_plan_hash is not None)
                 )
+            else:
+                source = _MemoizedDailyBarsSource(massive)
+            if self._shadow_coordinator is not None:
+                if universe_release_hash is None:
+                    raise RuntimeError(
+                        "Shadow planning requires the complete dynamic universe release."
+                    )
+                shadow = self._shadow_coordinator.run(
+                    source=source,
+                    base_release=release,
+                    symbols=target_symbols,
+                    universe_version=universe_version,
+                    universe_buckets=target_buckets,
+                    universe_release_hash=universe_release_hash,
+                    history_sessions=history,
+                    activation_sessions=activation,
+                    now=now,
+                )
+                if getattr(shadow, "status", None) == "FAILED_CLOSED":
+                    raise RuntimeError("Shadow close planning failed closed.")
             self._cadence.record_success(signal_session, now)
             return PlanOnlyCycleResult(
                 evaluated=evaluated,
@@ -539,6 +583,7 @@ class DefaultWorkerRuntimeFactory:
         authority_builder: PaperStrategyAuthorityBuilder | None = None,
         cadence: ProcessLocalPlanOnlyCadence | None = None,
         paper_runtime_factory: PaperRuntimeFactory | None = None,
+        shadow_coordinator_builder: ShadowCloseCoordinatorBuilder | None = None,
     ) -> None:
         self._env = os.environ if env is None else env
         self._massive_builder = massive_builder
@@ -547,6 +592,11 @@ class DefaultWorkerRuntimeFactory:
         self._workflow_builder = workflow_builder
         self._authority_builder = authority_builder or _postgres_strategy_authority
         self._cadence = cadence or ProcessLocalPlanOnlyCadence()
+        self._shadow_coordinator_builder = (
+            _postgres_shadow_close_coordinator
+            if shadow_coordinator_builder is None and repository_builder is None
+            else shadow_coordinator_builder
+        )
         if paper_runtime_factory is None:
             from swing_trading_assistant.paper_worker_runtime import (
                 PostgresPaperRuntimeFactory,
@@ -566,6 +616,11 @@ class DefaultWorkerRuntimeFactory:
             workflow_builder=self._workflow_builder,
             authority=self._authority_builder(settings),
             cadence=self._cadence,
+            shadow_coordinator=(
+                None
+                if self._shadow_coordinator_builder is None
+                else self._shadow_coordinator_builder(settings)
+            ),
         )
 
     def create_paper(
@@ -575,6 +630,11 @@ class DefaultWorkerRuntimeFactory:
             settings,
             order_submission_enabled=order_submission_enabled,
         )
+
+    def close(self) -> None:
+        close = getattr(self._paper_runtime_factory, "close", None)
+        if callable(close):
+            close()
 
 
 def _calendar_windows(
@@ -696,13 +756,10 @@ def _load_universe_manifest(
             raise ConfigurationError("CORE_UNIVERSE_MANIFEST entry is invalid.")
         symbols.append(symbol)
         buckets.append((symbol, bucket))
-    if (
-        not _MIN_MANIFEST_CORE_UNIVERSE <= len(symbols) <= _MAX_CORE_UNIVERSE
-        or len(symbols) != len(set(symbols))
+    if not _MIN_MANIFEST_CORE_UNIVERSE <= len(symbols) <= _MAX_CORE_UNIVERSE or len(symbols) != len(
+        set(symbols)
     ):
-        raise ConfigurationError(
-            "CORE_UNIVERSE_MANIFEST must contain 50-80 unique valid symbols."
-        )
+        raise ConfigurationError("CORE_UNIVERSE_MANIFEST must contain 50-80 unique valid symbols.")
     return tuple(symbols), universe_version, tuple(buckets)
 
 
@@ -725,3 +782,36 @@ def _postgres_repository(settings: Settings) -> PostgresChampionRepository:
 
 def _postgres_strategy_authority(settings: Settings) -> PostgresPaperStrategyAuthority:
     return PostgresPaperStrategyAuthority(build_session_factory(settings))
+
+
+def _postgres_shadow_close_coordinator(settings: Settings) -> ShadowCloseCoordinator:
+    from swing_trading_assistant.strategy.shadow_repository import (
+        PostgresShadowChallengerRepository,
+    )
+    from swing_trading_assistant.strategy.shadow_runtime import (
+        PostgresShadowCloseCoordinator,
+        PostgresShadowSourceEvaluationReader,
+    )
+
+    factory = build_session_factory(settings)
+    repository = PostgresShadowChallengerRepository(factory)
+    return PostgresShadowCloseCoordinator(
+        repository=repository,
+        sources=PostgresShadowSourceEvaluationReader(factory),
+    )
+
+
+class _MemoizedDailyBarsSource:
+    """Share one exact close-time provider cut across Champion and Shadow."""
+
+    def __init__(self, source: DailyBarsSource) -> None:
+        self._source = source
+        self._cache: dict[tuple[str, date, date], MassiveDailyBarsResponse] = {}
+
+    def daily_bars_response(
+        self, symbol: str, start: date, end: date
+    ) -> MassiveDailyBarsResponse:
+        key = (symbol, start, end)
+        if key not in self._cache:
+            self._cache[key] = self._source.daily_bars_response(symbol, start, end)
+        return self._cache[key]

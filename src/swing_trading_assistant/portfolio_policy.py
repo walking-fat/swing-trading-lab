@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from decimal import Decimal
 
 CHAMPION_PORTFOLIO_POLICY_VERSION = "champion-paper-research-12-v1"
@@ -13,6 +14,7 @@ MAX_POSITIONS_PER_BUCKET = 5
 MAX_TECHNOLOGY_ETFS = 2
 CORRELATION_LOOKBACK_RETURNS = 60
 MAX_PAIRWISE_CORRELATION = Decimal("0.95")
+MAX_PORTFOLIO_POLICY_EVIDENCE_BARS = 252
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,6 +48,236 @@ class PortfolioSelection:
     selected_symbols: tuple[str, ...]
     skipped_reasons: dict[str, tuple[str, ...]]
     pairwise_correlations: dict[str, dict[str, str]]
+    selection_ranks: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioSelectionSeed:
+    """Immutable starting ledger for one deterministic ranked selection pass."""
+
+    active_plan_count: int
+    committed_risk: Decimal
+    committed_notional: Decimal
+    equity: Decimal
+    available_cash: Decimal
+    available_buying_power: Decimal
+    policy_evidence: tuple[PortfolioPolicyEvidence, ...] = ()
+
+    def __post_init__(self) -> None:
+        reasons = portfolio_capacity_reasons(
+            active_plan_count=self.active_plan_count,
+            committed_risk=self.committed_risk,
+            committed_notional=self.committed_notional,
+            candidate_risk=Decimal("1"),
+            candidate_notional=Decimal("1"),
+            equity=self.equity,
+            cash=self.available_cash,
+            buying_power=self.available_buying_power,
+        )
+        if reasons == ("PORTFOLIO_CAPACITY_FACTS_INVALID",):
+            raise ValueError("Portfolio selection seed is invalid.")
+        symbols = tuple(item.symbol for item in self.policy_evidence)
+        if len(symbols) != len(set(symbols)) or len(symbols) != self.active_plan_count:
+            raise ValueError("Portfolio selection seed evidence is incomplete.")
+
+
+def portfolio_capacity_reasons(
+    *,
+    active_plan_count: int,
+    committed_risk: Decimal,
+    committed_notional: Decimal,
+    candidate_risk: Decimal,
+    candidate_notional: Decimal,
+    equity: Decimal,
+    cash: Decimal,
+    buying_power: Decimal,
+) -> tuple[str, ...]:
+    """Shared numeric limits for actual Paper and independent Shadow claims.
+
+    Cash and buying power must already exclude pending reservations. Shadow
+    callers supply their own cohort's ledger, never the Champion's spare cash.
+    The caller owns locking, identity/correlation checks and evidence hashing.
+    """
+    amounts = (
+        committed_risk, committed_notional, candidate_risk,
+        candidate_notional, equity, cash, buying_power,
+    )
+    if (
+        type(active_plan_count) is not int
+        or active_plan_count < 0
+        or any(not value.is_finite() for value in amounts)
+        or min(committed_risk, committed_notional, cash, buying_power) < 0
+        or min(candidate_risk, candidate_notional, equity) <= 0
+    ):
+        return ("PORTFOLIO_CAPACITY_FACTS_INVALID",)
+    reasons: list[str] = []
+    if active_plan_count >= MAX_ACTIVE_OR_PENDING_POSITIONS:
+        reasons.append("PORTFOLIO_SLOT_LIMIT")
+    if committed_risk + candidate_risk > equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION:
+        reasons.append("PORTFOLIO_PLANNED_RISK_LIMIT")
+    if committed_notional + candidate_notional > equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION:
+        reasons.append("PORTFOLIO_GROSS_NOTIONAL_LIMIT")
+    if candidate_notional > cash:
+        reasons.append("PORTFOLIO_SETTLED_CASH_LIMIT")
+    if candidate_notional > buying_power:
+        reasons.append("PORTFOLIO_BUYING_POWER_LIMIT")
+    return tuple(reasons)
+
+
+@dataclass(frozen=True, slots=True)
+class PortfolioPolicyEvidence:
+    """Immutable bucket and daily-close evidence used by an atomic ENTRY claim."""
+
+    symbol: str
+    bucket: str
+    sessions: tuple[str, ...]
+    closes: tuple[Decimal, ...]
+    bar_content_hashes: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        if not self.symbol or self.symbol != self.symbol.strip().upper():
+            raise ValueError("Portfolio-policy symbol must be normalized uppercase.")
+        if not self.bucket or self.bucket != self.bucket.strip().lower():
+            raise ValueError("Portfolio-policy bucket must be normalized lowercase.")
+        required = CORRELATION_LOOKBACK_RETURNS + 1
+        if not (
+            len(self.sessions) == len(self.closes) == len(self.bar_content_hashes)
+            and required <= len(self.sessions) <= MAX_PORTFOLIO_POLICY_EVIDENCE_BARS
+        ):
+            raise ValueError(
+                "Portfolio-policy evidence requires between 61 and 252 complete daily bars."
+            )
+        parsed_sessions = tuple(date.fromisoformat(value) for value in self.sessions)
+        if parsed_sessions != tuple(sorted(set(parsed_sessions))):
+            raise ValueError("Portfolio-policy sessions must be unique and chronological.")
+        if any(not value.is_finite() or value <= 0 for value in self.closes):
+            raise ValueError("Portfolio-policy closes must be finite and positive.")
+        if any(
+            len(value) != 64
+            or value != value.lower()
+            or any(character not in "0123456789abcdef" for character in value)
+            for value in self.bar_content_hashes
+        ):
+            raise ValueError("Portfolio-policy bar hash is invalid.")
+
+
+def incremental_portfolio_policy_reasons(
+    existing: tuple[PortfolioPolicyEvidence, ...],
+    candidate: PortfolioPolicyEvidence,
+) -> tuple[str, ...]:
+    """Return deterministic cross-session concentration/correlation violations."""
+    symbols = tuple(item.symbol for item in existing)
+    if len(symbols) != len(set(symbols)):
+        raise ValueError("Existing portfolio-policy symbols must be unique.")
+    reasons: list[str] = []
+    if candidate.symbol in symbols:
+        reasons.append("PORTFOLIO_SYMBOL_DUPLICATE")
+    if sum(item.bucket == candidate.bucket for item in existing) >= MAX_POSITIONS_PER_BUCKET:
+        reasons.append("PORTFOLIO_BUCKET_CONCENTRATION_LIMIT")
+    if candidate.bucket == "technology_etf" and sum(
+        item.bucket == "technology_etf" for item in existing
+    ) >= MAX_TECHNOLOGY_ETFS:
+        reasons.append("PORTFOLIO_ETF_OVERLAP_LIMIT")
+    for item in existing:
+        correlation = _aligned_evidence_correlation(candidate, item)
+        if correlation is None:
+            reasons.append("PORTFOLIO_CORRELATION_UNAVAILABLE")
+        elif correlation > MAX_PAIRWISE_CORRELATION:
+            reasons.append("PORTFOLIO_PAIRWISE_CORRELATION_LIMIT")
+    return tuple(dict.fromkeys(reasons))
+
+
+def select_ranked_portfolio_candidates(
+    candidates: tuple[tuple[PortfolioCandidate, PortfolioPolicyEvidence], ...],
+    *,
+    seed: PortfolioSelectionSeed,
+) -> PortfolioSelection:
+    """Select ranked candidates exactly once against an immutable starting ledger."""
+    symbols = tuple(candidate.symbol for candidate, _ in candidates)
+    if len(symbols) != len(set(symbols)):
+        raise ValueError("Portfolio candidates must have unique symbols.")
+    if any(
+        candidate.symbol != evidence.symbol
+        or candidate.bucket != evidence.bucket
+        or candidate.closes != evidence.closes
+        for candidate, evidence in candidates
+    ):
+        raise ValueError("Portfolio candidate evidence identity is inconsistent.")
+
+    active_count = seed.active_plan_count
+    committed_risk = seed.committed_risk
+    committed_notional = seed.committed_notional
+    available_cash = seed.available_cash
+    available_buying_power = seed.available_buying_power
+    evidence_so_far = list(seed.policy_evidence)
+    selected: list[str] = []
+    skipped: dict[str, tuple[str, ...]] = {}
+    correlations: dict[str, dict[str, str]] = {}
+    ranks: dict[str, int] = {}
+
+    for candidate, evidence in candidates:
+        candidate_correlations: dict[str, str] = {}
+        for existing in evidence_so_far:
+            correlation = _aligned_evidence_correlation(evidence, existing)
+            candidate_correlations[existing.symbol] = (
+                "UNAVAILABLE" if correlation is None else str(correlation)
+            )
+        correlations[candidate.symbol] = candidate_correlations
+        reasons = tuple(
+            dict.fromkeys(
+                (
+                    *portfolio_capacity_reasons(
+                        active_plan_count=active_count,
+                        committed_risk=committed_risk,
+                        committed_notional=committed_notional,
+                        candidate_risk=candidate.planned_risk,
+                        candidate_notional=candidate.maximum_notional,
+                        equity=seed.equity,
+                        cash=available_cash,
+                        buying_power=available_buying_power,
+                    ),
+                    *incremental_portfolio_policy_reasons(
+                        tuple(evidence_so_far), evidence
+                    ),
+                )
+            )
+        )
+        if reasons:
+            skipped[candidate.symbol] = reasons
+            continue
+        selected.append(candidate.symbol)
+        ranks[candidate.symbol] = len(selected)
+        active_count += 1
+        committed_risk += candidate.planned_risk
+        committed_notional += candidate.maximum_notional
+        available_cash -= candidate.maximum_notional
+        available_buying_power -= candidate.maximum_notional
+        evidence_so_far.append(evidence)
+
+    return PortfolioSelection(
+        selected_symbols=tuple(selected),
+        skipped_reasons=skipped,
+        pairwise_correlations=correlations,
+        selection_ranks=ranks,
+    )
+
+
+def _aligned_evidence_correlation(
+    left: PortfolioPolicyEvidence,
+    right: PortfolioPolicyEvidence,
+) -> Decimal | None:
+    """Correlate only returns from the latest 61 identical market sessions."""
+    required = CORRELATION_LOOKBACK_RETURNS + 1
+    left_by_session = dict(zip(left.sessions, left.closes, strict=True))
+    right_by_session = dict(zip(right.sessions, right.closes, strict=True))
+    common = tuple(sorted(set(left_by_session).intersection(right_by_session)))
+    if len(common) < required:
+        return None
+    aligned = common[-required:]
+    return return_correlation(
+        tuple(left_by_session[session] for session in aligned),
+        tuple(right_by_session[session] for session in aligned),
+    )
 
 
 def select_portfolio_candidates(
@@ -92,8 +324,10 @@ def select_portfolio_candidates(
             >= MAX_POSITIONS_PER_BUCKET
         ):
             reasons.append("PORTFOLIO_BUCKET_CONCENTRATION_LIMIT")
-        if candidate.bucket == "technology_etf" and any(
-            item.bucket == "technology_etf" for item in selected
+        if (
+            candidate.bucket == "technology_etf"
+            and sum(item.bucket == "technology_etf" for item in selected)
+            >= MAX_TECHNOLOGY_ETFS
         ):
             reasons.append("PORTFOLIO_ETF_OVERLAP_LIMIT")
 

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -18,10 +18,13 @@ from swing_trading_assistant.advisor import (
     OpenAIAdvisorClient,
     _build_notification_facts,
     _build_owner_recommendation_artifact,
+    _build_strategy_trial_evidence,
     _candidate_fact,
+    _hash_json,
     _paper_performance_facts,
     _select_notable_candidates,
     _validated_owner_recommendations,
+    _verified_release_symbols,
     run_advisor_cycle,
 )
 from swing_trading_assistant.config import Settings
@@ -51,6 +54,24 @@ def _empty_recommendation_snapshot() -> dict[str, object]:
 
 
 def _facts(*, sufficient: bool = False) -> dict[str, object]:
+    shadow_outcome_summary: dict[str, object] = {
+        "scope": {
+            "strategy_id": "champion_trend_pullback",
+            "strategy_version": "1.0.0",
+            "current_signal_session": "2026-09-02",
+            "lifetime_snapshot": "CURRENT_STRATEGY_VERSION_LIFETIME",
+        },
+        "current_signal_session": [],
+        "lifetime_snapshot": [
+            {
+                "horizon_sessions": 10,
+                "status": "ACCEPTED",
+                "observations": 3,
+                "average_close_return": "0.01",
+            }
+        ],
+    }
+    shadow_outcome_summary["content_hash"] = _hash_json(shadow_outcome_summary)
     return {
         "schema_version": "1.0",
         "signal_session": "2026-09-02",
@@ -100,9 +121,43 @@ def _facts(*, sufficient: bool = False) -> dict[str, object]:
             {"symbol": "SPY", "deterministic_status": "REJECTED"},
         ],
         "rejection_summary": {"total": 1, "reason_counts": {"NO_SETUP": 1}},
+        "paper_performance": {
+            "complete_closed_trades": 2,
+            "average_gross_return": "0.03",
+        },
+        "shadow_outcome_summary": shadow_outcome_summary,
         "owner_recommendation_artifact": _empty_recommendation_snapshot(),
         "open_internal_positions": [],
     }
+
+
+def test_daily_advisor_requires_an_exact_complete_universe_release() -> None:
+    release = {
+        "target_size": 2,
+        "core_count": 1,
+        "dynamic_count": 1,
+        "selection_snapshot": {
+            "core_symbols": ["SPY"],
+            "dynamic_members": [{"symbol": "TEST"}],
+        },
+        "paper_authority": True,
+        "live_authority": False,
+        "complete": True,
+    }
+    assert _verified_release_symbols(release) == ("SPY", "TEST")
+    assert _verified_release_symbols({**release, "complete": False}) is None
+    assert (
+        _verified_release_symbols(
+            {
+                **release,
+                "selection_snapshot": {
+                    "core_symbols": ["SPY"],
+                    "dynamic_members": [],
+                },
+            }
+        )
+        is None
+    )
 
 
 def _source(*, sufficient: bool = False) -> AdvisorInput:
@@ -138,6 +193,62 @@ def test_notification_facts_are_bounded_deterministic_source_projection() -> Non
         "open_paper_positions": 0,
         "sample_sufficient_for_strategy_change": False,
     }
+
+
+def test_strategy_trial_evidence_is_bounded_champion_calibration_projection() -> None:
+    value = _build_strategy_trial_evidence(_source())
+
+    assert value["scope"] == "CURRENT_CHAMPION_PAPER_AND_ACCEPTED_SHADOW"
+    assert value["strategy_id"] == "champion_trend_pullback"
+    assert value["paper_complete_closed_trades"] == 2
+    assert value["paper_average_gross_return"] == "0.03"
+    assert value["shadow_horizon_sessions"] == 10
+    assert value["shadow_accepted_observations"] == 3
+    assert value["shadow_average_close_return"] == "0.01"
+    assert len(str(value["evidence_hash"])) == 64
+    assert "complete_trades" not in value
+
+
+def test_strategy_trial_evidence_rejects_shadow_scope_from_an_old_strategy() -> None:
+    source = _source()
+    facts = dict(source.facts)
+    shadow = dict(facts["shadow_outcome_summary"])  # type: ignore[arg-type]
+    scope = dict(shadow["scope"])  # type: ignore[arg-type]
+    scope["strategy_version"] = "0.9.0"
+    shadow["scope"] = scope
+    shadow_without_hash = {key: value for key, value in shadow.items() if key != "content_hash"}
+    shadow["content_hash"] = _hash_json(shadow_without_hash)
+    facts["shadow_outcome_summary"] = shadow
+    stale = AdvisorInput(
+        signal_session=source.signal_session,
+        as_of=source.as_of,
+        strategy_id=source.strategy_id,
+        strategy_version=source.strategy_version,
+        source_set_hash=source.source_set_hash,
+        facts=facts,
+    )
+
+    with pytest.raises(AdvisorError, match="shadow calibration scope"):
+        _build_strategy_trial_evidence(stale)
+
+
+def test_strategy_trial_evidence_rejects_tampered_shadow_rows() -> None:
+    source = _source()
+    facts = dict(source.facts)
+    shadow = dict(facts["shadow_outcome_summary"])  # type: ignore[arg-type]
+    shadow["lifetime_snapshot"] = []
+    facts["shadow_outcome_summary"] = shadow
+    tampered = AdvisorInput(
+        signal_session=source.signal_session,
+        as_of=source.as_of,
+        strategy_id=source.strategy_id,
+        strategy_version=source.strategy_version,
+        source_set_hash=source.source_set_hash,
+        facts=facts,
+    )
+
+    with pytest.raises(AdvisorError, match="shadow calibration scope"):
+        _build_strategy_trial_evidence(tampered)
 
 
 def test_notification_facts_preserve_quarantined_evaluations() -> None:
@@ -281,6 +392,8 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert "notable_candidate_evaluations" in instructions
     assert "Never say owner approval is required" in instructions
     assert "SIGNAL_STARVATION" in instructions
+    assert "EARLY_DIAGNOSTIC_REPLAY" in instructions
+    assert "non-promotable Challenger replay" in instructions
     assert "Execution starvation is NOT_ASSESSABLE" in instructions
     assert PROMPT_VERSION == "daily-paper-evidence-v10"
     assert report.response_id == "resp_advisor"
@@ -401,14 +514,9 @@ def test_owner_recommendations_are_complete_ranked_and_never_create_real_authori
         symbol: uuid.uuid5(uuid.NAMESPACE_DNS, symbol)
         for symbol in ("BUY1", "SELL1", "STALE", "HOLD1")
     }
-    exit_ids = {
-        symbol: uuid.uuid5(uuid.NAMESPACE_URL, symbol)
-        for symbol in ("SELL1", "HOLD1")
-    }
+    exit_ids = {symbol: uuid.uuid5(uuid.NAMESPACE_URL, symbol) for symbol in ("SELL1", "HOLD1")}
 
-    def candidate(
-        symbol: str, status: str, excess_return: str
-    ) -> dict[str, object]:
+    def candidate(symbol: str, status: str, excess_return: str) -> dict[str, object]:
         return {
             "symbol": symbol,
             "deterministic_status": status,
@@ -529,9 +637,7 @@ def test_owner_recommendations_are_complete_ranked_and_never_create_real_authori
     assert "no real order is sent" in items[1].rationale
 
     artifact_dict = artifact.as_json_value()
-    validated = _validated_owner_recommendations(
-        {"owner_recommendation_artifact": artifact_dict}
-    )
+    validated = _validated_owner_recommendations({"owner_recommendation_artifact": artifact_dict})
     assert [(item.rank, item.action, item.symbol) for item in validated.items] == [
         (1, "SELL", "SELL1"),
         (2, "BUY", "BUY1"),
@@ -578,8 +684,11 @@ def test_owner_recommendations_fail_closed_on_unverified_plan_evidence() -> None
     cases: list[tuple[dict[str, object] | None, dict[str, object], str]] = [
         (None, good_plan, "BROKER_CHECKPOINT_MISSING"),
         (
-            {**good_checkpoint, "broker_observed_at": as_of.replace(hour=19),
-             "position_snapshot_observed_at": as_of.replace(hour=19)},
+            {
+                **good_checkpoint,
+                "broker_observed_at": as_of.replace(hour=19),
+                "position_snapshot_observed_at": as_of.replace(hour=19),
+            },
             good_plan,
             "BROKER_CHECKPOINT_STALE",
         ),
@@ -605,6 +714,58 @@ def test_owner_recommendations_fail_closed_on_unverified_plan_evidence() -> None
         assert artifact.items[0].action == "WATCH"
         assert artifact.items[0].evidence_status == "UNVERIFIED"
         assert expected_reason in artifact.items[0].evidence_reasons
+
+
+def test_future_plan_is_watch_until_activation_window_is_freshly_observed() -> None:
+    generated_at = datetime(2026, 9, 4, 20, tzinfo=UTC)
+    valid_from = datetime(2026, 9, 8, 13, 30, tzinfo=UTC)
+    plan = {
+        "plan_id": uuid.UUID(int=42),
+        "symbol": "AAA",
+        "state": "PUBLISHED_NO_SUBMISSION",
+        "quantity": 10,
+        "entry_trigger": Decimal("100"),
+        "maximum_entry": Decimal("102"),
+        "initial_stop": Decimal("95"),
+        "valid_from": valid_from,
+        "expires_at": datetime(2026, 9, 8, 20, tzinfo=UTC),
+        "has_entry_intent": False,
+    }
+
+    def checkpoint(observed_at: datetime) -> dict[str, object]:
+        return {
+            "checkpoint_id": uuid.uuid5(uuid.NAMESPACE_DNS, observed_at.isoformat()),
+            "status": "CLEAR",
+            "broker": "ALPACA_PAPER",
+            "broker_observed_at": observed_at,
+            "recorded_at": observed_at,
+            "position_snapshot_id": uuid.uuid5(uuid.NAMESPACE_URL, observed_at.isoformat()),
+            "position_snapshot_complete": True,
+            "position_snapshot_broker": "ALPACA_PAPER",
+            "position_snapshot_observed_at": observed_at,
+            "actual_positions": {},
+        }
+
+    future = _build_owner_recommendation_artifact(
+        candidates=[],
+        plans=[plan],
+        positions=[],
+        checkpoint=checkpoint(generated_at),
+        as_of=generated_at,
+    )
+    active = _build_owner_recommendation_artifact(
+        candidates=[],
+        plans=[plan],
+        positions=[],
+        checkpoint=checkpoint(valid_from),
+        as_of=valid_from,
+    )
+
+    assert future.items[0].action == "WATCH"
+    assert future.items[0].evidence_status == "VERIFIED"
+    assert "not reached its entry window" in future.items[0].rationale
+    assert active.items[0].action == "BUY"
+    assert active.valid_until == valid_from + timedelta(minutes=10)
 
 
 def test_openai_advisor_cannot_widen_deterministic_sample_gate() -> None:

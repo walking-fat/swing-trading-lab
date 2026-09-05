@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
 from enum import StrEnum
 from typing import Any
@@ -53,6 +56,37 @@ class MassiveTickerProfile:
     market: str
     locale: str
     currency: str
+
+
+@dataclass(frozen=True, slots=True)
+class MassiveMinuteBar:
+    started_at: datetime
+    open: Decimal
+    high: Decimal
+    low: Decimal
+    close: Decimal
+    volume: Decimal
+    vwap: Decimal
+    transactions: int
+
+
+@dataclass(frozen=True, slots=True)
+class MassiveMinuteBarsResponse:
+    """Transport-complete consolidated minute envelopes.
+
+    Massive omits a minute when no eligible aggregate trade exists, so this
+    type deliberately does not claim continuous tick-by-tick coverage.
+    """
+
+    symbol: str
+    status: str
+    requested_started_at: datetime
+    requested_ended_at: datetime
+    bars: tuple[MassiveMinuteBar, ...]
+    source_scope: str
+    response_hash: str
+    source_hash: str
+    transport_complete: bool = True
 
 
 class MassiveClient:
@@ -121,6 +155,105 @@ class MassiveClient:
             status=str(payload["status"]),
             results=tuple(results),
             raw_payload=dict(payload),
+        )
+
+    def minute_bars_response(
+        self,
+        symbol: str,
+        *,
+        start: datetime,
+        end: datetime,
+    ) -> MassiveMinuteBarsResponse:
+        """Read one completely returned consolidated one-minute aggregate range."""
+        normalized = symbol.strip().upper()
+        started_at = _aware_utc(start, "start")
+        ended_at = _aware_utc(end, "end")
+        if (
+            not normalized
+            or len(normalized) > 15
+            or not all(
+                character.isalnum() or character in {".", "-"}
+                for character in normalized
+            )
+            or started_at >= ended_at
+            or ended_at - started_at > timedelta(days=1)
+        ):
+            raise ValueError("Massive minute-bar interval is invalid.")
+        start_millis = int(started_at.timestamp() * 1000)
+        end_millis = int(ended_at.timestamp() * 1000)
+        response = self._get(
+            f"/v2/aggs/ticker/{normalized}/range/1/minute/{start_millis}/{end_millis}",
+            params={"adjusted": "false", "sort": "asc", "limit": 50000},
+            operation="minute-bars",
+        )
+        if response.is_error:
+            raise MassiveError(
+                f"Massive minute-bars request failed with HTTP {response.status_code}."
+            )
+        try:
+            payload = response.json()
+            raw_results = payload.get("results", [])
+            if (
+                payload["status"] not in {"OK", "DELAYED"}
+                or not isinstance(raw_results, list)
+                or not all(isinstance(item, dict) for item in raw_results)
+                or payload.get("next_url")
+            ):
+                raise ValueError
+            result_count = payload.get("resultsCount")
+            if result_count is not None and (
+                type(result_count) is not int or result_count != len(raw_results)
+            ):
+                raise ValueError
+        except (KeyError, TypeError, ValueError):
+            raise MassiveError("Massive minute-bars response is incomplete or invalid.") from None
+        bars = tuple(_minute_bar(item) for item in raw_results)
+        if bars != tuple(sorted(bars, key=lambda item: item.started_at)) or len(
+            {bar.started_at for bar in bars}
+        ) != len(bars):
+            raise MassiveError("Massive minute bars are overlapping or unordered.")
+        lower_bound = started_at.replace(second=0, microsecond=0)
+        upper_bound = ended_at.replace(second=0, microsecond=0)
+        if any(not lower_bound <= bar.started_at <= upper_bound for bar in bars):
+            raise MassiveError("Massive minute bar is outside the requested envelope.")
+        source = {
+            "schema_version": "massive-consolidated-minute-envelope-v1",
+            "symbol": normalized,
+            "status": str(payload["status"]),
+            "requested_started_at": started_at,
+            "requested_ended_at": ended_at,
+            "source_scope": "CONSOLIDATED_MINUTE_ENVELOPE_CONSERVATIVE",
+            "bars": [
+                {
+                    "started_at": bar.started_at,
+                    "open": str(bar.open),
+                    "high": str(bar.high),
+                    "low": str(bar.low),
+                    "close": str(bar.close),
+                    "volume": str(bar.volume),
+                    "vwap": str(bar.vwap),
+                    "transactions": bar.transactions,
+                }
+                for bar in bars
+            ],
+            "transport_complete": True,
+        }
+        source_hash = hashlib.sha256(
+            json.dumps(source, sort_keys=True, separators=(",", ":"), default=str).encode()
+        ).hexdigest()
+        return MassiveMinuteBarsResponse(
+            symbol=normalized,
+            status=str(payload["status"]),
+            requested_started_at=started_at,
+            requested_ended_at=ended_at,
+            bars=bars,
+            source_scope="CONSOLIDATED_MINUTE_ENVELOPE_CONSERVATIVE",
+            response_hash=hashlib.sha256(
+                json.dumps(
+                    payload, sort_keys=True, separators=(",", ":"), default=str
+                ).encode()
+            ).hexdigest(),
+            source_hash=source_hash,
         )
 
     def full_market_snapshot(self) -> MassiveFullMarketSnapshotResponse:
@@ -263,3 +396,51 @@ class MassiveClient:
             except (TypeError, ValueError, OverflowError):
                 return fallback
         return min(max(seconds, 0.0), self._retry_delay_cap_seconds)
+
+
+def _aware_utc(value: datetime, name: str) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware.")
+    return value.astimezone(UTC)
+
+
+def _positive_decimal(value: object, name: str) -> Decimal:
+    try:
+        result = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        raise MassiveError(f"Massive minute bar {name} is invalid.") from None
+    if not result.is_finite() or result <= 0:
+        raise MassiveError(f"Massive minute bar {name} is invalid.")
+    return result
+
+
+def _minute_bar(value: dict[str, Any]) -> MassiveMinuteBar:
+    timestamp = value.get("t")
+    transactions = value.get("n")
+    if (
+        isinstance(timestamp, bool)
+        or not isinstance(timestamp, (int, float))
+        or type(transactions) is not int
+        or transactions <= 0
+    ):
+        raise MassiveError("Massive minute bar identity is invalid.")
+    started_at = datetime.fromtimestamp(float(timestamp) / 1000, tz=UTC)
+    if started_at.second or started_at.microsecond:
+        raise MassiveError("Massive minute bar timestamp is not minute-aligned.")
+    bar = MassiveMinuteBar(
+        started_at=started_at,
+        open=_positive_decimal(value.get("o"), "open"),
+        high=_positive_decimal(value.get("h"), "high"),
+        low=_positive_decimal(value.get("l"), "low"),
+        close=_positive_decimal(value.get("c"), "close"),
+        volume=_positive_decimal(value.get("v"), "volume"),
+        vwap=_positive_decimal(value.get("vw"), "vwap"),
+        transactions=transactions,
+    )
+    if (
+        bar.low > min(bar.open, bar.close)
+        or bar.high < max(bar.open, bar.close)
+        or bar.low > bar.high
+    ):
+        raise MassiveError("Massive minute bar OHLC values are inconsistent.")
+    return bar

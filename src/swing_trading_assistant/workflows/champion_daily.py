@@ -30,7 +30,9 @@ from swing_trading_assistant.portfolio_policy import (
     MAX_POSITIONS_PER_BUCKET,
     MAX_TECHNOLOGY_ETFS,
     PortfolioCandidate,
-    select_portfolio_candidates,
+    PortfolioPolicyEvidence,
+    PortfolioSelectionSeed,
+    select_ranked_portfolio_candidates,
 )
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.champion_v1 import (
@@ -130,6 +132,7 @@ class ChampionDailyWorkflow:
         activation_sessions: tuple[MarketSession, MarketSession],
         portfolio: PortfolioSnapshot,
         now: datetime,
+        portfolio_selection_seed: PortfolioSelectionSeed | None = None,
     ) -> ChampionRunSummary:
         if len(history_sessions) < MIN_LISTING_SESSIONS:
             raise ValueError(
@@ -271,7 +274,7 @@ class ChampionDailyWorkflow:
             )
         ranked.sort(key=lambda item: item[0])
 
-        candidate_plans: list[PortfolioCandidate] = []
+        candidate_plans: list[tuple[PortfolioCandidate, PortfolioPolicyEvidence]] = []
         plans_by_symbol: dict[str, PaperTradePlan] = {}
         for _, symbol in ranked:
             candidate = evaluated[symbol].candidate
@@ -287,18 +290,44 @@ class ChampionDailyWorkflow:
             if plan is not None:
                 plans_by_symbol[symbol] = plan
                 candidate_plans.append(
-                    PortfolioCandidate(
+                    (
+                        PortfolioCandidate(
                         symbol=symbol,
                         bucket=buckets[symbol],
                         planned_risk=plan.planned_risk,
                         maximum_notional=plan.maximum_notional,
                         closes=tuple(value.bar.close for value in bars_by_symbol[symbol]),
+                        ),
+                        PortfolioPolicyEvidence(
+                            symbol=symbol,
+                            bucket=buckets[symbol],
+                            sessions=tuple(
+                                value.bar.session.isoformat()
+                                for value in bars_by_symbol[symbol]
+                            ),
+                            closes=tuple(
+                                value.bar.close for value in bars_by_symbol[symbol]
+                            ),
+                            bar_content_hashes=tuple(
+                                value.raw_content_hash for value in bars_by_symbol[symbol]
+                            ),
+                        ),
                     )
                 )
-        selection = select_portfolio_candidates(
+        selection = select_ranked_portfolio_candidates(
             tuple(candidate_plans),
-            portfolio_equity=portfolio.equity,
-            settled_unreserved_cash=portfolio.settled_unreserved_cash,
+            seed=(
+                portfolio_selection_seed
+                if portfolio_selection_seed is not None
+                else PortfolioSelectionSeed(
+                    active_plan_count=0,
+                    committed_risk=Decimal("0"),
+                    committed_notional=Decimal("0"),
+                    equity=portfolio.equity,
+                    available_cash=portfolio.settled_unreserved_cash,
+                    available_buying_power=portfolio.settled_unreserved_cash,
+                )
+            ),
         )
         selected_plans = {
             symbol: plans_by_symbol[symbol] for symbol in selection.selected_symbols
@@ -312,6 +341,7 @@ class ChampionDailyWorkflow:
                 "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
                 "bucket": buckets[symbol],
                 "selected": symbol in selected_plans,
+                "selection_rank": selection.selection_ranks.get(symbol),
                 "reason_codes": list(selection.skipped_reasons.get(symbol, ())),
                 "pairwise_correlations": selection.pairwise_correlations.get(symbol, {}),
                 "limits": {

@@ -25,6 +25,10 @@ from swing_trading_assistant.execution import (
     new_paper_execution,
     new_paper_exit,
 )
+from swing_trading_assistant.execution_starvation import (
+    PlanExecutionEvidenceCollector,
+    PlanExecutionObservationBucket,
+)
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.paper_worker_runtime import (
     POSTGRES_SUPERVISOR_SAFETY,
@@ -33,9 +37,11 @@ from swing_trading_assistant.paper_worker_runtime import (
     PostgresCandidateDatabaseContextSource,
     PostgresPaperExitRecoveryAdapter,
     PostgresPaperPreflightAdapter,
+    PostgresPaperReconciliationInputSource,
     PostgresPaperRecoveryAdapter,
     PostgresPaperRuntimeFactory,
     PostgresPendingPlanInputSource,
+    PostgresShadowObservationAdapter,
     PostgresTriggeredClaimAdapter,
     ProviderPaperCandidateContextSource,
     VerifiedCandidateDatabaseContext,
@@ -341,6 +347,17 @@ class FixedInputs:
         return self.value
 
 
+class FixedRefreshPolicy:
+    def __init__(self, due: bool) -> None:
+        self.due = due
+        self.calls = 0
+
+    def refresh_due(self, *, now: datetime) -> bool:
+        assert now == NOW
+        self.calls += 1
+        return self.due
+
+
 class CandidateContext:
     def __init__(self, value: PaperBootstrapInputs | None) -> None:
         self.value = value
@@ -351,6 +368,12 @@ class CandidateContext:
     ) -> PaperBootstrapInputs | None:
         self.seen = plan
         return self.value
+
+
+class PerPlanCandidateContext:
+    def inputs_for_candidate(self, *, plan: PaperTradePlan, now: datetime) -> PaperBootstrapInputs:
+        assert now == NOW
+        return _inputs(plan)
 
 
 class FixedDatabaseContext:
@@ -397,8 +420,16 @@ class MissingExitObservations:
 
 
 class FixedQuoteSource:
-    def __init__(self, last_trade: Decimal = Decimal("99.50")) -> None:
+    def __init__(
+        self,
+        last_trade: Decimal = Decimal("99.50"),
+        *,
+        quote_at: datetime = NOW,
+        trade_at: datetime = NOW,
+    ) -> None:
         self.last_trade = last_trade
+        self.quote_at = quote_at
+        self.trade_at = trade_at
         self.calls = 0
 
     def activation_snapshot(self, symbol: str) -> AlpacaActivationSnapshot:
@@ -409,11 +440,59 @@ class FixedQuoteSource:
             bid=Decimal("99.45"),
             ask=Decimal("99.55"),
             last_trade=self.last_trade,
-            quote_at=NOW,
-            trade_at=NOW,
+            quote_at=self.quote_at,
+            trade_at=self.trade_at,
             quote_conditions=("R",),
             trade_conditions=("@",),
         )
+
+
+class PerSymbolQuoteSource:
+    def __init__(
+        self,
+        prices: dict[str, Decimal],
+        *,
+        observed_at: datetime = NOW,
+    ) -> None:
+        self.prices = prices
+        self.observed_at = observed_at
+        self.symbols: list[str] = []
+
+    def activation_snapshot(self, symbol: str) -> AlpacaActivationSnapshot:
+        self.symbols.append(symbol)
+        price = self.prices[symbol]
+        return AlpacaActivationSnapshot(
+            symbol=symbol,
+            feed="iex",
+            bid=price - Decimal("0.05"),
+            ask=price + Decimal("0.05"),
+            last_trade=price,
+            quote_at=self.observed_at,
+            trade_at=self.observed_at,
+            quote_conditions=("R",),
+            trade_conditions=("@",),
+        )
+
+
+class BatchQuoteSource(PerSymbolQuoteSource):
+    def __init__(
+        self,
+        prices: dict[str, Decimal],
+        *,
+        observed_at: datetime = NOW,
+        omit: frozenset[str] = frozenset(),
+    ) -> None:
+        super().__init__(prices, observed_at=observed_at)
+        self.omit = omit
+        self.batch_calls: list[tuple[str, ...]] = []
+
+    def activation_snapshots(self, symbols: tuple[str, ...]) -> dict[str, AlpacaActivationSnapshot]:
+        self.batch_calls.append(symbols)
+        return {
+            symbol: self.activation_snapshot(symbol)
+            for symbol in symbols
+            if symbol not in self.omit
+        }
 
 
 def _inputs(plan: PaperTradePlan, **changes: object) -> PaperBootstrapInputs:
@@ -572,9 +651,7 @@ def _candidate_database_rows() -> dict[str, object]:
         "stored_parameter_hash": PARAMETER_HASH,
         "strategy_parameters": DEFAULT_PARAMETERS.as_json_value(),
         "authority_action": "BASELINE",
-        "authority_strategy_version_id": UUID(
-            "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
-        ),
+        "authority_strategy_version_id": UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd"),
         "paper_authority": True,
         "live_authority": False,
         "instrument_id": instrument_id,
@@ -965,6 +1042,173 @@ def test_pending_plan_source_selects_before_bootstrap_checkpoint() -> None:
     assert repository.events == ["list-pending"]
 
 
+def test_pending_plan_source_prioritizes_later_triggered_plan() -> None:
+    waiting = _plan()
+    triggered = replace(waiting, symbol="NEXT")
+    repository = FakeRepository()
+    repository.pending = (_pending(waiting), _pending(triggered))
+    quotes = PerSymbolQuoteSource({"TEST": Decimal("98.00"), "NEXT": Decimal("99.50")})
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=PerPlanCandidateContext(),
+        quote_source=quotes,
+        clock=lambda: NOW,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == triggered
+    assert quotes.symbols == ["TEST", "NEXT"]
+
+
+def test_pending_plan_source_batches_all_symbols_without_head_of_line_blocking() -> None:
+    waiting = _plan()
+    triggered = replace(waiting, symbol="NEXT")
+    repository = FakeRepository()
+    repository.pending = (_pending(waiting), _pending(triggered))
+    quotes = BatchQuoteSource({"TEST": Decimal("98.00"), "NEXT": Decimal("99.50")})
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=PerPlanCandidateContext(),
+        quote_source=quotes,
+        clock=lambda: NOW,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == triggered
+    assert quotes.batch_calls == [("TEST", "NEXT")]
+
+
+def test_partial_batch_evidence_fails_closed_without_head_of_line_blocking() -> None:
+    waiting = _plan()
+    triggered = replace(waiting, symbol="NEXT")
+    repository = FakeRepository()
+    repository.pending = (_pending(waiting), _pending(triggered))
+    quotes = BatchQuoteSource(
+        {"TEST": Decimal("98.00"), "NEXT": Decimal("99.50")},
+        omit=frozenset({"TEST"}),
+    )
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=PerPlanCandidateContext(),
+        quote_source=quotes,
+        clock=lambda: NOW,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == triggered
+    assert quotes.batch_calls == [("TEST", "NEXT")]
+    assert quotes.symbols == ["NEXT", "TEST", "NEXT"]
+
+
+def test_execution_diagnostic_failure_is_observable_without_blocking_worker() -> None:
+    class BrokenAssessor:
+        def assess_and_persist(self, *, as_of: datetime) -> int:
+            del as_of
+            raise RuntimeError("diagnostic unavailable")
+
+    failures: list[tuple[str, datetime]] = []
+
+    def record_failure(*, failure_code: str, observed_at: datetime) -> None:
+        failures.append((failure_code, observed_at))
+
+    result = PostgresPendingPlanInputSource(
+        repository=FakeRepository(),
+        context=PerPlanCandidateContext(),
+        starvation_assessor=BrokenAssessor(),  # type: ignore[arg-type]
+        diagnostic_failure_recorder=record_failure,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is None
+    assert failures == [("EXECUTION_EVIDENCE_RUNTIMEERROR", NOW)]
+
+
+def test_authoritative_closed_session_writes_no_activation_bucket() -> None:
+    class ClosedContext:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs:
+            assert now == NOW
+            return _inputs(plan, market_session_open=False)
+
+    class Sink:
+        def __init__(self) -> None:
+            self.items: list[PlanExecutionObservationBucket] = []
+
+        def append_bucket(self, bucket: PlanExecutionObservationBucket) -> None:
+            self.items.append(bucket)
+
+    plan = _plan()
+    repository = FakeRepository()
+    repository.pending = (_pending(plan),)
+    sink = Sink()
+    evidence = PlanExecutionEvidenceCollector(sink)
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=ClosedContext(),
+        evidence=evidence,
+    ).inputs_for_cycle(now=NOW)
+    evidence.begin_cycle(started_at=NOW + timedelta(minutes=5))
+
+    assert result is not None
+    assert sink.items == []
+
+
+def test_pending_plan_hol_scan_uses_receive_time_after_quote_read() -> None:
+    waiting = _plan()
+    triggered = replace(waiting, symbol="NEXT")
+    repository = FakeRepository()
+    repository.pending = (_pending(waiting), _pending(triggered))
+    quote_at = NOW + timedelta(seconds=1.9)
+    received_at = NOW + timedelta(seconds=2)
+    quotes = PerSymbolQuoteSource(
+        {"TEST": Decimal("98.00"), "NEXT": Decimal("99.50")},
+        observed_at=quote_at,
+    )
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=PerPlanCandidateContext(),
+        quote_source=quotes,
+        clock=lambda: received_at,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == triggered
+    assert quotes.symbols == ["TEST", "NEXT"]
+
+
+@pytest.mark.parametrize(
+    "received_at",
+    (
+        NOW - timedelta(milliseconds=1),
+        NOW + timedelta(seconds=60, milliseconds=1),
+        NOW.replace(tzinfo=None),
+    ),
+)
+def test_pending_plan_hol_scan_rejects_invalid_receive_clock(
+    received_at: datetime,
+) -> None:
+    waiting = _plan()
+    triggered = replace(waiting, symbol="NEXT")
+    repository = FakeRepository()
+    repository.pending = (_pending(waiting), _pending(triggered))
+    quotes = PerSymbolQuoteSource({"TEST": Decimal("98.00"), "NEXT": Decimal("99.50")})
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=PerPlanCandidateContext(),
+        quote_source=quotes,
+        clock=lambda: received_at,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == waiting
+
+
 def test_pending_plan_source_distinguishes_absence_from_unverified_context() -> None:
     repository = FakeRepository()
     context = CandidateContext(None)
@@ -975,6 +1219,33 @@ def test_pending_plan_source_distinguishes_absence_from_unverified_context() -> 
     repository.pending = (_pending(_plan()),)
     with pytest.raises(PaperRuntimeUnavailable, match="verified execution context"):
         source.inputs_for_cycle(now=NOW)
+
+
+def test_ineligible_pending_plan_is_throttled_but_entry_eligible_plan_is_not() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    repository.pending = (_pending(plan),)
+    refresh_policy = FixedRefreshPolicy(False)
+    throttled = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=CandidateContext(_inputs(plan, market_session_open=False)),
+        refresh_policy=refresh_policy,
+    ).inputs_for_cycle(now=NOW)
+
+    assert throttled is not None
+    assert throttled.checkpoint_refresh_due is False
+    assert refresh_policy.calls == 1
+
+    eligible_policy = FixedRefreshPolicy(False)
+    eligible = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=CandidateContext(_inputs(plan)),
+        refresh_policy=eligible_policy,
+    ).inputs_for_cycle(now=NOW)
+
+    assert eligible is not None
+    assert eligible.checkpoint_refresh_due is True
+    assert eligible_policy.calls == 0
 
 
 def test_preflight_reports_no_pending_plan_without_reading_broker() -> None:
@@ -995,7 +1266,7 @@ def test_preflight_reports_no_pending_plan_without_reading_broker() -> None:
     assert repository.events == []
 
 
-def test_ps_047_closed_market_is_explicit_healthy_idle_without_broker_reads() -> None:
+def test_closed_market_persists_read_only_checkpoint_without_opening_entry_gate() -> None:
     plan = _plan()
     repository = FakeRepository()
     broker = FakeBootstrapBroker()
@@ -1018,17 +1289,181 @@ def test_ps_047_closed_market_is_explicit_healthy_idle_without_broker_reads() ->
 
     assert result.safe_for_new_entry is False
     assert result.reason_codes == ("MARKET_SESSION_CLOSED",)
-    assert broker.events == []
-    assert repository.events == []
+    assert result.reconciliation_complete is True
+    assert result.reconciliation_clear is True
+    assert result.bootstrap_clear is True
+    assert result.checkpoint_id == CHECKPOINT_ID
+    assert broker.events == ["account", "positions", "orders", "orders"]
+    assert repository.events == [
+        "list-known-orders",
+        "list-known-open-orders",
+        "checkpoint",
+    ]
 
     blocked = PostgresPaperPreflightAdapter(
         repository=repository,
         bootstrap=PaperBootstrapWorkflow(broker),
-        inputs=FixedInputs(
-            _inputs(plan, market_session_open=False, kill_switch_engaged=True)
-        ),
+        inputs=FixedInputs(_inputs(plan, market_session_open=False, kill_switch_engaged=True)),
     ).run_preflight(now=NOW)
     assert blocked.reason_codes == ("MARKET_SESSION_CLOSED", "KILL_SWITCH_ENGAGED")
+
+
+def test_idle_reconciliation_source_loads_only_verified_portfolio_facts() -> None:
+    repository = FakeRepository()
+    instrument_id = UUID("99999999-9999-4999-8999-999999999999")
+    repository.commitment = replace(
+        repository.commitment,
+        positions={instrument_id: Decimal("2")},
+    )
+    session = CandidateSession(
+        [
+            CandidateResult(),
+            CandidateResult(
+                (
+                    {
+                        "status": "CLEAR",
+                        "broker": "ALPACA_PAPER",
+                        "broker_observed_at": NOW - timedelta(minutes=2),
+                        "position_snapshot_complete": True,
+                        "position_snapshot_broker": "ALPACA_PAPER",
+                        "position_snapshot_observed_at": NOW - timedelta(minutes=2),
+                    },
+                )
+            ),
+            CandidateResult(),
+            CandidateResult(
+                (
+                    {
+                        "id": PORTFOLIO_ID,
+                        "portfolio_key": "CHAMPION_PAPER",
+                        "environment": "PAPER",
+                        "broker": "ALPACA_PAPER",
+                        "execution_mode": "JOURNAL_FIRST",
+                        "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+                    },
+                )
+            ),
+            CandidateResult(
+                (
+                    {
+                        "id": instrument_id,
+                        "symbol": "TEST",
+                        "asset_type": "EQUITY_OR_ETF",
+                        "currency": "USD",
+                        "is_active": True,
+                    },
+                )
+            ),
+        ]
+    )
+
+    result = PostgresPaperReconciliationInputSource(
+        factory=CandidateFactory(session),  # type: ignore[arg-type]
+        commitments=repository,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.checkpoint_complete is True
+    assert result.complete is False
+    assert result.checkpoint_refresh_due is False
+    assert result.candidate_plan is None
+    assert result.instrument_ids == {"TEST": instrument_id}
+    assert result.expected_positions == {instrument_id: Decimal("2")}
+    assert repository.events == ["portfolio-commitment"]
+
+
+def test_idle_reconciliation_throttle_is_due_at_exactly_five_minutes() -> None:
+    observed_at = NOW - timedelta(minutes=5)
+    session = CandidateSession(
+        [
+            CandidateResult(),
+            CandidateResult(
+                (
+                    {
+                        "status": "CLEAR",
+                        "broker": "ALPACA_PAPER",
+                        "broker_observed_at": observed_at,
+                        "position_snapshot_complete": True,
+                        "position_snapshot_broker": "ALPACA_PAPER",
+                        "position_snapshot_observed_at": observed_at,
+                    },
+                )
+            ),
+        ]
+    )
+
+    due = PostgresPaperReconciliationInputSource(
+        factory=CandidateFactory(session),  # type: ignore[arg-type]
+        commitments=FakeRepository(),
+    ).refresh_due(now=NOW)
+
+    assert due is True
+
+
+def test_throttled_idle_checkpoint_skips_all_broker_reads_and_append() -> None:
+    repository = FakeRepository()
+    broker = FakeBootstrapBroker()
+    inputs = PaperBootstrapInputs(
+        portfolio_id=PORTFOLIO_ID,
+        instrument_ids={},
+        expected_positions={},
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
+        kill_switch_engaged=False,
+        checkpoint_refresh_due=False,
+    )
+
+    result = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=FixedInputs(inputs),
+    ).run_preflight(now=NOW)
+
+    assert result.safe_for_new_entry is False
+    assert result.reason_codes == ("NO_PENDING_PLAN",)
+    assert broker.events == []
+    assert repository.events == []
+
+
+def test_no_pending_plan_can_produce_fresh_complete_clear_checkpoint() -> None:
+    repository = FakeRepository()
+    broker = FakeBootstrapBroker()
+    idle_inputs = PaperBootstrapInputs(
+        portfolio_id=PORTFOLIO_ID,
+        instrument_ids={},
+        expected_positions={},
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
+        kill_switch_engaged=False,
+    )
+    source = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=CandidateContext(None),
+        idle=FixedInputs(idle_inputs),
+    )
+
+    result = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=source,
+    ).run_preflight(now=NOW)
+
+    assert result.safe_for_new_entry is False
+    assert result.reason_codes == ("NO_PENDING_PLAN",)
+    assert result.candidate_plan is None
+    assert result.reconciliation_complete is True
+    assert result.reconciliation_clear is True
+    assert result.bootstrap_clear is True
+    assert result.broker_observed_at == NOW
+    assert result.checkpoint_id == CHECKPOINT_ID
+    assert broker.events == ["account", "positions", "orders", "orders"]
+    assert repository.events == [
+        "list-pending",
+        "list-known-orders",
+        "list-known-open-orders",
+        "checkpoint",
+    ]
+    assert repository.checkpoint_draft is not None
+    assert repository.checkpoint_draft.required_notional == Decimal("0")
+    assert repository.checkpoint_draft.idempotency_key.startswith("paper-read-only-reconciliation:")
 
 
 def test_postgres_candidate_source_verifies_full_database_context() -> None:
@@ -1349,6 +1784,8 @@ def test_verified_candidate_context_fails_closed_on_incomplete_db_fact() -> None
         complete=True,
         market_session_open=True,
         event_eligible=True,
+        market_session_open_at=NOW - timedelta(hours=1),
+        market_session_close_at=NOW + timedelta(hours=5),
     )
 
     result = VerifiedPaperCandidateContextSource(
@@ -1467,7 +1904,7 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         events.append("exit-observations")
         return MissingExitObservations()
 
-    runtime = PostgresPaperRuntimeFactory(
+    runtime_factory = PostgresPaperRuntimeFactory(
         candidate_database_builder=candidate_builder,
         exit_observation_builder=exit_builder,  # type: ignore[arg-type]
         session_factory_builder=session_builder,
@@ -1475,9 +1912,11 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         market_data_builder=market_data_builder,  # type: ignore[arg-type]
         massive_builder=massive_builder,  # type: ignore[arg-type]
         alpha_vantage_builder=alpha_builder,  # type: ignore[arg-type]
-    ).create_paper(settings, order_submission_enabled=True)
+    )
+    runtime = runtime_factory.create_paper(settings, order_submission_enabled=True)
 
     assert runtime.safety == POSTGRES_SUPERVISOR_SAFETY
+    assert isinstance(runtime.shadow_observer, PostgresShadowObservationAdapter)
     assert events == [
         "session",
         "candidate-context",
@@ -1495,8 +1934,17 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
         "close-alpaca",
     ]
 
+    # The worker process rebuilds and closes a runtime every polling cycle.
+    # Evidence aggregation must remain owned by the long-lived factory.
+    evidence = runtime_factory._execution_evidence
+    second = runtime_factory.create_paper(settings, order_submission_enabled=True)
+    assert evidence is not None
+    assert second.preflight._evidence is evidence  # type: ignore[attr-defined]
+    assert second.claims._evidence is evidence  # type: ignore[attr-defined]
+    second.close()
 
-def test_missing_or_closed_event_gate_fails_before_broker_or_checkpoint_call() -> None:
+
+def test_missing_or_closed_event_gate_keeps_entry_closed_but_refreshes_checkpoint() -> None:
     plan = _plan()
     for event_eligible in (None, False):
         repository = FakeRepository()
@@ -1510,8 +1958,14 @@ def test_missing_or_closed_event_gate_fails_before_broker_or_checkpoint_call() -
         result = adapter.run_preflight(now=NOW)
 
         assert result.safe_for_new_entry is False
-        assert broker.events == []
-        assert repository.events == []
+        assert result.reconciliation_complete is True
+        assert result.reconciliation_clear is True
+        assert broker.events == ["account", "positions", "orders", "orders"]
+        assert repository.events == [
+            "list-known-orders",
+            "list-known-open-orders",
+            "checkpoint",
+        ]
 
 
 def test_bootstrap_persists_exact_plan_notional_and_correlated_complete_reads() -> None:
@@ -1565,7 +2019,11 @@ def test_triggered_claim_uses_exact_checkpoint_and_bound_activation_evidence() -
     repository = FakeRepository()
     repository.claim_plan = plan
     quotes = FixedQuoteSource()
-    adapter = PostgresTriggeredClaimAdapter(repository=repository, quote_source=quotes)
+    adapter = PostgresTriggeredClaimAdapter(
+        repository=repository,
+        quote_source=quotes,
+        clock=lambda: NOW,
+    )
 
     work = adapter.claim_next(
         now=NOW,
@@ -1599,6 +2057,76 @@ def test_triggered_claim_uses_exact_checkpoint_and_bound_activation_evidence() -
     assert len(str(values["activation_evidence_hash"])) == 64
 
 
+def test_triggered_claim_uses_receive_time_after_quote_read() -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    repository.claim_plan = plan
+    quote_at = NOW + timedelta(seconds=1.9)
+    received_at = NOW + timedelta(seconds=2)
+    adapter = PostgresTriggeredClaimAdapter(
+        repository=repository,
+        quote_source=FixedQuoteSource(quote_at=quote_at, trade_at=quote_at),
+        clock=lambda: received_at,
+    )
+
+    work = adapter.claim_next(
+        now=NOW,
+        submission_enabled=True,
+        account=_account(),
+        checkpoint_id=CHECKPOINT_ID,
+        known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
+        recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        known_open_orders_snapshot_hash=KNOWN_OPEN_ORDERS_HASH,
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
+        candidate_plan=plan,
+        gates=_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        regular_session_open=True,
+    )
+
+    assert work is not None
+    assert work.activation_observation is not None
+    assert work.activation_observation.observed_at == received_at
+    assert repository.claim_values is not None
+    assert repository.claim_values["activated_at"] == received_at
+
+
+@pytest.mark.parametrize(
+    "provider_offset",
+    (timedelta(milliseconds=100), timedelta(seconds=-6)),
+)
+def test_triggered_claim_rejects_future_or_stale_quote_at_receive_time(
+    provider_offset: timedelta,
+) -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    received_at = NOW + timedelta(seconds=2)
+    provider_at = received_at + provider_offset
+    adapter = PostgresTriggeredClaimAdapter(
+        repository=repository,
+        quote_source=FixedQuoteSource(quote_at=provider_at, trade_at=provider_at),
+        clock=lambda: received_at,
+    )
+
+    work = adapter.claim_next(
+        now=NOW,
+        submission_enabled=True,
+        account=_account(),
+        checkpoint_id=CHECKPOINT_ID,
+        known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
+        recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        known_open_orders_snapshot_hash=KNOWN_OPEN_ORDERS_HASH,
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
+        candidate_plan=plan,
+        gates=_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+        regular_session_open=True,
+    )
+
+    assert work is None
+    assert repository.events == []
+
+
 def test_untriggered_quote_never_creates_an_active_claim() -> None:
     plan = _plan()
     repository = FakeRepository()
@@ -1606,6 +2134,7 @@ def test_untriggered_quote_never_creates_an_active_claim() -> None:
     adapter = PostgresTriggeredClaimAdapter(
         repository=repository,
         quote_source=FixedQuoteSource(last_trade=Decimal("98.00")),
+        clock=lambda: NOW,
     )
 
     work = adapter.claim_next(
@@ -1633,6 +2162,7 @@ def test_ps_042_permanent_quote_rejection_is_durably_canceled_with_bound_evidenc
     adapter = PostgresTriggeredClaimAdapter(
         repository=repository,
         quote_source=FixedQuoteSource(last_trade=Decimal("101.00")),
+        clock=lambda: NOW,
     )
 
     work = adapter.claim_next(

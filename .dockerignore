@@ -1,5 +1,6 @@
 .git
 .env
+.env.*
 .venv
 __pycache__
 .pytest_cache
@@ -9,6 +10,8 @@ __pycache__
 *.pyo
 *.log
 data
+backups
+*.dump
 postgres-data
 node_modules
 .next

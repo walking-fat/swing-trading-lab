@@ -8,9 +8,12 @@ from swing_trading_assistant.brokers import client_order_id_for
 from swing_trading_assistant.execution import CommandKind, ExecutionCommand, new_paper_execution
 from swing_trading_assistant.persistence.paper_execution import (
     CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
+    EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL,
     KNOWN_TERMINAL_RECENT_ORDERS_SQL,
     LIST_PENDING_ENTRY_PLANS_SQL,
     OUTSTANDING_DISPATCHES_SQL,
+    PORTFOLIO_COMMITMENT_SQL,
+    PORTFOLIO_POLICY_BARS_SQL,
     RECOVERABLE_PAPER_WORK_SQL,
     FillObservation,
     KnownTerminalRecentOrders,
@@ -25,6 +28,7 @@ from swing_trading_assistant.persistence.paper_execution import (
     _known_terminal_recent_orders_from_rows,
     _outstanding_dispatch,
     _pending_plan,
+    _portfolio_policy_evidence_from_row,
     _validate_portfolio_claim,
     canonical_hash,
     entry_client_order_id,
@@ -33,8 +37,25 @@ from swing_trading_assistant.persistence.paper_execution import (
     validate_circuit_transition,
     validate_intent_transition,
 )
+from swing_trading_assistant.portfolio_policy import PortfolioPolicyEvidence
 
 NOW = datetime(2026, 9, 2, 16, 0, tzinfo=UTC)
+
+
+def _policy_evidence(
+    symbol: str, *, bucket: str = "core_technology", invert: bool = False
+) -> PortfolioPolicyEvidence:
+    sessions = tuple(
+        (NOW.date() - timedelta(days=90 - index)).isoformat() for index in range(61)
+    )
+    closes = tuple(
+        Decimal(100 + index)
+        if not invert
+        else Decimal(100 + index) + Decimal(index % 2) * Decimal(5)
+        for index in range(61)
+    )
+    hashes = tuple(f"{index + 1:064x}" for index in range(61))
+    return PortfolioPolicyEvidence(symbol, bucket, sessions, closes, hashes)
 
 
 class PaperExecutionPersistenceContractTest(unittest.TestCase):
@@ -421,7 +442,12 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
             snapshot_hash="a" * 64,
         )
 
-        _validate_portfolio_claim(row, plan, empty)
+        _validate_portfolio_claim(
+            row,
+            plan,
+            empty,
+            candidate_policy_evidence=_policy_evidence(plan.symbol),
+        )
 
         prior_session = PortfolioCommitment(
             portfolio_id=empty.portfolio_id,
@@ -434,8 +460,14 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
             maximum_notional=Decimal("800"),
             complete=True,
             snapshot_hash="e" * 64,
+            policy_evidence=(_policy_evidence("OTHER", invert=True),),
         )
-        _validate_portfolio_claim(row, plan, prior_session)
+        _validate_portfolio_claim(
+            row,
+            plan,
+            prior_session,
+            candidate_policy_evidence=_policy_evidence(plan.symbol),
+        )
 
         conflicting = (
             PortfolioCommitment(
@@ -449,16 +481,234 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
                 maximum_notional=Decimal("800"),
                 complete=True,
                 snapshot_hash="c" * 64,
+                policy_evidence=(_policy_evidence(plan.symbol, invert=True),),
             ),
         )
         for commitment in conflicting:
             with self.subTest(commitment=commitment.symbols), self.assertRaises(
                 PersistenceConflict
             ):
-                _validate_portfolio_claim(row, plan, commitment)
+                _validate_portfolio_claim(
+                    row,
+                    plan,
+                    commitment,
+                    candidate_policy_evidence=_policy_evidence(plan.symbol),
+                )
+
+    def test_atomic_portfolio_claim_enforces_cross_session_policy(self) -> None:
+        row = self._claimable_row()
+        row.update(
+            {
+                "checkpoint_equity": Decimal("20000"),
+                "checkpoint_cash": Decimal("20000"),
+                "checkpoint_buying_power": Decimal("20000"),
+            }
+        )
+        plan = _claimable_plan(row).paper_trade_plan
+
+        def commitment(evidence: tuple[PortfolioPolicyEvidence, ...]) -> PortfolioCommitment:
+            return PortfolioCommitment(
+                portfolio_id=uuid.uuid4(),
+                positions={},
+                active_plan_count=len(evidence),
+                decision_hashes=tuple(f"{index + 1:064x}" for index in range(len(evidence))),
+                symbols=tuple(item.symbol for item in evidence),
+                signal_sessions=tuple("2026-08-31" for _ in evidence),
+                planned_risk=Decimal("0"),
+                maximum_notional=Decimal("0"),
+                complete=True,
+                snapshot_hash="f" * 64,
+                policy_evidence=evidence,
+            )
+
+        cases = (
+            (
+                tuple(_policy_evidence(f"B{index}", invert=True) for index in range(5)),
+                _policy_evidence(plan.symbol),
+            ),
+            (
+                (
+                    _policy_evidence("QQQ", bucket="technology_etf", invert=True),
+                    _policy_evidence("XLK", bucket="technology_etf", invert=True),
+                ),
+                _policy_evidence(plan.symbol, bucket="technology_etf"),
+            ),
+            ((_policy_evidence("CORR"),), _policy_evidence(plan.symbol)),
+        )
+        for existing, candidate in cases:
+            with self.subTest(existing=tuple(item.symbol for item in existing)), self.assertRaises(
+                PersistenceConflict
+            ):
+                _validate_portfolio_claim(
+                    row,
+                    plan,
+                    commitment(existing),
+                    candidate_policy_evidence=candidate,
+                )
+
+    def test_portfolio_policy_evidence_verifies_immutable_bucket_and_61_bars(self) -> None:
+        plan = _claimable_plan(self._claimable_row()).paper_trade_plan
+        original = _policy_evidence(plan.symbol)
+        expected = PortfolioPolicyEvidence(
+            symbol=original.symbol,
+            bucket=original.bucket,
+            sessions=original.sessions,
+            closes=(*original.closes[:-1], Decimal("777")),
+            bar_content_hashes=(*original.bar_content_hashes[:-1], "f" * 64),
+        )
+        snapshot = {
+            "status": "ACCEPTED",
+            "candidate": {"signal_session": "2026-09-01"},
+            "portfolio_selection": {"selected": True, "bucket": expected.bucket},
+            "features": {"universe": {"bucket": expected.bucket}},
+            "bar_content_hashes": list(expected.bar_content_hashes),
+        }
+        snapshot_hash = canonical_hash(snapshot)
+        row = {
+            "signal_decision_snapshot": snapshot,
+            "signal_decision_hash": snapshot_hash,
+            "evaluation_status": "ACCEPTED",
+            "evaluation_decision_hash": snapshot_hash,
+            "evaluation_decision_snapshot": snapshot,
+            "signal_setup_key": plan.setup_key,
+            "signal_session": datetime(2026, 9, 1, tzinfo=UTC).date(),
+            "instrument_id": uuid.uuid4(),
+        }
+        bar_rows = tuple(
+            {
+                "session_date": session,
+                "close": close,
+                "raw_content_hash": content_hash,
+            }
+            for session, close, content_hash in zip(
+                reversed(expected.sessions),
+                reversed(expected.closes),
+                reversed(expected.bar_content_hashes),
+                strict=True,
+            )
+        )
+
+        class _Rows:
+            def mappings(self) -> "_Rows":
+                return self
+
+            def all(self) -> tuple[dict[str, object], ...]:
+                return bar_rows
+
+        class _Session:
+            def execute(self, statement: object, parameters: object) -> _Rows:
+                self.statement = str(statement)
+                self.parameters = parameters
+                return _Rows()
+
+        session = _Session()
+        actual = _portfolio_policy_evidence_from_row(session, row=row, plan=plan)  # type: ignore[arg-type]
+        self.assertEqual(actual, expected)
+        self.assertEqual(actual.closes[-1], Decimal("777"))
+        self.assertEqual(actual.bar_content_hashes[-1], "f" * 64)
+        self.assertIn("UNION ALL", session.statement)
+        self.assertIn("FROM daily_bar_revisions revision", session.statement)
+        self.assertIn("ANY(CAST(:bar_hashes AS text[]))", session.statement)
+        self.assertEqual(session.parameters["signal_session"], row["signal_session"])
+        self.assertEqual(session.parameters["bar_hashes"], list(expected.bar_content_hashes))
+
+        corrupted = dict(row)
+        corrupted["signal_decision_hash"] = "a" * 64
+        with self.assertRaises(PersistenceConflict):
+            _portfolio_policy_evidence_from_row(  # type: ignore[arg-type]
+                session, row=corrupted, plan=plan
+            )
 
     def test_repository_exposes_read_only_pending_plan_boundary(self) -> None:
         self.assertIn("list_pending_entry_plans", dir(PostgresPaperExecutionRepository))
+
+    def test_pending_plan_read_atomically_expires_unsubmitted_stale_plans(self) -> None:
+        plan_id = uuid.uuid4()
+        expires_at = NOW - timedelta(seconds=1)
+
+        class Result:
+            def __init__(self, rows: list[dict[str, object]]) -> None:
+                self._rows = rows
+
+            def mappings(self) -> "Result":
+                return self
+
+            def all(self) -> list[dict[str, object]]:
+                return self._rows
+
+        class Session:
+            def __init__(self) -> None:
+                self.audit_params: list[dict[str, object]] = []
+                self.expiry_calls = 0
+
+            def execute(
+                self, statement: object, params: dict[str, object] | None = None
+            ) -> Result:
+                sql = str(statement)
+                if "UPDATE trade_plans plan" in sql and "SET state = 'EXPIRED'" in sql:
+                    self.expiry_calls += 1
+                    if self.expiry_calls == 1:
+                        return Result(
+                            [
+                                {
+                                    "id": plan_id,
+                                    "decision_hash": "d" * 64,
+                                    "expires_at": expires_at,
+                                }
+                            ]
+                        )
+                    return Result([])
+                if "INSERT INTO audit_events" in sql:
+                    assert params is not None
+                    self.audit_params.append(params)
+                    return Result([])
+                if "SELECT plan.id, plan.decision_hash" in sql:
+                    return Result([])
+                raise AssertionError(f"Unexpected SQL: {sql}")
+
+        class Transaction:
+            def __init__(self, session: Session) -> None:
+                self._session = session
+
+            def __enter__(self) -> Session:
+                return self._session
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+        class Factory:
+            def __init__(self) -> None:
+                self.session = Session()
+
+            def begin(self) -> Transaction:
+                return Transaction(self.session)
+
+        factory = Factory()
+        repository = PostgresPaperExecutionRepository(factory)  # type: ignore[arg-type]
+
+        self.assertEqual(repository.list_pending_entry_plans(now=NOW), ())
+        self.assertEqual(repository.list_pending_entry_plans(now=NOW), ())
+        self.assertEqual(factory.session.expiry_calls, 2)
+        self.assertEqual(len(factory.session.audit_params), 1)
+        audit = factory.session.audit_params[0]
+        self.assertEqual(audit["entity_id"], plan_id)
+        self.assertEqual(audit["action"], "PAPER_TRADE_PLAN_EXPIRED_UNSUBMITTED")
+        self.assertEqual(audit["idempotency_key"], f"paper-plan-natural-expiry:{plan_id}")
+        self.assertIn("ENTRY_WINDOW_EXPIRED", str(audit["event_data"]))
+
+    def test_natural_expiry_sql_is_concurrent_safe_and_leaves_owned_plans_alone(self) -> None:
+        self.assertIn("plan.state = 'PUBLISHED_NO_SUBMISSION'", EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL)
+        self.assertIn("plan.expires_at <= :expired_at", EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL)
+        self.assertIn("NOT EXISTS", EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL)
+        self.assertIn("intent.purpose = 'ENTRY'", EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL)
+        self.assertIn("RETURNING plan.id", EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL)
+
+    def test_portfolio_commitment_reads_the_twelve_slot_policy_plus_overflow(self) -> None:
+        self.assertIn("LIMIT 13", PORTFOLIO_COMMITMENT_SQL)
+        self.assertNotIn("LIMIT 4", PORTFOLIO_COMMITMENT_SQL)
+        self.assertIn("signal.decision_snapshot", PORTFOLIO_COMMITMENT_SQL)
+        self.assertIn("UNION ALL", PORTFOLIO_POLICY_BARS_SQL)
+        self.assertIn("ANY(CAST(:bar_hashes AS text[]))", PORTFOLIO_POLICY_BARS_SQL)
 
     def test_ps_042_repository_exposes_durable_pre_submission_cancellation(self) -> None:
         self.assertIn("cancel_pending_entry_plan", dir(PostgresPaperExecutionRepository))

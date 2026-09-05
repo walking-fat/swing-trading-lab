@@ -15,6 +15,7 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperError,
     AlpacaPaperFill,
     AlpacaPaperOrder,
+    AlpacaPaperOrderNotFound,
     PaperOrderRequest,
     PaperOrderSide,
     PaperOrderType,
@@ -230,9 +231,7 @@ def _snapshot(
         available_long_quantity=available,
         aggregate_open_sell_quantity=open_sells,
         entry_order=entry_order,
-        protective_orders=protective_orders
-        if protective_orders is not None
-        else (_protective(),),
+        protective_orders=protective_orders if protective_orders is not None else (_protective(),),
         recent_orders=recent_orders,
         recent_fills=recent_fills,
     )
@@ -347,13 +346,23 @@ class FakeBroker:
         self.submissions: list[PaperOrderRequest] = []
         self.cancel_calls: list[str] = []
         self.ambiguous_market = False
+        self.ambiguous_stop = False
         self.cancel_error = False
+        self.reject_stop = False
+        self.get_not_found: set[str] = set()
+        self.lookup_not_found: set[str] = set()
+        self.lookup_error: set[str] = set()
         self.cancel_confirmation_status = "canceled"
         self.cancel_confirmation_filled: Decimal | None = None
 
     def submit_order(self, order: PaperOrderRequest) -> AlpacaPaperOrder:
         self.events.append(f"submit:{order.order_type.value}:{order.quantity}")
         self.submissions.append(order)
+        if order.order_type is PaperOrderType.STOP and self.reject_stop:
+            raise AlpacaPaperError("stop rejected")
+        if order.order_type is PaperOrderType.STOP and self.ambiguous_stop:
+            self.ambiguous_stop = False
+            raise AlpacaPaperAmbiguousSubmission("unknown")
         if order.order_type is PaperOrderType.MARKET and self.ambiguous_market:
             self.ambiguous_market = False
             raise AlpacaPaperAmbiguousSubmission("unknown")
@@ -367,6 +376,8 @@ class FakeBroker:
 
     def get_order(self, broker_order_id: str) -> AlpacaPaperOrder:
         self.events.append(f"get:{broker_order_id}")
+        if broker_order_id in self.get_not_found:
+            raise AlpacaPaperOrderNotFound("missing")
         source = self.canceled_orders[broker_order_id]
         return replace(
             source,
@@ -377,14 +388,16 @@ class FakeBroker:
                 else source.filled_quantity
             ),
             canceled_at=(
-                NOW.isoformat()
-                if self.cancel_confirmation_status == "canceled"
-                else None
+                NOW.isoformat() if self.cancel_confirmation_status == "canceled" else None
             ),
         )
 
     def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder:
         self.events.append(f"lookup:{client_order_id}")
+        if client_order_id in self.lookup_error:
+            raise AlpacaPaperError("lookup unavailable")
+        if client_order_id in self.lookup_not_found:
+            raise AlpacaPaperOrderNotFound("missing")
         return self.lookup_orders[client_order_id]
 
 
@@ -471,22 +484,28 @@ def test_ps_025_complete_typed_later_terminal_order_is_journaled_before_use() ->
         filled_at=NOW.isoformat(),
     )
 
-    assert workflow.record_broker_observations(
-        broker_snapshot=_snapshot(
-            entry_order=_entry(plan),
-            protective_orders=(accepted,),
-            recent_orders=(accepted,),
-        ),
-        observed_at=NOW,
-    ) == ()
-    assert workflow.record_broker_observations(
-        broker_snapshot=_snapshot(
-            entry_order=_entry(plan),
-            protective_orders=(filled,),
-            recent_orders=(filled,),
-        ),
-        observed_at=NOW,
-    ) == ()
+    assert (
+        workflow.record_broker_observations(
+            broker_snapshot=_snapshot(
+                entry_order=_entry(plan),
+                protective_orders=(accepted,),
+                recent_orders=(accepted,),
+            ),
+            observed_at=NOW,
+        )
+        == ()
+    )
+    assert (
+        workflow.record_broker_observations(
+            broker_snapshot=_snapshot(
+                entry_order=_entry(plan),
+                protective_orders=(filled,),
+                recent_orders=(filled,),
+            ),
+            observed_at=NOW,
+        )
+        == ()
+    )
 
     assert journal.observations == [_entry(plan), accepted, _entry(plan), filled]
     assert events[-1] == f"observe:{filled.client_order_id}:filled"
@@ -499,14 +518,17 @@ def test_complete_typed_fills_are_journaled_after_their_orders() -> None:
     entry = _entry(plan)
     fill = _fill(entry)
 
-    assert workflow.record_broker_observations(
-        broker_snapshot=_snapshot(
-            entry_order=entry,
-            recent_orders=(entry,),
-            recent_fills=(fill,),
-        ),
-        observed_at=NOW,
-    ) == ()
+    assert (
+        workflow.record_broker_observations(
+            broker_snapshot=_snapshot(
+                entry_order=entry,
+                recent_orders=(entry,),
+                recent_fills=(fill,),
+            ),
+            observed_at=NOW,
+        )
+        == ()
+    )
 
     assert journal.fill_observations == [fill]
     assert events[-1] == "observe-fill:fill-1"
@@ -549,9 +571,7 @@ def test_ps_025_incomplete_or_conflicting_observations_never_reach_journal() -> 
         broker_snapshot=_snapshot(complete=False), observed_at=NOW
     ) == ("EXIT_BROKER_OBSERVATION_SNAPSHOT_INCOMPLETE",)
     assert workflow.record_broker_observations(
-        broker_snapshot=_snapshot(
-            protective_orders=(order,), recent_orders=(conflict,)
-        ),
+        broker_snapshot=_snapshot(protective_orders=(order,), recent_orders=(conflict,)),
         observed_at=NOW,
     ) == ("EXIT_BROKER_OBSERVATION_IDENTITY_CONFLICT",)
     assert journal.observations == []
@@ -676,9 +696,7 @@ def test_exact_protective_slice_avoids_unnecessary_replacement() -> None:
 
     assert result.status is ExitApplicationStatus.APPLIED
     assert broker.cancel_calls == [STOP_ONE_ID]
-    assert [request.order_type for request in broker.submissions] == [
-        PaperOrderType.MARKET
-    ]
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.MARKET]
     assert result.broker_calls == 3
 
 
@@ -706,10 +724,342 @@ def test_runner_stop_replacement_cancels_old_stop_before_new_stop_only() -> None
 
     assert result.status is ExitApplicationStatus.APPLIED
     assert events.index(f"get:{STOP_ONE_ID}") < events.index("submit:stop:5")
-    assert [request.order_type for request in broker.submissions] == [
-        PaperOrderType.STOP
-    ]
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.STOP]
     assert broker.submissions[0].stop_price == Decimal("100")
+
+
+def test_rejected_runner_stop_recovers_with_journaled_emergency_market_exit() -> None:
+    plan = _plan()
+    transition = _transition(
+        plan,
+        kind=PaperExitCommandKind.RAISE_RUNNER_STOP,
+        quantity=5,
+        release=5,
+        stop_price=Decimal("100"),
+    )
+    setup_events: list[str] = []
+    workflow, journal, broker = _workflow(setup_events)
+    initial = workflow.apply(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        broker_snapshot=_snapshot(),
+        gates=PaperExitApplicationGates(),
+        now=NOW,
+    )
+    assert initial.status is ExitApplicationStatus.BLOCKED
+    cancel, replacement = journal.last_dispatches
+    recovered_chain = (
+        replace(cancel, should_dispatch=False, requires_lookup=False),
+        replacement,
+    )
+    recovery_now = NOW + timedelta(seconds=1)
+    broker.reject_stop = True
+
+    result = workflow.recover(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        dispatches=recovered_chain,
+        broker_snapshot=_snapshot(
+            protective_orders=(),
+            open_sells=0,
+            available=5,
+            observed_at=recovery_now,
+        ),
+        gates=OPEN_GATES,
+        now=recovery_now,
+    )
+
+    assert result.status is ExitApplicationStatus.APPLIED
+    assert result.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+    assert result.exit.pending_full_exit_kind is PaperExitCommandKind.EMERGENCY_EXIT
+    assert result.discrepancy_codes == ("PROTECTIVE_REPLACEMENT_FAILED_EMERGENCY_EXIT",)
+    assert [request.order_type for request in broker.submissions] == [
+        PaperOrderType.STOP,
+        PaperOrderType.MARKET,
+    ]
+    assert setup_events.index("submit:stop:5") < setup_events.index("journal:1")
+    assert setup_events.index("journal:1") < setup_events.index("submit:market:5")
+
+
+def test_cancel_ack_and_replacement_rejection_exits_in_the_same_apply_cycle() -> None:
+    plan = _plan()
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    old_stop = _protective(quantity=5)
+    broker.canceled_orders[old_stop.broker_order_id] = old_stop
+    broker.reject_stop = True
+    previous = replace(
+        _previous(plan, phase=PaperExitPhase.RUNNER),
+        last_observed_at=NOW - timedelta(seconds=1),
+    )
+    transition = _transition(
+        plan,
+        kind=PaperExitCommandKind.RAISE_RUNNER_STOP,
+        quantity=5,
+        release=5,
+        stop_price=Decimal("100"),
+    )
+    transition = replace(
+        transition,
+        exit=replace(transition.exit, last_observed_at=NOW),
+    )
+
+    result = workflow.apply(
+        plan=plan,
+        previous_exit=previous,
+        transition=transition,
+        broker_snapshot=_snapshot(protective_orders=(old_stop,)),
+        gates=OPEN_GATES,
+        now=NOW,
+    )
+
+    assert result.status is ExitApplicationStatus.APPLIED
+    assert result.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+    assert [request.order_type for request in broker.submissions] == [
+        PaperOrderType.STOP,
+        PaperOrderType.MARKET,
+    ]
+    assert events.index(f"get:{STOP_ONE_ID}") < events.index("submit:stop:5")
+    assert events.index("submit:stop:5") < events.index("journal:1")
+    assert events.index("journal:1") < events.index("submit:market:5")
+
+
+def test_ambiguous_replacement_with_lookup_timeout_stays_pending_without_sell() -> None:
+    plan = _plan()
+    transition = _transition(
+        plan,
+        kind=PaperExitCommandKind.RAISE_RUNNER_STOP,
+        quantity=5,
+        release=5,
+        stop_price=Decimal("100"),
+    )
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    old_stop = _protective(quantity=5)
+    broker.canceled_orders[old_stop.broker_order_id] = old_stop
+    broker.ambiguous_stop = True
+    broker.lookup_error.add(transition.commands[0].command_id)
+
+    result = workflow.apply(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        broker_snapshot=_snapshot(protective_orders=(old_stop,)),
+        gates=OPEN_GATES,
+        now=NOW,
+    )
+
+    assert result.status is ExitApplicationStatus.BLOCKED
+    assert result.exit.phase is PaperExitPhase.RUNNER_STOP_PENDING
+    assert result.discrepancy_codes == ("EXIT_SUBMISSION_LOOKUP_UNKNOWN",)
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.STOP]
+    assert "submit:market:5" not in events
+
+
+def test_ambiguous_replacement_lookup_404_waits_for_fresh_snapshot_then_exits() -> None:
+    plan = _plan()
+    transition = _transition(
+        plan,
+        kind=PaperExitCommandKind.RAISE_RUNNER_STOP,
+        quantity=5,
+        release=5,
+        stop_price=Decimal("100"),
+    )
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    old_stop = _protective(quantity=5)
+    broker.canceled_orders[old_stop.broker_order_id] = old_stop
+    broker.ambiguous_stop = True
+    broker.lookup_not_found.add(transition.commands[0].command_id)
+
+    first = workflow.apply(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        broker_snapshot=_snapshot(protective_orders=(old_stop,)),
+        gates=OPEN_GATES,
+        now=NOW,
+    )
+
+    assert first.status is ExitApplicationStatus.BLOCKED
+    assert first.exit.phase is PaperExitPhase.RUNNER_STOP_PENDING
+    assert ExitDispatchOutcome.LOOKUP_CONFIRMED_ABSENT in journal.outcomes
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.STOP]
+    cancel, replacement = journal.last_dispatches
+    recovery_now = NOW + timedelta(seconds=1)
+
+    result = workflow.recover(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        dispatches=(
+            replace(cancel, should_dispatch=False, requires_lookup=False),
+            replace(replacement, should_dispatch=False, requires_lookup=True),
+        ),
+        broker_snapshot=_snapshot(
+            protective_orders=(),
+            open_sells=0,
+            available=5,
+            observed_at=recovery_now,
+        ),
+        gates=OPEN_GATES,
+        now=recovery_now,
+    )
+
+    assert result.status is ExitApplicationStatus.APPLIED
+    assert [request.order_type for request in broker.submissions] == [
+        PaperOrderType.STOP,
+        PaperOrderType.MARKET,
+    ]
+    assert events.count("submit:market:5") == 1
+
+
+def test_replacement_lookup_404_triggers_one_journaled_emergency_exit() -> None:
+    plan = _plan()
+    transition = _transition(
+        plan,
+        kind=PaperExitCommandKind.RAISE_RUNNER_STOP,
+        quantity=5,
+        release=5,
+        stop_price=Decimal("100"),
+    )
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    workflow.apply(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        broker_snapshot=_snapshot(),
+        gates=PaperExitApplicationGates(),
+        now=NOW,
+    )
+    cancel, replacement = journal.last_dispatches
+    recovered_chain = (
+        replace(cancel, should_dispatch=False, requires_lookup=False),
+        replace(replacement, should_dispatch=False, requires_lookup=True),
+    )
+    broker.lookup_not_found.add(replacement.action.action_id)
+    recovery_now = NOW + timedelta(seconds=1)
+
+    result = workflow.recover(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        dispatches=recovered_chain,
+        broker_snapshot=_snapshot(
+            protective_orders=(),
+            open_sells=0,
+            available=5,
+            observed_at=recovery_now,
+        ),
+        gates=OPEN_GATES,
+        now=recovery_now,
+    )
+
+    assert result.status is ExitApplicationStatus.APPLIED
+    assert ExitDispatchOutcome.LOOKUP_CONFIRMED_ABSENT in journal.outcomes
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.MARKET]
+    assert events.count("submit:market:5") == 1
+
+
+def test_replacement_lookup_eventually_confirms_stop_without_double_sell() -> None:
+    plan = _plan()
+    transition = _transition(
+        plan,
+        kind=PaperExitCommandKind.RAISE_RUNNER_STOP,
+        quantity=5,
+        release=5,
+        stop_price=Decimal("100"),
+    )
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    workflow.apply(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        broker_snapshot=_snapshot(),
+        gates=PaperExitApplicationGates(),
+        now=NOW,
+    )
+    cancel, replacement = journal.last_dispatches
+    request = replacement.action.request
+    assert request is not None
+    confirmed = _submitted(request)
+    broker.lookup_orders[replacement.action.action_id] = confirmed
+    recovery_now = NOW + timedelta(seconds=1)
+
+    result = workflow.recover(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        dispatches=(
+            replace(cancel, should_dispatch=False, requires_lookup=False),
+            replace(replacement, should_dispatch=False, requires_lookup=True),
+        ),
+        broker_snapshot=_snapshot(
+            protective_orders=(confirmed,),
+            open_sells=5,
+            available=0,
+            observed_at=recovery_now,
+        ),
+        gates=OPEN_GATES,
+        now=recovery_now,
+    )
+
+    assert result.status is ExitApplicationStatus.APPLIED
+    assert ExitDispatchOutcome.LOOKUP_ACKNOWLEDGED in journal.outcomes
+    assert broker.submissions == []
+    assert "submit:market:5" not in events
+
+
+def test_crash_after_cancel_recovers_absent_cancel_then_submits_replacement() -> None:
+    plan = _plan()
+    transition = _transition(
+        plan,
+        kind=PaperExitCommandKind.RAISE_RUNNER_STOP,
+        quantity=5,
+        release=5,
+        stop_price=Decimal("100"),
+    )
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    workflow.apply(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        broker_snapshot=_snapshot(),
+        gates=PaperExitApplicationGates(),
+        now=NOW,
+    )
+    cancel, replacement = journal.last_dispatches
+    broker.get_not_found.add(STOP_ONE_ID)
+    recovery_now = NOW + timedelta(seconds=1)
+
+    result = workflow.recover(
+        plan=plan,
+        previous_exit=_previous(plan, phase=PaperExitPhase.RUNNER),
+        transition=transition,
+        dispatches=(
+            replace(cancel, should_dispatch=False, requires_lookup=True),
+            replacement,
+        ),
+        broker_snapshot=_snapshot(
+            protective_orders=(),
+            open_sells=0,
+            available=5,
+            observed_at=recovery_now,
+        ),
+        gates=OPEN_GATES,
+        now=recovery_now,
+    )
+
+    assert result.status is ExitApplicationStatus.APPLIED
+    assert ExitDispatchOutcome.LOOKUP_CONFIRMED_ABSENT in journal.outcomes
+    assert broker.cancel_calls == []
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.STOP]
+    assert events.index(f"get:{STOP_ONE_ID}") < events.index("submit:stop:5")
 
 
 def test_emergency_exit_can_sell_a_fully_available_unprotected_position() -> None:
@@ -737,9 +1087,7 @@ def test_emergency_exit_can_sell_a_fully_available_unprotected_position() -> Non
 
     assert result.status is ExitApplicationStatus.APPLIED
     assert broker.cancel_calls == []
-    assert [request.order_type for request in broker.submissions] == [
-        PaperOrderType.MARKET
-    ]
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.MARKET]
 
 
 def test_protective_fill_during_cancel_quarantines_before_replacement_or_sell() -> None:
@@ -934,12 +1282,8 @@ def test_recovery_preserves_completed_lookup_and_new_action_order() -> None:
 
     assert result.status is ExitApplicationStatus.APPLIED
     assert broker.cancel_calls == []
-    assert [request.order_type for request in broker.submissions] == [
-        PaperOrderType.MARKET
-    ]
-    assert events.index(f"lookup:{residual.action.action_id}") < events.index(
-        "submit:market:2"
-    )
+    assert [request.order_type for request in broker.submissions] == [PaperOrderType.MARKET]
+    assert events.index(f"lookup:{residual.action.action_id}") < events.index("submit:market:2")
 
 
 def test_recovery_accepts_a_completed_chain_after_broker_position_changed() -> None:
@@ -1007,7 +1351,7 @@ def test_previous_exit_mismatch_quarantines_before_journaled_actions() -> None:
     assert broker.submissions == []
 
 
-def test_cancel_recovery_requires_terminal_identity_before_later_sell() -> None:
+def test_nonterminal_cancel_stays_pending_and_blocks_later_sell() -> None:
     plan = _plan()
     events: list[str] = []
     workflow, _, broker = _workflow(events, lookup_only=True)
@@ -1024,11 +1368,11 @@ def test_cancel_recovery_requires_terminal_identity_before_later_sell() -> None:
         now=NOW,
     )
 
-    assert result.status is ExitApplicationStatus.QUARANTINED
+    assert result.status is ExitApplicationStatus.BLOCKED
     assert result.discrepancy_codes == ("EXIT_CANCEL_NOT_TERMINAL",)
     assert broker.cancel_calls == []
     assert broker.submissions == []
-    assert events.count("journal:0") == 1
+    assert events.count("journal:0") == 0
 
 
 def test_entry_remainder_cancel_is_journaled_and_confirmed_without_sell() -> None:

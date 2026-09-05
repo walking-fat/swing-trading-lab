@@ -4,6 +4,7 @@ from scripts.cloud_healthcheck import _gates_match, _runtime_report_healthy
 def test_advisor_has_analysis_only_authority() -> None:
     expected = {
         "ADVISOR_ANALYSIS_ENABLED": "true",
+        "STRATEGY_HYPOTHESIS_ENABLED": "true",
         "OPENAI_RESEARCH_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
@@ -11,6 +12,7 @@ def test_advisor_has_analysis_only_authority() -> None:
     }
     assert _gates_match("advisor", expected)
     assert not _gates_match("advisor", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"})
+    assert not _gates_match("advisor", {**expected, "STRATEGY_HYPOTHESIS_ENABLED": "false"})
 
 
 def test_planner_cannot_hold_order_submission_authority() -> None:
@@ -37,7 +39,7 @@ def test_planner_cannot_hold_order_submission_authority() -> None:
 def test_governor_has_database_only_trial_authority() -> None:
     expected = {
         "STRATEGY_TRIAL_ENABLED": "true",
-        "STRATEGY_ACTIVATION_ENABLED": "true",
+        "STRATEGY_ACTIVATION_ENABLED": "false",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",
@@ -105,6 +107,51 @@ def test_worker_health_distinguishes_expected_idle_from_p1_freeze() -> None:
         "worker", {**base, "reason_codes": ["RECONCILIATION_NOT_CLEAR"]}
     )
     assert not _runtime_report_healthy("worker", {**base, "reason_codes": ["KILL_SWITCH_ENGAGED"]})
+
+
+def test_worker_health_allows_only_explicit_normal_and_recovery_states() -> None:
+    common = {
+        "mode": "PAPER",
+        "submission_attempted": False,
+    }
+    assert _runtime_report_healthy(
+        "worker",
+        {
+            **common,
+            "status": "RECOVERY_COMPLETE",
+            "reason_codes": ["EXISTING_INTENTS_RECOVERED"],
+        },
+    )
+    assert _runtime_report_healthy(
+        "worker",
+        {
+            **common,
+            "status": "PAPER_CYCLE_COMPLETE",
+            "reason_codes": [],
+        },
+    )
+    assert not _runtime_report_healthy(
+        "worker",
+        {
+            **common,
+            "status": "BLOCKED",
+            "reason_codes": ["UNKNOWN_FUTURE_BLOCK"],
+        },
+    )
+
+
+def test_worker_exit_evidence_failures_are_unhealthy() -> None:
+    base = {
+        "mode": "PAPER",
+        "status": "BLOCKED",
+        "submission_attempted": False,
+    }
+    for reason in (
+        "EXIT_FACTS_UNAVAILABLE",
+        "EXIT_FACTS_INCOMPLETE_OR_STALE",
+        "EXISTING_EXIT_QUARANTINED",
+    ):
+        assert not _runtime_report_healthy("worker", {**base, "reason_codes": [reason]})
 
 
 def test_planner_and_analysis_fail_closed_reports_are_unhealthy() -> None:

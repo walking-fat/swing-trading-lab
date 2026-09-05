@@ -113,6 +113,17 @@ class RecommendationSnapshot(_StrictModel):
             for item in self.items
         ):
             raise ValueError("unverified snapshot must be WATCH-only")
+        if any(
+            item.action == "BUY"
+            and (
+                item.valid_from is None
+                or item.expires_at is None
+                or item.valid_from > self.generated_at
+                or item.expires_at <= self.generated_at
+            )
+            for item in self.items
+        ):
+            raise ValueError("buy recommendation is outside its activation window")
         if [item.rank for item in self.items] != list(range(1, len(self.items) + 1)):
             raise ValueError("recommendation ranks are not contiguous")
         if len({item.symbol for item in self.items}) != len(self.items):
@@ -318,22 +329,29 @@ def recommendation_snapshot_is_current(
     ):
         return False
     if observed_at >= snapshot.valid_until.astimezone(UTC) and any(
-        item.action == "WATCH" for item in snapshot.items
+        item.plan_id is None for item in snapshot.items
     ):
-        # WATCH facts (for example, capacity-skipped candidates) are immutable
-        # selection-time observations.  A broker/plan refresh cannot prove that an
-        # expired WATCH remains current, including in mixed actionable snapshots.
+        # Plan-free WATCH facts (for example, capacity-skipped candidates) are
+        # immutable selection-time observations.  Broker truth has no lifecycle
+        # identity with which to refresh them.
         return False
-    actionable = [
-        item for item in snapshot.items if item.action in {"BUY", "HOLD", "SELL"}
+    plan_items = [
+        item
+        for item in snapshot.items
+        if item.plan_id is not None and item.evidence_status == "VERIFIED"
     ]
-    if not actionable:
+    if any(
+        item.plan_id is not None and item.evidence_status != "VERIFIED"
+        for item in snapshot.items
+    ):
+        return False
+    if not plan_items:
         # A fresh broker checkpoint can confirm positions, but it cannot refresh an
         # old capacity-skipped/watch-only candidate decision.  Those facts have no
         # plan lifecycle to revalidate, so the immutable snapshot window remains
         # their upper bound.
         return observed_at < snapshot.valid_until.astimezone(UTC)
-    plan_ids = json.dumps([str(item.plan_id) for item in actionable])
+    plan_ids = json.dumps([str(item.plan_id) for item in plan_items])
     rows = session.execute(
         text(
             """
@@ -365,15 +383,15 @@ def recommendation_snapshot_is_current(
         {"plan_ids": plan_ids},
     ).mappings().all()
     by_id = {str(row["id"]): dict(row) for row in rows}
-    if len(by_id) != len(actionable):
+    if len(by_id) != len(plan_items):
         return False
     return all(
-        _actionable_item_is_current(item, by_id[str(item.plan_id)], now=observed_at)
-        for item in actionable
+        _plan_item_is_current(item, by_id[str(item.plan_id)], now=observed_at)
+        for item in plan_items
     )
 
 
-def _actionable_item_is_current(
+def _plan_item_is_current(
     item: OwnerRecommendation,
     row: Mapping[str, Any],
     *,
@@ -387,6 +405,34 @@ def _actionable_item_is_current(
         return (
             row["state"] == "PUBLISHED_NO_SUBMISSION"
             and row["has_entry_intent"] is False
+            and _decimal_equal(item.paper_quantity_reference, row["quantity"])
+            and _decimal_equal(item.entry_trigger, row["entry_trigger"])
+            and _decimal_equal(item.maximum_entry, row["maximum_entry"])
+            and _timestamp_equal(item.valid_from, row["valid_from"])
+            and _timestamp_equal(item.expires_at, row["expires_at"])
+            and isinstance(row["valid_from"], datetime)
+            and row["valid_from"] <= now
+            and isinstance(row["expires_at"], datetime)
+            and row["expires_at"] > now
+        )
+    if item.action == "WATCH":
+        return (
+            item.exit_event_id is None
+            and row["state"]
+            in {
+                "PUBLISHED_NO_SUBMISSION",
+                "ACTIVE",
+                "SUBMITTING",
+                "ACKNOWLEDGED",
+                "PARTIALLY_FILLED",
+                "FILLED",
+                "PROTECTED",
+            }
+            and (
+                row["has_entry_intent"] is False
+                if row["state"] == "PUBLISHED_NO_SUBMISSION"
+                else row["has_entry_intent"] is True
+            )
             and _decimal_equal(item.paper_quantity_reference, row["quantity"])
             and _decimal_equal(item.entry_trigger, row["entry_trigger"])
             and _decimal_equal(item.maximum_entry, row["maximum_entry"])

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from contextlib import nullcontext
 from datetime import UTC, datetime
@@ -9,6 +10,7 @@ from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.governance import (
     BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS,
     PostgresHypothesisRepository,
+    _prior_parameter_trial_evidence,
     run_hypothesis_cycle,
 )
 from swing_trading_assistant.strategy.hypothesis import (
@@ -17,6 +19,7 @@ from swing_trading_assistant.strategy.hypothesis import (
     StrategyHypothesis,
 )
 from swing_trading_assistant.strategy.signal_starvation import (
+    EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
     MINIMUM_SIGNAL_STARVATION_SESSIONS,
 )
 
@@ -43,7 +46,12 @@ def _source() -> HypothesisInput:
         base_strategy_version="1.1.0",
         base_parameter_hash="c" * 64,
         base_parameters=DEFAULT_PARAMETERS,
-        evidence={"sample_sufficient": True},
+        evidence={
+            "deterministic_sample_gate": {
+                "mode": "ELAPSED_EVIDENCE",
+                "elapsed_sample_sufficient": True,
+            }
+        },
     )
 
 
@@ -146,7 +154,51 @@ def test_hypothesis_cycle_waits_for_deterministic_sample_gate() -> None:
 
 def test_bootstrap_gate_requires_broad_history_and_ten_complete_sessions() -> None:
     assert BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS == 50
+    assert EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS == 5
     assert MINIMUM_SIGNAL_STARVATION_SESSIONS == 10
+
+
+def test_same_generation_openai_evidence_hides_holdout_results() -> None:
+    evidence = _prior_parameter_trial_evidence(
+        [
+            {
+                "parameters": DEFAULT_PARAMETERS.as_json_value(),
+                "trial_attempted": True,
+                "trial_status": "QUALIFIED",
+                "trial_reason_codes": ["HOLDOUT_SECRET_RESULT"],
+                "data_cutoff": "2026-09-04",
+            }
+        ],
+        current_generation_cutoff="2026-09-04",
+    )
+
+    assert evidence == [
+        {
+            "parameter_hash": DEFAULT_PARAMETERS.parameter_hash,
+            "parameters": DEFAULT_PARAMETERS.as_json_value(),
+            "trial_attempted": True,
+            "same_generation": True,
+        }
+    ]
+
+
+def test_prior_generation_verdict_can_inform_next_generation() -> None:
+    evidence = _prior_parameter_trial_evidence(
+        [
+            {
+                "parameters": DEFAULT_PARAMETERS.as_json_value(),
+                "trial_attempted": True,
+                "trial_status": "INCOMPLETE",
+                "trial_reason_codes": ["INSUFFICIENT_HOLDOUT_TRADES"],
+                "data_cutoff": "2026-09-03",
+            }
+        ],
+        current_generation_cutoff="2026-09-04",
+    )
+
+    assert evidence[0]["same_generation"] is False
+    assert evidence[0]["prior_generation_status"] == "INCOMPLETE"
+    assert evidence[0]["prior_generation_reason_codes"] == ["INSUFFICIENT_HOLDOUT_TRADES"]
 
 
 def test_hypothesis_cycle_persists_non_executable_proposal() -> None:
@@ -207,6 +259,10 @@ def test_concurrent_parameter_duplicate_is_consumed_by_append_only_audit() -> No
     assert not created
     assert len(session.calls) == 3
     assert "STRATEGY_HYPOTHESIS_DUPLICATE_SUPPRESSED" in session.calls[-1][0]
+    parameters = session.calls[-1][1]
+    assert isinstance(parameters, dict)
+    event_data = json.loads(parameters["event_data"])
+    assert event_data["evidence_mode"] == "ELAPSED_EVIDENCE"
 
 
 def test_hypothesis_cycle_fails_closed_without_leaking_error_text() -> None:

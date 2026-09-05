@@ -39,8 +39,10 @@ from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
     CHAMPION_PORTFOLIO_POLICY_VERSION,
     MAX_ACTIVE_OR_PENDING_POSITIONS,
-    MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
-    MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+    MAX_PORTFOLIO_POLICY_EVIDENCE_BARS,
+    PortfolioPolicyEvidence,
+    incremental_portfolio_policy_reasons,
+    portfolio_capacity_reasons,
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime
 
@@ -209,12 +211,22 @@ SELECT plan.id, plan.decision_hash, plan.quantity, plan.entry_trigger,
        plan.maximum_entry, plan.initial_stop, plan.valid_from, plan.expires_at,
        plan.published_at, plan.decision_snapshot, plan.state, plan.planned_risk,
        plan.maximum_notional, instrument.id AS instrument_id, instrument.symbol,
-       signal.signal_session,
+       signal.signal_session, signal.setup_key AS signal_setup_key,
+       signal.decision_hash AS signal_decision_hash,
+       signal.decision_snapshot AS signal_decision_snapshot,
+       evaluation.status AS evaluation_status,
+       evaluation.decision_hash AS evaluation_decision_hash,
+       evaluation.decision_snapshot AS evaluation_decision_snapshot,
        latest.phase AS exit_phase, latest.exit_hash, latest.exit_snapshot,
        latest.event_version AS exit_event_version
 FROM trade_plans plan
 JOIN signals signal ON signal.id = plan.signal_id
 JOIN instruments instrument ON instrument.id = signal.instrument_id
+JOIN strategy_evaluations evaluation
+  ON evaluation.decision_hash = signal.decision_hash
+ AND evaluation.instrument_id = signal.instrument_id
+ AND evaluation.strategy_version_id = signal.strategy_version_id
+ AND evaluation.signal_session = signal.signal_session
 LEFT JOIN LATERAL (
   SELECT event.phase, event.exit_hash, event.exit_snapshot, event.event_version
   FROM paper_exit_events event
@@ -225,14 +237,42 @@ LEFT JOIN LATERAL (
 WHERE plan.portfolio = 'CHAMPION_PAPER'
   AND plan.state = 'ACTIVE'
 ORDER BY plan.published_at, plan.id
-LIMIT 4
+LIMIT 13
+"""
+
+PORTFOLIO_POLICY_BARS_SQL = """
+WITH available AS (
+  SELECT bar.session_date, bar.close, bar.raw_content_hash
+  FROM daily_bars bar
+  WHERE bar.instrument_id = :instrument_id
+    AND bar.session_date <= :signal_session
+    AND bar.provider = 'massive'
+    AND bar.quality_status = 'VALID'
+    AND bar.is_complete = true
+  UNION ALL
+  SELECT revision.session_date, revision.close, revision.raw_content_hash
+  FROM daily_bar_revisions revision
+  WHERE revision.instrument_id = :instrument_id
+    AND revision.session_date <= :signal_session
+    AND revision.provider = 'massive'
+)
+SELECT available.session_date, available.close, available.raw_content_hash
+FROM available
+WHERE available.raw_content_hash = ANY(CAST(:bar_hashes AS text[]))
+ORDER BY available.session_date, available.raw_content_hash
 """
 
 LIST_CLAIMABLE_ENTRY_PLANS_SQL = """
 SELECT plan.id, plan.decision_hash, plan.quantity, plan.entry_trigger,
        plan.maximum_entry, plan.initial_stop, plan.valid_from, plan.expires_at,
        plan.published_at, plan.decision_snapshot, plan.planned_risk,
-       plan.maximum_notional, instrument.symbol, signal.signal_session,
+       plan.maximum_notional, instrument.id AS instrument_id, instrument.symbol,
+       signal.signal_session, signal.setup_key AS signal_setup_key,
+       signal.decision_hash AS signal_decision_hash,
+       signal.decision_snapshot AS signal_decision_snapshot,
+       evaluation.status AS evaluation_status,
+       evaluation.decision_hash AS evaluation_decision_hash,
+       evaluation.decision_snapshot AS evaluation_decision_snapshot,
        checkpoint.id AS checkpoint_id,
        portfolio.id AS checkpoint_portfolio_id,
        checkpoint.broker AS checkpoint_broker,
@@ -254,6 +294,11 @@ SELECT plan.id, plan.decision_hash, plan.quantity, plan.entry_trigger,
 FROM trade_plans plan
 JOIN signals signal ON signal.id = plan.signal_id
 JOIN instruments instrument ON instrument.id = signal.instrument_id
+JOIN strategy_evaluations evaluation
+  ON evaluation.decision_hash = signal.decision_hash
+ AND evaluation.instrument_id = signal.instrument_id
+ AND evaluation.strategy_version_id = signal.strategy_version_id
+ AND evaluation.signal_session = signal.signal_session
 JOIN portfolios portfolio ON portfolio.portfolio_key = 'CHAMPION_PAPER'
 JOIN LATERAL (
   SELECT candidate.id, candidate.account_observation_id, candidate.broker,
@@ -382,6 +427,27 @@ WHERE plan.portfolio = 'CHAMPION_PAPER'
   )
 ORDER BY plan.published_at, plan.id
 LIMIT :limit
+"""
+
+EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL = """
+WITH expiring AS (
+  SELECT plan.id
+  FROM trade_plans plan
+  WHERE plan.portfolio = 'CHAMPION_PAPER'
+    AND plan.state = 'PUBLISHED_NO_SUBMISSION'
+    AND plan.expires_at <= :expired_at
+    AND NOT EXISTS (
+      SELECT 1 FROM order_intents intent
+      WHERE intent.trade_plan_id = plan.id AND intent.purpose = 'ENTRY'
+    )
+  ORDER BY plan.expires_at, plan.id
+  FOR UPDATE OF plan SKIP LOCKED
+)
+UPDATE trade_plans plan
+SET state = 'EXPIRED'
+FROM expiring
+WHERE plan.id = expiring.id
+RETURNING plan.id, plan.decision_hash, plan.expires_at
 """
 
 CLAIM_TRIGGERED_ENTRY_PLAN_SQL = LIST_CLAIMABLE_ENTRY_PLANS_SQL.replace(
@@ -583,6 +649,7 @@ class PortfolioCommitment:
     complete: bool
     snapshot_hash: str
     discrepancy_codes: tuple[str, ...] = ()
+    policy_evidence: tuple[PortfolioPolicyEvidence, ...] = ()
 
     def __post_init__(self) -> None:
         if self.portfolio_id.int == 0:
@@ -595,6 +662,10 @@ class PortfolioCommitment:
             raise ValueError("Portfolio commitment plan identities must be unique.")
         if len(self.symbols) != len(set(self.symbols)):
             raise ValueError("Portfolio commitment symbols must be unique.")
+        if self.active_plan_count != len(self.policy_evidence):
+            raise ValueError("Portfolio commitment policy evidence is incomplete.")
+        if tuple(item.symbol for item in self.policy_evidence) != self.symbols:
+            raise ValueError("Portfolio commitment policy evidence order is inconsistent.")
         for value in self.decision_hashes:
             _decision_hash(value)
         if any(not value for value in (*self.symbols, *self.signal_sessions)):
@@ -827,6 +898,7 @@ class BrokerCheckpointResult:
     recent_order_semantic_snapshot_hash: str | None = None
     known_open_orders_snapshot_hash: str | None = None
     portfolio_commitment_snapshot_hash: str | None = None
+    checkpoint_hash: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1221,6 +1293,7 @@ class PostgresPaperExecutionRepository:
                     semantic_snapshot_hash,
                     draft.known_open_orders_snapshot_hash,
                     draft.portfolio_commitment_snapshot_hash,
+                    checkpoint_hash,
                 )
             content_replay = (
                 session.execute(
@@ -1243,6 +1316,7 @@ class PostgresPaperExecutionRepository:
                     semantic_snapshot_hash,
                     draft.known_open_orders_snapshot_hash,
                     draft.portfolio_commitment_snapshot_hash,
+                    checkpoint_hash,
                 )
             portfolio = (
                 session.execute(
@@ -1476,6 +1550,7 @@ class PostgresPaperExecutionRepository:
                 semantic_snapshot_hash,
                 draft.known_open_orders_snapshot_hash,
                 draft.portfolio_commitment_snapshot_hash,
+                checkpoint_hash,
             )
 
     def list_known_terminal_recent_orders(
@@ -1532,14 +1607,16 @@ class PostgresPaperExecutionRepository:
     def list_pending_entry_plans(
         self, *, now: datetime, limit: int = 25
     ) -> tuple[PendingEntryPlan, ...]:
-        """Read hash-verified candidates without requiring or creating a checkpoint."""
+        """Expire stale unsubmitted plans, then read hash-verified candidates."""
         _aware(now, "now")
         _bounded_limit(limit)
-        with self._factory() as session:
+        observed_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            _expire_unsubmitted_entry_plans(session, expired_at=observed_at)
             rows = (
                 session.execute(
                     text(LIST_PENDING_ENTRY_PLANS_SQL),
-                    {"now": now.astimezone(UTC), "limit": limit},
+                    {"now": observed_at, "limit": limit},
                 )
                 .mappings()
                 .all()
@@ -1773,7 +1850,15 @@ class PostgresPaperExecutionRepository:
                     "Triggered ENTRY portfolio or order evidence changed before claim."
                 )
             _validate_initial_execution(plan.paper_trade_plan, initial_execution)
-            _validate_portfolio_claim(row, plan.paper_trade_plan, atomic_commitment)
+            candidate_policy_evidence = _portfolio_policy_evidence_from_row(
+                session, row=row, plan=plan.paper_trade_plan
+            )
+            _validate_portfolio_claim(
+                row,
+                plan.paper_trade_plan,
+                atomic_commitment,
+                candidate_policy_evidence=candidate_policy_evidence,
+            )
             session.execute(
                 text(
                     "UPDATE trade_plans SET state = 'ACTIVE' "
@@ -2237,6 +2322,8 @@ def _validate_portfolio_claim(
     row: RowMapping,
     plan: PaperTradePlan,
     commitment: PortfolioCommitment,
+    *,
+    candidate_policy_evidence: PortfolioPolicyEvidence,
 ) -> None:
     try:
         equity = Decimal(row["checkpoint_equity"])
@@ -2244,16 +2331,26 @@ def _validate_portfolio_claim(
         buying_power = Decimal(row["checkpoint_buying_power"])
     except (ArithmeticError, KeyError, TypeError, ValueError) as error:
         raise PersistenceConflict("Portfolio claim account facts are invalid.") from error
+    policy_reasons = incremental_portfolio_policy_reasons(
+        commitment.policy_evidence, candidate_policy_evidence
+    )
+    capacity_reasons = portfolio_capacity_reasons(
+        active_plan_count=commitment.active_plan_count,
+        committed_risk=commitment.planned_risk,
+        committed_notional=commitment.maximum_notional,
+        candidate_risk=plan.planned_risk,
+        candidate_notional=plan.maximum_notional,
+        equity=equity,
+        cash=cash,
+        buying_power=buying_power,
+    )
     if (
-        plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
-        or commitment.active_plan_count >= MAX_ACTIVE_OR_PENDING_POSITIONS
+        not commitment.complete
+        or candidate_policy_evidence.symbol != plan.symbol
+        or plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
         or plan.symbol in commitment.symbols
-        or commitment.planned_risk + plan.planned_risk
-        > equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION
-        or commitment.maximum_notional + plan.maximum_notional
-        > equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION
-        or cash < plan.maximum_notional
-        or buying_power < plan.maximum_notional
+        or capacity_reasons
+        or policy_reasons
     ):
         raise PersistenceConflict("Triggered ENTRY violates the Paper research portfolio policy.")
 
@@ -2738,6 +2835,7 @@ def _portfolio_commitment_from_session(
     planned_risk = Decimal("0")
     maximum_notional = Decimal("0")
     evidence: list[dict[str, object]] = []
+    policy_evidence: list[PortfolioPolicyEvidence] = []
     required_exit_fields = {
         "setup_key",
         "plan_decision_hash",
@@ -2796,7 +2894,11 @@ def _portfolio_commitment_from_session(
                     raise ValueError("active positions contain a duplicate instrument")
                 positions[instrument_id] = quantity
             signal_session = str(row["signal_session"])
+            plan_policy_evidence = _portfolio_policy_evidence_from_row(
+                session, row=row, plan=plan
+            )
             identities.append((plan.decision_hash, plan.symbol, signal_session))
+            policy_evidence.append(plan_policy_evidence)
             planned_risk += plan.planned_risk
             maximum_notional += plan.maximum_notional
             evidence.append(
@@ -2811,6 +2913,12 @@ def _portfolio_commitment_from_session(
                     "exit_phase": row["exit_phase"],
                     "last_broker_position_quantity": quantity,
                     "last_observed_at": observed_at,
+                    "policy_evidence": {
+                        "bucket": plan_policy_evidence.bucket,
+                        "sessions": plan_policy_evidence.sessions,
+                        "closes": plan_policy_evidence.closes,
+                        "bar_content_hashes": plan_policy_evidence.bar_content_hashes,
+                    },
                 }
             )
         except (ArithmeticError, KeyError, TypeError, ValueError, PersistenceConflict):
@@ -2847,7 +2955,76 @@ def _portfolio_commitment_from_session(
         complete=complete,
         snapshot_hash=snapshot_hash,
         discrepancy_codes=unique_codes,
+        policy_evidence=tuple(policy_evidence),
     )
+
+
+def _portfolio_policy_evidence_from_row(
+    session: Session,
+    *,
+    row: RowMapping,
+    plan: PaperTradePlan,
+) -> PortfolioPolicyEvidence:
+    """Verify one plan's immutable bucket and complete stored daily-bar lineage."""
+    snapshot = row["signal_decision_snapshot"]
+    if not isinstance(snapshot, dict):
+        raise PersistenceConflict("Portfolio-policy evaluation snapshot is unavailable.")
+    signal_hash = str(row["signal_decision_hash"])
+    _decision_hash(signal_hash)
+    selection = snapshot.get("portfolio_selection")
+    candidate = snapshot.get("candidate")
+    bar_hashes = snapshot.get("bar_content_hashes")
+    features = snapshot.get("features")
+    universe = features.get("universe") if isinstance(features, dict) else None
+    if (
+        canonical_hash(snapshot) != signal_hash
+        or row["evaluation_status"] != "ACCEPTED"
+        or row["evaluation_decision_hash"] != signal_hash
+        or row["evaluation_decision_snapshot"] != snapshot
+        or row["signal_setup_key"] != plan.setup_key
+        or snapshot.get("status") != "ACCEPTED"
+        or not isinstance(selection, dict)
+        or selection.get("selected") is not True
+        or not isinstance(universe, dict)
+        or selection.get("bucket") != universe.get("bucket")
+        or not isinstance(candidate, dict)
+        or candidate.get("signal_session") != str(row["signal_session"])
+        or not isinstance(bar_hashes, list)
+        or not 61 <= len(bar_hashes) <= MAX_PORTFOLIO_POLICY_EVIDENCE_BARS
+        or any(not isinstance(value, str) for value in bar_hashes)
+    ):
+        raise PersistenceConflict("Portfolio-policy evaluation evidence is invalid.")
+    bucket = selection.get("bucket")
+    if not isinstance(bucket, str):
+        raise PersistenceConflict("Portfolio-policy bucket evidence is invalid.")
+    expected_hashes = tuple(cast(str, value) for value in bar_hashes)
+    rows = tuple(
+        reversed(
+            session.execute(
+                text(PORTFOLIO_POLICY_BARS_SQL),
+                {
+                    "instrument_id": row["instrument_id"],
+                    "signal_session": row["signal_session"],
+                    "bar_hashes": list(expected_hashes),
+                },
+            )
+            .mappings()
+            .all()
+        )
+    )
+    actual_hashes = tuple(str(item["raw_content_hash"]) for item in rows)
+    if len(rows) != len(expected_hashes) or actual_hashes != expected_hashes:
+        raise PersistenceConflict("Portfolio-policy daily-bar lineage is incomplete.")
+    try:
+        return PortfolioPolicyEvidence(
+            symbol=plan.symbol,
+            bucket=bucket,
+            sessions=tuple(str(item["session_date"]) for item in rows),
+            closes=tuple(Decimal(item["close"]) for item in rows),
+            bar_content_hashes=actual_hashes,
+        )
+    except (ArithmeticError, TypeError, ValueError) as error:
+        raise PersistenceConflict("Portfolio-policy daily-bar evidence is invalid.") from error
 
 
 def _known_open_orders_from_session(
@@ -3482,6 +3659,40 @@ def _advisory_lock(session: Session, scope: str) -> None:
         text("SELECT pg_advisory_xact_lock(hashtextextended(CAST(:scope AS text), 0))"),
         {"scope": scope},
     )
+
+
+def _expire_unsubmitted_entry_plans(
+    session: Session, *, expired_at: datetime
+) -> tuple[uuid.UUID, ...]:
+    """Atomically retire entry windows that ended before any submission intent."""
+    rows = (
+        session.execute(
+            text(EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL),
+            {"expired_at": expired_at},
+        )
+        .mappings()
+        .all()
+    )
+    expired_ids: list[uuid.UUID] = []
+    for row in rows:
+        plan_id = cast(uuid.UUID, row["id"])
+        plan_expires_at = cast(datetime, row["expires_at"])
+        _append_audit(
+            session,
+            entity_type="trade_plan",
+            entity_id=plan_id,
+            action="PAPER_TRADE_PLAN_EXPIRED_UNSUBMITTED",
+            idempotency_key=f"paper-plan-natural-expiry:{plan_id}",
+            data={
+                "decision_hash": row["decision_hash"],
+                "expired_at": plan_expires_at,
+                "reason_codes": ("ENTRY_WINDOW_EXPIRED",),
+                "submission_attempted": False,
+            },
+            occurred_at=expired_at,
+        )
+        expired_ids.append(plan_id)
+    return tuple(expired_ids)
 
 
 def _append_audit(

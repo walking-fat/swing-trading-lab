@@ -49,6 +49,23 @@ MAX_CAPACITY_FOCUS_CANDIDATES = 6
 MAX_RECENT_PERFORMANCE_DETAILS = 5
 MAX_REPORT_OBSERVATIONS = 3
 
+STRATEGY_SHADOW_OUTCOME_SUMMARY_SQL = """
+SELECT outcome.horizon_sessions, evaluation.status,
+       count(*) AS observations,
+       avg(outcome.close_return) AS average_close_return,
+       avg(outcome.max_favorable_excursion) AS average_mfe,
+       avg(outcome.max_adverse_excursion) AS average_mae
+FROM shadow_candidate_outcomes outcome
+JOIN strategy_evaluations evaluation
+  ON evaluation.id = outcome.evaluation_id
+JOIN strategy_versions strategy
+  ON strategy.id = evaluation.strategy_version_id
+WHERE strategy.strategy_id = :strategy_id
+  AND strategy.version = :strategy_version
+GROUP BY outcome.horizon_sessions, evaluation.status
+ORDER BY outcome.horizon_sessions, evaluation.status
+"""
+
 
 class AdvisorError(RuntimeError):
     """Raised when advisor input or output cannot be trusted."""
@@ -185,6 +202,9 @@ for a Paper strategy promotion. When closed-trade evidence is insufficient, say
 that deterministic bootstrap exploration and replay continue; do not say all
 strategy review must wait for closed trades. SIGNAL_STARVATION is a strict absence
 of accepted/capacity-skipped signals across complete 100-symbol research sessions.
+Five consecutive complete sessions may trigger an EARLY_DIAGNOSTIC_REPLAY for a
+non-promotable Challenger replay; only the ten-session SIGNAL_STARVATION_REPLAY
+path can supply bootstrap promotion evidence.
 It is not EXECUTION_STARVATION. Execution starvation is NOT_ASSESSABLE without
 complete per-session execution-health evidence and must not be described as a
 conservative-strategy finding. Real-account execution remains MANUAL_ONLY.
@@ -344,6 +364,26 @@ class PostgresAdvisorRepository:
             )
             if latest is None:
                 return None
+            release = (
+                session.execute(
+                    text(
+                        """
+                    SELECT target_size, core_count, dynamic_count,
+                           selection_snapshot, paper_authority, live_authority,
+                           complete
+                    FROM paper_universe_releases
+                    WHERE signal_session = :signal_session
+                      AND policy_version = 'paper-research-dynamic-100-v1'
+                    """
+                    ),
+                    dict(latest),
+                )
+                .mappings()
+                .one_or_none()
+            )
+            expected_symbols = _verified_release_symbols(release)
+            if expected_symbols is None:
+                return None
             exists = session.execute(
                 text(
                     """
@@ -385,6 +425,13 @@ class PostgresAdvisorRepository:
                 .mappings()
                 .all()
             )
+            evaluated_symbols = tuple(str(row["symbol"]) for row in evaluations)
+            if (
+                len(evaluated_symbols) != len(expected_symbols)
+                or len(set(evaluated_symbols)) != len(evaluated_symbols)
+                or set(evaluated_symbols) != set(expected_symbols)
+            ):
+                return None
             plans = (
                 session.execute(
                     text(
@@ -488,20 +535,8 @@ class PostgresAdvisorRepository:
             )
             shadow_summary = (
                 session.execute(
-                    text(
-                        """
-                    SELECT outcome.horizon_sessions, evaluation.status,
-                           count(*) AS observations,
-                           avg(outcome.close_return) AS average_close_return,
-                           avg(outcome.max_favorable_excursion) AS average_mfe,
-                           avg(outcome.max_adverse_excursion) AS average_mae
-                    FROM shadow_candidate_outcomes outcome
-                    JOIN strategy_evaluations evaluation
-                      ON evaluation.id = outcome.evaluation_id
-                    GROUP BY outcome.horizon_sessions, evaluation.status
-                    ORDER BY outcome.horizon_sessions, evaluation.status
-                    """
-                    )
+                    text(STRATEGY_SHADOW_OUTCOME_SUMMARY_SQL),
+                    dict(latest),
                 )
                 .mappings()
                 .all()
@@ -667,9 +702,7 @@ class PostgresAdvisorRepository:
             str(candidate["deterministic_status"]) for candidate in candidates
         )
         accepted_candidates = [
-            candidate
-            for candidate in candidates
-            if candidate["deterministic_status"] == "ACCEPTED"
+            candidate for candidate in candidates if candidate["deterministic_status"] == "ACCEPTED"
         ]
         capacity_candidates = [
             candidate
@@ -755,6 +788,15 @@ class PostgresAdvisorRepository:
             checkpoint=dict(checkpoint) if checkpoint is not None else None,
             as_of=snapshot_at,
         )
+        current_shadow_rows = [_json_safe_mapping(dict(row)) for row in current_shadow_summary]
+        lifetime_shadow_rows = [_json_safe_mapping(dict(row)) for row in shadow_summary]
+        shadow_outcome_summary = _scoped_shadow_outcome_summary(
+            strategy_id=str(latest["strategy_id"]),
+            strategy_version=str(latest["strategy_version"]),
+            signal_session=signal_session,
+            current_rows=current_shadow_rows,
+            lifetime_rows=lifetime_shadow_rows,
+        )
         facts: dict[str, Any] = {
             "schema_version": "1.0",
             "signal_session": signal_session.isoformat(),
@@ -770,8 +812,7 @@ class PostgresAdvisorRepository:
                     "complete_for_selection_rule": True,
                     "count": len(notable_candidates),
                     "selection_rule": (
-                        "ALL_ACCEPTED_THEN_FIRST_6_CAPACITY_SKIPPED_THEN_6_"
-                        "FEWEST_REJECTION_REASONS"
+                        "ALL_ACCEPTED_THEN_FIRST_6_CAPACITY_SKIPPED_THEN_6_FEWEST_REJECTION_REASONS"
                     ),
                 },
                 "published_plans": {
@@ -791,9 +832,7 @@ class PostgresAdvisorRepository:
                 "complete_count": len(candidates),
                 "content_hash": _hash_json(candidates),
                 "status_counts": dict(sorted(candidate_status_counts.items())),
-                "accepted_symbols": [
-                    str(candidate["symbol"]) for candidate in accepted_candidates
-                ],
+                "accepted_symbols": [str(candidate["symbol"]) for candidate in accepted_candidates],
                 "capacity_skipped_symbols": [
                     str(candidate["symbol"]) for candidate in capacity_candidates
                 ],
@@ -803,12 +842,7 @@ class PostgresAdvisorRepository:
                 "total": len(rejected_candidates),
                 "reason_counts": dict(sorted(rejection_reason_counts.items())),
             },
-            "shadow_outcome_summary": {
-                "current_signal_session": [
-                    _json_safe_mapping(dict(row)) for row in current_shadow_summary
-                ],
-                "lifetime_snapshot": [_json_safe_mapping(dict(row)) for row in shadow_summary],
-            },
+            "shadow_outcome_summary": shadow_outcome_summary,
             "paper_performance": performance_brief,
             "published_plans": [_json_safe_mapping(dict(row)) for row in plans],
             "open_internal_positions": [_json_safe_mapping(dict(row)) for row in positions],
@@ -843,7 +877,12 @@ class PostgresAdvisorRepository:
         created_at: datetime,
     ) -> bool:
         notification_facts = _build_notification_facts(source)
-        report_value = _report_value(report, notification_facts=notification_facts)
+        strategy_trial_evidence = _build_strategy_trial_evidence(source)
+        report_value = _report_value(
+            report,
+            notification_facts=notification_facts,
+            strategy_trial_evidence=strategy_trial_evidence,
+        )
         report_hash = _hash_json(report_value)
         report_id = uuid.uuid5(
             uuid.UUID("e449e412-a648-49c4-9e64-08f78f463cff"),
@@ -1066,9 +1105,7 @@ def _select_notable_candidates(
 ) -> list[Mapping[str, Any]]:
     """Bound the prose focus without weakening the complete evidence ledger."""
     accepted = [
-        candidate
-        for candidate in candidates
-        if candidate.get("deterministic_status") == "ACCEPTED"
+        candidate for candidate in candidates if candidate.get("deterministic_status") == "ACCEPTED"
     ]
     capacity = [
         candidate
@@ -1113,9 +1150,7 @@ def _build_owner_recommendation_artifact(
     checkpoint_positions_hash: str | None = None
     if checkpoint is not None:
         try:
-            checkpoint_positions_hash = canonical_positions_hash(
-                checkpoint.get("actual_positions")
-            )
+            checkpoint_positions_hash = canonical_positions_hash(checkpoint.get("actual_positions"))
         except RecommendationContractError:
             checkpoint_reasons_list.append("CHECKPOINT_ACTUAL_POSITIONS_INVALID")
     checkpoint_reasons = tuple(dict.fromkeys(checkpoint_reasons_list))
@@ -1142,9 +1177,7 @@ def _build_owner_recommendation_artifact(
         "PROTECTED",
     }
     plan_symbols = {
-        str(item["symbol"])
-        for item in plans
-        if str(item["state"]) in nonterminal_plan_states
+        str(item["symbol"]) for item in plans if str(item["state"]) in nonterminal_plan_states
     }
     drafts: list[tuple[tuple[object, ...], OwnerRecommendation]] = []
 
@@ -1184,8 +1217,7 @@ def _build_owner_recommendation_artifact(
             action = "SELL"
             evidence_status = "VERIFIED"
             rationale = (
-                f"Paper exit lifecycle is {phase}; review a manual sell. "
-                "No real order is sent."
+                f"Paper exit lifecycle is {phase}; review a manual sell. No real order is sent."
             )
         else:
             action = "HOLD"
@@ -1197,9 +1229,7 @@ def _build_owner_recommendation_artifact(
         recommendation = OwnerRecommendation(
             rank=1,
             action=cast(Literal["BUY", "WATCH", "HOLD", "SELL"], action),
-            evidence_status=cast(
-                Literal["VERIFIED", "UNVERIFIED"], evidence_status
-            ),
+            evidence_status=cast(Literal["VERIFIED", "UNVERIFIED"], evidence_status),
             evidence_reasons=tuple(reasons),
             symbol=symbol,
             rationale=rationale,
@@ -1256,11 +1286,11 @@ def _build_owner_recommendation_artifact(
                     "nonterminal; wait for lifecycle reconciliation."
                 )
             elif valid_from > generated_at:
-                action = "BUY"
+                action = "WATCH"
                 evidence_status = "VERIFIED"
                 rationale = (
-                    "Conditional manual buy only during the upcoming published Paper "
-                    "entry window; no real order is sent."
+                    "Published Paper plan has not reached its entry window; watch "
+                    "until activation-time evidence is freshly revalidated."
                 )
             else:
                 action = "BUY"
@@ -1279,9 +1309,7 @@ def _build_owner_recommendation_artifact(
         recommendation = OwnerRecommendation(
             rank=1,
             action=cast(Literal["BUY", "WATCH", "HOLD", "SELL"], action),
-            evidence_status=cast(
-                Literal["VERIFIED", "UNVERIFIED"], evidence_status
-            ),
+            evidence_status=cast(Literal["VERIFIED", "UNVERIFIED"], evidence_status),
             evidence_reasons=tuple(reasons),
             symbol=symbol,
             rationale=rationale,
@@ -1373,9 +1401,7 @@ def _build_owner_recommendation_artifact(
         generated_at=generated_at,
         valid_until=valid_until,
         checkpoint_id=(
-            _optional_uuid(checkpoint.get("checkpoint_id"))
-            if checkpoint is not None
-            else None
+            _optional_uuid(checkpoint.get("checkpoint_id")) if checkpoint is not None else None
         ),
         checkpoint_observed_at=(
             checkpoint_observed_at if checkpoint_observed_at is not None else None
@@ -1400,9 +1426,7 @@ def _checkpoint_evidence_reasons(
         return ("BROKER_CHECKPOINT_MISSING",)
     reasons: list[str] = []
     observed_at = _required_timestamp(checkpoint.get("broker_observed_at"))
-    snapshot_observed_at = _required_timestamp(
-        checkpoint.get("position_snapshot_observed_at")
-    )
+    snapshot_observed_at = _required_timestamp(checkpoint.get("position_snapshot_observed_at"))
     if checkpoint.get("status") != "CLEAR":
         reasons.append("BROKER_CHECKPOINT_NOT_CLEAR")
     if checkpoint.get("broker") != "ALPACA_PAPER":
@@ -1690,14 +1714,10 @@ def _validated_report(
                 observation=_nonempty_string(
                     item["observation"], "candidate observation", max_length=1_200
                 ),
-                uncertainties=_string_tuple(
-                    item["uncertainties"], "uncertainties", max_items=2
-                ),
+                uncertainties=_string_tuple(item["uncertainties"], "uncertainties", max_items=2),
             )
         )
-    observed_identities = [
-        (note.symbol, note.deterministic_status) for note in notes
-    ]
+    observed_identities = [(note.symbol, note.deterministic_status) for note in notes]
     if observed_identities != expected_identities:
         raise AdvisorError("Advisor report does not match the notable candidate focus set.")
     activity = facts.get("paper_activity")
@@ -1759,7 +1779,10 @@ def _validated_report(
 
 
 def _report_value(
-    report: AdvisorReport, *, notification_facts: DailyNotificationFacts
+    report: AdvisorReport,
+    *,
+    notification_facts: DailyNotificationFacts,
+    strategy_trial_evidence: Mapping[str, object],
 ) -> dict[str, Any]:
     value = asdict(report)
     for key in ("response_id", "model", "input_tokens", "output_tokens"):
@@ -1767,7 +1790,103 @@ def _report_value(
     if report.owner_recommendations is not None:
         value["owner_recommendations"] = report.owner_recommendations.as_json_value()
     value["notification_facts"] = notification_facts.as_json_value()
+    value["strategy_trial_evidence"] = dict(strategy_trial_evidence)
     return value
+
+
+def _scoped_shadow_outcome_summary(
+    *,
+    strategy_id: str,
+    strategy_version: str,
+    signal_session: date,
+    current_rows: Sequence[Mapping[str, Any]],
+    lifetime_rows: Sequence[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Bind shadow aggregates and their hash to exactly one strategy release."""
+    value: dict[str, Any] = {
+        "scope": {
+            "strategy_id": strategy_id,
+            "strategy_version": strategy_version,
+            "current_signal_session": signal_session.isoformat(),
+            "lifetime_snapshot": "CURRENT_STRATEGY_VERSION_LIFETIME",
+        },
+        "current_signal_session": [dict(row) for row in current_rows],
+        "lifetime_snapshot": [dict(row) for row in lifetime_rows],
+    }
+    value["content_hash"] = _hash_json(value)
+    return value
+
+
+def _build_strategy_trial_evidence(source: AdvisorInput) -> dict[str, object]:
+    """Persist only deterministic Champion calibration facts needed by v3 trials."""
+    performance = source.facts.get("paper_performance")
+    shadow_summary = source.facts.get("shadow_outcome_summary")
+    if not isinstance(performance, Mapping) or not isinstance(shadow_summary, Mapping):
+        raise AdvisorError("Strategy-trial calibration facts are incomplete.")
+    shadow_scope = shadow_summary.get("scope")
+    shadow_content_hash = shadow_summary.get("content_hash")
+    unhashed_shadow_summary = {
+        key: value for key, value in shadow_summary.items() if key != "content_hash"
+    }
+    if (
+        not isinstance(shadow_scope, Mapping)
+        or shadow_scope.get("strategy_id") != source.strategy_id
+        or shadow_scope.get("strategy_version") != source.strategy_version
+        or shadow_scope.get("current_signal_session") != source.signal_session.isoformat()
+        or shadow_scope.get("lifetime_snapshot") != "CURRENT_STRATEGY_VERSION_LIFETIME"
+        or not isinstance(shadow_content_hash, str)
+        or shadow_content_hash != _hash_json(unhashed_shadow_summary)
+    ):
+        raise AdvisorError("Strategy-trial shadow calibration scope is invalid.")
+    lifetime = shadow_summary.get("lifetime_snapshot")
+    if not isinstance(lifetime, list):
+        raise AdvisorError("Strategy-trial shadow calibration facts are invalid.")
+    accepted_horizon: Mapping[str, object] | None = None
+    for raw_item in lifetime:
+        if not isinstance(raw_item, Mapping):
+            raise AdvisorError("Strategy-trial shadow calibration row is invalid.")
+        if raw_item.get("horizon_sessions") == 10 and raw_item.get("status") == "ACCEPTED":
+            if accepted_horizon is not None:
+                raise AdvisorError("Strategy-trial shadow calibration is ambiguous.")
+            accepted_horizon = raw_item
+    paper_trades = performance.get("complete_closed_trades")
+    shadow_observations = 0 if accepted_horizon is None else accepted_horizon.get("observations")
+    if (
+        type(paper_trades) is not int
+        or paper_trades < 0
+        or type(shadow_observations) is not int
+        or shadow_observations < 0
+    ):
+        raise AdvisorError("Strategy-trial calibration counts are invalid.")
+    paper_return = _strategy_trial_return(performance.get("average_gross_return"))
+    shadow_return = _strategy_trial_return(
+        None if accepted_horizon is None else accepted_horizon.get("average_close_return")
+    )
+    evidence: dict[str, object] = {
+        "schema_version": "champion-paper-shadow-calibration-v1",
+        "scope": "CURRENT_CHAMPION_PAPER_AND_ACCEPTED_SHADOW",
+        "strategy_id": source.strategy_id,
+        "strategy_version": source.strategy_version,
+        "paper_complete_closed_trades": paper_trades,
+        "paper_average_gross_return": paper_return,
+        "shadow_horizon_sessions": 10,
+        "shadow_accepted_observations": shadow_observations,
+        "shadow_average_close_return": shadow_return,
+    }
+    evidence["evidence_hash"] = _hash_json(evidence)
+    return evidence
+
+
+def _strategy_trial_return(value: object) -> str | None:
+    if value is None:
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except ArithmeticError as error:
+        raise AdvisorError("Strategy-trial calibration return is invalid.") from error
+    if not parsed.is_finite():
+        raise AdvisorError("Strategy-trial calibration return is invalid.")
+    return str(parsed)
 
 
 def _build_notification_facts(source: AdvisorInput) -> DailyNotificationFacts:
@@ -1828,11 +1947,59 @@ def _validated_owner_recommendations(
     facts: Mapping[str, Any],
 ) -> RecommendationSnapshot:
     try:
-        return parse_recommendation_snapshot(
-            facts.get("owner_recommendation_artifact")
-        )
+        return parse_recommendation_snapshot(facts.get("owner_recommendation_artifact"))
     except RecommendationContractError as error:
         raise AdvisorError("Owner recommendation artifact is invalid.") from error
+
+
+def _verified_release_symbols(
+    release: Mapping[str, Any] | RowMapping | None,
+) -> tuple[str, ...] | None:
+    """Return the exact immutable daily population, or fail closed."""
+    if release is None or (
+        release.get("paper_authority") is not True
+        or release.get("live_authority") is not False
+        or release.get("complete") is not True
+    ):
+        return None
+    target_size = release.get("target_size")
+    core_count = release.get("core_count")
+    dynamic_count = release.get("dynamic_count")
+    snapshot = release.get("selection_snapshot")
+    if (
+        type(target_size) is not int
+        or type(core_count) is not int
+        or type(dynamic_count) is not int
+        or target_size <= 0
+        or core_count < 0
+        or dynamic_count < 0
+        or core_count + dynamic_count != target_size
+        or not isinstance(snapshot, dict)
+    ):
+        return None
+    core = snapshot.get("core_symbols")
+    dynamic = snapshot.get("dynamic_members")
+    if (
+        not isinstance(core, list)
+        or not isinstance(dynamic, list)
+        or len(core) != core_count
+        or len(dynamic) != dynamic_count
+        or not all(isinstance(symbol, str) for symbol in core)
+        or not all(
+            isinstance(member, dict) and isinstance(member.get("symbol"), str) for member in dynamic
+        )
+    ):
+        return None
+    symbols = tuple(
+        [cast(str, symbol) for symbol in core] + [cast(str, member["symbol"]) for member in dynamic]
+    )
+    if (
+        len(symbols) != target_size
+        or len(set(symbols)) != target_size
+        or any(not symbol or symbol != symbol.strip().upper() for symbol in symbols)
+    ):
+        return None
+    return symbols
 
 
 def _nonempty_string(value: Any, field: str, *, max_length: int | None = None) -> str:

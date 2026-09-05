@@ -24,6 +24,7 @@ from swing_trading_assistant.providers import (
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime
 from swing_trading_assistant.strategy.release import BASELINE_RELEASE
+from swing_trading_assistant.strategy.shadow_runtime import ShadowClosePlanResult
 from swing_trading_assistant.universe_enrichment import UniverseEnrichmentWorkItem
 from swing_trading_assistant.worker import (
     WorkerCycleStatus,
@@ -160,15 +161,32 @@ class FakeWorkflow:
         )
 
 
+class FakeShadowCloseCoordinator:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def run(self, **values: object) -> ShadowClosePlanResult:
+        self.calls.append(values)
+        return ShadowClosePlanResult(status="COMPLETE")
+
+
 class FakeRepository:
-    def __init__(self, *, durable_processed: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        durable_processed: bool = False,
+        processed_symbols: frozenset[str] | None = None,
+    ) -> None:
         self.durable_processed = durable_processed
+        self.processed_symbols = processed_symbols
         self.processed_checks: list[tuple[date, tuple[str, ...]]] = []
 
     def has_processed_signal_session(
         self, *, signal_session: date, symbols: tuple[str, ...]
     ) -> bool:
         self.processed_checks.append((signal_session, symbols))
+        if self.processed_symbols is not None:
+            return set(symbols).issubset(self.processed_symbols)
         return self.durable_processed
 
     def has_processed_discovery(
@@ -204,6 +222,8 @@ def _factory(
     workflow: FakeWorkflow | None = None,
     cadence: ProcessLocalPlanOnlyCadence | None = None,
     durable_processed: bool = False,
+    processed_symbols: frozenset[str] | None = None,
+    shadow: FakeShadowCloseCoordinator | None = None,
 ) -> tuple[
     DefaultWorkerRuntimeFactory,
     list[FakeMassive],
@@ -237,10 +257,16 @@ def _factory(
         env=VALID_ENV if env is None else env,
         massive_builder=build_massive,
         alpaca_builder=build_alpaca,
-        repository_builder=lambda settings: FakeRepository(durable_processed=durable_processed),
+        repository_builder=lambda settings: FakeRepository(
+            durable_processed=durable_processed,
+            processed_symbols=processed_symbols,
+        ),
         workflow_builder=lambda source, repository, *, release: selected_workflow,
         authority_builder=lambda settings: _BaselineAuthority(),
         cadence=cadence,
+        shadow_coordinator_builder=(
+            None if shadow is None else lambda settings: shadow
+        ),
     )
     return (
         factory,
@@ -492,6 +518,25 @@ def test_plan_only_failure_is_sanitized_and_closes_both_clients() -> None:
     assert alpaca[0].closed is True
 
 
+def test_shadow_close_runs_even_when_champion_population_is_already_complete() -> None:
+    shadow = FakeShadowCloseCoordinator()
+    factory, _, _, _, workflow = _factory(
+        processed_symbols=frozenset({"AAPL", "MSFT"}),
+        shadow=shadow,
+    )
+
+    report = run_worker_cycle(
+        settings=replace(_settings(), universe_discovery_enabled=True),
+        factory=factory,
+        now=NOW,
+    )
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert workflow.run_count == 0
+    assert len(shadow.calls) == 1
+    assert shadow.calls[0]["symbols"] == ("AAPL", "MSFT")
+
+
 def test_successful_signal_session_is_idle_without_refetching_until_probe() -> None:
     factory, massive, alpaca, _, workflow = _factory()
 
@@ -520,6 +565,21 @@ def test_ps_038_restart_uses_durable_session_without_refetching_bars() -> None:
     assert massive == []
     assert len(alpaca) == 1
     assert alpaca[0].closed is True
+
+
+def test_partial_restart_replays_full_population_for_identical_global_ranking() -> None:
+    factory, _, _, _, workflow = _factory(
+        processed_symbols=frozenset({"AAPL"})
+    )
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert workflow.values["symbols"] == ("AAPL", "MSFT")
+    assert workflow.values["universe_buckets"] == {
+        "AAPL": "legacy_unclassified",
+        "MSFT": "legacy_unclassified",
+    }
 
 
 def test_success_probe_reads_calendar_but_does_not_refetch_same_universe() -> None:

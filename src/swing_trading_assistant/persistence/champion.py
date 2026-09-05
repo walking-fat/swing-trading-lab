@@ -1024,7 +1024,7 @@ class PostgresChampionRepository:
                         ),
                         "strategy_version_id": strategy_version_id,
                         "reason_codes": _json(
-                            ["THREE_SLOT_POLICY_BOUND_BASELINE_RELEASE"]
+                            ["RESEARCH_12_POLICY_BOUND_BASELINE_RELEASE"]
                         ),
                         "idempotency_key": (
                             "strategy-baseline:"

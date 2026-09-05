@@ -91,6 +91,14 @@ class NotificationRepository(Protocol):
         self, *, recipient_hash: str, not_before: datetime, now: datetime
     ) -> int: ...
 
+    def enqueue_strategy_diagnostics(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
+    def enqueue_execution_starvation_assessments(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
     def claim(self, *, now: datetime) -> PendingNotification | None: ...
 
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None: ...
@@ -269,13 +277,18 @@ class PostgresNotificationRepository:
                            activation.reason_codes, activation.paper_authority,
                            activation.live_authority, activation.occurred_at,
                            strategy.strategy_id, strategy.version,
-                           prior.version AS prior_version, trial.trial_hash
+                           prior.version AS prior_version, trial.trial_hash,
+                           shadow_assessment.evidence_hash AS shadow_evidence_hash
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
                       ON strategy.id = activation.strategy_version_id
                     LEFT JOIN strategy_versions prior
                       ON prior.id = activation.prior_strategy_version_id
                     LEFT JOIN strategy_trials trial ON trial.id = activation.trial_id
+                    LEFT JOIN paper_shadow_challenger_promotions shadow_link
+                      ON shadow_link.activated_strategy_version_id = strategy.id
+                    LEFT JOIN paper_shadow_challenger_assessments shadow_assessment
+                      ON shadow_assessment.id = shadow_link.assessment_id
                     WHERE activation.occurred_at >= :not_before
                       AND activation.action IN ('PROMOTED', 'FROZEN', 'ROLLED_BACK')
                     ORDER BY activation.occurred_at, activation.id
@@ -289,6 +302,90 @@ class PostgresNotificationRepository:
                     session,
                     dedupe_key=f"paper-strategy:{row['id']}:email:{recipient_hash}",
                     source_type="PAPER_STRATEGY_ACTIVATION",
+                    source_id=row["id"],
+                    priority=priority,
+                    recipient_hash=recipient_hash,
+                    subject=subject,
+                    body=body,
+                    now=observed_at,
+                )
+        return created
+
+    def enqueue_strategy_diagnostics(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        created = 0
+        observed_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT event.id, event.action, event.event_data, event.occurred_at
+                    FROM audit_events event
+                    WHERE event.action IN (
+                      'EARLY_DIAGNOSTIC_REPLAY', 'EXECUTION_DIAGNOSTIC_FAILED_CLOSED'
+                    )
+                      AND event.occurred_at >= :not_before
+                    ORDER BY event.occurred_at, event.id
+                    """
+                ),
+                {"not_before": not_before.astimezone(UTC)},
+            ).mappings()
+            for row in rows:
+                try:
+                    if row["action"] == "EXECUTION_DIAGNOSTIC_FAILED_CLOSED":
+                        subject, body, priority = render_evidence_failure_email(dict(row))
+                        code = row["event_data"]["failure_code"]
+                        day = row["occurred_at"].astimezone(UTC).date().isoformat()
+                        failure_hash = hashlib.sha256(f"{code}:{day}".encode()).hexdigest()
+                        identity = f"evidence-failure:{failure_hash}"
+                    else:
+                        subject, body, priority = render_strategy_diagnostic_email(dict(row))
+                        identity = str(row["id"])
+                except ValueError:
+                    continue
+                created += self._insert_notification(
+                    session,
+                    dedupe_key=(f"paper-strategy-diagnostic:{identity}:email:{recipient_hash}"),
+                    source_type="PAPER_STRATEGY_DIAGNOSTIC",
+                    source_id=row["id"],
+                    priority=priority,
+                    recipient_hash=recipient_hash,
+                    subject=subject,
+                    body=body,
+                    now=observed_at,
+                )
+        return created
+
+    def enqueue_execution_starvation_assessments(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        created = 0
+        observed_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT id, strategy_id, strategy_version, window_ended_on,
+                           window_sessions, status, reason_codes, metrics,
+                           evidence_hash, complete, promotable, paper_authority,
+                           live_authority, created_at
+                    FROM paper_execution_starvation_assessments
+                    WHERE created_at >= :not_before
+                      AND status IN ('DAY5_DIAGNOSTIC', 'DAY10_STARVATION')
+                    ORDER BY created_at, id
+                    """
+                ),
+                {"not_before": not_before.astimezone(UTC)},
+            ).mappings()
+            for row in rows:
+                subject, body, priority = render_execution_starvation_email(dict(row))
+                created += self._insert_notification(
+                    session,
+                    dedupe_key=(
+                        f"paper-execution-starvation:{row['evidence_hash']}:email:{recipient_hash}"
+                    ),
+                    source_type="PAPER_EXECUTION_STARVATION",
                     source_id=row["id"],
                     priority=priority,
                     recipient_hash=recipient_hash,
@@ -344,9 +441,10 @@ class PostgresNotificationRepository:
         observed_at = now.astimezone(UTC)
         claim_expires_at = observed_at + CLAIM_TTL
         with self._factory.begin() as session:
-            row = session.execute(
-                text(
-                    """
+            row = (
+                session.execute(
+                    text(
+                        """
                     WITH candidate AS (
                       SELECT id
                       FROM notification_outbox
@@ -371,25 +469,32 @@ class PostgresNotificationRepository:
                               notification.attempt_count, notification.source_type,
                               notification.source_id
                     """
-                ),
-                {"now": observed_at, "claim_expires_at": claim_expires_at},
-            ).mappings().one_or_none()
+                    ),
+                    {"now": observed_at, "claim_expires_at": claim_expires_at},
+                )
+                .mappings()
+                .one_or_none()
+            )
             if row is None:
                 return None
             subject = str(row["subject"])
             body = str(row["body"])
             if row["source_type"] == "ADVISOR_REPORT":
-                advisor_row = session.execute(
-                    text(
-                        """
+                advisor_row = (
+                    session.execute(
+                        text(
+                            """
                         SELECT id, signal_session, strategy_id, strategy_version, model,
                                prompt_version, report, input_tokens, output_tokens
                         FROM advisor_reports
                         WHERE id = :id
                         """
-                    ),
-                    {"id": row["source_id"]},
-                ).mappings().one_or_none()
+                        ),
+                        {"id": row["source_id"]},
+                    )
+                    .mappings()
+                    .one_or_none()
+                )
                 if advisor_row is None:
                     raise RuntimeError("Advisor report for notification is missing.")
                 report = advisor_row["report"]
@@ -596,15 +701,12 @@ def render_advisor_email(
     actionable_notes = [
         note
         for note in notes
-        if isinstance(note, dict)
-        and str(note.get("deterministic_status")) != "REJECTED"
+        if isinstance(note, dict) and str(note.get("deterministic_status")) != "REJECTED"
     ]
     recommendations = effective_recommendations
     if recommendations is None and artifact_present:
         try:
-            persisted_snapshot = parse_recommendation_snapshot(
-                report["owner_recommendations"]
-            )
+            persisted_snapshot = parse_recommendation_snapshot(report["owner_recommendations"])
         except RecommendationContractError:
             persisted_snapshot = None
             artifact_invalid = True
@@ -625,9 +727,7 @@ def render_advisor_email(
         or recommendations.evidence_status != "VERIFIED"
     )
     notification_facts = (
-        _validated_notification_facts(row, report)
-        if recommendations_unavailable
-        else None
+        _validated_notification_facts(row, report) if recommendations_unavailable else None
     )
     if recommendations_unavailable and notification_facts is None:
         return _render_minimal_unavailable_card(row, signal_session=signal_session)
@@ -686,9 +786,7 @@ def render_advisor_email(
     if not recommendations_unavailable:
         strategy_items = _format_items(report.get("strategy_observations"), limit=2)
         risk_items = _format_items(report.get("risk_observations"), limit=2)
-        data_items = _format_material_data_issues(
-            report.get("data_quality_observations"), limit=2
-        )
+        data_items = _format_material_data_issues(report.get("data_quality_observations"), limit=2)
         if strategy_items:
             lines.extend(("", "STRATEGY SIGNALS", *strategy_items))
         if risk_items:
@@ -718,9 +816,7 @@ def render_advisor_email(
         )
     )
     body = "\n".join(lines)
-    subject_suffix = (
-        " — recommendations unavailable" if recommendations_unavailable else ""
-    )
+    subject_suffix = " — recommendations unavailable" if recommendations_unavailable else ""
     return (
         f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session}{subject_suffix}",
         body[:MAX_ADVISOR_EMAIL_CHARACTERS],
@@ -736,8 +832,9 @@ def _paper_learning_lines(sample_sufficient: bool) -> tuple[str, ...]:
     else:
         signal_evidence = (
             "Signal evidence: COLLECTING. Deterministic bootstrap exploration and "
-            "replay continue; only the strict SIGNAL_STARVATION gate can qualify "
-            "a no-signal bootstrap path before closed-trade evidence matures."
+            "replay continue. Five complete no-signal sessions may start a "
+            "non-promotable early diagnostic; only the strict 10-session "
+            "SIGNAL_STARVATION gate can authorize bootstrap promotion evidence."
         )
     return (
         signal_evidence,
@@ -790,8 +887,7 @@ def _render_minimal_unavailable_card(
         )
     )
     return (
-        f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session} — "
-        "recommendations unavailable",
+        f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session} — recommendations unavailable",
         body[:MAX_ADVISOR_EMAIL_CHARACTERS],
     )
 
@@ -853,6 +949,11 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         else "Unavailable"
     )
     trial_hash = row.get("trial_hash")
+    shadow_hash = row.get("shadow_evidence_hash")
+    evidence_line = (
+        f"Prospective Shadow evidence: {str(shadow_hash)[:20]}"
+        if shadow_hash else f"Trial evidence: {str(trial_hash)[:20] if trial_hash else 'None'}"
+    )
     lines = (
         "Swing Trading Assistant — Paper strategy lifecycle",
         "",
@@ -861,7 +962,7 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         f"Prior version: {row.get('prior_version') or 'None'}",
         f"Reason: {reason_text or 'None'}",
         f"Observed at: {row['occurred_at']}",
-        f"Trial evidence: {str(trial_hash)[:20] if trial_hash else 'None'}",
+        evidence_line,
         "",
         "Paper authority: " + ("ENABLED" if bool(row["paper_authority"]) else "FROZEN"),
         "Real-account authority: DISABLED",
@@ -870,6 +971,146 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         f"{EMAIL_SUBJECT_PREFIX} Strategy {action.lower()} — {version}",
         "\n".join(lines),
         priority,
+    )
+
+
+def render_evidence_failure_email(
+    row: Mapping[str, Any],
+) -> tuple[str, str, str]:
+    """Notify a sanitized evidence outage without granting or claiming authority."""
+    facts = row.get("event_data")
+    occurred_at = row.get("occurred_at")
+    if not isinstance(facts, Mapping):
+        raise ValueError("Evidence failure facts are invalid.")
+    code = facts.get("failure_code")
+    if (
+        not isinstance(code, str)
+        or not 1 <= len(code) <= 96
+        or any(character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for character in code)
+        or facts.get("promotable") is not False
+        or facts.get("paper_authority") is not False
+        or facts.get("live_authority") is not False
+        or not isinstance(occurred_at, datetime)
+        or occurred_at.tzinfo is None
+        or occurred_at.utcoffset() is None
+    ):
+        raise ValueError("Evidence failure identity or authority is invalid.")
+    body = "\n".join((
+        "Paper learning evidence could not be collected or verified.",
+        f"Check: {code}",
+        f"Observed at: {occurred_at.astimezone(UTC).isoformat()}",
+        "",
+        "Missing evidence is not evidence that the strategy is too conservative. "
+        "It cannot qualify a Challenger for promotion.",
+        "Paper execution remains governed by its existing safety gates; this "
+        "diagnostic does not by itself stop trading or authorize any order.",
+        "Action: inspect the cloud evidence collector and its dependencies. "
+        "Repeated failures with this code are emailed at most once per UTC day.",
+        "Real-account execution remains disabled.",
+    ))
+    return f"{EMAIL_SUBJECT_PREFIX} Paper evidence collection issue — {code}", body, "P1"
+
+
+def render_strategy_diagnostic_email(
+    row: Mapping[str, Any],
+) -> tuple[str, str, str]:
+    event_data = row.get("event_data")
+    if not isinstance(event_data, Mapping):
+        raise ValueError("Strategy diagnostic evidence is invalid.")
+    if (
+        event_data.get("evidence_mode") != "EARLY_DIAGNOSTIC_REPLAY"
+        or event_data.get("promotable") is not False
+        or event_data.get("paper_authority") is not False
+        or event_data.get("live_authority") is not False
+    ):
+        raise ValueError("Strategy diagnostic authority boundary is invalid.")
+    assessment = event_data.get("assessment")
+    window = assessment.get("window") if isinstance(assessment, Mapping) else None
+    if (
+        not isinstance(assessment, Mapping)
+        or assessment.get("status") != "READY"
+        or assessment.get("minimum_sessions") != 5
+        or not isinstance(window, Mapping)
+        or window.get("closed_market_sessions") != 5
+        or window.get("fully_evaluated_sessions") != 5
+        or window.get("latest_session_matches_report") is not True
+        or window.get("candidate_evaluations") != 0
+        or window.get("quarantined_evaluations") != 0
+        or window.get("published_plans") != 0
+    ):
+        raise ValueError("Strategy diagnostic population evidence is invalid.")
+    signal_session = str(event_data.get("signal_session") or "unknown")
+    strategy = f"{event_data.get('strategy_id')} {event_data.get('strategy_version')}"
+    body = "\n".join(
+        (
+            "Swing Trading Assistant — early Paper strategy diagnostic",
+            "",
+            "Five consecutive closed sessions each had a complete, healthy, "
+            "exact-100-symbol evaluation and produced no accepted candidate or "
+            "published plan.",
+            "",
+            "Automated action: create one bounded Challenger hypothesis and run "
+            "deterministic historical replay.",
+            "Promotion authority: DISABLED for this early diagnostic. The strict "
+            "10-session SIGNAL_STARVATION_REPLAY gate remains unchanged.",
+            "Execution starvation: NOT INFERRED; no-fill evidence cannot authorize "
+            "strategy promotion.",
+            "Real-account authority: DISABLED.",
+            "",
+            f"Signal session: {signal_session}",
+            f"Strategy: {strategy}",
+            f"Observed at: {row['occurred_at']}",
+        )
+    )
+    return (
+        f"{EMAIL_SUBJECT_PREFIX} Early strategy diagnostic — {signal_session}",
+        body,
+        "P2",
+    )
+
+
+def render_execution_starvation_email(
+    row: Mapping[str, object],
+) -> tuple[str, str, str]:
+    status = str(row.get("status"))
+    raw_sessions = row.get("window_sessions")
+    sessions = raw_sessions if isinstance(raw_sessions, int) else 0
+    if (
+        status not in {"DAY5_DIAGNOSTIC", "DAY10_STARVATION"}
+        or sessions not in {5, 10}
+        or row.get("complete") is not True
+        or row.get("promotable") is not False
+        or row.get("paper_authority") is not False
+        or row.get("live_authority") is not False
+    ):
+        raise ValueError("Execution-starvation notification evidence is invalid.")
+    metrics = row.get("metrics")
+    if not isinstance(metrics, dict):
+        raise ValueError("Execution-starvation notification metrics are invalid.")
+    body = "\n".join(
+        (
+            "Swing Trading Assistant — Paper execution diagnostic",
+            "",
+            f"{sessions} complete, healthy trading sessions had published Paper plans "
+            "but no entry intent or fill.",
+            "",
+            "Automated action: diagnose quote/trigger coverage and run bounded "
+            "Challenger replay only.",
+            "Promotion authority: DISABLED. This observation does not justify "
+            "loosening risk controls or activating a strategy.",
+            "Real-account authority: DISABLED.",
+            "",
+            f"Window ended: {row.get('window_ended_on')}",
+            f"Strategy: {row.get('strategy_id')} {row.get('strategy_version')}",
+            f"Published-plan sessions: {metrics.get('published_plans')}",
+            f"Observed at: {row.get('created_at')}",
+        )
+    )
+    label = "Day 5" if sessions == 5 else "Day 10"
+    return (
+        f"{EMAIL_SUBJECT_PREFIX} {label} Paper execution diagnostic",
+        body,
+        "P2" if sessions == 5 else "P1",
     )
 
 
@@ -908,6 +1149,16 @@ def run_notification_cycle(
             not_before=not_before,
             now=now,
         )
+        enqueued += repository.enqueue_strategy_diagnostics(
+            recipient_hash=recipient_hash,
+            not_before=not_before,
+            now=now,
+        )
+        enqueued += repository.enqueue_execution_starvation_assessments(
+            recipient_hash=recipient_hash,
+            not_before=not_before,
+            now=now,
+        )
         notification = repository.claim(now=now)
         if notification is None:
             return NotificationCycleResult("IDLE", ("NO_PENDING_NOTIFICATION",), enqueued)
@@ -926,9 +1177,7 @@ def run_notification_cycle(
                 str(notification.id),
             )
         repository.mark_sent(notification=notification, now=now)
-        return NotificationCycleResult(
-            "COMPLETE", (), enqueued, str(notification.id)
-        )
+        return NotificationCycleResult("COMPLETE", (), enqueued, str(notification.id))
     except Exception:
         return NotificationCycleResult("FAILED_CLOSED", ("NOTIFICATION_CYCLE_FAILED",))
 
@@ -1017,9 +1266,7 @@ def _render_email_html(body: str) -> str:
         else:
             close_list()
             css_class = (
-                "meta"
-                if line.startswith(("Evidence gate:", "Full evidence:", "System:"))
-                else ""
+                "meta" if line.startswith(("Evidence gate:", "Full evidence:", "System:")) else ""
             )
             class_attribute = f' class="{css_class}"' if css_class else ""
             rendered.append(f"<p{class_attribute}>{escaped}</p>")
@@ -1086,10 +1333,7 @@ def _format_items(value: object, *, limit: int = 3) -> list[str]:
 def _format_numbered(value: object, *, limit: int = 3) -> list[str]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         return []
-    return [
-        f"{index}. {_bounded_text(item, 500)}"
-        for index, item in enumerate(value[:limit], 1)
-    ]
+    return [f"{index}. {_bounded_text(item, 500)}" for index, item in enumerate(value[:limit], 1)]
 
 
 def _format_material_data_issues(value: object, *, limit: int) -> list[str]:
@@ -1106,9 +1350,7 @@ def _format_material_data_issues(value: object, *, limit: int) -> list[str]:
         "unavailable",
     )
     material = [
-        item
-        for item in value
-        if any(marker in str(item).lower() for marker in issue_markers)
+        item for item in value if any(marker in str(item).lower() for marker in issue_markers)
     ]
     return _format_items(material, limit=limit)
 
@@ -1128,9 +1370,7 @@ def _utc_text(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _format_owner_recommendations(
-    value: RecommendationSnapshot | None, *, limit: int
-) -> list[str]:
+def _format_owner_recommendations(value: RecommendationSnapshot | None, *, limit: int) -> list[str]:
     if value is None:
         return []
     lines: list[str] = []
@@ -1165,19 +1405,14 @@ def _format_owner_recommendations(
         rationale = _bounded_text(item.rationale, 180)
         lines.append(f"{prefix}. {rationale}")
     if len(value.items) > limit:
-        lines.append(
-            f"- {len(value.items) - limit} more ranked items remain in private evidence."
-        )
+        lines.append(f"- {len(value.items) - limit} more ranked items remain in private evidence.")
     return lines
 
 
 def _owner_recommendation_decision(value: RecommendationSnapshot | None) -> str:
     if value is None:
         return "No deterministic owner recommendation is available."
-    actions = [
-        item.action
-        for item in value.items
-    ]
+    actions = [item.action for item in value.items]
     counts = [
         f"{action} {actions.count(action)}"
         for action in ("SELL", "BUY", "HOLD", "WATCH")

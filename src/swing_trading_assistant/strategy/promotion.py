@@ -21,11 +21,23 @@ from swing_trading_assistant.paper_performance import (
     PaperPerformanceFill,
     calculate_closed_paper_trade,
 )
-from swing_trading_assistant.strategy.backtest import EVALUATOR_VERSION
 from swing_trading_assistant.strategy.champion_v1.identity import CODE_HASH, STRATEGY_ID
 from swing_trading_assistant.strategy.champion_v1.models import (
     PARAMETER_SCHEMA_VERSION,
     TrendPullbackParameters,
+)
+from swing_trading_assistant.strategy.shadow_challenger import (
+    PRODUCTION_PLANNING_POLICY_HASH,
+    PRODUCTION_RISK_ENVELOPE_HASH,
+    SHADOW_EVALUATOR_VERSION,
+    SHADOW_SCHEMA_VERSION,
+    shadow_promotion_link_hash,
+)
+from swing_trading_assistant.strategy.shadow_repository import QualifiedShadowPromotion
+from swing_trading_assistant.strategy.trials import (
+    EVALUATOR_VERSION,
+    TRIAL_GOVERNANCE_SCHEMA_VERSION,
+    is_valid_trial_ordinal,
 )
 
 ACTIVATION_NAMESPACE = uuid.UUID("b126d4e8-b04a-4e03-a7ac-5c48b23dfdc1")
@@ -66,11 +78,23 @@ class PaperStrategyGovernor(Protocol):
     def reconcile(self, *, now: datetime) -> StrategyActivationCycleResult: ...
 
 
+class QualifiedShadowSource(Protocol):
+    def qualified_for_promotion(
+        self, *, session: Session, active: Mapping[str, Any], now: datetime
+    ) -> QualifiedShadowPromotion | None: ...
+
+
 class PostgresPaperStrategyGovernor:
     """Serialize one activation decision and preserve every decision fact."""
 
-    def __init__(self, factory: sessionmaker[Session]) -> None:
+    def __init__(
+        self,
+        factory: sessionmaker[Session],
+        *,
+        shadow_repository: QualifiedShadowSource | None = None,
+    ) -> None:
         self._factory = factory
+        self._shadow_repository = shadow_repository
 
     def reconcile(self, *, now: datetime) -> StrategyActivationCycleResult:
         _require_aware(now)
@@ -78,15 +102,21 @@ class PostgresPaperStrategyGovernor:
         with self._factory.begin() as session:
             session.execute(
                 text(
+                    "SELECT pg_advisory_xact_lock(hashtextextended('paper-strategy-activation', 0))"
+                )
+            )
+            # Serialize switching with entry claims, checkpoint persistence and
+            # exit closure, not just with other governors. Read safety evidence
+            # only after this lock so a waiting governor sees the completed claim.
+            session.execute(
+                text(
                     "SELECT pg_advisory_xact_lock("
-                    "hashtextextended('paper-strategy-activation', 0))"
+                    "hashtextextended('portfolio-entry-claim:CHAMPION_PAPER', 0))"
                 )
             )
             active = _latest_activation(session)
             if active is None:
-                return StrategyActivationCycleResult(
-                    "IDLE", ("NO_PAPER_STRATEGY_AUTHORITY",)
-                )
+                return StrategyActivationCycleResult("IDLE", ("NO_PAPER_STRATEGY_AUTHORITY",))
             _validate_active_identity(active)
 
             if active["action"] == "FROZEN":
@@ -94,12 +124,8 @@ class PostgresPaperStrategyGovernor:
 
             assessment: RuntimeAssessment | None = None
             if active["action"] == "PROMOTED":
-                assessment = _assess_promoted_release(
-                    session, active=active, now=occurred_at
-                )
-                _persist_assessment(
-                    session, active=active, assessment=assessment, now=occurred_at
-                )
+                assessment = _assess_promoted_release(session, active=active, now=occurred_at)
+                _persist_assessment(session, active=active, assessment=assessment, now=occurred_at)
                 if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
                     _retire_unsubmitted_plans(
                         session,
@@ -127,20 +153,23 @@ class PostgresPaperStrategyGovernor:
                         trial_hash=_optional_string(active["trial_hash"]),
                         assessment_status=assessment.status,
                     )
-                if assessment.status != "HEALTHY":
-                    return StrategyActivationCycleResult(
-                        "IDLE",
-                        assessment.reason_codes,
-                        strategy_version=str(active["version"]),
-                        trial_hash=_optional_string(active["trial_hash"]),
-                        assessment_status=assessment.status,
-                    )
+                # A promoted Paper release with too few closed trades remains
+                # safe to run, but must not deadlock a later independently
+                # qualified starvation Challenger. Hard degradation and
+                # invariant failures were already frozen above.
 
             challenger = _next_qualified_challenger(session, active=active)
-            if challenger is None:
+            shadow = (
+                self._shadow_repository.qualified_for_promotion(
+                    session=session, active=active, now=occurred_at,
+                )
+                if challenger is None and self._shadow_repository is not None
+                else None
+            )
+            if challenger is None and shadow is None:
                 reasons = (
                     assessment.reason_codes
-                    if assessment is not None and assessment.status == "HEALTHY"
+                    if assessment is not None
                     else ("NO_QUALIFIED_CHALLENGER",)
                 )
                 return StrategyActivationCycleResult(
@@ -155,9 +184,18 @@ class PostgresPaperStrategyGovernor:
                     "DEFERRED",
                     safety_reasons,
                     strategy_version=str(active["version"]),
-                    trial_hash=str(challenger["trial_hash"]),
+                    trial_hash=(
+                        str(challenger["trial_hash"]) if challenger is not None
+                        else shadow.assessment.evidence_hash if shadow is not None else None
+                    ),
                     assessment_status=(assessment.status if assessment else None),
                 )
+            if shadow is not None:
+                return _promote_shadow(
+                    session, active=active, shadow=shadow, now=occurred_at,
+                    assessment=assessment,
+                )
+            assert challenger is not None
             return _promote(
                 session,
                 active=active,
@@ -174,9 +212,7 @@ def run_strategy_activation_cycle(
     now: datetime,
 ) -> StrategyActivationCycleResult:
     if not settings.strategy_activation_enabled:
-        return StrategyActivationCycleResult(
-            "IDLE", ("PAPER_STRATEGY_ACTIVATION_DISABLED",)
-        )
+        return StrategyActivationCycleResult("IDLE", ("PAPER_STRATEGY_ACTIVATION_DISABLED",))
     try:
         return governor.reconcile(now=now)
     except Exception as error:
@@ -201,13 +237,17 @@ def _latest_activation(session: Session) -> dict[str, Any] | None:
                        parameters.schema_version, parameters.family,
                        parameters.parameter_hash AS stored_parameter_hash,
                        parameters.parameters,
-                       trial.trial_hash
+                       COALESCE(shadow_assessment.evidence_hash, trial.trial_hash) AS trial_hash
                 FROM paper_strategy_activation_events activation
                 JOIN strategy_versions strategy
                   ON strategy.id = activation.strategy_version_id
                 JOIN strategy_parameter_sets parameters
                   ON parameters.strategy_version_id = strategy.id
                 LEFT JOIN strategy_trials trial ON trial.id = activation.trial_id
+                LEFT JOIN paper_shadow_challenger_promotions shadow_link
+                  ON shadow_link.activated_strategy_version_id = strategy.id
+                LEFT JOIN paper_shadow_challenger_assessments shadow_assessment
+                  ON shadow_assessment.id = shadow_link.assessment_id
                 ORDER BY activation.occurred_at DESC, activation.id DESC
                 LIMIT 1
                 """
@@ -248,7 +288,7 @@ def _next_qualified_challenger(
                 SELECT trial.id AS trial_id, trial.trial_hash,
                        trial.evaluator_version, trial.source_set_hash,
                        trial.status, trial.promotable, trial.complete,
-                       trial.metrics, trial.data_cutoff,
+                       trial.metrics, trial.data_cutoff, trial.created_at,
                        hypothesis.id AS hypothesis_id,
                        hypothesis.hypothesis_hash,
                        hypothesis.base_strategy_id,
@@ -334,10 +374,39 @@ def _promote(
         raise RuntimeError("Qualified Challenger evidence is malformed.")
     proposed = hypothesis.get("parameters")
     decision = metrics.get("decision")
-    if not isinstance(proposed, dict) or not isinstance(decision, dict):
+    governance = metrics.get("governance")
+    if (
+        not isinstance(proposed, dict)
+        or not isinstance(decision, dict)
+        or not isinstance(governance, dict)
+    ):
         raise RuntimeError("Qualified Challenger evidence is incomplete.")
+    evidence_mode = governance.get("evidence_mode")
+    comparison = governance.get("challenger_paper_shadow_comparison")
+    calibration = governance.get("current_champion_calibration")
     parameters = TrendPullbackParameters.from_mapping(proposed)
     expected_hypothesis_hash = _hash_json(hypothesis)
+    expected_generation_id = _hash_json(
+        {
+            "family": "trend_pullback_v1",
+            "base_strategy_id": active["strategy_id"],
+            "base_strategy_version": active["version"],
+            "base_parameter_hash": active["parameter_hash"],
+            "data_cutoff": challenger["data_cutoff"],
+        }
+    )
+    expected_holdout_id = _hash_json(
+        {
+            "family_generation_id": expected_generation_id,
+            "source_set_hash": challenger["source_set_hash"],
+            "data_cutoff": challenger["data_cutoff"],
+        }
+    )
+    expected_trial_ordinal = _trial_ordinal(
+        session,
+        active=active,
+        challenger=challenger,
+    )
     evaluation_trial_hash = _hash_json(
         {
             "source_set_hash": challenger["source_set_hash"],
@@ -359,6 +428,21 @@ def _promote(
         or decision.get("status") != "QUALIFIED"
         or decision.get("promotable") is not True
         or decision.get("reason_codes") != []
+        or governance.get("schema_version") != TRIAL_GOVERNANCE_SCHEMA_VERSION
+        or governance.get("family") != "trend_pullback_v1"
+        or not _promotion_evidence_mode_is_valid(evidence_mode)
+        or (
+            evidence_mode == "ELAPSED_EVIDENCE"
+            and not _current_champion_calibration_is_valid(calibration)
+        )
+        or governance.get("family_generation_id") != expected_generation_id
+        or governance.get("frozen_holdout_id") != expected_holdout_id
+        or not _valid_trial_ordinal_for_promotion(
+            governance.get("valid_trial_ordinal"), expected_trial_ordinal
+        )
+        or governance.get("paper_authority") is not False
+        or governance.get("live_authority") is not False
+        or not _optional_challenger_comparison_is_valid(comparison)
         or challenger["status"] != "QUALIFIED"
         or challenger["promotable"] is not True
         or challenger["complete"] is not True
@@ -367,8 +451,112 @@ def _promote(
     ):
         raise RuntimeError("Qualified Challenger evidence failed deterministic verification.")
 
-    trial_hash = str(challenger["trial_hash"])
-    version = f"paper-{trial_hash[:20]}"
+    result, _ = _activate_verified_parameters(
+        session,
+        active=active,
+        parameters=parameters,
+        hypothesis_id=challenger["hypothesis_id"],
+        source_trial_id=challenger["trial_id"],
+        evidence_hash=str(challenger["trial_hash"]),
+        reason_code="DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED",
+        now=now,
+        assessment=assessment,
+    )
+    return result
+
+
+def _promote_shadow(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    shadow: QualifiedShadowPromotion,
+    now: datetime,
+    assessment: RuntimeAssessment | None,
+) -> StrategyActivationCycleResult:
+    """Activate rehydrated prospective evidence without rewriting its source trial."""
+    program = shadow.program
+    verdict = shadow.assessment
+    parameters = TrendPullbackParameters.from_mapping(program.challenger_parameters)
+    if (
+        program.strategy_id != active["strategy_id"]
+        or program.base_strategy_version != active["version"]
+        or program.base_parameter_hash != active["parameter_hash"]
+        or program.challenger_parameter_hash != parameters.parameter_hash
+        or program.risk_envelope_hash != PRODUCTION_RISK_ENVELOPE_HASH
+        or program.planning_policy_hash != PRODUCTION_PLANNING_POLICY_HASH
+        or shadow.source_trial_id != program.source_trial_id
+        or shadow.hypothesis_id != program.hypothesis_id
+        or program.paper_authority is not False
+        or program.live_authority is not False
+        or verdict.status != "QUALIFIED"
+        or verdict.promotable is not True
+        or verdict.complete is not True
+        or verdict.paper_authority is not False
+        or verdict.live_authority is not False
+        or verdict.metrics.get("program_hash") != program.program_hash
+        or verdict.metrics.get("evaluator_version") != SHADOW_EVALUATOR_VERSION
+        or verdict.metrics.get("schema_version") != SHADOW_SCHEMA_VERSION
+        or verdict.reason_codes
+        or not program.frozen_at < verdict.evidence_cutoff <= now
+    ):
+        raise RuntimeError("Prospective Shadow promotion identity is inconsistent.")
+    result, activation_id = _activate_verified_parameters(
+        session, active=active, parameters=parameters,
+        hypothesis_id=shadow.hypothesis_id, source_trial_id=shadow.source_trial_id,
+        evidence_hash=verdict.evidence_hash,
+        reason_code="DETERMINISTIC_PROSPECTIVE_SHADOW_QUALIFIED",
+        now=now, assessment=assessment,
+    )
+    version_id = uuid.uuid5(
+        ACTIVATION_NAMESPACE, f"strategy-version:{STRATEGY_ID}:{result.strategy_version}"
+    )
+    link_hash = shadow_promotion_link_hash(
+        program=program, assessment_id=shadow.assessment_id,
+        assessment_evidence_hash=verdict.evidence_hash,
+        activation_event_id=activation_id, activated_strategy_version_id=version_id,
+    )
+    # No conflict suppression: a duplicate program/assessment/activation is an
+    # invariant failure and must roll back the release in the same transaction.
+    session.execute(text(
+        """
+        INSERT INTO paper_shadow_challenger_promotions
+          (id, program_id, assessment_id, activation_event_id,
+           activated_strategy_version_id, link_hash,
+           paper_authority, live_authority, created_at)
+        VALUES
+          (:id, :program_id, :assessment_id, :activation_event_id,
+           :version_id, :link_hash, true, false, :now)
+        """
+    ), {
+        "id": uuid.uuid5(ACTIVATION_NAMESPACE, f"shadow-promotion:{link_hash}"),
+        "program_id": program.id, "assessment_id": shadow.assessment_id,
+        "activation_event_id": activation_id, "version_id": version_id,
+        "link_hash": link_hash, "now": now,
+    })
+    return result
+
+
+def _activate_verified_parameters(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    parameters: TrendPullbackParameters,
+    hypothesis_id: object,
+    source_trial_id: object,
+    evidence_hash: str,
+    reason_code: str,
+    now: datetime,
+    assessment: RuntimeAssessment | None,
+) -> tuple[StrategyActivationCycleResult, uuid.UUID]:
+    """Persist a verified release inside its caller's locked safety transaction.
+
+    Evidence-specific verification stays in the caller: historical replay and
+    prospective Shadow must never borrow each other's qualification verdict.
+    The returned activation ID allows atomic linkage to that exact evidence.
+    """
+    if not _is_digest(evidence_hash):
+        raise RuntimeError("Promoted Paper evidence identity is invalid.")
+    version = f"paper-{evidence_hash[:20]}"
     strategy_version_id = uuid.uuid5(
         ACTIVATION_NAMESPACE, f"strategy-version:{STRATEGY_ID}:{version}"
     )
@@ -413,11 +601,9 @@ def _promote(
             """
         ),
         {
-            "id": uuid.uuid5(
-                ACTIVATION_NAMESPACE, f"strategy-parameters:{strategy_version_id}"
-            ),
+            "id": uuid.uuid5(ACTIVATION_NAMESPACE, f"strategy-parameters:{strategy_version_id}"),
             "strategy_version_id": strategy_version_id,
-            "source_hypothesis_id": challenger["hypothesis_id"],
+            "source_hypothesis_id": hypothesis_id,
             "schema_version": PARAMETER_SCHEMA_VERSION,
             "parameter_hash": parameters.parameter_hash,
             "parameters": _json(parameters.as_json_value()),
@@ -450,29 +636,29 @@ def _promote(
         stored_release is None
         or stored_release["version"] != version
         or stored_release["status"] != "ACTIVE"
-        or stored_release["source_hypothesis_id"] != challenger["hypothesis_id"]
+        or stored_release["source_hypothesis_id"] != hypothesis_id
     ):
         raise RuntimeError("Promoted Paper strategy release is inconsistent.")
     _validate_target_identity(dict(stored_release))
-    _append_activation(
+    activation_id = _append_activation(
         session,
         strategy_version_id=strategy_version_id,
         prior_strategy_version_id=active["strategy_version_id"],
-        trial_id=challenger["trial_id"],
+        trial_id=source_trial_id,
         action="PROMOTED",
-        reason_codes=("DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED",),
+        reason_codes=(reason_code,),
         paper_authority=True,
         now=now,
-        identity_suffix=trial_hash,
+        identity_suffix=evidence_hash,
     )
     return StrategyActivationCycleResult(
         "COMPLETE",
-        ("DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED",),
+        (reason_code,),
         action="PROMOTED",
         strategy_version=version,
-        trial_hash=trial_hash,
+        trial_hash=evidence_hash,
         assessment_status=(assessment.status if assessment else None),
-    )
+    ), activation_id
 
 
 def _rollback_if_safe(
@@ -584,8 +770,7 @@ def _assess_promoted_release(
                 """
             ),
             {"strategy_version_id": active["strategy_version_id"]},
-        )
-        .mappings()
+        ).mappings()
     )
     rows: tuple[dict[str, Any], ...] = tuple(dict(row) for row in raw_rows)
     evidence_value = {
@@ -611,13 +796,9 @@ def _assess_promoted_release(
     evidence_hash = _hash_json(evidence_value)
     cutoff_candidates = [active["occurred_at"].astimezone(UTC)]
     cutoff_candidates.extend(
-        row["executed_at"].astimezone(UTC)
-        for row in rows
-        if row["executed_at"] is not None
+        row["executed_at"].astimezone(UTC) for row in rows if row["executed_at"] is not None
     )
-    cutoff_candidates.extend(
-        row["lifecycle_closed_at"].astimezone(UTC) for row in rows
-    )
+    cutoff_candidates.extend(row["lifecycle_closed_at"].astimezone(UTC) for row in rows)
     evidence_cutoff = max(cutoff_candidates)
 
     grouped: dict[uuid.UUID, list[dict[str, Any]]] = defaultdict(list)
@@ -663,9 +844,7 @@ def _assess_promoted_release(
             continue
         realized.append(performance.realized_r_multiple)
 
-    average_r = (
-        sum(realized, Decimal("0")) / Decimal(len(realized)) if realized else None
-    )
+    average_r = sum(realized, Decimal("0")) / Decimal(len(realized)) if realized else None
     cumulative = peak = Decimal("0")
     maximum_drawdown = Decimal("0")
     losing_streak = maximum_losing_streak = 0
@@ -759,8 +938,7 @@ def _persist_assessment(
             "status": assessment.status,
             "reason_codes": _json(list(assessment.reason_codes)),
             "metrics": _json(assessment.metrics),
-            "paper_authority": assessment.status
-            not in {"DEGRADED", "INVARIANT_FAILED"},
+            "paper_authority": assessment.status not in {"DEGRADED", "INVARIANT_FAILED"},
             "created_at": now,
         },
     ).scalar_one_or_none()
@@ -893,8 +1071,7 @@ def _retire_unsubmitted_plans(
                 """
             ),
             {"strategy_version_id": strategy_version_id},
-        )
-        .mappings()
+        ).mappings()
     )
     for plan in plans:
         _append_audit(
@@ -944,7 +1121,7 @@ def _append_activation(
     paper_authority: bool,
     now: datetime,
     identity_suffix: str,
-) -> None:
+) -> uuid.UUID:
     idempotency_key = f"paper-strategy-{action.lower()}:{identity_suffix}"
     event_id = uuid.uuid5(ACTIVATION_NAMESPACE, f"activation:{idempotency_key}")
     inserted = session.execute(
@@ -989,6 +1166,7 @@ def _append_activation(
         idempotency_key=f"audit:{idempotency_key}",
         now=now,
     )
+    return event_id
 
 
 def _append_audit(
@@ -1041,3 +1219,117 @@ def _require_aware(value: datetime) -> None:
 
 def _optional_string(value: object) -> str | None:
     return None if value is None else str(value)
+
+
+def _is_digest(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _trial_ordinal(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    challenger: Mapping[str, Any],
+) -> int:
+    return int(
+        session.execute(
+            text(
+                """
+                SELECT count(*)
+                FROM strategy_trials trial
+                JOIN strategy_hypotheses hypothesis
+                  ON hypothesis.id = trial.hypothesis_id
+                WHERE trial.evaluator_version = :evaluator_version
+                  AND trial.data_cutoff = :data_cutoff
+                  AND hypothesis.base_strategy_id = :strategy_id
+                  AND hypothesis.base_strategy_version = :strategy_version
+                  AND hypothesis.base_parameter_hash = :parameter_hash
+                  AND (
+                    trial.created_at < :created_at
+                    OR (
+                      trial.created_at = :created_at
+                      AND trial.id::text <= :trial_id
+                    )
+                  )
+                """
+            ),
+            {
+                "evaluator_version": EVALUATOR_VERSION,
+                "data_cutoff": challenger["data_cutoff"],
+                "strategy_id": active["strategy_id"],
+                "strategy_version": active["version"],
+                "parameter_hash": active["parameter_hash"],
+                "created_at": challenger["created_at"],
+                "trial_id": str(challenger["trial_id"]),
+            },
+        ).scalar_one()
+    )
+
+
+def _valid_trial_ordinal_for_promotion(value: object, expected: int) -> bool:
+    return is_valid_trial_ordinal(value) and is_valid_trial_ordinal(expected) and value == expected
+
+
+def _promotion_evidence_mode_is_valid(value: object) -> bool:
+    """Explicitly exclude five-day diagnostic replay from promotion authority."""
+    return value in {"ELAPSED_EVIDENCE", "SIGNAL_STARVATION_REPLAY"}
+
+
+def _finite_decimal(value: object) -> Decimal | None:
+    if value is None:
+        return None
+    try:
+        parsed = Decimal(str(value))
+    except ArithmeticError:
+        return None
+    return parsed if parsed.is_finite() else None
+
+
+def _comparison_returns_are_valid(comparison: Mapping[str, Any], *, require_positive: bool) -> bool:
+    paper_return = _finite_decimal(comparison.get("paper_average_gross_return"))
+    shadow_return = _finite_decimal(comparison.get("shadow_average_close_return"))
+    return_delta = _finite_decimal(comparison.get("return_delta"))
+    return (
+        paper_return is not None
+        and shadow_return is not None
+        and return_delta is not None
+        and (not require_positive or paper_return > 0)
+        and (not require_positive or shadow_return > 0)
+        and return_delta == paper_return - shadow_return
+    )
+
+
+def _optional_challenger_comparison_is_valid(value: object) -> bool:
+    if value is None:
+        return True
+    return (
+        isinstance(value, dict)
+        and value.get("complete") is True
+        and type(value.get("paper_closed_trades")) is int
+        and int(value["paper_closed_trades"]) >= 1
+        and type(value.get("shadow_observations")) is int
+        and int(value["shadow_observations"]) >= 1
+        and value.get("matched_horizon_sessions") == 10
+        and _comparison_returns_are_valid(value, require_positive=True)
+        and _is_digest(value.get("evidence_hash"))
+    )
+
+
+def _current_champion_calibration_is_valid(value: object) -> bool:
+    return (
+        isinstance(value, dict)
+        and value.get("scope") == "CURRENT_CHAMPION_PAPER_AND_ACCEPTED_SHADOW"
+        and value.get("complete") is True
+        and value.get("qualifies_challenger") is False
+        and type(value.get("paper_closed_trades")) is int
+        and int(value["paper_closed_trades"]) >= 1
+        and type(value.get("shadow_observations")) is int
+        and int(value["shadow_observations"]) >= 1
+        and value.get("matched_horizon_sessions") == 10
+        and _comparison_returns_are_valid(value, require_positive=False)
+        and _is_digest(value.get("evidence_hash"))
+    )

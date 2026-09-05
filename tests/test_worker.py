@@ -217,9 +217,7 @@ def _stable_exit_work(plan: PaperTradePlan) -> PaperExitRecoveryWork:
         setup_key=plan.setup_key,
         plan_decision_hash=plan.decision_hash,
         symbol=plan.symbol,
-        entry_client_order_id=client_order_id_for(
-            f"paper-entry:{plan.decision_hash}"
-        ),
+        entry_client_order_id=client_order_id_for(f"paper-entry:{plan.decision_hash}"),
         phase=PaperExitPhase.INITIAL_PROTECTION,
         frozen_entry_fills=(fill,),
         frozen_entry_quantity=plan.quantity,
@@ -287,10 +285,7 @@ def _exit_facts(work: PaperExitRecoveryWork, *, observed_at: datetime = NOW) -> 
 def _pending_exit_work(plan: PaperTradePlan) -> PaperExitRecoveryWork:
     stable = _stable_exit_work(plan).exit
     quantity = max(1, plan.quantity // 2)
-    key = (
-        f"paper-exit:{plan.decision_hash}:FIRST_REDUCTION:"
-        f"{quantity}:{quantity}:none"
-    )
+    key = f"paper-exit:{plan.decision_hash}:FIRST_REDUCTION:{quantity}:{quantity}:none"
     command_id = client_order_id_for(key)
     command = PaperExitCommand(
         command_id=command_id,
@@ -344,9 +339,7 @@ def _awaiting_exit_work(plan: PaperTradePlan) -> PaperExitRecoveryWork:
         setup_key=plan.setup_key,
         plan_decision_hash=plan.decision_hash,
         symbol=plan.symbol,
-        entry_client_order_id=client_order_id_for(
-            f"paper-entry:{plan.decision_hash}"
-        ),
+        entry_client_order_id=client_order_id_for(f"paper-entry:{plan.decision_hash}"),
     )
     return PaperExitRecoveryWork(
         plan=plan,
@@ -426,9 +419,7 @@ class FakePreflight:
 
 
 class FakeRecovery:
-    def __init__(
-        self, events: list[str], batch: PaperRecoveryBatch | None = None
-    ) -> None:
+    def __init__(self, events: list[str], batch: PaperRecoveryBatch | None = None) -> None:
         self.events = events
         self.batch = batch or PaperRecoveryBatch()
 
@@ -438,9 +429,7 @@ class FakeRecovery:
 
 
 class FakeExitRecovery:
-    def __init__(
-        self, events: list[str], batch: PaperExitRecoveryBatch | None = None
-    ) -> None:
+    def __init__(self, events: list[str], batch: PaperExitRecoveryBatch | None = None) -> None:
         self.events = events
         self.batch = batch or PaperExitRecoveryBatch()
 
@@ -469,6 +458,8 @@ class FakeExitApplication:
     def __init__(self, events: list[str]) -> None:
         self.events = events
         self.observation_codes: tuple[str, ...] = ()
+        self.applied_at: datetime | None = None
+        self.recovered_at: datetime | None = None
 
     def record_broker_observations(self, **values: object) -> tuple[str, ...]:
         self.events.append("exit-journal-observations")
@@ -476,6 +467,9 @@ class FakeExitApplication:
 
     def apply(self, **values: object) -> PaperExitApplicationResult:
         self.events.append("exit-apply")
+        applied_at = values["now"]
+        assert isinstance(applied_at, datetime)
+        self.applied_at = applied_at
         transition = values["transition"]
         assert isinstance(transition, PaperExitTransition)
         return PaperExitApplicationResult(
@@ -487,6 +481,9 @@ class FakeExitApplication:
 
     def recover(self, **values: object) -> PaperExitApplicationResult:
         self.events.append("exit-recover")
+        recovered_at = values["now"]
+        assert isinstance(recovered_at, datetime)
+        self.recovered_at = recovered_at
         transition = values["transition"]
         assert isinstance(transition, PaperExitTransition)
         return PaperExitApplicationResult(
@@ -512,9 +509,7 @@ class FakeExitInitializer:
 
 
 class FakeClaims:
-    def __init__(
-        self, events: list[str], claimed: PaperExecutionWork | None = None
-    ) -> None:
+    def __init__(self, events: list[str], claimed: PaperExecutionWork | None = None) -> None:
         self.events = events
         self.claimed = claimed
         self.account: AlpacaPaperAccount | None = None
@@ -563,9 +558,13 @@ class FakeExecutionWorkflow:
         self.events = events
         self.activate_result = activate_result
         self.reconcile_result = reconcile_result
+        self.activated_at: datetime | None = None
 
     def activate(self, **values: object) -> PaperExecutionWorkflowResult:
         self.events.append("activate")
+        activated_at = values["now"]
+        assert isinstance(activated_at, datetime)
+        self.activated_at = activated_at
         assert self.activate_result is not None
         return self.activate_result
 
@@ -607,6 +606,24 @@ class FakeFactory:
         return self.paper
 
 
+class FakeShadowObserver:
+    def __init__(self, events: list[str], *, fail: bool = False) -> None:
+        self.events = events
+        self.fail = fail
+        self.failure_records = 0
+
+    def observe(self, *, preflight: PaperCyclePreflight, now: datetime) -> None:
+        assert preflight.checkpoint_id == CHECKPOINT_ID
+        assert now == NOW
+        self.events.append("shadow-observe")
+        if self.fail:
+            raise RuntimeError("shadow unavailable")
+
+    def record_failure(self, *, observed_at: datetime) -> None:
+        assert observed_at == NOW
+        self.failure_records += 1
+
+
 def _runtime(
     events: list[str],
     *,
@@ -619,6 +636,7 @@ def _runtime(
     exit_batch: PaperExitRecoveryBatch | None = None,
     exit_facts: PaperExitCycleFacts | None = None,
     safety: PaperRuntimeSafety = SAFE_RUNTIME,
+    shadow_observer: FakeShadowObserver | None = None,
 ) -> tuple[PaperWorkerRuntime, FakeClaims]:
     claims = FakeClaims(events, claimed)
     return (
@@ -638,10 +656,41 @@ def _runtime(
             exit_observations=FakeExitObservations(events, exit_facts),
             exit_application_workflow=FakeExitApplication(events),
             exit_initializer=FakeExitInitializer(events),
+            shadow_observer=shadow_observer,
             safety=safety,
         ),
         claims,
     )
+
+
+def test_shadow_observation_runs_after_preflight_without_execution_authority() -> None:
+    events: list[str] = []
+    observer = FakeShadowObserver(events)
+    runtime, _ = _runtime(events, shadow_observer=observer)
+
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True),
+        factory=FakeFactory(paper=runtime),
+        now=NOW,
+    )
+
+    assert report.status == WorkerCycleStatus.IDLE
+    assert "shadow-observe" in events
+
+
+def test_shadow_observation_failure_is_recorded_but_does_not_block_paper() -> None:
+    events: list[str] = []
+    observer = FakeShadowObserver(events, fail=True)
+    runtime, _ = _runtime(events, shadow_observer=observer)
+
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True),
+        factory=FakeFactory(paper=runtime),
+        now=NOW,
+    )
+
+    assert report.status == WorkerCycleStatus.IDLE
+    assert observer.failure_records == 1
 
 
 def test_all_flags_false_constructs_no_runtime_and_makes_no_external_calls() -> None:
@@ -672,9 +721,7 @@ def test_provider_only_runs_plan_workflow_but_never_arms_paper() -> None:
         plan_only=FakePlanOnly(events, PlanOnlyCycleResult(evaluated=3, published=1))
     )
 
-    report = run_worker_cycle(
-        settings=_settings(provider=True), factory=factory, now=NOW
-    )
+    report = run_worker_cycle(settings=_settings(provider=True), factory=factory, now=NOW)
 
     assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
     assert report.plan_only_evaluated == 3
@@ -780,7 +827,10 @@ def test_ps_033_exit_supervision_precedes_entry_preflight_failure() -> None:
     runtime, _ = _runtime(
         events,
         exit_batch=PaperExitRecoveryBatch((exit_work,)),
-        exit_facts=_exit_facts(exit_work),
+        exit_facts=_exit_facts(
+            exit_work,
+            observed_at=NOW + timedelta(seconds=2),
+        ),
     )
     runtime = replace(runtime, preflight=FailingEntryPreflight())
 
@@ -805,6 +855,33 @@ def test_ps_033_exit_supervision_precedes_entry_preflight_failure() -> None:
     assert report.claimed_new_intent is False
     assert report.submission_attempted is False
     assert "candidate database" not in repr(report)
+    exit_application = runtime.exit_application_workflow
+    assert isinstance(exit_application, FakeExitApplication)
+    assert exit_application.applied_at == NOW + timedelta(seconds=2)
+
+
+def test_exit_supervision_accepts_facts_received_after_cycle_start() -> None:
+    events: list[str] = []
+    plan = _plan()
+    exit_work = _stable_exit_work(plan)
+    received_at = NOW + timedelta(seconds=2)
+    runtime, _ = _runtime(
+        events,
+        exit_batch=PaperExitRecoveryBatch((exit_work,)),
+        exit_facts=_exit_facts(exit_work, observed_at=received_at),
+    )
+
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True),
+        factory=FakeFactory(paper=runtime),
+        now=NOW,
+    )
+
+    exit_application = runtime.exit_application_workflow
+    assert isinstance(exit_application, FakeExitApplication)
+    assert exit_application.applied_at == received_at
+    assert report.recovered_exits == 1
+    assert "EXIT_FACTS_INCOMPLETE_OR_STALE" not in report.reason_codes
 
 
 def test_ps_015_stable_exit_is_observed_before_a_new_entry_claim() -> None:
@@ -1160,19 +1237,17 @@ def test_clear_cycle_claims_after_preflight_and_recovery_then_activates_once() -
         source="ALPACA_MARKET_DATA",
         symbol=plan.symbol,
         feed="iex",
-        observed_at=NOW,
+        observed_at=NOW + timedelta(seconds=2),
         last_trade=Decimal("99.50"),
         bid=Decimal("99.45"),
         ask=Decimal("99.55"),
-        last_trade_at=NOW,
-        quote_at=NOW,
+        last_trade_at=NOW + timedelta(seconds=1.9),
+        quote_at=NOW + timedelta(seconds=1.9),
         regular_session_open=True,
         quote_conditions=("R",),
         trade_conditions=("@",),
     )
-    triggered_work = PaperExecutionWork(
-        plan, work.execution, activation_observation=observation
-    )
+    triggered_work = PaperExecutionWork(plan, work.execution, activation_observation=observation)
     runtime, claims = _runtime(
         events,
         claimed=triggered_work,
@@ -1200,6 +1275,9 @@ def test_clear_cycle_claims_after_preflight_and_recovery_then_activates_once() -
     assert claims.submission_enabled is True
     assert report.status == WorkerCycleStatus.PAPER_CYCLE_COMPLETE
     assert report.submission_attempted is True
+    workflow = runtime.execution_workflow
+    assert isinstance(workflow, FakeExecutionWorkflow)
+    assert workflow.activated_at == NOW + timedelta(seconds=2)
 
 
 def test_ps_022_claim_is_not_activated_when_exit_initialization_fails() -> None:
@@ -1319,6 +1397,31 @@ def test_loop_emits_only_sanitized_failure_codes() -> None:
 
     assert "do-not-emit" not in emitted[0]
     assert json.loads(emitted[0])["reason_codes"] == ["WORKER_CYCLE_FAILED"]
+
+
+def test_loop_closes_long_lived_factory_only_after_final_cycle() -> None:
+    class ClosableFactory(FakeFactory):
+        def __init__(self) -> None:
+            super().__init__()
+            self.closed = 0
+
+        def close(self) -> None:
+            self.closed += 1
+
+    factory = ClosableFactory()
+    emitted: list[str] = []
+
+    run_worker_loop(
+        settings=_settings(),
+        factory=factory,
+        clock=lambda: NOW,
+        sleep=lambda _: None,
+        emit=emitted.append,
+        max_cycles=2,
+    )
+
+    assert len(emitted) == 2
+    assert factory.closed == 1
 
 
 def test_naive_cycle_timestamp_fails_closed_without_constructing_runtime() -> None:

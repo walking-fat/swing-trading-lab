@@ -19,6 +19,7 @@ from swing_trading_assistant.execution import (
     PaperExitCommand,
     PaperExitCommandKind,
     PaperExitPhase,
+    PaperExitTransition,
     new_paper_exit,
 )
 from swing_trading_assistant.persistence.paper_execution import (
@@ -38,6 +39,7 @@ from swing_trading_assistant.persistence.paper_exit import (
     _hydrate_exit,
     _outcome_event_type,
     _validate_exit_command,
+    _validate_exit_transition,
     _validate_transition_actions,
 )
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
@@ -121,10 +123,7 @@ def _first_reduction_actions() -> tuple[ExitBrokerAction, ...]:
         stop_price=Decimal("90"),
     )
     cancel_key = f"{command.idempotency_key}:cancel:{old_stop.client_order_id}"
-    restore_key = (
-        f"{command.idempotency_key}:restore-protection:"
-        f"{old_stop.client_order_id}:3:90"
-    )
+    restore_key = f"{command.idempotency_key}:restore-protection:{old_stop.client_order_id}:3:90"
     return (
         ExitBrokerAction(
             action_id=client_order_id_for(cancel_key),
@@ -251,12 +250,74 @@ def test_rejected_dispatch_is_never_blindly_reposted_after_restart() -> None:
     assert dispatch.requires_lookup
 
 
+def test_absent_submission_stays_recoverable_until_emergency_exit_is_journaled() -> None:
+    dispatch = _dispatch_value(
+        uuid.uuid4(),
+        _first_reduction_actions()[-1],
+        "LOOKUP_CONFIRMED_ABSENT",
+        "PENDING",
+        allow_terminal=True,
+    )
+    assert not dispatch.should_dispatch
+    assert dispatch.requires_lookup
+
+
+def test_absent_cancel_is_a_safe_terminal_predecessor() -> None:
+    dispatch = _dispatch_value(
+        uuid.uuid4(),
+        _first_reduction_actions()[0],
+        "LOOKUP_CONFIRMED_ABSENT",
+        "PENDING",
+        allow_terminal=True,
+    )
+    assert not dispatch.should_dispatch
+    assert not dispatch.requires_lookup
+
+
 def test_lookup_outcomes_map_to_append_only_attempt_events() -> None:
+    assert _outcome_event_type(ExitDispatchOutcome.LOOKUP_ACKNOWLEDGED) == "LOOKUP_CONFIRMED_ORDER"
+    assert _outcome_event_type(ExitDispatchOutcome.LOOKUP_CONFIRMED_REJECTED) == "REJECTED"
     assert (
-        _outcome_event_type(ExitDispatchOutcome.LOOKUP_ACKNOWLEDGED)
-        == "LOOKUP_CONFIRMED_ORDER"
+        _outcome_event_type(ExitDispatchOutcome.LOOKUP_CONFIRMED_ABSENT)
+        == "LOOKUP_CONFIRMED_ABSENT"
     )
     assert _outcome_event_type(ExitDispatchOutcome.LOOKUP_UNRESOLVED) == "ERROR"
+
+
+def test_same_observation_emergency_fallback_is_a_valid_state_transition() -> None:
+    plan = _plan()
+    runner_key = f"paper-exit:{plan.decision_hash}:RAISE_RUNNER_STOP:5:5:100"
+    previous = replace(
+        new_paper_exit(plan),
+        phase=PaperExitPhase.RUNNER_STOP_PENDING,
+        pending_command_id=client_order_id_for(runner_key),
+        pending_runner_stop=Decimal("100"),
+        last_observed_at=NOW,
+    )
+    emergency_key = f"paper-exit:{plan.decision_hash}:EMERGENCY_EXIT:5:0:none"
+    emergency = PaperExitCommand(
+        command_id=client_order_id_for(emergency_key),
+        idempotency_key=emergency_key,
+        kind=PaperExitCommandKind.EMERGENCY_EXIT,
+        symbol=plan.symbol,
+        quantity=5,
+        reduce_only=True,
+        required_protective_release_quantity=0,
+        maximum_aggregate_sell_quantity=5,
+    )
+    transition = PaperExitTransition(
+        replace(
+            previous,
+            phase=PaperExitPhase.FULL_EXIT_PENDING,
+            pending_command_id=emergency.command_id,
+            pending_runner_stop=None,
+            pending_full_exit_kind=PaperExitCommandKind.EMERGENCY_EXIT,
+            pending_full_exit_quantity=5,
+        ),
+        (emergency,),
+    )
+
+    _validate_exit_transition(plan, previous, transition)
 
 
 def test_exit_recovery_queries_include_all_command_kinds_and_strict_attempt_state() -> None:
@@ -270,6 +331,8 @@ def test_exit_recovery_queries_include_all_command_kinds_and_strict_attempt_stat
         "latest.event_type IN ('SENT', 'REJECTED', 'UNKNOWN', 'ERROR')"
         in OUTSTANDING_EXIT_DISPATCHES_SQL
     )
+    assert "latest.event_type = 'LOOKUP_CONFIRMED_ABSENT'" in (OUTSTANDING_EXIT_DISPATCHES_SQL)
+    assert "latest.event_type = 'LOOKUP_CONFIRMED_ABSENT'" not in (ALL_EVENT_EXIT_DISPATCHES_SQL)
     for kind in PaperExitCommandKind:
         assert f"command.kind = '{kind.value}'" not in OUTSTANDING_EXIT_DISPATCHES_SQL
 

@@ -1,5 +1,6 @@
 import unittest
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 
 import httpx
 
@@ -157,6 +158,105 @@ class ProviderBoundaryTest(unittest.TestCase):
             finally:
                 client.close()
             self.assertNotIn("secret-next-page", str(raised.exception))
+
+    def test_massive_reads_typed_unadjusted_consolidated_minute_envelope(self) -> None:
+        start = datetime(2026, 9, 4, 15, 30, 15, tzinfo=UTC)
+        end = start + timedelta(minutes=2)
+        seen: list[httpx.Request] = []
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(
+                200,
+                json={
+                    "status": "DELAYED",
+                    "resultsCount": 2,
+                    "results": [
+                        {
+                            "t": 1788535800000,
+                            "o": 101,
+                            "h": 103,
+                            "l": 99,
+                            "c": 102,
+                            "v": 200,
+                            "vw": 101.5,
+                            "n": 20,
+                        },
+                        {
+                            "t": 1788535860000,
+                            "o": 102,
+                            "h": 104,
+                            "l": 100,
+                            "c": 103,
+                            "v": 210,
+                            "vw": 102.5,
+                            "n": 21,
+                        },
+                    ],
+                },
+            )
+
+        client = MassiveClient("unused", transport=httpx.MockTransport(handler))
+        try:
+            response = client.minute_bars_response("amzn", start=start, end=end)
+        finally:
+            client.close()
+
+        self.assertEqual(response.symbol, "AMZN")
+        self.assertEqual(response.status, "DELAYED")
+        self.assertTrue(response.transport_complete)
+        self.assertEqual(response.bars[0].low, Decimal("99"))
+        self.assertEqual(response.source_scope, "CONSOLIDATED_MINUTE_ENVELOPE_CONSERVATIVE")
+        self.assertEqual(len(response.source_hash), 64)
+        self.assertEqual(seen[0].method, "GET")
+        self.assertEqual(
+            seen[0].url.path,
+            "/v2/aggs/ticker/AMZN/range/1/minute/1788535815000/1788535935000",
+        )
+        self.assertEqual(seen[0].url.params["adjusted"], "false")
+        self.assertEqual(seen[0].url.params["sort"], "asc")
+
+    def test_massive_minute_envelope_rejects_partial_or_malformed_response(self) -> None:
+        start = datetime(2026, 9, 4, 15, 30, 15, tzinfo=UTC)
+        end = start + timedelta(minutes=2)
+        payloads = (
+            {
+                "status": "OK",
+                "resultsCount": 0,
+                "results": [],
+                "next_url": "secret-page",
+            },
+            {
+                "status": "OK",
+                "resultsCount": 1,
+                "results": [
+                    {
+                        "t": 1788535800001,
+                        "o": 101,
+                        "h": 103,
+                        "l": 99,
+                        "c": 102,
+                        "v": 200,
+                        "vw": 101.5,
+                        "n": 20,
+                    }
+                ],
+            },
+        )
+        for payload in payloads:
+            with self.subTest(payload=payload):
+                client = MassiveClient(
+                    "unused",
+                    transport=httpx.MockTransport(
+                        lambda request, payload=payload: httpx.Response(200, json=payload)
+                    ),
+                )
+                try:
+                    with self.assertRaises(MassiveError) as raised:
+                        client.minute_bars_response("AMZN", start=start, end=end)
+                finally:
+                    client.close()
+                self.assertNotIn("secret-page", str(raised.exception))
 
     def test_alpaca_adapter_has_only_read_calls_on_paper_endpoint(self) -> None:
         seen: list[tuple[str, str]] = []

@@ -6,7 +6,7 @@ import hashlib
 import json
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from typing import Any, Protocol
@@ -30,10 +30,13 @@ from swing_trading_assistant.strategy.hypothesis import (
     tried_parameter_hashes,
 )
 from swing_trading_assistant.strategy.signal_starvation import (
+    EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
     MINIMUM_SIGNAL_STARVATION_SESSIONS,
     SignalStarvationWindow,
+    assess_early_signal_diagnostic,
     assess_paper_strategy_starvation,
 )
+from swing_trading_assistant.strategy.trials import EVALUATOR_VERSION as TRIAL_EVALUATOR_VERSION
 
 GOVERNANCE_NAMESPACE = uuid.UUID("846458e3-3800-4746-96f4-695458441d70")
 BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS = 50
@@ -112,6 +115,7 @@ class PostgresHypothesisRepository:
                     SELECT report.id AS source_report_id, report.report_hash,
                            report.source_set_hash, report.strategy_id,
                            report.strategy_version, report.report,
+                           report.signal_session, report.as_of AS report_as_of,
                            strategy.parameter_hash, parameters.parameters,
                            COALESCE(
                              (report.report->>'sample_sufficient_for_strategy_change')
@@ -124,6 +128,29 @@ class PostgresHypothesisRepository:
                            starvation.latest_session_matches_report,
                            starvation.candidate_evaluations,
                            starvation.quarantined_evaluations,
+                           starvation.published_plans,
+                           starvation.early_closed_market_sessions,
+                           starvation.early_fully_evaluated_sessions,
+                           starvation.early_latest_session_matches_report,
+                           starvation.early_candidate_evaluations,
+                           starvation.early_quarantined_evaluations,
+                           starvation.early_published_plans,
+                           EXISTS (
+                             SELECT 1
+                             FROM audit_events terminal
+                             WHERE terminal.action IN (
+                                 'STRATEGY_HYPOTHESIS_STORED',
+                                 'STRATEGY_HYPOTHESIS_DUPLICATE_SUPPRESSED'
+                               )
+                               AND terminal.event_data->>'evidence_mode' =
+                                   'EARLY_DIAGNOSTIC_REPLAY'
+                               AND terminal.event_data->>'base_strategy_id' =
+                                   strategy.strategy_id
+                               AND terminal.event_data->>'base_strategy_version' =
+                                   strategy.version
+                               AND terminal.event_data->>'base_parameter_hash' =
+                                   strategy.parameter_hash
+                           ) AS early_experiment_completed,
                            (SELECT count(*) FROM shadow_candidate_outcomes)
                              AS shadow_outcomes,
                            COALESCE(
@@ -131,20 +158,23 @@ class PostgresHypothesisRepository:
                                SELECT jsonb_agg(
                                  jsonb_build_object(
                                    'parameters', prior.hypothesis->'parameters',
+                                   'trial_attempted', trial.id IS NOT NULL,
                                    'trial_status', trial.status,
                                    'trial_reason_codes', trial.reason_codes,
                                    'data_cutoff', trial.data_cutoff
                                  )
-                                 ORDER BY (trial.status IS NOT NULL) DESC,
+                                 ORDER BY (trial.id IS NOT NULL) DESC,
                                           prior.created_at DESC, prior.id DESC
                                )
                                FROM strategy_hypotheses prior
                                LEFT JOIN LATERAL (
-                                 SELECT candidate.status,
+                                 SELECT candidate.id, candidate.status,
                                         candidate.reason_codes,
                                         candidate.data_cutoff
                                  FROM strategy_trials candidate
                                  WHERE candidate.hypothesis_id = prior.id
+                                   AND candidate.evaluator_version =
+                                       :trial_evaluator_version
                                  ORDER BY candidate.data_cutoff DESC,
                                           candidate.created_at DESC,
                                           candidate.id DESC
@@ -165,7 +195,11 @@ class PostgresHypothesisRepository:
                     CROSS JOIN history_coverage
                     CROSS JOIN LATERAL (
                       WITH recent_sessions AS (
-                        SELECT session.session_date
+                        SELECT session.session_date, session.open_at,
+                               session.close_at,
+                               row_number() OVER (
+                                 ORDER BY session.session_date DESC
+                               ) AS recency_ordinal
                         FROM market_sessions session
                         WHERE session.session_date <= report.signal_session
                           AND session.close_at <= report.as_of
@@ -173,7 +207,7 @@ class PostgresHypothesisRepository:
                         LIMIT :minimum_signal_starvation_sessions
                       ),
                       per_session AS (
-                        SELECT recent.session_date,
+                        SELECT recent.session_date, recent.recency_ordinal,
                                release.id IS NOT NULL
                                  AND release.complete = true
                                  AND release.paper_authority = true
@@ -186,9 +220,10 @@ class PostgresHypothesisRepository:
                                  AND coverage.evaluation_count = release.target_size
                                  AND coverage.member_sets_match
                                  AND coverage.quarantined_evaluations = 0
-                                 AS population_complete,
+                               AS population_complete,
                                coverage.candidate_evaluations,
-                               coverage.quarantined_evaluations
+                               coverage.quarantined_evaluations,
+                               coverage.published_plans
                         FROM recent_sessions recent
                         LEFT JOIN paper_universe_releases release
                           ON release.signal_session = recent.session_date
@@ -230,7 +265,14 @@ class PostgresHypothesisRepository:
                                    AS candidate_evaluations,
                                  (SELECT count(*) FROM evaluated
                                   WHERE status = 'QUARANTINED')
-                                   AS quarantined_evaluations
+                                   AS quarantined_evaluations,
+                                 (
+                                   SELECT count(*)
+                                   FROM trade_plans plan
+                                   JOIN signals signal ON signal.id = plan.signal_id
+                                   WHERE signal.strategy_version_id = strategy.id
+                                     AND signal.signal_session = recent.session_date
+                                 ) AS published_plans
                         ) coverage ON true
                       )
                       SELECT count(*) AS closed_market_sessions,
@@ -243,7 +285,31 @@ class PostgresHypothesisRepository:
                              COALESCE(sum(candidate_evaluations), 0)
                                AS candidate_evaluations,
                              COALESCE(sum(quarantined_evaluations), 0)
-                               AS quarantined_evaluations
+                               AS quarantined_evaluations,
+                             COALESCE(sum(published_plans), 0)
+                               AS published_plans,
+                             count(*) FILTER (WHERE recency_ordinal <=
+                                                    :early_diagnostic_sessions)
+                               AS early_closed_market_sessions,
+                             count(*) FILTER (
+                               WHERE recency_ordinal <= :early_diagnostic_sessions
+                                 AND population_complete
+                             ) AS early_fully_evaluated_sessions,
+                             COALESCE(
+                               max(session_date) FILTER (
+                                 WHERE recency_ordinal <= :early_diagnostic_sessions
+                               ) = report.signal_session,
+                               false
+                             ) AS early_latest_session_matches_report,
+                             COALESCE(sum(candidate_evaluations) FILTER (
+                               WHERE recency_ordinal <= :early_diagnostic_sessions
+                             ), 0) AS early_candidate_evaluations,
+                             COALESCE(sum(quarantined_evaluations) FILTER (
+                               WHERE recency_ordinal <= :early_diagnostic_sessions
+                             ), 0) AS early_quarantined_evaluations,
+                             COALESCE(sum(published_plans) FILTER (
+                               WHERE recency_ordinal <= :early_diagnostic_sessions
+                             ), 0) AS early_published_plans
                       FROM per_session
                     ) starvation
                     WHERE NOT EXISTS (
@@ -263,9 +329,9 @@ class PostgresHypothesisRepository:
                     ),
                     {
                         "prompt_version": prompt_version,
-                        "minimum_signal_starvation_sessions": (
-                            MINIMUM_SIGNAL_STARVATION_SESSIONS
-                        ),
+                        "minimum_signal_starvation_sessions": (MINIMUM_SIGNAL_STARVATION_SESSIONS),
+                        "early_diagnostic_sessions": (EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS),
+                        "trial_evaluator_version": TRIAL_EVALUATOR_VERSION,
                     },
                 )
                 .mappings()
@@ -300,15 +366,47 @@ class PostgresHypothesisRepository:
             latest_session_matches_report=bool(row["latest_session_matches_report"]),
             candidate_evaluations=int(row["candidate_evaluations"]),
             quarantined_evaluations=int(row["quarantined_evaluations"]),
+            published_plans=int(row["published_plans"]),
         )
         starvation_assessment = assess_paper_strategy_starvation(starvation)
-        if not elapsed_gate and (
-            history_symbols < BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS
-            or starvation_assessment.signal_status != "STARVED"
-        ):
+        early_window = SignalStarvationWindow(
+            closed_market_sessions=int(row["early_closed_market_sessions"]),
+            fully_evaluated_sessions=int(row["early_fully_evaluated_sessions"]),
+            latest_session_matches_report=bool(row["early_latest_session_matches_report"]),
+            candidate_evaluations=int(row["early_candidate_evaluations"]),
+            quarantined_evaluations=int(row["early_quarantined_evaluations"]),
+            published_plans=int(row["early_published_plans"]),
+        )
+        early_assessment = assess_early_signal_diagnostic(early_window)
+        execution_assessment = self._execution_diagnostic_assessment(
+            strategy_id=str(row["strategy_id"]),
+            strategy_version=str(row["strategy_version"]),
+            signal_session=row["signal_session"],
+        )
+        if not elapsed_gate and history_symbols < BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS:
+            return None
+        if elapsed_gate:
+            evidence_mode = "ELAPSED_EVIDENCE"
+        elif starvation_assessment.signal_status == "STARVED":
+            evidence_mode = "SIGNAL_STARVATION_REPLAY"
+        elif execution_assessment is not None:
+            evidence_mode = "EXECUTION_DIAGNOSTIC_REPLAY"
+        elif early_assessment.status == "READY" and not bool(row["early_experiment_completed"]):
+            evidence_mode = "EARLY_DIAGNOSTIC_REPLAY"
+            self._persist_early_diagnostic(
+                source_report_id=row["source_report_id"],
+                signal_session=row["signal_session"],
+                report_as_of=row["report_as_of"],
+                strategy_id=str(row["strategy_id"]),
+                strategy_version=str(row["strategy_version"]),
+                base_parameter_hash=str(row["parameter_hash"]),
+                assessment=early_assessment.evidence_value(),
+            )
+        else:
             return None
         prior_parameter_trials = _prior_parameter_trial_evidence(
-            row["prior_parameter_trials"]
+            row["prior_parameter_trials"],
+            current_generation_cutoff=row["signal_session"],
         )
         return HypothesisInput(
             source_report_id=row["source_report_id"],
@@ -321,26 +419,125 @@ class PostgresHypothesisRepository:
             evidence={
                 "advisor_report": report_value,
                 "deterministic_sample_gate": {
-                    "mode": (
-                        "ELAPSED_EVIDENCE"
-                        if elapsed_gate
-                        else "SIGNAL_STARVATION_REPLAY"
-                    ),
+                    "mode": evidence_mode,
                     "elapsed_sample_sufficient": elapsed_gate,
                     "complete_252_session_symbols": history_symbols,
                     "shadow_outcomes": int(row["shadow_outcomes"]),
                     "starvation_assessment": starvation_assessment.evidence_value(),
+                    "early_diagnostic_assessment": early_assessment.evidence_value(),
+                    "execution_starvation_assessment": execution_assessment,
                     "historical_replay_required": not elapsed_gate,
                     "tried_parameter_hashes": [
                         item["parameter_hash"] for item in prior_parameter_trials
                     ],
                     "prior_parameter_trials": prior_parameter_trials,
+                    "valid_trial_count": sum(
+                        bool(item["trial_attempted"]) and item["same_generation"] is True
+                        for item in prior_parameter_trials
+                    ),
                     "proposal_only": True,
                     "paper_authority": False,
                     "live_authority": False,
                 },
             },
         )
+
+    def _execution_diagnostic_assessment(
+        self,
+        *,
+        strategy_id: str,
+        strategy_version: str,
+        signal_session: object,
+    ) -> dict[str, object] | None:
+        with self._factory() as session:
+            row = (
+                session.execute(
+                    text(
+                        """
+                        SELECT assessment.id, assessment.window_ended_on,
+                               assessment.window_sessions, assessment.status,
+                               assessment.reason_codes, assessment.metrics,
+                               assessment.source_plan_hashes,
+                               assessment.source_bucket_hashes,
+                               assessment.source_activity_hashes,
+                               assessment.evidence_hash, assessment.complete,
+                               assessment.promotable, assessment.paper_authority,
+                               assessment.live_authority, assessment.created_at
+                        FROM paper_execution_starvation_assessments assessment
+                        WHERE assessment.strategy_id = :strategy_id
+                          AND assessment.strategy_version = :strategy_version
+                          AND assessment.window_ended_on = :signal_session
+                          AND assessment.status IN (
+                              'DAY5_DIAGNOSTIC', 'DAY10_STARVATION'
+                          )
+                          AND assessment.complete = true
+                          AND assessment.promotable = false
+                          AND assessment.paper_authority = false
+                          AND assessment.live_authority = false
+                        ORDER BY assessment.window_sessions DESC,
+                                 assessment.created_at DESC, assessment.id DESC
+                        LIMIT 1
+                        """
+                    ),
+                    {
+                        "strategy_id": strategy_id,
+                        "strategy_version": strategy_version,
+                        "signal_session": signal_session,
+                    },
+                )
+                .mappings()
+                .one_or_none()
+            )
+        return None if row is None else dict(row)
+
+    def _persist_early_diagnostic(
+        self,
+        *,
+        source_report_id: uuid.UUID,
+        signal_session: object,
+        report_as_of: datetime,
+        strategy_id: str,
+        strategy_version: str,
+        base_parameter_hash: str,
+        assessment: Mapping[str, object],
+    ) -> None:
+        identity = f"{strategy_id}:{strategy_version}:{base_parameter_hash}"
+        idempotency_key = f"early-diagnostic-replay:{_hash_json(identity)}"
+        with self._factory.begin() as session:
+            session.execute(
+                text(
+                    """
+                    INSERT INTO audit_events
+                      (id, actor, action, entity_type, entity_id, event_data,
+                       occurred_at, idempotency_key)
+                    VALUES
+                      (:id, 'system:deterministic-governor',
+                       'EARLY_DIAGNOSTIC_REPLAY', 'advisor_report',
+                       :entity_id, CAST(:event_data AS jsonb), :occurred_at,
+                       :idempotency_key)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    """
+                ),
+                {
+                    "id": uuid.uuid5(GOVERNANCE_NAMESPACE, idempotency_key),
+                    "entity_id": source_report_id,
+                    "event_data": _json(
+                        {
+                            "signal_session": str(signal_session),
+                            "strategy_id": strategy_id,
+                            "strategy_version": strategy_version,
+                            "base_parameter_hash": base_parameter_hash,
+                            "evidence_mode": "EARLY_DIAGNOSTIC_REPLAY",
+                            "assessment": dict(assessment),
+                            "promotable": False,
+                            "paper_authority": False,
+                            "live_authority": False,
+                        }
+                    ),
+                    "occurred_at": report_as_of.astimezone(UTC),
+                    "idempotency_key": idempotency_key,
+                },
+            )
 
     def persist(
         self,
@@ -361,14 +558,33 @@ class PostgresHypothesisRepository:
         ):
             raise ValueError("Hypothesis identity does not match its immutable source.")
         hypothesis_value = hypothesis.evidence_value()
+        deterministic_gate = source.evidence.get("deterministic_sample_gate")
+        if not isinstance(deterministic_gate, Mapping) or deterministic_gate.get("mode") not in {
+            "ELAPSED_EVIDENCE",
+            "EARLY_DIAGNOSTIC_REPLAY",
+            "EXECUTION_DIAGNOSTIC_REPLAY",
+            "SIGNAL_STARVATION_REPLAY",
+        }:
+            raise ValueError("Hypothesis deterministic evidence mode is invalid.")
+        execution_assessment = deterministic_gate.get("execution_starvation_assessment")
+        execution_evidence_hash: str | None = None
+        if deterministic_gate["mode"] == "EXECUTION_DIAGNOSTIC_REPLAY":
+            if not isinstance(execution_assessment, Mapping):
+                raise ValueError("Execution diagnostic evidence is unavailable.")
+            candidate_hash = execution_assessment.get("evidence_hash")
+            if (
+                not isinstance(candidate_hash, str)
+                or len(candidate_hash) != 64
+                or any(character not in "0123456789abcdef" for character in candidate_hash)
+            ):
+                raise ValueError("Execution diagnostic evidence hash is invalid.")
+            execution_evidence_hash = candidate_hash
         hypothesis_hash = hypothesis.hypothesis_hash
         hypothesis_id = uuid.uuid5(GOVERNANCE_NAMESPACE, f"hypothesis:{hypothesis_hash}")
         occurred_at = created_at.astimezone(UTC)
         with self._factory.begin() as session:
             session.execute(
-                text(
-                    "SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"
-                ),
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:identity, 0))"),
                 {
                     "identity": (
                         f"strategy-hypothesis-parameters:{hypothesis.base_strategy_id}:"
@@ -471,6 +687,9 @@ class PostgresHypothesisRepository:
                             "base_strategy_id": hypothesis.base_strategy_id,
                             "base_strategy_version": hypothesis.base_strategy_version,
                             "changed_fields": [change.field for change in hypothesis.changes],
+                            "evidence_mode": deterministic_gate["mode"],
+                            "deterministic_gate_hash": _hash_json(deterministic_gate),
+                            "execution_starvation_evidence_hash": execution_evidence_hash,
                             "executable": False,
                         }
                     ),
@@ -521,9 +740,7 @@ def run_hypothesis_cycle(
                 prompt_version=HYPOTHESIS_PROMPT_VERSION,
                 created_at=now,
             )
-            return HypothesisCycleResult(
-                "IDLE", ("HYPOTHESIS_PARAMETERS_ALREADY_TRIED",)
-            )
+            return HypothesisCycleResult("IDLE", ("HYPOTHESIS_PARAMETERS_ALREADY_TRIED",))
         created = repository.persist(
             source=source,
             hypothesis=hypothesis,
@@ -623,7 +840,9 @@ def _json(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
 
 
-def _prior_parameter_trial_evidence(value: object) -> list[dict[str, object]]:
+def _prior_parameter_trial_evidence(
+    value: object, *, current_generation_cutoff: object
+) -> list[dict[str, object]]:
     if not isinstance(value, list):
         raise RuntimeError("Prior strategy trial evidence is invalid.")
     evidence: list[dict[str, object]] = []
@@ -635,27 +854,36 @@ def _prior_parameter_trial_evidence(value: object) -> list[dict[str, object]]:
         parameter_hash = parameters.parameter_hash
         if parameter_hash in seen:
             continue
-        trial_status = item.get("trial_status")
-        trial_reasons = item.get("trial_reason_codes")
-        if trial_status is not None and not isinstance(trial_status, str):
-            raise RuntimeError("Prior strategy trial status is invalid.")
-        if trial_reasons is not None and (
-            not isinstance(trial_reasons, list)
-            or any(not isinstance(reason, str) for reason in trial_reasons)
-        ):
-            raise RuntimeError("Prior strategy trial reasons are invalid.")
+        trial_attempted = item.get("trial_attempted")
+        if not isinstance(trial_attempted, bool):
+            raise RuntimeError("Prior strategy trial attempt evidence is invalid.")
+        cutoff = item.get("data_cutoff")
+        same_generation = cutoff is not None and str(cutoff) == str(current_generation_cutoff)
         seen.add(parameter_hash)
-        evidence.append(
-            {
-                "parameter_hash": parameter_hash,
-                "parameters": parameters.as_json_value(),
-                "trial_status": trial_status,
-                "trial_reason_codes": trial_reasons or [],
-                "data_cutoff": (
-                    None if item.get("data_cutoff") is None else str(item["data_cutoff"])
-                ),
-            }
-        )
+        trial_evidence: dict[str, object] = {
+            "parameter_hash": parameter_hash,
+            "parameters": parameters.as_json_value(),
+            "trial_attempted": trial_attempted,
+            "same_generation": same_generation,
+        }
+        if trial_attempted and not same_generation:
+            status = item.get("trial_status")
+            reasons = item.get("trial_reason_codes")
+            if (
+                not isinstance(status, str)
+                or not isinstance(reasons, list)
+                or any(not isinstance(reason, str) for reason in reasons)
+            ):
+                raise RuntimeError("Prior strategy trial verdict is invalid.")
+            trial_evidence.update(
+                {
+                    "prior_generation_status": status,
+                    "prior_generation_reason_codes": reasons,
+                }
+            )
+        # Same-generation holdout status, reasons, metrics, and cutoff never
+        # cross the OpenAI parameter-selection boundary.
+        evidence.append(trial_evidence)
     return evidence
 
 
@@ -667,9 +895,11 @@ def _append_duplicate_suppression(
     prompt_version: str,
     created_at: datetime,
 ) -> None:
-    idempotency_key = (
-        f"strategy-hypothesis-duplicate:{source.source_report_id}:{prompt_version}"
+    deterministic_gate = source.evidence.get("deterministic_sample_gate")
+    evidence_mode = (
+        deterministic_gate.get("mode") if isinstance(deterministic_gate, Mapping) else None
     )
+    idempotency_key = f"strategy-hypothesis-duplicate:{source.source_report_id}:{prompt_version}"
     session.execute(
         text(
             """
@@ -693,6 +923,7 @@ def _append_duplicate_suppression(
                     "base_strategy_id": source.base_strategy_id,
                     "base_strategy_version": source.base_strategy_version,
                     "base_parameter_hash": source.base_parameter_hash,
+                    "evidence_mode": evidence_mode,
                     "proposed_parameter_hash": hypothesis.parameters.parameter_hash,
                     "response_id": hypothesis.response_id,
                     "model": hypothesis.model,

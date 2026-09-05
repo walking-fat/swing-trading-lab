@@ -21,6 +21,8 @@ coverage/
 
 # Runtime data and logs
 data/
+backups/
+*.dump
 *.parquet
 *.log
 .coverage

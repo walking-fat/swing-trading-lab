@@ -1,22 +1,30 @@
 from __future__ import annotations
 
+import os
 import smtplib
 import uuid
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
+from swing_trading_assistant.execution_starvation import PostgresExecutionDiagnosticFailureSink
 from swing_trading_assistant.notifier import (
     EMAIL_SUBJECT_PREFIX,
     PendingNotification,
+    PostgresNotificationRepository,
     SmtpEmailSender,
     _render_email_html,
     render_advisor_email,
+    render_evidence_failure_email,
+    render_execution_starvation_email,
     render_paper_exit_email,
     render_paper_intent_email,
     render_strategy_activation_email,
+    render_strategy_diagnostic_email,
     run_notification_cycle,
 )
 from swing_trading_assistant.recommendations import (
@@ -24,6 +32,65 @@ from swing_trading_assistant.recommendations import (
     parse_recommendation_snapshot,
     recommendation_snapshot_is_current,
 )
+
+
+def test_evidence_failure_email_is_sanitized_and_not_an_execution_instruction() -> None:
+    facts = {
+        "failure_code": "SHADOW_OBSERVATION_FAILED",
+        "promotable": False, "paper_authority": False, "live_authority": False,
+    }
+    row = {"occurred_at": datetime(2050, 1, 1, tzinfo=UTC), "event_data": facts}
+    subject, body, priority = render_evidence_failure_email(row)
+    assert subject.startswith("[Swing Paper]")
+    assert priority == "P1"
+    assert "does not by itself stop trading" in body
+    assert "cannot qualify a Challenger" in body
+    assert "once per UTC day" in body
+    for invalid in ("secret@email", "provider error: sk-private", "x\nInjected", ""):
+        with pytest.raises(ValueError):
+            render_evidence_failure_email({**row, "event_data": {**facts, "failure_code": invalid}})
+    with pytest.raises(ValueError):
+        render_evidence_failure_email({**row, "event_data": {**facts, "promotable": True}})
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires migrated local PostgreSQL",
+)
+def test_evidence_failure_audit_enqueues_once_per_code_per_utc_day() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection:
+            outer = connection.begin()
+            try:
+                factory = sessionmaker(
+                    bind=connection, class_=Session,
+                    join_transaction_mode="create_savepoint",
+                )
+                start = datetime(2050, 1, 1, tzinfo=UTC)
+                sink = PostgresExecutionDiagnosticFailureSink(factory)
+                code = f"SHADOW_TEST_{uuid.uuid4().hex.upper()}".ljust(96, "X")
+                for elapsed in (0, 1, 25):
+                    sink.record(failure_code=code, observed_at=start + timedelta(hours=elapsed))
+                repository = PostgresNotificationRepository(factory)
+                args = {
+                    "recipient_hash": "d" * 64,
+                    "not_before": start,
+                    "now": start + timedelta(hours=26),
+                }
+                assert repository.enqueue_strategy_diagnostics(**args) == 2  # type: ignore[arg-type]
+                assert repository.enqueue_strategy_diagnostics(**args) == 0  # type: ignore[arg-type]
+                rows = connection.execute(text(
+                    "SELECT priority, subject, body FROM notification_outbox "
+                    "WHERE subject LIKE :subject ORDER BY created_at, id"
+                ), {"subject": f"%{code}"}).mappings().all()
+                assert len(rows) == 2
+                assert all(row["priority"] == "P1" for row in rows)
+                assert all(str(row["subject"]).startswith("[Swing Paper]") for row in rows)
+            finally:
+                outer.rollback()
+    finally:
+        engine.dispose()
 
 
 def _notification_facts() -> dict[str, object]:
@@ -53,6 +120,8 @@ class _Repository:
         self.pending = pending
         self.enqueued = False
         self.paper_enqueued = False
+        self.diagnostics_enqueued = False
+        self.execution_starvation_enqueued = False
         self.sent = False
         self.failed: str | None = None
 
@@ -84,6 +153,24 @@ class _Repository:
         assert len(recipient_hash) == 64
         assert not_before.tzinfo is not None
         assert now.tzinfo is not None
+        return 0
+
+    def enqueue_strategy_diagnostics(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        assert len(recipient_hash) == 64
+        assert not_before.tzinfo is not None
+        assert now.tzinfo is not None
+        self.diagnostics_enqueued = True
+        return 0
+
+    def enqueue_execution_starvation_assessments(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        assert len(recipient_hash) == 64
+        assert not_before.tzinfo is not None
+        assert now.tzinfo is not None
+        self.execution_starvation_enqueued = True
         return 0
 
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None:
@@ -157,7 +244,70 @@ def test_notification_cycle_enqueues_and_sends_one_claim() -> None:
     assert repository.sent
     assert repository.failed is None
     assert repository.paper_enqueued
+    assert repository.diagnostics_enqueued
+    assert repository.execution_starvation_enqueued
     assert sender.messages == [("subject", "body")]
+
+
+def test_early_strategy_diagnostic_is_visible_but_non_promotable() -> None:
+    subject, body, priority = render_strategy_diagnostic_email(
+        {
+            "occurred_at": datetime(2042, 1, 6, tzinfo=UTC),
+            "event_data": {
+                "signal_session": "2042-01-06",
+                "strategy_id": "champion-v1",
+                "strategy_version": "1.3.0",
+                "evidence_mode": "EARLY_DIAGNOSTIC_REPLAY",
+                "assessment": {
+                    "status": "READY",
+                    "reason_codes": [],
+                    "minimum_sessions": 5,
+                    "promotable": False,
+                    "window": {
+                        "closed_market_sessions": 5,
+                        "fully_evaluated_sessions": 5,
+                        "latest_session_matches_report": True,
+                        "candidate_evaluations": 0,
+                        "quarantined_evaluations": 0,
+                        "published_plans": 0,
+                    },
+                },
+                "promotable": False,
+                "paper_authority": False,
+                "live_authority": False,
+            },
+        }
+    )
+
+    assert subject == "[Swing Paper] Early strategy diagnostic — 2042-01-06"
+    assert priority == "P2"
+    assert "exact-100-symbol" in body
+    assert "Promotion authority: DISABLED" in body
+    assert "strict 10-session SIGNAL_STARVATION_REPLAY gate remains unchanged" in body
+    assert "Execution starvation: NOT INFERRED" in body
+
+
+def test_execution_starvation_email_cannot_grant_strategy_authority() -> None:
+    subject, body, priority = render_execution_starvation_email(
+        {
+            "status": "DAY10_STARVATION",
+            "window_sessions": 10,
+            "window_ended_on": date(2042, 1, 10),
+            "strategy_id": "champion-v1",
+            "strategy_version": "1.3.0",
+            "metrics": {"published_plans": 10},
+            "complete": True,
+            "promotable": False,
+            "paper_authority": False,
+            "live_authority": False,
+            "created_at": datetime(2042, 1, 10, 21, 0, tzinfo=UTC),
+        }
+    )
+
+    assert subject == "[Swing Paper] Day 10 Paper execution diagnostic"
+    assert priority == "P1"
+    assert "Promotion authority: DISABLED" in body
+    assert "loosening risk controls" in body
 
 
 def test_smtp_failure_is_bounded_and_journaled_for_retry() -> None:
@@ -211,8 +361,7 @@ def test_missing_owner_artifact_suppresses_model_actions_but_keeps_facts() -> No
     assert "DECISION" in body
     assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert (
-        "Evaluations: 100 total; accepted=4, capacity-skipped=1, "
-        "quarantined=0, rejected=95."
+        "Evaluations: 100 total; accepted=4, capacity-skipped=1, quarantined=0, rejected=95."
     ) in body
     assert "Paper lifecycle: plans=4, entry intents=0, fills=0, closed trades=0." in body
     for injected in (
@@ -227,7 +376,8 @@ def test_missing_owner_artifact_suppresses_model_actions_but_keeps_facts() -> No
         assert injected not in body
     assert "AAA" not in body
     assert "Signal evidence: COLLECTING" in body
-    assert "strict SIGNAL_STARVATION" in body
+    assert "non-promotable early diagnostic" in body
+    assert "strict 10-session SIGNAL_STARVATION" in body
     assert "Execution starvation: NOT_ASSESSABLE" in body
     assert "strategy-conservatism conclusion" in body
     assert "deterministic Paper Governor continues" in body
@@ -300,40 +450,41 @@ def test_advisor_email_uses_deterministic_ranked_manual_recommendations() -> Non
                 "ranking_rule": "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;STRATEGY_PRIORITY;SYMBOL",
                 "real_account_execution": "MANUAL_ONLY",
                 "real_account_sizing": "REFERENCE_ONLY",
-                "items": [{
-                    "rank": 1,
-                    "action": "SELL",
-                    "evidence_status": "VERIFIED",
-                    "evidence_reasons": [],
-                    "symbol": "EXIT",
-                    "rationale": "Paper exit lifecycle requires a manual review.",
-                    "paper_quantity_reference": "5",
-                    "average_entry": "50.25",
-                    "entry_trigger": None,
-                    "maximum_entry": None,
-                    "initial_stop": "47.00",
-                    "valid_from": None,
-                    "expires_at": None,
-                    "plan_id": str(uuid.UUID(int=2)),
-                    "exit_event_id": str(uuid.UUID(int=3)),
-                },
-                {
-                    "rank": 2,
-                    "action": "BUY",
-                    "evidence_status": "VERIFIED",
-                    "evidence_reasons": [],
-                    "symbol": "ENTRY",
-                    "rationale": "Conditional manual buy; no real order is sent.",
-                    "paper_quantity_reference": "10",
-                    "average_entry": None,
-                    "entry_trigger": "100.00",
-                    "maximum_entry": "102.00",
-                    "initial_stop": "95.00",
-                    "valid_from": "2042-01-03T14:45:00Z",
-                    "expires_at": "2042-01-06T20:45:00Z",
-                    "plan_id": str(uuid.UUID(int=4)),
-                    "exit_event_id": None,
-                },
+                "items": [
+                    {
+                        "rank": 1,
+                        "action": "SELL",
+                        "evidence_status": "VERIFIED",
+                        "evidence_reasons": [],
+                        "symbol": "EXIT",
+                        "rationale": "Paper exit lifecycle requires a manual review.",
+                        "paper_quantity_reference": "5",
+                        "average_entry": "50.25",
+                        "entry_trigger": None,
+                        "maximum_entry": None,
+                        "initial_stop": "47.00",
+                        "valid_from": None,
+                        "expires_at": None,
+                        "plan_id": str(uuid.UUID(int=2)),
+                        "exit_event_id": str(uuid.UUID(int=3)),
+                    },
+                    {
+                        "rank": 2,
+                        "action": "BUY",
+                        "evidence_status": "VERIFIED",
+                        "evidence_reasons": [],
+                        "symbol": "ENTRY",
+                        "rationale": "Conditional manual buy; no real order is sent.",
+                        "paper_quantity_reference": "10",
+                        "average_entry": None,
+                        "entry_trigger": "100.00",
+                        "maximum_entry": "102.00",
+                        "initial_stop": "95.00",
+                        "valid_from": "2042-01-03T14:45:00Z",
+                        "expires_at": "2042-01-06T20:45:00Z",
+                        "plan_id": str(uuid.UUID(int=4)),
+                        "exit_event_id": None,
+                    },
                 ],
             },
             "strategy_observations": [],
@@ -400,23 +551,25 @@ def test_advisor_email_downgrades_actionable_items_after_snapshot_expiry() -> No
                 "ranking_rule": "SELL_THEN_BUY_THEN_HOLD_THEN_WATCH;STRATEGY_PRIORITY;SYMBOL",
                 "real_account_execution": "MANUAL_ONLY",
                 "real_account_sizing": "REFERENCE_ONLY",
-                "items": [{
-                    "rank": 1,
-                    "action": "BUY",
-                    "evidence_status": "VERIFIED",
-                    "evidence_reasons": [],
-                    "symbol": "ENTRY",
-                    "rationale": "Conditional buy.",
-                    "paper_quantity_reference": "10",
-                    "average_entry": None,
-                    "entry_trigger": "100.00",
-                    "maximum_entry": "102.00",
-                    "initial_stop": "95.00",
-                    "valid_from": "2042-01-03T14:45:00Z",
-                    "expires_at": "2042-01-06T20:45:00Z",
-                    "plan_id": str(uuid.UUID(int=4)),
-                    "exit_event_id": None,
-                }],
+                "items": [
+                    {
+                        "rank": 1,
+                        "action": "BUY",
+                        "evidence_status": "VERIFIED",
+                        "evidence_reasons": [],
+                        "symbol": "ENTRY",
+                        "rationale": "Conditional buy.",
+                        "paper_quantity_reference": "10",
+                        "average_entry": None,
+                        "entry_trigger": "100.00",
+                        "maximum_entry": "102.00",
+                        "initial_stop": "95.00",
+                        "valid_from": "2042-01-03T14:45:00Z",
+                        "expires_at": "2042-01-06T20:45:00Z",
+                        "plan_id": str(uuid.UUID(int=4)),
+                        "exit_event_id": None,
+                    }
+                ],
             },
             "strategy_observations": ["MODEL_STRATEGY_HOLD with size 88."],
             "risk_observations": ["MODEL_RISK_BUY."],
@@ -448,8 +601,7 @@ def test_advisor_email_downgrades_actionable_items_after_snapshot_expiry() -> No
     assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert "Current Paper evidence could not verify" in body
     assert (
-        "Evaluations: 100 total; accepted=4, capacity-skipped=1, "
-        "quarantined=0, rejected=95."
+        "Evaluations: 100 total; accepted=4, capacity-skipped=1, quarantined=0, rejected=95."
     ) in body
     assert "Paper lifecycle: plans=4, entry intents=0, fills=0, closed trades=0." in body
 
@@ -465,9 +617,7 @@ def test_invalid_owner_artifact_never_falls_back_to_actionable_legacy_digest() -
         "output_tokens": 1,
         "report": {
             "executive_summary": "BUY MODEL_ONLY immediately.",
-            "candidate_notes": [
-                {"symbol": "MODEL_ONLY", "deterministic_status": "ACCEPTED"}
-            ],
+            "candidate_notes": [{"symbol": "MODEL_ONLY", "deterministic_status": "ACCEPTED"}],
             "owner_recommendations": {"schema_version": "invalid"},
             "notification_facts": {"schema_version": "invalid"},
         },
@@ -475,9 +625,7 @@ def test_invalid_owner_artifact_never_falls_back_to_actionable_legacy_digest() -
 
     subject, body = render_advisor_email(row)
 
-    assert subject == (
-        "[Swing Paper] Daily brief — 2042-01-02 — recommendations unavailable"
-    )
+    assert subject == ("[Swing Paper] Daily brief — 2042-01-02 — recommendations unavailable")
     assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert "BUY" not in body
     assert "MODEL_ONLY" not in body
@@ -676,9 +824,20 @@ def test_paper_lifecycle_emails_are_bounded_paper_only_updates() -> None:
     with pytest.raises(ValueError, match="Unsupported Paper intent"):
         render_paper_intent_email({**common, "state": "INVENTED", "reason_code": "NONE"})
     with pytest.raises(ValueError, match="Unsupported Paper exit"):
-        render_paper_exit_email(
-            {**common, "phase": "INVENTED", "discrepancy_codes": []}
-        )
+        render_paper_exit_email({**common, "phase": "INVENTED", "discrepancy_codes": []})
+
+
+@pytest.mark.parametrize("action", ["PROMOTED", "FROZEN", "ROLLED_BACK"])
+def test_shadow_activation_email_names_prospective_not_nomination_evidence(action: str) -> None:
+    _, body, _ = render_strategy_activation_email({
+        "action": action, "version": "paper-shadow", "prior_version": "1.3.0",
+        "reason_codes": [], "occurred_at": datetime(2050, 1, 1, tzinfo=UTC),
+        "trial_hash": "a" * 64, "shadow_evidence_hash": "b" * 64,
+        "paper_authority": action != "FROZEN", "live_authority": False,
+    })
+    assert "Prospective Shadow evidence: " + "b" * 20 in body
+    assert "Trial evidence:" not in body
+    assert "a" * 20 not in body
 
 
 def test_strategy_activation_email_is_paper_only_and_freeze_is_urgent() -> None:

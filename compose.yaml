@@ -34,7 +34,11 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      MASSIVE_API_KEY: ""
       ALPHA_VANTAGE_API_KEY: ""
+      ALPACA_PAPER_API_KEY: ""
+      ALPACA_PAPER_API_SECRET: ""
+      OPENAI_API_KEY: ""
     command: ["alembic", "upgrade", "head"]
     depends_on:
       postgres:
@@ -80,6 +84,7 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      OPENAI_API_KEY: ""
       STRATEGY_HYPOTHESIS_ENABLED: "false"
       STRATEGY_TRIAL_ENABLED: "false"
     command: ["python", "-m", "swing_trading_assistant.worker"]
@@ -100,6 +105,7 @@ services:
       DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
       APP_ENV: development
       ALPHA_VANTAGE_API_KEY: ""
+      OPENAI_API_KEY: ""
       ADVISOR_ANALYSIS_ENABLED: "false"
       STRATEGY_HYPOTHESIS_ENABLED: "false"
       STRATEGY_TRIAL_ENABLED: "false"

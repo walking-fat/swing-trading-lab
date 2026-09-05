@@ -77,6 +77,7 @@ class _Session:
         *,
         actual_positions: dict[str, str] | None = None,
         plan_state: str = "PUBLISHED_NO_SUBMISSION",
+        valid_from: datetime | None = None,
     ) -> None:
         now = datetime(2042, 1, 3, 14, 55, tzinfo=UTC)
         self.results = iter(
@@ -102,7 +103,8 @@ class _Session:
                             "entry_trigger": 100,
                             "maximum_entry": 102,
                             "initial_stop": 95,
-                            "valid_from": datetime(2042, 1, 3, 14, tzinfo=UTC),
+                            "valid_from": valid_from
+                            or datetime(2042, 1, 3, 14, tzinfo=UTC),
                             "expires_at": datetime(2042, 1, 6, 20, tzinfo=UTC),
                             "has_entry_intent": plan_state != "PUBLISHED_NO_SUBMISSION",
                             "exit_event_id": None,
@@ -172,6 +174,43 @@ def test_expired_or_missing_current_evidence_is_non_actionable() -> None:
     assert parse_recommendation_snapshot(expired.as_json_value()) == expired
     assert missing.items[0].action == "WATCH"
     assert "CURRENT_EVIDENCE_NOT_VERIFIED" in missing.items[0].evidence_reasons
+
+
+def test_snapshot_contract_rejects_buy_before_plan_activation_window() -> None:
+    value = _snapshot().model_dump(mode="json")
+    value["items"][0]["valid_from"] = "2042-01-03T14:00:01Z"
+
+    with pytest.raises(
+        RecommendationContractError,
+        match="Owner recommendation snapshot is invalid",
+    ):
+        parse_recommendation_snapshot(value)
+
+
+def test_fresh_checkpoint_revalidates_future_plan_as_watch_without_upgrading_it() -> None:
+    valid_from = datetime(2042, 1, 3, 16, tzinfo=UTC)
+    value = _snapshot().model_dump(mode="json")
+    value["items"][0].update(
+        {
+            "action": "WATCH",
+            "valid_from": valid_from.isoformat(),
+            "rationale": "Plan has not reached its activation window.",
+        }
+    )
+    snapshot = parse_recommendation_snapshot(value)
+    now = datetime(2042, 1, 3, 15, tzinfo=UTC)
+    session = _Session(valid_from=valid_from)
+
+    verified = recommendation_snapshot_is_current(
+        session, snapshot, now=now  # type: ignore[arg-type]
+    )
+    effective = effective_recommendation_snapshot(
+        snapshot, now=now, current_state_verified=verified
+    )
+
+    assert verified is True
+    assert effective.items[0].action == "WATCH"
+    assert effective.items[0].evidence_status == "VERIFIED"
 
 
 def test_expired_watch_only_snapshot_cannot_be_refreshed_by_checkpoint_alone() -> None:

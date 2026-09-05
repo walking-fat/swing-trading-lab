@@ -1,0 +1,1272 @@
+"""Production orchestration for authority-free prospective Shadow programs.
+
+This module deliberately accepts market-data readers and an immutable Shadow
+repository, but no broker execution adapter.  A Shadow cycle can therefore
+reuse the production entry/exit state machines without acquiring the ability
+to submit an order.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import uuid
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
+from typing import Protocol
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
+
+from swing_trading_assistant.execution.paper import (
+    ActivationObservation,
+    PaperExecutionGates,
+)
+from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.persistence import PersistedOutcome
+from swing_trading_assistant.planning import PaperTradePlan, PortfolioSnapshot
+from swing_trading_assistant.portfolio_policy import (
+    PortfolioPolicyEvidence,
+    PortfolioSelectionSeed,
+)
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.providers.alpaca_market_data import (
+    AlpacaActivationSnapshot,
+    AlpacaMarketDataClient,
+    AlpacaMarketDataError,
+)
+from swing_trading_assistant.providers.massive import MassiveClient, MassiveError
+from swing_trading_assistant.strategy.backtest import RESEARCH_STARTING_CAPITAL
+from swing_trading_assistant.strategy.champion_v1 import Evaluation, Regime
+from swing_trading_assistant.strategy.champion_v1.models import (
+    TrendPullbackParameters,
+)
+from swing_trading_assistant.strategy.release import StrategyRelease
+from swing_trading_assistant.strategy.shadow_challenger import (
+    FrozenShadowProgram,
+    ShadowCohort,
+    ShadowCycleCursor,
+    ShadowEvaluation,
+    ShadowLifecycle,
+    ShadowNomination,
+    ShadowOutcome,
+    ShadowPlan,
+    ShadowPlanningCommitments,
+    ShadowPlanningRun,
+    ShadowPlanState,
+    ShadowPromotionAssessment,
+    ShadowPromotionContext,
+    ShadowRawCycleFacts,
+    assess_shadow_promotion,
+    shadow_canonical_json,
+    shadow_evaluation_id,
+    shadow_interval_evidence_hash,
+    shadow_plan_id,
+    shadow_planning_run_id,
+)
+from swing_trading_assistant.workflows.champion_daily import (
+    SENSORS,
+    ChampionDailyWorkflow,
+    DailyBarsSource,
+)
+
+MAX_SHADOW_SYMBOLS_PER_CYCLE = 24
+MAX_SHADOW_PLANS_PER_CYCLE = 48
+MAX_SHADOW_RECEIVE_DELAY = timedelta(seconds=60)
+MAX_SHADOW_PROVIDER_AGE = timedelta(seconds=60)
+CONSOLIDATED_MINUTE_SETTLEMENT_DELAY = timedelta(minutes=16)
+
+
+def _aware(value: datetime, name: str) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError(f"{name} must be timezone-aware.")
+    return value.astimezone(UTC)
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowSourceEvaluation:
+    """Immutable production evaluation that supplied a Shadow plan's bars."""
+
+    evaluation_id: uuid.UUID
+    instrument_id: uuid.UUID
+    decision_hash: str
+
+    def __post_init__(self) -> None:
+        if self.evaluation_id.int == 0 or self.instrument_id.int == 0:
+            raise ValueError("Shadow source evaluation id cannot be nil.")
+        if len(self.decision_hash) != 64 or any(
+            value not in "0123456789abcdef" for value in self.decision_hash
+        ):
+            raise ValueError("Shadow source evaluation hash must be SHA-256.")
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowClosePlanInputs:
+    source: DailyBarsSource
+    base_release: StrategyRelease
+    symbols: tuple[str, ...]
+    universe_version: str
+    universe_buckets: Mapping[str, str]
+    universe_release_hash: str
+    source_evaluations: Mapping[str, ShadowSourceEvaluation]
+    history_sessions: tuple[MarketSession, ...]
+    activation_sessions: tuple[MarketSession, MarketSession]
+    portfolio: PortfolioSnapshot
+    now: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowClosePlanResult:
+    status: str
+    base_plans: int = 0
+    challenger_plans: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowWorkerEvidence:
+    """Exact global broker/reconciliation facts from the current preflight."""
+
+    account_complete: bool
+    account_eligible: bool
+    reconciliation_complete: bool
+    reconciliation_clear: bool
+    bootstrap_clear: bool
+    cash_eligible: bool
+    exposure_eligible: bool
+    broker_policy_eligible: bool
+    kill_switch_engaged: bool
+    checkpoint_hash: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowPlanCycleContext:
+    """Candidate-specific facts resolved from authoritative providers/storage."""
+
+    market_session: date
+    regular_window_started_at: datetime
+    regular_window_ended_at: datetime
+    data_eligible: bool
+    event_eligible: bool
+    research_eligible: bool
+    cash_eligible: bool
+    exposure_eligible: bool
+    event_snapshot_current: bool
+    mandatory_event_exit_due: bool
+
+    def __post_init__(self) -> None:
+        start = _aware(self.regular_window_started_at, "regular_window_started_at")
+        end = _aware(self.regular_window_ended_at, "regular_window_ended_at")
+        if start >= end:
+            raise ValueError("Shadow plan cycle context is invalid.")
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowObservationCycleResult:
+    status: str
+    observed: int = 0
+    pending: int = 0
+
+
+class ShadowIntervalEvidenceError(RuntimeError):
+    """A redacted, retryable interval-evidence read failure."""
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowIntervalEvidence:
+    """Provider-attributed interval facts ending at one historical cutoff."""
+
+    snapshot: AlpacaActivationSnapshot
+    cutoff_at: datetime
+    started_at: datetime
+    low_trade: Decimal
+    min_ask: Decimal
+    min_ask_at: datetime
+    provider: str
+    feed: str
+    market_coverage: str
+    page_hashes: tuple[str, ...]
+    event_hashes: tuple[str, ...]
+    event_count: int
+    evidence_hash: str
+
+
+class ShadowRepository(Protocol):
+    def next_nomination(self, *, now: datetime) -> ShadowNomination | None: ...
+
+    def nominate_program(
+        self, nomination: ShadowNomination
+    ) -> FrozenShadowProgram | None: ...
+
+    def active_program(self) -> FrozenShadowProgram | None: ...
+
+    def append_plan(self, plan: ShadowPlan, *, created_at: datetime) -> bool: ...
+
+    def persist_planning_batch(
+        self,
+        *,
+        run: ShadowPlanningRun,
+        evaluations: tuple[ShadowEvaluation, ...],
+        plans: tuple[ShadowPlan, ...],
+        created_at: datetime,
+    ) -> bool: ...
+
+    def planning_commitments(
+        self,
+        *,
+        program_id: uuid.UUID,
+        cohort: ShadowCohort,
+        signal_session: date,
+        as_of: datetime,
+    ) -> ShadowPlanningCommitments: ...
+
+    def pending_plans(self, *, now: datetime) -> tuple[ShadowPlan, ...]: ...
+
+    def pending_plan_cursors(self, *, now: datetime) -> tuple[ShadowCycleCursor, ...]: ...
+
+    def expire_waiting_plans(self, *, now: datetime) -> int: ...
+
+    def append_cycle_facts(
+        self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
+    ) -> ShadowLifecycle: ...
+
+    def assessment_input(
+        self, *, program_id: uuid.UUID, now: datetime
+    ) -> tuple[tuple[ShadowOutcome, ...], ShadowPromotionContext] | None: ...
+
+    def persist_assessment(self, assessment: ShadowPromotionAssessment) -> bool: ...
+
+
+class ShadowPlanContextSource(Protocol):
+    def context_for_plan(
+        self, *, plan: ShadowPlan, now: datetime
+    ) -> ShadowPlanCycleContext | None: ...
+
+
+class ShadowBatchQuoteSource(Protocol):
+    def activation_snapshots(
+        self, symbols: Sequence[str]
+    ) -> dict[str, AlpacaActivationSnapshot]: ...
+
+
+class ShadowIntervalSource(Protocol):
+    def interval_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        context: ShadowPlanCycleContext,
+        observed_until: datetime,
+    ) -> ShadowIntervalEvidence | None: ...
+
+
+class ProviderShadowIntervalSource:
+    """Build bounded, source-bound interval evidence from read-only providers."""
+
+    def __init__(
+        self,
+        *,
+        alpaca: AlpacaMarketDataClient,
+        massive: MassiveClient,
+        consolidated_settlement_delay: timedelta = CONSOLIDATED_MINUTE_SETTLEMENT_DELAY,
+    ) -> None:
+        if not timedelta(minutes=1) <= consolidated_settlement_delay <= timedelta(
+            minutes=30
+        ):
+            raise ValueError("Shadow consolidated settlement delay is invalid.")
+        self._alpaca = alpaca
+        self._massive = massive
+        self._settlement_delay = consolidated_settlement_delay
+
+    def interval_evidence(
+        self,
+        *,
+        cursor: ShadowCycleCursor,
+        context: ShadowPlanCycleContext,
+        observed_until: datetime,
+    ) -> ShadowIntervalEvidence | None:
+        observed = _aware(observed_until, "observed_until")
+        lifecycle = cursor.lifecycle
+        if lifecycle.state not in {
+            ShadowPlanState.ENTRY_PENDING,
+            ShadowPlanState.OPEN,
+            ShadowPlanState.REDUCED,
+        }:
+            return None
+        if (
+            lifecycle.last_evidence_cutoff_at is not None
+            and lifecycle.last_evidence_cutoff_at.date() == context.market_session
+        ):
+            started_at = lifecycle.last_evidence_cutoff_at
+        else:
+            started_at = context.regular_window_started_at
+        is_position = lifecycle.state in {
+            ShadowPlanState.OPEN,
+            ShadowPlanState.REDUCED,
+        }
+        ended_at = (
+            _completed_minute_boundary(observed - self._settlement_delay)
+            if is_position
+            else min(observed, context.regular_window_ended_at)
+        )
+        ended_at = min(ended_at, context.regular_window_ended_at)
+        if ended_at <= started_at:
+            return None
+        symbol = cursor.plan.paper_plan.symbol
+        try:
+            trades = self._alpaca.interval_trades(
+                (symbol,), start=started_at, end=ended_at
+            )
+            quotes = self._alpaca.interval_quotes(
+                (symbol,), start=started_at, end=ended_at
+            )
+        except (AlpacaMarketDataError, ValueError) as error:
+            raise ShadowIntervalEvidenceError(
+                "Shadow Alpaca interval evidence is unavailable."
+            ) from error
+        symbol_trades = trades.trades[symbol]
+        symbol_quotes = quotes.quotes[symbol]
+        if not symbol_trades or not symbol_quotes:
+            return None
+        latest_trade = symbol_trades[-1]
+        latest_quote = symbol_quotes[-1]
+        min_ask_quote = min(symbol_quotes, key=lambda item: (item.ask, item.quote_at))
+        low_trade = min(item.price for item in symbol_trades)
+        provider = "ALPACA_MARKET_DATA"
+        feed = trades.feed
+        market_coverage = "IEX" if trades.feed == "iex" else "CONSOLIDATED"
+        page_hashes = (*trades.page_hashes, *quotes.page_hashes)
+        event_hashes: tuple[str, ...] = (
+            _canonical_hash({"kind": "TRADES", "source_hash": trades.source_hash}),
+            _canonical_hash({"kind": "QUOTES", "source_hash": quotes.source_hash}),
+        )
+        event_count = len(symbol_trades) + len(symbol_quotes)
+        if is_position:
+            # Query complete minute envelopes ending before the settled cutoff.
+            # The first envelope may include pre-interval trades and therefore
+            # only makes the synthetic Challenger result more conservative.
+            try:
+                minute = self._massive.minute_bars_response(
+                    symbol,
+                    start=started_at.replace(second=0, microsecond=0),
+                    end=ended_at - timedelta(milliseconds=1),
+                )
+            except (MassiveError, ValueError) as error:
+                raise ShadowIntervalEvidenceError(
+                    "Shadow consolidated minute evidence is unavailable."
+                ) from error
+            expected_minutes = _minute_starts(started_at, ended_at)
+            actual_minutes = tuple(item.started_at for item in minute.bars)
+            if actual_minutes != expected_minutes:
+                # Massive legitimately omits no-trade minutes; without a
+                # consolidated quote/tick entitlement that gap is unprovable.
+                return None
+            low_trade = min(item.low for item in minute.bars)
+            provider = "ALPACA_MARKET_DATA+MASSIVE"
+            feed = f"{trades.feed}+massive-consolidated-minute"
+            market_coverage = "CONSOLIDATED_MINUTE"
+            page_hashes = (*page_hashes, minute.response_hash)
+            event_hashes = (
+                *event_hashes,
+                _canonical_hash(
+                    {"kind": "CONSOLIDATED_MINUTE", "source_hash": minute.source_hash}
+                ),
+            )
+            event_count += len(minute.bars)
+        if not 0 < len(page_hashes) <= 48:
+            return None
+        snapshot = AlpacaActivationSnapshot(
+            symbol=symbol,
+            feed=trades.feed,
+            bid=latest_quote.bid,
+            ask=latest_quote.ask,
+            last_trade=latest_trade.price,
+            quote_at=latest_quote.quote_at,
+            trade_at=latest_trade.trade_at,
+            quote_conditions=latest_quote.conditions,
+            trade_conditions=latest_trade.conditions,
+        )
+        evidence_hash = shadow_interval_evidence_hash(
+            provider=provider,
+            feed=feed,
+            market_coverage=market_coverage,
+            requested_start=started_at,
+            requested_end=ended_at,
+            page_hashes=page_hashes,
+            event_hashes=event_hashes,
+            event_count=event_count,
+            low_trade=low_trade,
+            min_ask=min_ask_quote.ask,
+            min_ask_at=min_ask_quote.quote_at,
+        )
+        return ShadowIntervalEvidence(
+            snapshot=snapshot,
+            cutoff_at=ended_at,
+            started_at=started_at,
+            low_trade=low_trade,
+            min_ask=min_ask_quote.ask,
+            min_ask_at=min_ask_quote.quote_at,
+            provider=provider,
+            feed=feed,
+            market_coverage=market_coverage,
+            page_hashes=page_hashes,
+            event_hashes=event_hashes,
+            event_count=event_count,
+            evidence_hash=evidence_hash,
+        )
+
+
+
+def _completed_minute_boundary(value: datetime) -> datetime:
+    current = _aware(value, "minute boundary")
+    return current.replace(second=0, microsecond=0)
+
+
+def _minute_starts(started_at: datetime, ended_at: datetime) -> tuple[datetime, ...]:
+    current = _aware(started_at, "started_at").replace(second=0, microsecond=0)
+    end = _aware(ended_at, "ended_at")
+    values: list[datetime] = []
+    while current < end:
+        values.append(current)
+        current += timedelta(minutes=1)
+    return tuple(values)
+
+
+class PostgresShadowSourceEvaluationReader:
+    """Resolve one exact 100-symbol production release into immutable sources."""
+
+    def __init__(self, factory: sessionmaker[Session]) -> None:
+        self._factory = factory
+
+    def read(
+        self,
+        *,
+        release: StrategyRelease,
+        signal_session: date,
+        universe_version: str,
+        universe_release_hash: str,
+        symbols: tuple[str, ...],
+        universe_buckets: Mapping[str, str],
+    ) -> Mapping[str, ShadowSourceEvaluation] | None:
+        if (
+            len(symbols) != 100
+            or len(set(symbols)) != 100
+            or set(universe_buckets) != set(symbols)
+        ):
+            return None
+        with self._factory.begin() as session:
+            release_rows = tuple(
+                session.execute(
+                    text(
+                        """
+                        SELECT target_size, core_count, dynamic_count,
+                               decision_hash, selection_snapshot,
+                               paper_authority, live_authority, complete
+                        FROM paper_universe_releases
+                        WHERE signal_session=:signal_session
+                          AND decision_hash=:decision_hash
+                        """
+                    ),
+                    {
+                        "signal_session": signal_session,
+                        "decision_hash": universe_release_hash,
+                    },
+                )
+                .mappings()
+                .all()
+            )
+            rows = tuple(
+                session.execute(
+                    text(
+                        """
+                        SELECT evaluation.id, evaluation.instrument_id,
+                               evaluation.decision_hash, evaluation.status,
+                               evaluation.decision_snapshot, instrument.symbol
+                        FROM strategy_evaluations evaluation
+                        JOIN strategy_versions strategy
+                          ON strategy.id=evaluation.strategy_version_id
+                        JOIN instruments instrument
+                          ON instrument.id=evaluation.instrument_id
+                        WHERE strategy.strategy_id=:strategy_id
+                          AND strategy.version=:strategy_version
+                          AND strategy.parameter_hash=:parameter_hash
+                          AND evaluation.signal_session=:signal_session
+                        ORDER BY instrument.symbol
+                        """
+                    ),
+                    {
+                        "strategy_id": release.strategy_id,
+                        "strategy_version": release.version,
+                        "parameter_hash": release.parameter_hash,
+                        "signal_session": signal_session,
+                    },
+                )
+                .mappings()
+                .all()
+            )
+        if len(release_rows) != 1:
+            return None
+        authority = release_rows[0]
+        snapshot = authority["selection_snapshot"]
+        if not isinstance(snapshot, dict):
+            return None
+        members = tuple(snapshot.get("core_symbols", ())) + tuple(
+            item.get("symbol")
+            for item in snapshot.get("dynamic_members", ())
+            if isinstance(item, dict)
+        )
+        if (
+            authority["target_size"] != 100
+            or authority["core_count"] + authority["dynamic_count"] != 100
+            or authority["paper_authority"] is not True
+            or authority["live_authority"] is not False
+            or authority["complete"] is not True
+            or snapshot.get("signal_session") != signal_session.isoformat()
+            or snapshot.get("base_universe_version") is None
+            or set(members) != set(symbols)
+            or len(members) != len(set(members))
+            or len(rows) != 100
+        ):
+            return None
+        result: dict[str, ShadowSourceEvaluation] = {}
+        for row in rows:
+            symbol = str(row["symbol"])
+            decision_snapshot = row["decision_snapshot"]
+            features = (
+                decision_snapshot.get("features")
+                if isinstance(decision_snapshot, dict)
+                else None
+            )
+            universe = features.get("universe") if isinstance(features, dict) else None
+            if (
+                symbol not in universe_buckets
+                or symbol in result
+                or row["status"] == "QUARANTINED"
+                or not isinstance(decision_snapshot, dict)
+                or _canonical_hash(decision_snapshot) != row["decision_hash"]
+                or decision_snapshot.get("strategy_id") != release.strategy_id
+                or decision_snapshot.get("strategy_version") != release.version
+                or decision_snapshot.get("parameter_hash") != release.parameter_hash
+                or not isinstance(universe, dict)
+                or universe.get("version") != universe_version
+                or universe.get("bucket") != universe_buckets[symbol]
+            ):
+                return None
+            result[symbol] = ShadowSourceEvaluation(
+                evaluation_id=row["id"],
+                instrument_id=row["instrument_id"],
+                decision_hash=str(row["decision_hash"]),
+            )
+        return result if set(result) == set(symbols) else None
+
+
+class ShadowClosePlanner:
+    """Create independent BASE and CHALLENGER plans from one daily data cut."""
+
+    def __init__(self, repository: ShadowRepository) -> None:
+        self._repository = repository
+
+    def run(self, inputs: ShadowClosePlanInputs) -> ShadowClosePlanResult:
+        now = _aware(inputs.now, "now")
+        program = self._repository.active_program()
+        if program is None:
+            return ShadowClosePlanResult(status="IDLE")
+        if (
+            inputs.base_release.strategy_id != program.strategy_id
+            or inputs.base_release.version != program.base_strategy_version
+            or inputs.base_release.parameter_hash != program.base_parameter_hash
+            or set(inputs.source_evaluations) != set(inputs.symbols)
+        ):
+            return ShadowClosePlanResult(status="FAILED_CLOSED")
+        signal_session = inputs.history_sessions[-1].session_date
+        if signal_session > program.holdout_planning_ends_on:
+            return ShadowClosePlanResult(status="IDLE")
+
+        challenger_parameters = TrendPullbackParameters.from_mapping(
+            program.challenger_parameters
+        )
+        challenger_release = StrategyRelease(
+            strategy_id=program.strategy_id,
+            version=f"shadow-{program.challenger_parameter_hash[:20]}",
+            parameter_hash=program.challenger_parameter_hash,
+            code_hash=inputs.base_release.code_hash,
+            parameters=challenger_parameters,
+        )
+        counts: dict[ShadowCohort, int] = {}
+        for cohort, release in (
+            (ShadowCohort.BASE, inputs.base_release),
+            (ShadowCohort.CHALLENGER, challenger_release),
+        ):
+            commitments = self._repository.planning_commitments(
+                program_id=program.id,
+                cohort=cohort,
+                signal_session=signal_session,
+                as_of=now,
+            )
+            collector = ShadowPlanningCollector(
+                program=program,
+                cohort=cohort,
+                parameter_hash=release.parameter_hash,
+                source_evaluations=inputs.source_evaluations,
+                universe_buckets=inputs.universe_buckets,
+                universe_release_hash=inputs.universe_release_hash,
+                market_calendar_hash=program.market_calendar_hash,
+                planning_policy_hash=program.planning_policy_hash,
+                commitments=commitments,
+            )
+            summary = ChampionDailyWorkflow(
+                inputs.source, collector, release=release
+            ).run(
+                symbols=inputs.symbols,
+                universe_version=inputs.universe_version,
+                universe_buckets=inputs.universe_buckets,
+                history_sessions=inputs.history_sessions,
+                activation_sessions=inputs.activation_sessions,
+                # Candidate sizing is intentionally fixed to the same research
+                # account used by PLAN_ONLY and replay.  The evolving cohort
+                # ledger constrains acceptance only through the seed below.
+                portfolio=PortfolioSnapshot(
+                    equity=RESEARCH_STARTING_CAPITAL,
+                    settled_unreserved_cash=RESEARCH_STARTING_CAPITAL,
+                ),
+                now=now,
+                portfolio_selection_seed=PortfolioSelectionSeed(
+                    active_plan_count=commitments.active_plan_count,
+                    committed_risk=commitments.committed_risk,
+                    committed_notional=commitments.committed_notional,
+                    equity=commitments.equity,
+                    available_cash=commitments.available_cash,
+                    available_buying_power=commitments.available_buying_power,
+                    policy_evidence=commitments.policy_evidence,
+                ),
+            )
+            if summary.quarantined or summary.submission_attempted:
+                return ShadowClosePlanResult(status="FAILED_CLOSED")
+            ordered_evaluations = tuple(
+                collector.evaluations[symbol]
+                for symbol in sorted(collector.evaluations)
+            )
+            plans = tuple(
+                sorted(collector.plans, key=lambda plan: plan.selection_rank)
+            )
+            run = ShadowPlanningRun(
+                id=shadow_planning_run_id(
+                    program_id=program.id,
+                    cohort=cohort,
+                    signal_session=signal_session,
+                ),
+                program_id=program.id,
+                cohort=cohort,
+                signal_session=signal_session,
+                universe_release_hash=inputs.universe_release_hash,
+                market_calendar_hash=program.market_calendar_hash,
+                planning_policy_hash=program.planning_policy_hash,
+                starting_ledger_hash=commitments.ledger_hash,
+                starting_ledger_snapshot=commitments.ledger_snapshot,
+                sensor_bar_hashes=collector.sensor_bar_hashes,
+                expected_symbols=tuple(sorted(collector.evaluations)),
+                evaluation_hashes=tuple(
+                    evaluation.decision_hash for evaluation in ordered_evaluations
+                ),
+                selected_plan_hashes=tuple(
+                    plan.paper_plan.decision_hash for plan in plans
+                ),
+            )
+            self._repository.persist_planning_batch(
+                run=run,
+                evaluations=ordered_evaluations,
+                plans=plans,
+                created_at=now,
+            )
+            counts[cohort] = len(collector.plans)
+        return ShadowClosePlanResult(
+            status="COMPLETE",
+            base_plans=counts[ShadowCohort.BASE],
+            challenger_plans=counts[ShadowCohort.CHALLENGER],
+        )
+
+
+class PostgresShadowCloseCoordinator:
+    """Join the completed Champion population to one Shadow planning pass."""
+
+    def __init__(
+        self,
+        *,
+        repository: ShadowRepository,
+        sources: PostgresShadowSourceEvaluationReader,
+    ) -> None:
+        self._repository = repository
+        self._planner = ShadowClosePlanner(repository)
+        self._sources = sources
+
+    def run(
+        self,
+        *,
+        source: DailyBarsSource,
+        base_release: StrategyRelease,
+        symbols: tuple[str, ...],
+        universe_version: str,
+        universe_buckets: Mapping[str, str],
+        universe_release_hash: str,
+        history_sessions: tuple[MarketSession, ...],
+        activation_sessions: tuple[MarketSession, MarketSession],
+        now: datetime,
+    ) -> ShadowClosePlanResult:
+        if self._repository.active_program() is None:
+            return ShadowClosePlanResult(status="IDLE")
+        source_evaluations = self._sources.read(
+            release=base_release,
+            signal_session=history_sessions[-1].session_date,
+            universe_version=universe_version,
+            universe_release_hash=universe_release_hash,
+            symbols=symbols,
+            universe_buckets=universe_buckets,
+        )
+        if source_evaluations is None:
+            return ShadowClosePlanResult(status="FAILED_CLOSED")
+        return self._planner.run(
+            ShadowClosePlanInputs(
+                source=source,
+                base_release=base_release,
+                symbols=symbols,
+                universe_version=universe_version,
+                universe_buckets=universe_buckets,
+                universe_release_hash=universe_release_hash,
+                source_evaluations=source_evaluations,
+                history_sessions=history_sessions,
+                activation_sessions=activation_sessions,
+                # The planner ignores actual Champion capital and hydrates each
+                # cohort from its own frozen ledger. A syntactically valid
+                # snapshot is supplied only to keep this boundary explicit.
+                portfolio=PortfolioSnapshot(Decimal("1"), Decimal("0")),
+                now=now,
+            )
+        )
+
+
+class ShadowPlanningCollector:
+    """Non-persisting Champion repository used only to collect selected plans."""
+
+    def __init__(
+        self,
+        *,
+        program: FrozenShadowProgram,
+        cohort: ShadowCohort,
+        parameter_hash: str,
+        source_evaluations: Mapping[str, ShadowSourceEvaluation],
+        universe_buckets: Mapping[str, str],
+        universe_release_hash: str,
+        market_calendar_hash: str,
+        planning_policy_hash: str,
+        commitments: ShadowPlanningCommitments,
+    ) -> None:
+        self._program = program
+        self._cohort = cohort
+        self._parameter_hash = parameter_hash
+        self._source_evaluations = source_evaluations
+        self._universe_buckets = universe_buckets
+        self._universe_release_hash = universe_release_hash
+        self._market_calendar_hash = market_calendar_hash
+        self._planning_policy_hash = planning_policy_hash
+        self._commitments = commitments
+        self.sensor_bar_hashes: dict[str, tuple[str, ...]] = {}
+        self.plans: list[ShadowPlan] = []
+        self.evaluations: dict[str, ShadowEvaluation] = {}
+
+    def has_processed_signal_session(
+        self, *, signal_session: date, symbols: tuple[str, ...]
+    ) -> bool:
+        del signal_session, symbols
+        return False
+
+    def persist_sensor_data(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        recorded_at: datetime,
+    ) -> bool:
+        del sessions, provider_response, recorded_at
+        normalized = symbol.strip().upper()
+        if normalized not in SENSORS or normalized in self.sensor_bar_hashes:
+            return False
+        hashes = tuple(item.raw_content_hash for item in bars)
+        if len(hashes) != 252:
+            return False
+        self.sensor_bar_hashes[normalized] = hashes
+        return True
+
+    def persist_outcome(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        evaluation: Evaluation,
+        regime: Regime,
+        evaluation_status: str,
+        plan: PaperTradePlan | None,
+        recorded_at: datetime,
+    ) -> PersistedOutcome:
+        signal_session = sessions[-1].session_date
+        del provider_response, recorded_at
+        source = self._source_evaluations[symbol]
+        source_bar_hashes = tuple(item.raw_content_hash for item in bars)
+        input_hash = _canonical_hash(
+            {
+                "schema_version": "prospective-shadow-input-v1",
+                "program_hash": self._program.program_hash,
+                "cohort": self._cohort.value,
+                "parameter_hash": self._parameter_hash,
+                "symbol": symbol,
+                "signal_session": signal_session,
+                "effective_regime": regime.value,
+                "source_bar_hashes": source_bar_hashes,
+                "universe_release_hash": self._universe_release_hash,
+                "market_calendar_hash": self._market_calendar_hash,
+            }
+        )
+        policy_evidence = PortfolioPolicyEvidence(
+            symbol=symbol,
+            bucket=self._universe_buckets[symbol],
+            sessions=tuple(item.bar.session.isoformat() for item in bars),
+            closes=tuple(item.bar.close for item in bars),
+            bar_content_hashes=source_bar_hashes,
+        )
+        selection = evaluation.decision_snapshot.get("portfolio_selection")
+        if selection is None and evaluation.candidate is None and plan is None:
+            selection = {
+                "selected": False,
+                "selection_rank": None,
+                "reason_codes": [],
+                "pairwise_correlations": {},
+            }
+        if not isinstance(selection, dict):
+            raise ValueError("Shadow evaluation lacks portfolio selection evidence.")
+        selected = selection.get("selected") is True
+        selection_rank = selection.get("selection_rank")
+        reason_codes = selection.get("reason_codes")
+        if (
+            selected != (plan is not None)
+            or (selected and (type(selection_rank) is not int or selection_rank <= 0))
+            or (not selected and selection_rank is not None)
+            or not isinstance(reason_codes, list)
+            or any(not isinstance(value, str) or not value for value in reason_codes)
+        ):
+            raise ValueError("Shadow portfolio selection evidence is inconsistent.")
+        decision_snapshot: dict[str, object] = {
+            "schema_version": "prospective-shadow-evaluation-v1",
+            "program_hash": self._program.program_hash,
+            "cohort": self._cohort.value,
+            "parameter_hash": self._parameter_hash,
+            "symbol": symbol,
+            "signal_session": signal_session.isoformat(),
+            "status": evaluation_status,
+            "effective_regime": regime.value,
+            "input_hash": input_hash,
+            "source_strategy_evaluation": {
+                "id": str(source.evaluation_id),
+                "decision_hash": source.decision_hash,
+            },
+            "source_bar_hashes": list(source_bar_hashes),
+            "universe_release_hash": self._universe_release_hash,
+            "market_calendar_hash": self._market_calendar_hash,
+            "planning_policy_hash": self._planning_policy_hash,
+            "evaluation": asdict(evaluation),
+            "shadow_portfolio_selection": {
+                "starting_ledger_hash": self._commitments.ledger_hash,
+                "selected": selected,
+                "selection_rank": selection_rank,
+                "reason_codes": reason_codes,
+                "pairwise_correlations": selection.get("pairwise_correlations", {}),
+            },
+        }
+        decision_hash = _canonical_hash(decision_snapshot)
+        evaluation_id = shadow_evaluation_id(
+            program_id=self._program.id,
+            cohort=self._cohort,
+            instrument_id=source.instrument_id,
+            signal_session=signal_session,
+        )
+        shadow_evaluation = ShadowEvaluation(
+            id=evaluation_id,
+            program_id=self._program.id,
+            cohort=self._cohort,
+            instrument_id=source.instrument_id,
+            symbol=symbol,
+            signal_session=signal_session,
+            parameter_hash=self._parameter_hash,
+            input_hash=input_hash,
+            decision_hash=decision_hash,
+            status=evaluation_status,
+            decision_snapshot=decision_snapshot,
+            source_bar_hashes=source_bar_hashes,
+            universe_release_hash=self._universe_release_hash,
+            market_calendar_hash=self._market_calendar_hash,
+        )
+        self.evaluations[symbol] = shadow_evaluation
+        if plan is not None:
+            assert isinstance(selection_rank, int)
+            self.plans.append(
+                ShadowPlan(
+                    id=shadow_plan_id(
+                        program_id=self._program.id,
+                        cohort=self._cohort,
+                        decision_hash=plan.decision_hash,
+                    ),
+                    program=self._program,
+                    cohort=self._cohort,
+                    parameter_hash=self._parameter_hash,
+                    signal_session=signal_session,
+                    selection_rank=selection_rank,
+                    paper_plan=plan,
+                    source_evaluation_id=evaluation_id,
+                    source_evaluation_hash=decision_hash,
+                    universe_release_hash=self._universe_release_hash,
+                    market_calendar_hash=self._market_calendar_hash,
+                    planning_policy_hash=self._planning_policy_hash,
+                    portfolio_policy_evidence=policy_evidence,
+                )
+            )
+        return PersistedOutcome(
+            evaluation_id=evaluation_id,
+            signal_id=None,
+            trade_plan_id=None,
+            created_evaluation=False,
+            created_plan=False,
+        )
+
+    def persist_matured_shadow_outcomes(self, *, recorded_at: datetime) -> int:
+        del recorded_at
+        return 0
+
+
+def _canonical_hash(value: object) -> str:
+    return hashlib.sha256(shadow_canonical_json(value).encode()).hexdigest()
+
+
+class ShadowObservationRunner:
+    """Collect ordered counterfactual evidence; never submit broker orders."""
+
+    def __init__(
+        self,
+        *,
+        repository: ShadowRepository,
+        contexts: ShadowPlanContextSource,
+        quotes: ShadowBatchQuoteSource,
+        intervals: ShadowIntervalSource | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._repository = repository
+        self._contexts = contexts
+        self._quotes = quotes
+        self._intervals = intervals
+        self._clock = clock
+
+    def run(
+        self, *, now: datetime, worker: ShadowWorkerEvidence
+    ) -> ShadowObservationCycleResult:
+        started_at = _aware(now, "now")
+        cursors = self._repository.pending_plan_cursors(now=started_at)
+        if not cursors:
+            return ShadowObservationCycleResult(status="IDLE")
+        if len(cursors) > MAX_SHADOW_PLANS_PER_CYCLE:
+            return ShadowObservationCycleResult(
+                status="FAILED_CLOSED", pending=len(cursors)
+            )
+        contexts: dict[uuid.UUID, ShadowPlanCycleContext] = {}
+        for cursor in cursors:
+            plan = cursor.plan
+            context = self._contexts.context_for_plan(plan=plan, now=started_at)
+            if context is not None:
+                contexts[plan.id] = context
+        if not contexts:
+            return ShadowObservationCycleResult(status="IDLE", pending=len(cursors))
+        actionable = tuple(
+            cursor
+            for cursor in cursors
+            if cursor.plan.id in contexts
+            and (
+                cursor.lifecycle.state is not ShadowPlanState.WAITING
+                or contexts[cursor.plan.id].regular_window_started_at
+                <= started_at
+                <= contexts[cursor.plan.id].regular_window_ended_at
+            )
+        )
+        if not actionable:
+            return ShadowObservationCycleResult(status="IDLE", pending=len(cursors))
+        waiting = tuple(
+            cursor
+            for cursor in actionable
+            if cursor.lifecycle.state is ShadowPlanState.WAITING
+        )
+        symbols = tuple(
+            dict.fromkeys(cursor.plan.paper_plan.symbol for cursor in waiting)
+        )
+        snapshots: dict[str, AlpacaActivationSnapshot] = {}
+        batch_incomplete = False
+        try:
+            for offset in range(0, len(symbols), MAX_SHADOW_SYMBOLS_PER_CYCLE):
+                batch = symbols[offset : offset + MAX_SHADOW_SYMBOLS_PER_CYCLE]
+                try:
+                    received = self._quotes.activation_snapshots(batch)
+                except (AlpacaMarketDataError, ValueError):
+                    received = {}
+                if set(received) == set(batch):
+                    snapshots.update(received)
+                    continue
+                batch_incomplete = True
+                # Retry a bounded single-symbol request so one malformed
+                # response cannot head-of-line block unrelated Shadow plans.
+                for symbol in batch:
+                    try:
+                        single = self._quotes.activation_snapshots((symbol,))
+                    except (AlpacaMarketDataError, ValueError):
+                        continue
+                    if set(single) == {symbol}:
+                        snapshots[symbol] = single[symbol]
+        except (AlpacaMarketDataError, ValueError):
+            return ShadowObservationCycleResult(
+                status="FAILED_CLOSED", pending=len(cursors)
+            )
+        interval_evidence: dict[uuid.UUID, ShadowIntervalEvidence] = {}
+        interval_incomplete = False
+        for cursor in actionable:
+            if cursor.lifecycle.state is ShadowPlanState.WAITING:
+                continue
+            if self._intervals is None:
+                interval_incomplete = True
+                continue
+            try:
+                evidence = self._intervals.interval_evidence(
+                    cursor=cursor,
+                    context=contexts[cursor.plan.id],
+                    observed_until=started_at,
+                )
+            except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError):
+                interval_incomplete = True
+                continue
+            if evidence is None:
+                interval_incomplete = True
+                continue
+            cutoff_context = self._contexts.context_for_plan(
+                plan=cursor.plan,
+                now=evidence.cutoff_at,
+            )
+            original_context = contexts[cursor.plan.id]
+            if (
+                cutoff_context is None
+                or cutoff_context.market_session != original_context.market_session
+                or cutoff_context.regular_window_started_at
+                != original_context.regular_window_started_at
+                or cutoff_context.regular_window_ended_at
+                != original_context.regular_window_ended_at
+            ):
+                interval_incomplete = True
+                continue
+            contexts[cursor.plan.id] = cutoff_context
+            interval_evidence[cursor.plan.id] = evidence
+        received_at = _aware(self._clock(), "shadow receive time")
+        if not timedelta(0) <= received_at - started_at <= MAX_SHADOW_RECEIVE_DELAY:
+            return ShadowObservationCycleResult(
+                status="FAILED_CLOSED", pending=len(cursors)
+            )
+        observed = 0
+        for cursor in actionable:
+            plan = cursor.plan
+            context = contexts.get(plan.id)
+            if context is None:
+                continue
+            if (
+                cursor.lifecycle.state is ShadowPlanState.WAITING
+                and plan.paper_plan.symbol not in snapshots
+            ):
+                continue
+            interval = interval_evidence.get(plan.id)
+            if cursor.lifecycle.state is not ShadowPlanState.WAITING and interval is None:
+                continue
+            snapshot = (
+                snapshots[plan.paper_plan.symbol]
+                if interval is None
+                else interval.snapshot
+            )
+            evidence_cutoff_at = received_at if interval is None else interval.cutoff_at
+            try:
+                activation = _activation_observation(
+                    snapshot=snapshot,
+                    received_at=received_at,
+                    evidence_cutoff_at=evidence_cutoff_at,
+                    regular_session_open=True,
+                )
+            except ValueError:
+                continue
+            checkpoint_hash = worker.checkpoint_hash
+            if checkpoint_hash is None:
+                continue
+            gates = PaperExecutionGates(
+                provider_connectivity_enabled=True,
+                paper_order_submission_enabled=False,
+                live_execution_enabled=False,
+                data_eligible=context.data_eligible,
+                event_eligible=context.event_eligible,
+                research_eligible=context.research_eligible,
+                # Shadow cohorts have independent synthetic cash/exposure.
+                # The real Paper account is used only as a broker-health sensor.
+                cash_eligible=context.cash_eligible,
+                exposure_eligible=context.exposure_eligible,
+                broker_policy_eligible=(
+                    worker.account_complete
+                    and worker.account_eligible
+                    and worker.broker_policy_eligible
+                ),
+                reconciliation_clean=(
+                    worker.reconciliation_complete
+                    and worker.reconciliation_clear
+                    and worker.bootstrap_clear
+                ),
+                kill_switch_engaged=worker.kill_switch_engaged,
+            )
+            self._repository.append_cycle_facts(
+                plan_id=plan.id,
+                facts=ShadowRawCycleFacts(
+                    market_session=context.market_session,
+                    regular_window_started_at=context.regular_window_started_at,
+                    regular_window_ended_at=context.regular_window_ended_at,
+                    evidence_cutoff_at=evidence_cutoff_at,
+                    received_at=received_at,
+                    activation=activation,
+                    gates=gates,
+                    worker_healthy=True,
+                    broker_healthy=(worker.account_complete and worker.account_eligible),
+                    reconciliation_healthy=(
+                        worker.reconciliation_complete
+                        and worker.reconciliation_clear
+                        and worker.bootstrap_clear
+                    ),
+                    checkpoint_hash=checkpoint_hash,
+                    event_snapshot_current=context.event_snapshot_current,
+                    mandatory_event_exit_due=context.mandatory_event_exit_due,
+                    interval_started_at=(None if interval is None else interval.started_at),
+                    interval_ended_at=(None if interval is None else interval.cutoff_at),
+                    interval_low_trade=(None if interval is None else interval.low_trade),
+                    interval_min_ask=(None if interval is None else interval.min_ask),
+                    interval_min_ask_at=(None if interval is None else interval.min_ask_at),
+                    interval_provider=(None if interval is None else interval.provider),
+                    interval_feed=(None if interval is None else interval.feed),
+                    interval_market_coverage=(
+                        None if interval is None else interval.market_coverage
+                    ),
+                    interval_page_hashes=(
+                        () if interval is None else interval.page_hashes
+                    ),
+                    interval_event_hashes=(
+                        () if interval is None else interval.event_hashes
+                    ),
+                    interval_event_count=(
+                        0 if interval is None else interval.event_count
+                    ),
+                    interval_evidence_hash=(
+                        None if interval is None else interval.evidence_hash
+                    ),
+                    interval_complete=interval is not None,
+                ),
+            )
+            observed += 1
+        return ShadowObservationCycleResult(
+            status=(
+                "FAILED_CLOSED"
+                if batch_incomplete or interval_incomplete or not observed
+                else "COMPLETE"
+            ),
+            observed=observed,
+            pending=len(cursors),
+        )
+
+
+def _activation_observation(
+    *,
+    snapshot: AlpacaActivationSnapshot,
+    received_at: datetime,
+    evidence_cutoff_at: datetime,
+    regular_session_open: bool,
+) -> ActivationObservation:
+    if (
+        snapshot.quote_at > evidence_cutoff_at
+        or snapshot.trade_at > evidence_cutoff_at
+        or evidence_cutoff_at - snapshot.quote_at > MAX_SHADOW_PROVIDER_AGE
+        or evidence_cutoff_at - snapshot.trade_at > MAX_SHADOW_PROVIDER_AGE
+    ):
+        raise ValueError("Shadow provider snapshot is stale or from the future.")
+    return ActivationObservation(
+        source="ALPACA_MARKET_DATA",
+        symbol=snapshot.symbol,
+        feed=snapshot.feed,
+        observed_at=evidence_cutoff_at,
+        last_trade=snapshot.last_trade,
+        bid=snapshot.bid,
+        ask=snapshot.ask,
+        last_trade_at=snapshot.trade_at,
+        quote_at=snapshot.quote_at,
+        regular_session_open=regular_session_open,
+        quote_conditions=snapshot.quote_conditions,
+        trade_conditions=snapshot.trade_conditions,
+    )
+
+
+class ShadowAssessmentRunner:
+    def __init__(self, repository: ShadowRepository) -> None:
+        self._repository = repository
+
+    def run(self, *, now: datetime) -> ShadowPromotionAssessment | None:
+        current = _aware(now, "now")
+        program = self._repository.active_program()
+        if program is None:
+            return None
+        assessment_input = self._repository.assessment_input(
+            program_id=program.id, now=current
+        )
+        if assessment_input is None:
+            return None
+        outcomes, context = assessment_input
+        assessment = assess_shadow_promotion(
+            program=program,
+            outcomes=outcomes,
+            context=context,
+            now=current,
+        )
+        self._repository.persist_assessment(assessment)
+        return assessment
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowGovernanceCycleResult:
+    status: str
+    nominated: bool = False
+    expired_plans: int = 0
+    assessed: bool = False
+
+
+class ShadowGovernanceRunner:
+    """Drive nomination and assessment without any broker execution boundary."""
+
+    def __init__(self, repository: ShadowRepository) -> None:
+        self._repository = repository
+        self._assessment = ShadowAssessmentRunner(repository)
+
+    def run(self, *, now: datetime) -> ShadowGovernanceCycleResult:
+        current = _aware(now, "now")
+        nomination = self._repository.next_nomination(now=current)
+        nominated = (
+            nomination is not None
+            and self._repository.nominate_program(nomination) is not None
+        )
+        expired = self._repository.expire_waiting_plans(now=current)
+        assessed = self._assessment.run(now=current) is not None
+        return ShadowGovernanceCycleResult(
+            status=("COMPLETE" if nominated or expired or assessed else "IDLE"),
+            nominated=nominated,
+            expired_plans=expired,
+            assessed=assessed,
+        )

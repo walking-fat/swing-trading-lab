@@ -8,6 +8,7 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperClient,
     AlpacaPaperError,
+    AlpacaPaperOrderNotFound,
     PaperOrderRequest,
     PaperOrderSide,
     PaperOrderType,
@@ -69,8 +70,9 @@ class AlpacaPaperExecutionTest(unittest.TestCase):
             "http://paper-api.alpaca.markets",
             "https://paper-api.alpaca.markets.example.com",
         ):
-            with self.subTest(endpoint=endpoint), self.assertRaisesRegex(
-                ValueError, "Paper endpoint"
+            with (
+                self.subTest(endpoint=endpoint),
+                self.assertRaisesRegex(ValueError, "Paper endpoint"),
             ):
                 AlpacaPaperClient("unused", "unused", endpoint)
 
@@ -245,7 +247,9 @@ class AlpacaPaperExecutionTest(unittest.TestCase):
                     ),
                 )
                 try:
-                    with self.assertRaisesRegex(AlpacaPaperError, "invalid"):
+                    with self.assertRaisesRegex(
+                        AlpacaPaperAmbiguousSubmission, "reconcile by client order ID"
+                    ):
                         client.submit_order(limit_order())
                 finally:
                     client.close()
@@ -295,6 +299,25 @@ class AlpacaPaperExecutionTest(unittest.TestCase):
                 ("DELETE", f"/v2/orders/{ORDER_ID}"),
             ],
         )
+
+    def test_order_lookup_404_is_typed_but_other_404s_remain_generic(self) -> None:
+        expected_client_id = client_order_id_for("intent:stable:1")
+        client = AlpacaPaperClient(
+            "unused",
+            "unused",
+            order_submission_enabled=True,
+            transport=httpx.MockTransport(lambda request: httpx.Response(404)),
+        )
+        try:
+            with self.assertRaises(AlpacaPaperOrderNotFound):
+                client.get_order(ORDER_ID)
+            with self.assertRaises(AlpacaPaperOrderNotFound):
+                client.get_order_by_client_order_id(expected_client_id)
+            with self.assertRaises(AlpacaPaperError) as error:
+                client.list_orders()
+            self.assertNotIsInstance(error.exception, AlpacaPaperOrderNotFound)
+        finally:
+            client.close()
 
     def test_invalid_requests_fail_before_any_network_call(self) -> None:
         calls = 0

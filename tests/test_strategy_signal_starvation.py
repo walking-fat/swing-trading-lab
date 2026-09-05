@@ -5,10 +5,12 @@ from dataclasses import replace
 import pytest
 
 from swing_trading_assistant.strategy.signal_starvation import (
+    EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
     EXECUTION_STARVATION_REASON,
     MINIMUM_SIGNAL_STARVATION_SESSIONS,
     STARVATION_SCHEMA_VERSION,
     SignalStarvationWindow,
+    assess_early_signal_diagnostic,
     assess_paper_strategy_starvation,
     signal_starvation_reason_codes,
 )
@@ -41,6 +43,49 @@ def test_complete_ten_session_signal_drought_qualifies() -> None:
             "reason_codes": [EXECUTION_STARVATION_REASON],
         },
     }
+
+
+def test_five_complete_sessions_admit_diagnostic_but_not_promotion_authority() -> None:
+    window = _window(
+        closed_market_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
+        fully_evaluated_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
+    )
+
+    early = assess_early_signal_diagnostic(window)
+    authority = assess_paper_strategy_starvation(window)
+
+    assert early.status == "READY"
+    assert early.evidence_value()["promotable"] is False
+    assert authority.signal_status == "NOT_ASSESSABLE"
+    assert authority.signal_reason_codes == ("SIGNAL_STARVATION_WINDOW_TOO_SHORT",)
+
+
+def test_early_diagnostic_fails_closed_for_incomplete_or_candidate_sessions() -> None:
+    incomplete = assess_early_signal_diagnostic(
+        _window(
+            closed_market_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
+            fully_evaluated_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS - 1,
+        )
+    )
+    candidate = assess_early_signal_diagnostic(
+        _window(
+            closed_market_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
+            fully_evaluated_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
+            candidate_evaluations=1,
+        )
+    )
+    published = assess_early_signal_diagnostic(
+        _window(
+            closed_market_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
+            fully_evaluated_sessions=EARLY_DIAGNOSTIC_SIGNAL_STARVATION_SESSIONS,
+            published_plans=1,
+        )
+    )
+
+    assert incomplete.status == "NOT_ASSESSABLE"
+    assert candidate.status == "NOT_READY"
+    assert published.status == "NOT_READY"
+    assert published.reason_codes == ("SIGNAL_STARVATION_HAS_PUBLISHED_PLAN",)
 
 
 @pytest.mark.parametrize(

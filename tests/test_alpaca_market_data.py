@@ -1,4 +1,5 @@
 import unittest
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import httpx
@@ -66,6 +67,51 @@ class AlpacaMarketDataTest(unittest.TestCase):
         finally:
             client.close()
 
+    def test_reads_complete_batch_in_one_request_and_rejects_partial_response(self) -> None:
+        seen: list[httpx.Request] = []
+
+        def item(symbol: str, price: int) -> dict[str, object]:
+            return {
+                "symbol": symbol,
+                "latestQuote": {
+                    "bp": price,
+                    "ap": price + 1,
+                    "t": "2026-09-01T17:00:00.100Z",
+                },
+                "latestTrade": {
+                    "p": price,
+                    "t": "2026-09-01T17:00:00.200Z",
+                },
+            }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            return httpx.Response(200, json={"AAPL": item("AAPL", 100), "MSFT": item("MSFT", 200)})
+
+        client = AlpacaMarketDataClient("unused", "unused", transport=httpx.MockTransport(handler))
+        try:
+            snapshots = client.activation_snapshots(("aapl", "MSFT"))
+        finally:
+            client.close()
+
+        self.assertEqual(set(snapshots), {"AAPL", "MSFT"})
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen[0].url.path, "/v2/stocks/snapshots")
+        self.assertEqual(seen[0].url.params["symbols"], "AAPL,MSFT")
+
+        partial = AlpacaMarketDataClient(
+            "unused",
+            "unused",
+            transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"AAPL": item("AAPL", 100)})
+            ),
+        )
+        try:
+            with self.assertRaisesRegex(AlpacaMarketDataError, "incomplete"):
+                partial.activation_snapshots(("AAPL", "MSFT"))
+        finally:
+            partial.close()
+
     def test_rejects_incomplete_nonfinite_or_locked_snapshot(self) -> None:
         payloads = (
             {},
@@ -97,14 +143,200 @@ class AlpacaMarketDataTest(unittest.TestCase):
                 finally:
                     client.close()
 
+    def test_reads_complete_inclusive_interval_trades_with_pagination(self) -> None:
+        start = datetime(2026, 9, 1, 17, 0, tzinfo=UTC)
+        end = start + timedelta(seconds=30)
+        seen: list[httpx.Request] = []
+
+        def trade(symbol: str, trade_id: int, seconds: int) -> dict[str, object]:
+            return {
+                "i": trade_id,
+                "x": "V",
+                "p": 100 + trade_id,
+                "s": 10,
+                "t": (start + timedelta(seconds=seconds)).isoformat().replace("+00:00", "Z"),
+                "c": ["@"],
+                "z": "C",
+            }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.params.get("page_token") is None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "trades": {"AAPL": [trade("AAPL", 1, 0)]},
+                        "next_page_token": "next-token",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "trades": {"MSFT": [trade("MSFT", 2, 30)]},
+                    "next_page_token": None,
+                },
+            )
+
+        client = AlpacaMarketDataClient(
+            "unused", "unused", feed="iex", transport=httpx.MockTransport(handler)
+        )
+        try:
+            result = client.interval_trades(("AAPL", "MSFT"), start=start, end=end)
+        finally:
+            client.close()
+
+        self.assertTrue(result.complete)
+        self.assertEqual(result.page_count, 2)
+        self.assertEqual(len(result.page_hashes), 2)
+        self.assertTrue(all(len(value) == 64 for value in result.page_hashes))
+        self.assertEqual(result.trades["AAPL"][0].trade_at, start)
+        self.assertEqual(result.trades["MSFT"][0].trade_at, end)
+        self.assertEqual(len(result.source_hash), 64)
+        self.assertEqual(seen[0].url.path, "/v2/stocks/trades")
+        self.assertEqual(seen[0].url.params["feed"], "iex")
+        self.assertEqual(seen[0].url.params["start"], "2026-09-01T17:00:00Z")
+        self.assertEqual(seen[0].url.params["end"], "2026-09-01T17:00:30Z")
+        self.assertEqual(seen[1].url.params["page_token"], "next-token")
+
+    def test_interval_trades_rejects_ambiguous_or_out_of_window_pages(self) -> None:
+        start = datetime(2026, 9, 1, 17, 0, tzinfo=UTC)
+        end = start + timedelta(seconds=30)
+        invalid_payloads = (
+            {"trades": {}, "next_page_token": "same"},
+            {
+                "trades": {
+                    "AAPL": [
+                        {
+                            "i": 1,
+                            "x": "V",
+                            "p": 100,
+                            "s": 10,
+                            "t": "2026-09-01T17:00:31Z",
+                            "c": [],
+                            "z": "C",
+                        }
+                    ]
+                },
+                "next_page_token": None,
+            },
+        )
+        for payload in invalid_payloads:
+            calls = 0
+
+            def handler(request: httpx.Request, payload=payload) -> httpx.Response:  # type: ignore[no-untyped-def]
+                nonlocal calls
+                calls += 1
+                if payload.get("next_page_token") == "same" and calls > 1:
+                    return httpx.Response(200, json=payload)
+                return httpx.Response(200, json=payload)
+
+            client = AlpacaMarketDataClient(
+                "unused", "unused", transport=httpx.MockTransport(handler)
+            )
+            try:
+                with self.assertRaises(AlpacaMarketDataError):
+                    client.interval_trades(("AAPL",), start=start, end=end)
+            finally:
+                client.close()
+
+    def test_reads_complete_inclusive_interval_quotes_with_pagination(self) -> None:
+        start = datetime(2026, 9, 1, 17, 0, tzinfo=UTC)
+        end = start + timedelta(seconds=30)
+        seen: list[httpx.Request] = []
+
+        def quote(*, seconds: int, bid: int, ask: int) -> dict[str, object]:
+            return {
+                "ax": "V",
+                "ap": ask,
+                "as": 2,
+                "bx": "V",
+                "bp": bid,
+                "bs": 3,
+                "t": (start + timedelta(seconds=seconds))
+                .isoformat()
+                .replace("+00:00", "Z"),
+                "c": ["R"],
+                "z": "C",
+            }
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            seen.append(request)
+            if request.url.params.get("page_token") is None:
+                return httpx.Response(
+                    200,
+                    json={
+                        "quotes": {"AAPL": [quote(seconds=0, bid=99, ask=100)]},
+                        "next_page_token": "next-token",
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "quotes": {"MSFT": [quote(seconds=30, bid=199, ask=200)]},
+                    "next_page_token": None,
+                },
+            )
+
+        client = AlpacaMarketDataClient(
+            "unused", "unused", feed="iex", transport=httpx.MockTransport(handler)
+        )
+        try:
+            result = client.interval_quotes(("AAPL", "MSFT"), start=start, end=end)
+        finally:
+            client.close()
+
+        self.assertTrue(result.complete)
+        self.assertEqual(result.page_count, 2)
+        self.assertEqual(len(result.page_hashes), 2)
+        self.assertTrue(all(len(value) == 64 for value in result.page_hashes))
+        self.assertEqual(result.quotes["AAPL"][0].ask, Decimal("100"))
+        self.assertEqual(result.quotes["MSFT"][0].quote_at, end)
+        self.assertEqual(len(result.source_hash), 64)
+        self.assertEqual(seen[0].url.path, "/v2/stocks/quotes")
+        self.assertEqual(seen[0].url.params["feed"], "iex")
+        self.assertEqual(seen[0].url.params["start"], "2026-09-01T17:00:00Z")
+        self.assertEqual(seen[0].url.params["end"], "2026-09-01T17:00:30Z")
+        self.assertEqual(seen[1].url.params["page_token"], "next-token")
+
+    def test_interval_quotes_rejects_ambiguous_or_out_of_window_pages(self) -> None:
+        start = datetime(2026, 9, 1, 17, 0, tzinfo=UTC)
+        end = start + timedelta(seconds=30)
+        valid = {
+            "ax": "V",
+            "ap": 101,
+            "as": 2,
+            "bx": "V",
+            "bp": 100,
+            "bs": 3,
+            "t": "2026-09-01T17:00:31Z",
+            "c": [],
+            "z": "C",
+        }
+        invalid_payloads = (
+            {"quotes": {}, "next_page_token": "same"},
+            {"quotes": {"AAPL": [valid]}, "next_page_token": None},
+        )
+        for payload in invalid_payloads:
+            with self.subTest(payload=payload):
+                client = AlpacaMarketDataClient(
+                    "unused",
+                    "unused",
+                    transport=httpx.MockTransport(
+                        lambda request, payload=payload: httpx.Response(200, json=payload)
+                    ),
+                )
+                try:
+                    with self.assertRaises(AlpacaMarketDataError):
+                        client.interval_quotes(("AAPL",), start=start, end=end)
+                finally:
+                    client.close()
+
     def test_provider_failures_are_redacted(self) -> None:
         secret_body = "provider-secret-body"
         client = AlpacaMarketDataClient(
             "fake-key",
             "fake-secret",
-            transport=httpx.MockTransport(
-                lambda request: httpx.Response(401, text=secret_body)
-            ),
+            transport=httpx.MockTransport(lambda request: httpx.Response(401, text=secret_body)),
         )
         try:
             with self.assertRaises(AlpacaMarketDataError) as raised:

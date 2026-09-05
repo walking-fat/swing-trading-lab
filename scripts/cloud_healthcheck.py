@@ -24,6 +24,7 @@ CONTAINERS = {
 EXPECTED_GATES = {
     "advisor": {
         "ADVISOR_ANALYSIS_ENABLED": "true",
+        "STRATEGY_HYPOTHESIS_ENABLED": "true",
         "OPENAI_RESEARCH_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
@@ -31,7 +32,7 @@ EXPECTED_GATES = {
     },
     "governor": {
         "STRATEGY_TRIAL_ENABLED": "true",
-        "STRATEGY_ACTIVATION_ENABLED": "true",
+        "STRATEGY_ACTIVATION_ENABLED": "false",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
         "LIVE_EXECUTION_ENABLED": "false",
@@ -56,34 +57,18 @@ EXPECTED_GATES = {
     },
 }
 
-P1_WORKER_REASON_CODES = frozenset(
-    {
-        "ACCOUNT_POLICY_BLOCKED",
-        "ACCOUNT_SNAPSHOT_INCOMPLETE",
-        "ACCOUNT_SNAPSHOT_MISSING",
-        "BOOTSTRAP_NOT_CLEAR",
-        "BROKER_POLICY_INELIGIBLE",
-        "CLAIMED_ACTIVATION_EVIDENCE_MISSING",
-        "CLAIM_SOURCE_ACCOUNT_POLICY_VIOLATION",
-        "CLAIM_SOURCE_EXIT_OWNERSHIP_VIOLATION",
-        "DURABLE_EXIT_RECOVERY_NOT_INTEGRATED",
-        "DURABLE_RECOVERY_NOT_INTEGRATED",
-        "ENTRY_PREFLIGHT_FAILED",
-        "ENTRY_WORKFLOW_REVIEW_REQUIRED",
-        "EXISTING_EXIT_REQUIRES_ATTENTION",
-        "EXISTING_INTENT_REQUIRES_ATTENTION",
-        "EXIT_RECOVERY_RUNTIME_MISSING",
-        "KILL_SWITCH_ENGAGED",
-        "PAPER_PREFLIGHT_NOT_CLEAR",
-        "POST_RECOVERY_ENTRY_PREFLIGHT_FAILED",
-        "PREFLIGHT_INPUT_INCOMPLETE",
-        "PREFLIGHT_SNAPSHOT_NOT_FRESH",
-        "RECONCILIATION_INCOMPLETE",
-        "RECONCILIATION_NOT_CLEAR",
-        "SAFE_NEW_CLAIM_NOT_INTEGRATED",
-        "UNSUPPORTED_OUTSTANDING_DISPATCH_BLOCKED",
-    }
-)
+HEALTHY_WORKER_STATUS_REASONS = {
+    "BLOCKED": frozenset(
+        {
+            ("MARKET_SESSION_CLOSED",),
+            ("NO_PENDING_PLAN",),
+            ("NO_TRIGGERED_PLAN",),
+        }
+    ),
+    "IDLE": frozenset({("NO_TRIGGERED_PLAN",)}),
+    "PAPER_CYCLE_COMPLETE": frozenset({()}),
+    "RECOVERY_COMPLETE": frozenset({("EXISTING_INTENTS_RECOVERED",)}),
+}
 
 BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
 
@@ -178,7 +163,10 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
         isinstance(code, str) for code in reason_codes
     ):
         return False
-    return role != "worker" or P1_WORKER_REASON_CODES.isdisjoint(reason_codes)
+    if role != "worker":
+        return True
+    allowed_reasons = HEALTHY_WORKER_STATUS_REASONS.get(str(report.get("status")))
+    return allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
 
 
 def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:

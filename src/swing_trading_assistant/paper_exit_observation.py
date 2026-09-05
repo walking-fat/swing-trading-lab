@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
@@ -48,7 +49,9 @@ from swing_trading_assistant.persistence.paper_execution import (
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.providers import (
     AlphaVantageEarningsClient,
+    AlphaVantageEarningsEvent,
     MassiveClient,
+    MassiveTickerProfile,
     MassiveTickerType,
 )
 from swing_trading_assistant.providers.alpaca_market_data import (
@@ -61,12 +64,17 @@ from swing_trading_assistant.workflows.paper_exit_application import PaperExitBr
 _NEW_YORK = ZoneInfo("America/New_York")
 _ORDER_LIMIT = 500
 _FILL_LIMIT = 100
+_MAX_FILL_PAGES_PER_ORDER = 1000
 _MAX_CALENDAR_DAYS = 60
 _MARKET_MAX_AGE = timedelta(seconds=5)
 _EVENT_LOOKAHEAD_DAYS = 21
 _ORDER_LOOKBACK_PADDING = timedelta(days=1)
 _SLOW_FACT_MAX_AGE = timedelta(minutes=5)
 _SNAPSHOT_ASSEMBLY_MAX_SECONDS = 5.0
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
 
 EMERGENCY_EXIT_STATE_SQL = """
 SELECT event_version, state, reason_code, event_hash, evidence, occurred_at
@@ -81,6 +89,17 @@ LIMIT 101
 
 class EmergencyExitStateSource(Protocol):
     def emergency_exit_required(self, *, plan: PaperTradePlan, now: datetime) -> bool | None: ...
+
+
+class FillActivitySource(Protocol):
+    def list_fill_activities(
+        self,
+        *,
+        broker_order_id: str | None = None,
+        page_size: int = 100,
+        direction: str = "desc",
+        page_token: str | None = None,
+    ) -> tuple[AlpacaPaperFill, ...]: ...
 
 
 class PostgresEmergencyExitStateSource:
@@ -161,6 +180,7 @@ class PostgresPaperExitObservationSource:
         *,
         emergency_state: EmergencyExitStateSource | None = None,
         slow_cache: PaperExitSlowFactsCache | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._broker = broker
         self._market_data = market_data
@@ -168,6 +188,7 @@ class PostgresPaperExitObservationSource:
         self._earnings = earnings
         self._emergency = emergency_state or PostgresEmergencyExitStateSource(factory)
         self._slow_cache = slow_cache or PaperExitSlowFactsCache()
+        self._clock = clock or _utc_now
 
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
@@ -190,19 +211,36 @@ class PostgresPaperExitObservationSource:
                 after=after,
                 symbols=(plan.symbol,),
             )
-            fills = self._broker.list_fill_activities(
-                page_size=_FILL_LIMIT,
-                direction="asc",
+            fill_order_ids = _current_plan_fill_order_ids(plan, exit, orders)
+            if fill_order_ids is None:
+                return None
+            fills = _complete_order_fill_history(
+                self._broker,
+                symbol=plan.symbol,
+                broker_order_ids=fill_order_ids,
             )
+            if fills is None:
+                return None
             positions = self._broker.list_positions()
-            if len(orders) >= _ORDER_LIMIT or len(fills) >= _FILL_LIMIT:
+            if len(orders) >= _ORDER_LIMIT:
                 return None
             market = self._market_data.activation_snapshot(plan.symbol)
-            broker_facts = _broker_facts(plan, exit, orders, fills, positions, now)
-            if broker_facts is None or not _market_is_current(market, plan.symbol, now):
+            market_received_at = self._clock()
+            if not _aware(market_received_at) or market_received_at < now:
                 return None
-            calendar_start = _calendar_start(plan, broker_facts.entry_fills, now)
-            calendar_end = now.astimezone(_NEW_YORK).date() + timedelta(days=_EVENT_LOOKAHEAD_DAYS)
+            broker_facts = _broker_facts(
+                plan, exit, orders, fills, positions, market_received_at
+            )
+            if broker_facts is None or not _market_is_current(
+                market, plan.symbol, market_received_at
+            ):
+                return None
+            calendar_start = _calendar_start(
+                plan, broker_facts.entry_fills, market_received_at
+            )
+            calendar_end = market_received_at.astimezone(_NEW_YORK).date() + timedelta(
+                days=_EVENT_LOOKAHEAD_DAYS
+            )
             if not 0 <= (calendar_end - calendar_start).days <= _MAX_CALENDAR_DAYS:
                 return None
             slow = self._slow_facts(
@@ -210,12 +248,27 @@ class PostgresPaperExitObservationSource:
                 calendar_start=calendar_start,
                 calendar_end=calendar_end,
                 entry_fills=broker_facts.entry_fills,
-                now=now,
+                now=market_received_at,
             )
             if slow is None:
                 return None
-            regular_session_open = _regular_session_open(slow.sessions, now)
-            holding_day = _holding_day(slow.sessions, broker_facts.entry_fills, now)
+            received_at = self._clock()
+            if not _aware(received_at):
+                return None
+            clock_elapsed = received_at - market_received_at
+            if (
+                not timedelta(0)
+                <= clock_elapsed
+                <= timedelta(seconds=_SNAPSHOT_ASSEMBLY_MAX_SECONDS)
+                or not _market_is_current(market, plan.symbol, received_at)
+                or not slow.refreshed_at <= received_at < slow.expires_at
+                or calendar_end
+                != received_at.astimezone(_NEW_YORK).date()
+                + timedelta(days=_EVENT_LOOKAHEAD_DAYS)
+            ):
+                return None
+            regular_session_open = _regular_session_open(slow.sessions, received_at)
+            holding_day = _holding_day(slow.sessions, broker_facts.entry_fills, received_at)
             if holding_day is None:
                 return None
         except (ArithmeticError, BarIngestionError, RuntimeError, TypeError, ValueError):
@@ -227,8 +280,8 @@ class PostgresPaperExitObservationSource:
             setup_key=plan.setup_key,
             plan_decision_hash=plan.decision_hash,
             symbol=plan.symbol,
-            observed_at=now,
-            broker_observed_at=now,
+            observed_at=received_at,
+            broker_observed_at=received_at,
             broker_snapshot_complete=True,
             event_snapshot_current=True,
             market_snapshot_current=True,
@@ -258,7 +311,7 @@ class PostgresPaperExitObservationSource:
             full_exit_order_terminal=broker_facts.full_exit_terminal,
         )
         snapshot = PaperExitBrokerSnapshot(
-            observed_at=now,
+            observed_at=received_at,
             complete=True,
             regular_session_open=regular_session_open,
             symbol=plan.symbol,
@@ -303,7 +356,7 @@ class PostgresPaperExitObservationSource:
             entry_fills,
             now,
         )
-        mandatory_event_exit = _mandatory_event_exit(
+        mandatory_event_exit = mandatory_event_exit_from_providers(
             self._market_history,
             self._earnings,
             symbol,
@@ -384,6 +437,87 @@ class _BrokerFacts:
         self.open_protective_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_fills: tuple[AlpacaPaperFill, ...] = ()
+
+
+def _current_plan_fill_order_ids(
+    plan: PaperTradePlan,
+    exit: PaperExit,
+    orders: tuple[AlpacaPaperOrder, ...],
+) -> tuple[str, ...] | None:
+    """Select only current-plan system orders whose broker facts report fills."""
+    current_ids = _current_plan_order_ids(plan, exit)
+    selected: list[str] = []
+    for order in orders:
+        if order.symbol != plan.symbol:
+            return None
+        if not order.client_order_id.startswith("sta-v1-"):
+            continue
+        submitted_at = _order_submitted_at(order)
+        if submitted_at is None:
+            return None
+        if (
+            order.client_order_id in current_ids or submitted_at >= plan.valid_from
+        ) and order.filled_quantity > 0:
+            selected.append(order.broker_order_id)
+    if len(selected) != len(set(selected)):
+        return None
+    return tuple(sorted(selected))
+
+
+def _complete_order_fill_history(
+    broker: FillActivitySource,
+    *,
+    symbol: str,
+    broker_order_ids: tuple[str, ...],
+) -> tuple[AlpacaPaperFill, ...] | None:
+    """Read complete exact-order fill histories with monotonic opaque pagination."""
+    by_activity_id: dict[str, AlpacaPaperFill] = {}
+    for broker_order_id in broker_order_ids:
+        page_token: str | None = None
+        seen_tokens: set[str] = set()
+        previous_transaction_at: datetime | None = None
+        for _ in range(_MAX_FILL_PAGES_PER_ORDER):
+            page = broker.list_fill_activities(
+                broker_order_id=broker_order_id,
+                page_size=_FILL_LIMIT,
+                direction="asc",
+                page_token=page_token,
+            )
+            if not page:
+                break
+            page_new = 0
+            for fill in page:
+                if (
+                    fill.broker_order_id != broker_order_id
+                    or fill.symbol != symbol
+                    or not _aware(fill.transaction_at)
+                    or previous_transaction_at is not None
+                    and fill.transaction_at < previous_transaction_at
+                ):
+                    return None
+                previous_transaction_at = fill.transaction_at
+                previous = by_activity_id.get(fill.activity_id)
+                if previous is not None:
+                    if previous != fill:
+                        return None
+                    continue
+                by_activity_id[fill.activity_id] = fill
+                page_new += 1
+            if len(page) < _FILL_LIMIT:
+                break
+            next_token = page[-1].activity_id
+            if not next_token or next_token in seen_tokens or page_new == 0:
+                return None
+            seen_tokens.add(next_token)
+            page_token = next_token
+        else:
+            return None
+    return tuple(
+        sorted(
+            by_activity_id.values(),
+            key=lambda fill: (fill.transaction_at, fill.activity_id),
+        )
+    )
 
 
 def _broker_facts(
@@ -849,13 +983,24 @@ def _highest_complete_close(
     return highest, session.close_at
 
 
-def _mandatory_event_exit(
-    profiles: MassiveClient,
-    earnings: AlphaVantageEarningsClient,
+class MandatoryExitProfileSource(Protocol):
+    def ticker_profile(self, symbol: str, *, as_of: date) -> MassiveTickerProfile: ...
+
+
+class MandatoryExitEarningsSource(Protocol):
+    def earnings_events(
+        self, symbol: str, *, start: date, end: date
+    ) -> tuple[AlphaVantageEarningsEvent, ...]: ...
+
+
+def mandatory_event_exit_from_providers(
+    profiles: MandatoryExitProfileSource,
+    earnings: MandatoryExitEarningsSource,
     symbol: str,
     sessions: tuple[MarketSession, ...],
     now: datetime,
 ) -> bool | None:
+    """Resolve the deterministic mandatory-exit predicate from typed providers."""
     today = now.astimezone(_NEW_YORK).date()
     profile = profiles.ticker_profile(symbol, as_of=today)
     if (
