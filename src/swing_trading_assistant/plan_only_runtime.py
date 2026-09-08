@@ -200,6 +200,10 @@ class ChampionRepositoryBuilder(Protocol):
 
 
 class PlanOnlyRepository(ChampionRepository, Protocol):
+    def persist_activation_calendar(
+        self, *, sessions: tuple[MarketSession, MarketSession], recorded_at: datetime,
+    ) -> None: ...
+
     def has_processed_discovery(self, *, signal_session: date, discovery_version: str) -> bool: ...
 
     def persist_discovery(
@@ -384,6 +388,10 @@ class ChampionPlanOnlyRunner:
             history, activation = _calendar_windows(alpaca, now)
             signal_session = history[-1].session_date
             repository = self._repository_builder(self._settings, release=release)
+            # Daily-bar persistence stores history only. Publish the two actual
+            # provider activation sessions before every durable/cached completion
+            # exit, so a cold retry can repair previously missing calendar evidence.
+            repository.persist_activation_calendar(sessions=activation, recorded_at=now)
             discovery_processed = (
                 not self._settings.universe_discovery_enabled
                 or repository.has_processed_discovery(

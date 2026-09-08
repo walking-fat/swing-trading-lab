@@ -85,6 +85,17 @@ class PostgresChampionRepository:
     def release(self) -> StrategyRelease:
         return self._release
 
+    def persist_activation_calendar(
+        self, *, sessions: tuple[MarketSession, MarketSession], recorded_at: datetime,
+    ) -> None:
+        """Store the actual provider calendar even when daily planning is already complete."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("Calendar recorded_at must be timezone-aware.")
+        if len(sessions) != 2 or sessions[0].session_date >= sessions[1].session_date:
+            raise ValueError("Two ordered canonical activation sessions are required.")
+        with self._factory.begin() as session:
+            _store_sessions(session, sessions, recorded_at.astimezone(UTC))
+
     def has_processed_signal_session(
         self, *, signal_session: date, symbols: tuple[str, ...]
     ) -> bool:

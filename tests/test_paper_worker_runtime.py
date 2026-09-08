@@ -558,6 +558,7 @@ def _candidate_database_rows() -> dict[str, object]:
             "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
             "bucket": "broad_market_etf",
             "selected": True,
+            "selection_rank": 1,
             "reason_codes": [],
             "pairwise_correlations": {},
             "limits": {
@@ -1502,6 +1503,24 @@ def test_postgres_candidate_source_verifies_full_database_context() -> None:
     assert result.aggregate_breaker_state_complete is True
     assert result.kill_switch_engaged is False
     assert session.results == []
+
+
+@pytest.mark.parametrize("rank", [None, 0, -1, True, "1", 13])
+def test_candidate_context_rejects_invalid_or_missing_selection_rank(rank: object) -> None:
+    rows = _candidate_database_rows()
+    plan = dict(rows["plan"])  # type: ignore[arg-type]
+    evaluation = dict(plan["evaluation_snapshot"])  # type: ignore[arg-type]
+    selection = dict(evaluation["portfolio_selection"])  # type: ignore[arg-type]
+    if rank is None:
+        selection.pop("selection_rank")
+    else:
+        selection["selection_rank"] = rank
+    evaluation["portfolio_selection"] = selection
+    evaluation_hash = canonical_hash(evaluation)
+    plan.update(evaluation_snapshot=evaluation, signal_snapshot=evaluation,
+                evaluation_decision_hash=evaluation_hash, signal_decision_hash=evaluation_hash)
+    rows["plan"] = plan
+    assert _context_from_candidate_rows(rows) is None
 
 
 def test_candidate_context_accepts_exact_append_only_bar_revision() -> None:

@@ -2388,6 +2388,7 @@ def _evaluation_identity_is_verified(
     signal_snapshot = _object_mapping(row["signal_snapshot"])
     candidate = _object_mapping(evaluation["candidate"])
     selection = _object_mapping(evaluation["portfolio_selection"])
+    selection_rank = selection.get("selection_rank")
     limits = _object_mapping(selection["limits"])
     correlations = _object_mapping(selection["pairwise_correlations"])
     parameters = TrendPullbackParameters.from_mapping(_object_mapping(row["strategy_parameters"]))
@@ -2428,12 +2429,16 @@ def _evaluation_identity_is_verified(
             "policy_version",
             "bucket",
             "selected",
+            "selection_rank",
             "reason_codes",
             "pairwise_correlations",
             "limits",
         }
         or selection.get("policy_version") != CHAMPION_PORTFOLIO_POLICY_VERSION
         or selection.get("selected") is not True
+        or not isinstance(selection_rank, int)
+        or isinstance(selection_rank, bool)
+        or not 1 <= selection_rank <= MAX_ACTIVE_OR_PENDING_POSITIONS
         or selection.get("reason_codes") != []
         or not isinstance(selection.get("bucket"), str)
         or not selection["bucket"]

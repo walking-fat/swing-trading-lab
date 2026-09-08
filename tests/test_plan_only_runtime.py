@@ -196,6 +196,10 @@ class FakeRepository:
         self.durable_processed = durable_processed
         self.processed_symbols = processed_symbols
         self.processed_checks: list[tuple[date, tuple[str, ...]]] = []
+        self.calendar_records: list[dict[str, object]] = []
+
+    def persist_activation_calendar(self, **values: object) -> None:
+        self.calendar_records.append(values)
 
     def has_processed_signal_session(
         self, *, signal_session: date, symbols: tuple[str, ...]
@@ -240,6 +244,7 @@ def _factory(
     durable_processed: bool = False,
     processed_symbols: frozenset[str] | None = None,
     shadow: FakeShadowCloseCoordinator | None = None,
+    repository: FakeRepository | None = None,
 ) -> tuple[
     DefaultWorkerRuntimeFactory,
     list[FakeMassive],
@@ -273,7 +278,7 @@ def _factory(
         env=VALID_ENV if env is None else env,
         massive_builder=build_massive,
         alpaca_builder=build_alpaca,
-        repository_builder=lambda settings, *, release: FakeRepository(
+        repository_builder=lambda settings, *, release: repository or FakeRepository(
             durable_processed=durable_processed,
             processed_symbols=processed_symbols,
         ),
@@ -599,7 +604,8 @@ def test_partial_restart_replays_full_population_for_identical_global_ranking() 
 
 
 def test_success_probe_reads_calendar_but_does_not_refetch_same_universe() -> None:
-    factory, massive, alpaca, _, workflow = _factory()
+    repository = FakeRepository()
+    factory, massive, alpaca, _, workflow = _factory(repository=repository)
     run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
 
     report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW + timedelta(hours=4))
@@ -611,6 +617,20 @@ def test_success_probe_reads_calendar_but_does_not_refetch_same_universe() -> No
     assert len(alpaca) == 2
     assert all(client.closed for client in massive)
     assert all(client.closed for client in alpaca)
+    assert len(repository.calendar_records) == 2
+    assert repository.calendar_records[-1]["recorded_at"] == NOW + timedelta(hours=4)
+
+
+def test_durable_already_processed_retry_persists_exact_activation_calendar() -> None:
+    repository = FakeRepository(durable_processed=True)
+    factory, massive, _, _, workflow = _factory(repository=repository)
+
+    result = factory.create_plan_only(_settings()).run_cycle(now=NOW)
+
+    assert result.already_processed
+    assert massive == [] and workflow.run_count == 0
+    _, activation = _calendar_windows(FakeAlpacaCalendar(), NOW)
+    assert repository.calendar_records == [{"sessions": activation, "recorded_at": NOW}]
 
 
 def test_failed_cycle_retry_is_deferred_until_bounded_interval() -> None:

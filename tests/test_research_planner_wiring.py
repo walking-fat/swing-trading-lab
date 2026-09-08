@@ -12,7 +12,7 @@ from test_champion_workflow import _candidate_response, _sensor_response
 from test_paper_research_activation import NOW, REQUEST, _seed_checkpoint
 from test_plan_only_runtime import _settings
 
-from swing_trading_assistant import plan_only_runtime
+from swing_trading_assistant import paper_worker_runtime, plan_only_runtime
 from swing_trading_assistant.plan_only_runtime import DefaultWorkerRuntimeFactory, _calendar_windows
 from swing_trading_assistant.strategy.promotion import (
     RESEARCH_VERSION,
@@ -39,7 +39,7 @@ def test_default_factory_processes_activated_research_after_same_session_baselin
         def close(self):
             pass
 
-    history, _ = _calendar_windows(Calendar(), NOW)
+    history, activation = _calendar_windows(Calendar(), NOW)
 
     class Market:
         def daily_bars_response(self, symbol, *_):
@@ -77,6 +77,19 @@ def test_default_factory_processes_activated_research_after_same_session_baselin
             baseline = runtime_factory.create_plan_only(_settings()).run_cycle(now=NOW)
             assert baseline.evaluated == 1
             assert baseline.published == 1
+            def stored_activation_calendar():
+                return connection.execute(text(
+                    "SELECT session_date, open_at, close_at, source, calendar_version "
+                    "FROM market_sessions WHERE session_date IN (:first,:second) "
+                    "ORDER BY session_date"
+                ), {"first": activation[0].session_date,
+                    "second": activation[1].session_date}).all()
+
+            expected_calendar = [
+                (day.session_date, day.open_at, day.close_at, day.source, day.calendar_version)
+                for day in activation
+            ]
+            assert stored_activation_calendar() == expected_calendar
             with database_factory.begin() as session:
                 _seed_checkpoint(session, NOW)
             activated = PostgresPaperStrategyGovernor(database_factory).activate_owner_research(
@@ -121,7 +134,51 @@ def test_default_factory_processes_activated_research_after_same_session_baselin
                 )
                 .already_processed
             )
+            # Consume exact worker SQL through its real verifier. The outer
+            # rollback transaction owns this test snapshot; a nested reader
+            # must not reset its isolation level or require committed fixtures.
+            decision_hash = connection.execute(text(
+                "SELECT plan.decision_hash FROM trade_plans plan "
+                "JOIN signals signal ON signal.id=plan.signal_id "
+                "WHERE signal.strategy_version_id=:version"
+            ), {"version": by_version[RESEARCH_VERSION].id}).scalar_one()
+            plan_row = connection.execute(
+                text(paper_worker_runtime.CANDIDATE_PLAN_CONTEXT_SQL),
+                {"decision_hash": decision_hash},
+            ).mappings().one()
+            assert plan_row["evaluation_snapshot"]["portfolio_selection"]["selection_rank"] == 1
+            worker_context = paper_worker_runtime._candidate_context_from_rows(
+                decision_hash=decision_hash, symbol="WIRINGTEST",
+                evaluated_at=NOW + timedelta(seconds=3), plan=plan_row,
+                instruments=tuple(connection.execute(text(
+                    paper_worker_runtime.CANDIDATE_ACTIVE_INSTRUMENTS_SQL,
+                )).mappings()),
+                bars=tuple(connection.execute(text(
+                    paper_worker_runtime.CANDIDATE_BAR_LINEAGE_SQL,
+                ), {"instrument_id": plan_row["instrument_id"],
+                    "signal_session": plan_row["signal_session"]}).mappings()),
+                lifecycle=connection.execute(text(
+                    paper_worker_runtime.CANDIDATE_LIFECYCLE_SQL,
+                ), {"decision_hash": decision_hash}).mappings().one(),
+                breakers=tuple(connection.execute(text(
+                    paper_worker_runtime.CANDIDATE_BREAKER_CHAIN_SQL,
+                )).mappings()),
+            )
+            assert worker_context is not None
+            assert worker_context.data_lineage_complete
+            assert worker_context.data_lineage_fresh
+            assert worker_context.research_policy_complete and worker_context.research_eligible
+            assert worker_context.exposure_snapshot_complete and worker_context.exposure_eligible
+            assert worker_context.aggregate_breaker_state_complete
             # A cold process must consult the research-scoped persisted marker.
+            # Model the pre-fix cloud state: complete strategy evaluations and
+            # historical bars, but missing both returned activation sessions.
+            # These two isolated fixture rows are restored by the real runner;
+            # the enclosing test transaction is rolled back at the end.
+            connection.execute(text(
+                "DELETE FROM market_sessions WHERE session_date IN (:first,:second)"
+            ), {"first": activation[0].session_date, "second": activation[1].session_date})
+            assert stored_activation_calendar() == []
             cold_factory = DefaultWorkerRuntimeFactory(
                 env=runtime_factory._env,
                 massive_builder=lambda *_: Market(),
@@ -135,6 +192,7 @@ def test_default_factory_processes_activated_research_after_same_session_baselin
                 )
                 .already_processed
             )
+            assert stored_activation_calendar() == expected_calendar
             outer.rollback()
     finally:
         engine.dispose()
