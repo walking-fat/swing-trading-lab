@@ -1034,6 +1034,15 @@ class PostgresChampionRepository:
                     },
                 )
             else:
+                # Governance owns non-baseline version identities. Its immutable
+                # UUID is not the bootstrap namespace used by this repository.
+                strategy_version_id = session.execute(
+                    text(
+                        "SELECT id FROM strategy_versions "
+                        "WHERE strategy_id=:strategy_id AND version=:version"
+                    ),
+                    {"strategy_id": release.strategy_id, "version": release.version},
+                ).scalar_one()
                 _verify_promoted_release(session, release, strategy_version_id)
             feature_id = _id(f"features:{evaluation_key}:{input_hash}")
             session.execute(

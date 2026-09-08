@@ -23,6 +23,7 @@ from swing_trading_assistant.providers import (
     MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.strategy.promotion import RESEARCH_PARAMETERS, RESEARCH_VERSION
 from swing_trading_assistant.strategy.release import BASELINE_RELEASE
 from swing_trading_assistant.strategy.shadow_runtime import ShadowClosePlanResult
 from swing_trading_assistant.universe_enrichment import UniverseEnrichmentWorkItem
@@ -38,6 +39,21 @@ VALID_ENV = {
     "CHAMPION_PAPER_EQUITY": "20000",
     "CHAMPION_PAPER_SETTLED_CASH": "15000.50",
 }
+
+
+def test_cadence_is_release_scoped_and_old_cycle_cannot_mark_new_release_complete() -> None:
+    cadence = ProcessLocalPlanOnlyCadence()
+    research = replace(BASELINE_RELEASE, version=RESEARCH_VERSION,
+                       parameters=RESEARCH_PARAMETERS,
+                       parameter_hash=RESEARCH_PARAMETERS.parameter_hash)
+    assert cadence.deferred(NOW, release=BASELINE_RELEASE) is None
+    cadence.record_success(NOW.date(), NOW, release=BASELINE_RELEASE)
+    assert cadence.deferred(NOW + timedelta(seconds=1), release=BASELINE_RELEASE).already_processed
+    assert cadence.deferred(NOW + timedelta(seconds=2), release=research) is None
+    cadence.record_success(NOW.date(), NOW + timedelta(seconds=3), release=BASELINE_RELEASE)
+    assert not cadence.already_processed(NOW.date(), release=research)
+    cadence.record_success(NOW.date(), NOW + timedelta(seconds=4), release=research)
+    assert cadence.already_processed(NOW.date(), release=research)
 
 
 def _settings() -> Settings:
@@ -257,7 +273,7 @@ def _factory(
         env=VALID_ENV if env is None else env,
         massive_builder=build_massive,
         alpaca_builder=build_alpaca,
-        repository_builder=lambda settings: FakeRepository(
+        repository_builder=lambda settings, *, release: FakeRepository(
             durable_processed=durable_processed,
             processed_symbols=processed_symbols,
         ),
@@ -489,7 +505,7 @@ def test_enabled_discovery_assesses_one_bounded_non_executable_batch() -> None:
         env=VALID_ENV,
         massive_builder=build_massive,
         alpaca_builder=lambda *args, **kwargs: FakeAlpacaCalendar(),
-        repository_builder=lambda settings: repository,
+        repository_builder=lambda settings, *, release: repository,
         workflow_builder=lambda source, built_repository, *, release: FakeWorkflow(),
         authority_builder=lambda settings: _BaselineAuthority(),
     )

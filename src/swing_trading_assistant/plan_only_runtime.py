@@ -97,9 +97,15 @@ class ProcessLocalPlanOnlyCadence:
         self._not_before: datetime | None = None
         self._last_outcome: str | None = None
         self._successful_signal_session: date | None = None
+        self._release: StrategyRelease | None = None
 
-    def deferred(self, now: datetime) -> PlanOnlyCycleResult | None:
+    def deferred(self, now: datetime, *, release: StrategyRelease) -> PlanOnlyCycleResult | None:
         with self._lock:
+            if self._release != release:
+                self._release = release
+                self._not_before = None
+                self._last_outcome = None
+                self._successful_signal_session = None
             if self._not_before is not None and now < self._not_before:
                 if self._last_outcome == "SUCCESS":
                     return PlanOnlyCycleResult(already_processed=True)
@@ -110,24 +116,32 @@ class ProcessLocalPlanOnlyCadence:
             self._not_before = now + self._failure_retry_interval
             return None
 
-    def already_processed(self, signal_session: date) -> bool:
+    def already_processed(self, signal_session: date, *, release: StrategyRelease) -> bool:
         with self._lock:
-            return self._successful_signal_session == signal_session
+            return self._release == release and self._successful_signal_session == signal_session
 
-    def record_success(self, signal_session: date, now: datetime) -> None:
+    def record_success(
+        self, signal_session: date, now: datetime, *, release: StrategyRelease,
+    ) -> None:
         with self._lock:
+            if self._release != release:
+                return
             self._successful_signal_session = signal_session
             self._last_outcome = "SUCCESS"
             self._not_before = now + self._success_probe_interval
 
-    def record_failure(self, now: datetime) -> None:
+    def record_failure(self, now: datetime, *, release: StrategyRelease) -> None:
         with self._lock:
+            if self._release != release:
+                return
             self._last_outcome = "FAILURE"
             self._not_before = now + self._failure_retry_interval
 
-    def record_progress(self, now: datetime) -> None:
+    def record_progress(self, now: datetime, *, release: StrategyRelease) -> None:
         """Schedule the next bounded batch without marking the session complete."""
         with self._lock:
+            if self._release != release:
+                return
             self._last_outcome = "PROGRESS"
             self._not_before = now + _PROGRESS_INTERVAL
 
@@ -182,7 +196,7 @@ class AlpacaCalendarClientBuilder(Protocol):
 
 
 class ChampionRepositoryBuilder(Protocol):
-    def __call__(self, settings: Settings) -> PlanOnlyRepository: ...
+    def __call__(self, settings: Settings, *, release: StrategyRelease) -> PlanOnlyRepository: ...
 
 
 class PlanOnlyRepository(ChampionRepository, Protocol):
@@ -351,7 +365,7 @@ class ChampionPlanOnlyRunner:
         # Resolve authority before cadence shortcuts. A FROZEN event must stop
         # planning immediately even when the signal session was already processed.
         release = self._authority.active_release()
-        deferred = self._cadence.deferred(now)
+        deferred = self._cadence.deferred(now, release=release)
         if deferred is not None:
             return deferred
         assert self._settings.massive_api_key
@@ -369,7 +383,7 @@ class ChampionPlanOnlyRunner:
             )
             history, activation = _calendar_windows(alpaca, now)
             signal_session = history[-1].session_date
-            repository = self._repository_builder(self._settings)
+            repository = self._repository_builder(self._settings, release=release)
             discovery_processed = (
                 not self._settings.universe_discovery_enabled
                 or repository.has_processed_discovery(
@@ -384,8 +398,8 @@ class ChampionPlanOnlyRunner:
                     discovery_version=DISCOVERY_VERSION,
                     assessment_version=ASSESSMENT_VERSION,
                 )
-            if self._cadence.already_processed(signal_session):
-                self._cadence.record_success(signal_session, now)
+            if self._cadence.already_processed(signal_session, release=release):
+                self._cadence.record_success(signal_session, now, release=release)
                 return PlanOnlyCycleResult(already_processed=True)
 
             if not self._settings.universe_discovery_enabled:
@@ -394,7 +408,7 @@ class ChampionPlanOnlyRunner:
                     symbols=self._inputs.symbols,
                 )
                 if core_processed:
-                    self._cadence.record_success(signal_session, now)
+                    self._cadence.record_success(signal_session, now, release=release)
                     return PlanOnlyCycleResult(already_processed=True)
             massive = self._massive_builder(
                 self._settings.massive_api_key, self._settings.massive_base_url
@@ -462,7 +476,7 @@ class ChampionPlanOnlyRunner:
                 else 0
             )
             if enrichment_pending:
-                self._cadence.record_progress(now)
+                self._cadence.record_progress(now, release=release)
                 return PlanOnlyCycleResult(
                     submission_attempted=False,
                     discovery_source_count=discovery_source_count,
@@ -547,7 +561,7 @@ class ChampionPlanOnlyRunner:
                 )
                 if getattr(shadow, "status", None) == "FAILED_CLOSED":
                     raise RuntimeError("Shadow close planning failed closed.")
-            self._cadence.record_success(signal_session, now)
+            self._cadence.record_success(signal_session, now, release=release)
             return PlanOnlyCycleResult(
                 evaluated=evaluated,
                 published=published,
@@ -558,7 +572,7 @@ class ChampionPlanOnlyRunner:
                 discovery_pending=enrichment_pending,
             )
         except Exception:
-            self._cadence.record_failure(now)
+            self._cadence.record_failure(now, release=release)
             raise
         finally:
             try:
@@ -776,8 +790,10 @@ def _require_aware(value: datetime) -> None:
         raise ValueError("PLAN_ONLY cycle timestamp must be timezone-aware.")
 
 
-def _postgres_repository(settings: Settings) -> PostgresChampionRepository:
-    return PostgresChampionRepository(build_session_factory(settings))
+def _postgres_repository(
+    settings: Settings, *, release: StrategyRelease,
+) -> PostgresChampionRepository:
+    return PostgresChampionRepository(build_session_factory(settings), release=release)
 
 
 def _postgres_strategy_authority(settings: Settings) -> PostgresPaperStrategyAuthority:
