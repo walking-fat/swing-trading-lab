@@ -1,4 +1,4 @@
-"""Typed, fail-closed owner recommendations over reconciled Paper evidence."""
+"""Typed Paper lifecycle references, distinct from signal-led opportunities."""
 
 from __future__ import annotations
 
@@ -36,6 +36,8 @@ class _StrictModel(BaseModel):
 class OwnerRecommendation(_StrictModel):
     rank: int = Field(gt=0)
     action: Literal["BUY", "WATCH", "HOLD", "SELL"]
+    action_scope: Literal["PAPER_REFERENCE"] = "PAPER_REFERENCE"
+    real_account_action: Literal["NOT_ASSESSED"] = "NOT_ASSESSED"
     evidence_status: Literal["VERIFIED", "UNVERIFIED"]
     evidence_reasons: tuple[str, ...] = Field(max_length=12)
     symbol: str = Field(pattern=r"^[A-Z][A-Z0-9.-]{0,14}$")
@@ -67,6 +69,7 @@ class OwnerRecommendation(_StrictModel):
 
 class RecommendationSnapshot(_StrictModel):
     schema_version: Literal["owner-recommendations-v1"]
+    real_account_positions_verified: Literal[False] = False
     generated_at: AwareDatetime
     valid_until: AwareDatetime
     checkpoint_id: uuid.UUID | None

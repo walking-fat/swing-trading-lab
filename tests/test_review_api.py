@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.api import app
+from swing_trading_assistant.recommendations import parse_recommendation_snapshot
 from swing_trading_assistant.review import (
     PostgresRecommendationReviewRepository,
     PostgresStrategyReviewRepository,
@@ -279,7 +280,9 @@ def test_recommendation_review_is_bounded_persisted_and_advice_only() -> None:
     assert review is not None
     assert review["schema_version"] == "owner-recommendation-review-v1"
     assert review["execution_authority"] is False
-    assert review["artifact"] == _recommendation_row()["artifact"]
+    assert review["artifact"] == parse_recommendation_snapshot(
+        _recommendation_row()["artifact"]
+    ).as_json_value()
     current = review["current_evaluation"]
     assert isinstance(current, dict)
     assert current["current_state_verified"] is True
@@ -424,6 +427,7 @@ def test_recommendation_review_api_sanitizes_missing_invalid_and_database_states
     assert available.json() == {
         "status": "available",
         "recommendations": available_value,
+        "signal_opportunities_url": "/review/opportunities",
     }
 
     with patch(

@@ -9,6 +9,11 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.advisor import latest_advisor_report
 from swing_trading_assistant.config import Settings
+from swing_trading_assistant.opportunities import (
+    OpportunityError,
+    OpportunitySnapshot,
+    latest_signal_opportunities,
+)
 from swing_trading_assistant.readiness import check_database, provider_configuration
 from swing_trading_assistant.recommendations import RecommendationSnapshot
 from swing_trading_assistant.review import (
@@ -48,7 +53,7 @@ class RuntimeAssessmentView(_StrictView):
 
 
 class StrategyActivationView(_StrictView):
-    action: Literal["BASELINE", "PROMOTED", "FROZEN", "ROLLED_BACK"]
+    action: Literal["BASELINE", "EXPERIMENTAL", "PROMOTED", "FROZEN", "ROLLED_BACK"]
     paper_authority: bool
     live_authority: Literal[False]
     reason_codes: list[str]
@@ -111,6 +116,12 @@ class StrategyReviewAvailable(_StrictView):
 class RecommendationReviewAvailable(_StrictView):
     status: Literal["available"]
     recommendations: RecommendationReviewView
+    signal_opportunities_url: Literal["/review/opportunities"] = "/review/opportunities"
+
+
+class OpportunityReviewAvailable(_StrictView):
+    status: Literal["available"]
+    opportunities: OpportunitySnapshot
 
 
 class ReviewNotAvailable(_StrictView):
@@ -124,6 +135,8 @@ class ReviewUnavailable(_StrictView):
         "strategy_state_unavailable",
         "recommendation_state_invalid",
         "recommendation_state_unavailable",
+        "opportunity_state_invalid",
+        "opportunity_state_unavailable",
     ]
 
 
@@ -131,6 +144,7 @@ StrategyReviewResponse = StrategyReviewAvailable | ReviewNotAvailable | ReviewUn
 RecommendationReviewResponse = (
     RecommendationReviewAvailable | ReviewNotAvailable | ReviewUnavailable
 )
+OpportunityReviewResponse = OpportunityReviewAvailable | ReviewNotAvailable | ReviewUnavailable
 
 
 @app.get("/health/live")
@@ -207,3 +221,22 @@ def recommendation_review(response: Response) -> RecommendationReviewResponse:
     return RecommendationReviewAvailable.model_validate(
         {"status": "available", "recommendations": review}
     )
+
+
+@app.get("/review/opportunities", response_model=OpportunityReviewResponse)
+def opportunity_review(response: Response) -> OpportunityReviewResponse:
+    """Signal-derived research windows, without account, fill or AI-report prerequisites."""
+    try:
+        snapshot = latest_signal_opportunities(settings)
+    except OpportunityError:
+        response.status_code = 503
+        return ReviewUnavailable(status="unavailable", reason="opportunity_state_invalid")
+    except SQLAlchemyError:
+        response.status_code = 503
+        return ReviewUnavailable(status="unavailable", reason="opportunity_state_unavailable")
+    if snapshot is None:
+        response.status_code = 404
+        return ReviewNotAvailable(status="not_available")
+    if snapshot.status == "UNVERIFIED":
+        response.status_code = 503
+    return OpportunityReviewAvailable(status="available", opportunities=snapshot)

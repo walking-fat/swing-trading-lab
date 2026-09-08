@@ -65,7 +65,7 @@ def _release_from_authority_row(row: dict[str, Any]) -> StrategyRelease:
         raise PaperStrategyFrozen("Paper strategy authority is frozen.")
     if row.get("live_authority"):
         raise RuntimeError("Paper strategy authority unexpectedly grants Live authority.")
-    if row.get("action") not in {"BASELINE", "PROMOTED", "ROLLED_BACK"}:
+    if row.get("action") not in {"BASELINE", "PROMOTED", "EXPERIMENTAL", "ROLLED_BACK"}:
         raise RuntimeError("Paper strategy activation action is invalid.")
     if (
         row.get("strategy_id") != STRATEGY_ID

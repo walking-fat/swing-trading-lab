@@ -24,7 +24,7 @@ from swing_trading_assistant.strategy.champion_v1.models import (
     TrendPullbackParameters,
 )
 
-_ACTIVATION_ACTIONS = frozenset({"BASELINE", "PROMOTED", "FROZEN", "ROLLED_BACK"})
+_ACTIVATION_ACTIONS = frozenset({"BASELINE", "EXPERIMENTAL", "PROMOTED", "FROZEN", "ROLLED_BACK"})
 _ASSESSMENT_STATUSES = frozenset(
     {"INSUFFICIENT", "HEALTHY", "DEGRADED", "INVARIANT_FAILED"}
 )

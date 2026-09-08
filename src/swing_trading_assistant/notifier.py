@@ -16,10 +16,16 @@ from email.message import EmailMessage
 from typing import Any, Protocol
 
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.opportunities import (
+    OpportunityError,
+    OpportunitySnapshot,
+    PostgresOpportunityRepository,
+)
 from swing_trading_assistant.recommendations import (
     DailyNotificationFacts,
     RecommendationContractError,
@@ -290,7 +296,7 @@ class PostgresNotificationRepository:
                     LEFT JOIN paper_shadow_challenger_assessments shadow_assessment
                       ON shadow_assessment.id = shadow_link.assessment_id
                     WHERE activation.occurred_at >= :not_before
-                      AND activation.action IN ('PROMOTED', 'FROZEN', 'ROLLED_BACK')
+                      AND activation.action IN ('EXPERIMENTAL', 'PROMOTED', 'FROZEN', 'ROLLED_BACK')
                     ORDER BY activation.occurred_at, activation.id
                     """
                 ),
@@ -514,9 +520,18 @@ class PostgresNotificationRepository:
                                 session, persisted_snapshot, now=observed_at
                             ),
                         )
+                # Signal research has its own consistent read snapshot. A stale Paper
+                # checkpoint must not erase otherwise valid conditional opportunities.
+                try:
+                    opportunities = PostgresOpportunityRepository(self._factory).latest(
+                        now=observed_at
+                    )
+                except (OpportunityError, SQLAlchemyError):
+                    opportunities = None
                 subject, body = render_advisor_email(
                     dict(advisor_row),
                     effective_recommendations=effective_snapshot,
+                    signal_opportunities=opportunities,
                 )
                 updated = session.execute(
                     text(
@@ -690,6 +705,45 @@ def render_advisor_email(
     *,
     now: datetime | None = None,
     effective_recommendations: RecommendationSnapshot | None = None,
+    signal_opportunities: OpportunitySnapshot | None = None,
+) -> tuple[str, str]:
+    subject, body = _render_paper_advisor_email(
+        row, now=now, effective_recommendations=effective_recommendations
+    )
+    if signal_opportunities is None:
+        return subject, body
+    research = _format_signal_opportunities(signal_opportunities)
+    room = MAX_ADVISOR_EMAIL_CHARACTERS - len(research) - 2
+    return subject, body[:room] + "\n\n" + research
+
+
+def _format_signal_opportunities(snapshot: OpportunitySnapshot) -> str:
+    lines = [
+        "SIGNAL OPPORTUNITIES — CONDITIONAL RESEARCH ONLY",
+        "Independent of Paper fills/holdings. Current prices and real-account suitability "
+        "are not verified. No real-money BUY is endorsed.",
+    ]
+    if snapshot.status != "AVAILABLE":
+        lines.append("Signal evidence is unavailable or inconsistent; no entry window is asserted.")
+    elif not snapshot.items:
+        lines.append("No qualifying setups in the latest complete signal cohort.")
+    else:
+        for item in snapshot.items[:4]:
+            expiry = _utc_text(item.expires_at) if item.expires_at is not None else "unverified"
+            lines.append(
+                f"{item.rank}. {item.symbol} [{item.entry_status}] — conditional entry "
+                f"{item.entry_trigger}–{item.maximum_entry}; initial stop {item.initial_stop}; "
+                f"expires {expiry}."
+            )
+    lines.append("Full source, session windows and conditions: private API /review/opportunities.")
+    return "\n".join(lines)
+
+
+def _render_paper_advisor_email(
+    row: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+    effective_recommendations: RecommendationSnapshot | None = None,
 ) -> tuple[str, str]:
     report = row["report"]
     if not isinstance(report, dict):
@@ -751,7 +805,7 @@ def render_advisor_email(
         (
             "RECOMMENDATIONS UNAVAILABLE"
             if recommendations_unavailable
-            else "MANUAL RECOMMENDATIONS"
+            else "PAPER LIFECYCLE REFERENCES — NOT REAL-ACCOUNT INSTRUCTIONS"
             if recommendation_lines
             else "PAPER PLANS / WATCHLIST"
         ),
@@ -938,7 +992,7 @@ def render_paper_exit_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
 
 def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
     action = str(row["action"])
-    if action not in {"PROMOTED", "FROZEN", "ROLLED_BACK"}:
+    if action not in {"EXPERIMENTAL", "PROMOTED", "FROZEN", "ROLLED_BACK"}:
         raise ValueError("Unsupported Paper strategy activation action.")
     version = str(row["version"])
     priority = "P1" if action == "FROZEN" else "P2"
@@ -954,6 +1008,11 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         f"Prospective Shadow evidence: {str(shadow_hash)[:20]}"
         if shadow_hash else f"Trial evidence: {str(trial_hash)[:20] if trial_hash else 'None'}"
     )
+    if action == "EXPERIMENTAL":
+        evidence_line = (
+            "Owner-approved Paper research; not a qualified promotion "
+            "or real-money BUY endorsement."
+        )
     lines = (
         "Swing Trading Assistant — Paper strategy lifecycle",
         "",
@@ -1399,7 +1458,7 @@ def _format_owner_recommendations(value: RecommendationSnapshot | None, *, limit
         if expires_at is not None and action in {"BUY", "WATCH"}:
             details.append(f"expires {_utc_text(expires_at)}")
         evidence = " · ".join(details)
-        prefix = f"{item.rank}. {action} {symbol} [{evidence_status}]"
+        prefix = f"{item.rank}. {action} {symbol} [{evidence_status}; PAPER REFERENCE ONLY]"
         if evidence:
             prefix += f" — {evidence}"
         rationale = _bounded_text(item.rationale, 180)
@@ -1421,7 +1480,8 @@ def _owner_recommendation_decision(value: RecommendationSnapshot | None) -> str:
     summary = ", ".join(counts) if counts else "none"
     return (
         f"Deterministic Paper evidence produced {len(actions)} ranked manual-review "
-        f"items ({summary}). Real-account execution remains disabled."
+        f"items ({summary}). These describe Paper context only; real holdings and "
+        "real-account suitability have not been assessed. Real-account execution remains disabled."
     )
 
 

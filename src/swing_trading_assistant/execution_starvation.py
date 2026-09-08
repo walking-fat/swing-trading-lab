@@ -741,7 +741,7 @@ class PostgresExecutionStarvationAssessor:
             return None
         parameter_hash = str(row["parameter_hash"])
         if (
-            row["action"] not in {"BASELINE", "PROMOTED", "ROLLED_BACK"}
+            row["action"] not in {"BASELINE", "PROMOTED", "EXPERIMENTAL", "ROLLED_BACK"}
             or row["paper_authority"] is not True
             or row["live_authority"] is not False
             or parameter_hash != str(row["stored_parameter_hash"])

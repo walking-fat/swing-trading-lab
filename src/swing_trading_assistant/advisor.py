@@ -1217,7 +1217,8 @@ def _build_owner_recommendation_artifact(
             action = "SELL"
             evidence_status = "VERIFIED"
             rationale = (
-                f"Paper exit lifecycle is {phase}; review a manual sell. No real order is sent."
+                f"Paper exit lifecycle is {phase}; this is a Paper SELL reference, "
+                "not an instruction to sell a real-account holding."
             )
         else:
             action = "HOLD"
@@ -1296,15 +1297,16 @@ def _build_owner_recommendation_artifact(
                 action = "BUY"
                 evidence_status = "VERIFIED"
                 rationale = (
-                    "Conditional manual buy only inside the active published Paper "
-                    "entry range; no real order is sent."
+                    "Conditional Paper entry only inside the active published range; "
+                    "experimental Paper eligibility does not establish real-account suitability; "
+                    "no real order is sent."
                 )
         else:
             action = "WATCH"
             evidence_status = "VERIFIED"
             rationale = (
-                f"Paper plan is already in lifecycle {state}; do not duplicate it "
-                "in a real account while execution evidence is unresolved."
+                f"Paper plan is in lifecycle {state}; this status does not describe "
+                "your real holdings or grant real-account entry authority."
             )
         recommendation = OwnerRecommendation(
             rank=1,

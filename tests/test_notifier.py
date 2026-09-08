@@ -497,18 +497,21 @@ def test_advisor_email_uses_deterministic_ranked_manual_recommendations() -> Non
     subject, body = render_advisor_email(row)
 
     assert subject == "[Swing Paper] Daily brief — 2042-01-02"
-    assert "MANUAL RECOMMENDATIONS" in body
+    assert "PAPER LIFECYCLE REFERENCES — NOT REAL-ACCOUNT INSTRUCTIONS" in body
     assert "Deterministic Paper evidence produced 2 ranked manual-review items" in body
     assert "SELL 1, BUY 1" in body
-    assert "1. SELL EXIT [VERIFIED] — Paper ref 5 sh · avg 50.25 · stop 47.00" in body
-    assert "2. BUY ENTRY [VERIFIED] — Paper ref 10 sh · entry 100.00–102.00" in body
+    assert "1. SELL EXIT [VERIFIED; PAPER REFERENCE ONLY] — Paper ref 5 sh" in body
+    assert "avg 50.25 · stop 47.00" in body
+    assert "2. BUY ENTRY [VERIFIED; PAPER REFERENCE ONLY] — Paper ref 10 sh" in body
+    assert "entry 100.00–102.00" in body
+    assert "real-account suitability have not been assessed" in body
     assert "valid from 2042-01-03T14:45:00Z" in body
     assert "expires 2042-01-06T20:45:00Z" in body
     assert "MODEL_ONLY" not in body
     assert "verify real holdings and size manually" in body
     assert "Paper quantities are reference-only" in body
     assert "cannot send real orders" in body
-    assert body.index("MANUAL RECOMMENDATIONS") < body.index("AI CONTEXT")
+    assert body.index("PAPER LIFECYCLE REFERENCES") < body.index("AI CONTEXT")
     assert body.index("AI CONTEXT") < body.index(
         "Two owner-facing actions are supported by Paper evidence."
     )

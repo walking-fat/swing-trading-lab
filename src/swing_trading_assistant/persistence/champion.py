@@ -1741,7 +1741,7 @@ def _verify_promoted_release(
         raise ValueError("Promoted Paper strategy authority is unavailable.")
     expected = release.parameters.as_json_value()
     if (
-        row["action"] not in {"PROMOTED", "ROLLED_BACK"}
+        row["action"] not in {"PROMOTED", "EXPERIMENTAL", "ROLLED_BACK"}
         or not row["paper_authority"]
         or row["live_authority"]
         or row["id"] != strategy_version_id

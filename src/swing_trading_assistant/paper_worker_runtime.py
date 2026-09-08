@@ -2410,7 +2410,7 @@ def _evaluation_identity_is_verified(
         or row["parameter_family"] != "trend_pullback_v1"
         or row["stored_parameter_hash"] != row["parameter_hash"]
         or parameters.parameter_hash != row["parameter_hash"]
-        or row["authority_action"] not in {"BASELINE", "PROMOTED", "ROLLED_BACK"}
+        or row["authority_action"] not in {"BASELINE", "PROMOTED", "EXPERIMENTAL", "ROLLED_BACK"}
         or row["authority_strategy_version_id"] != row["strategy_version_id"]
         or row["paper_authority"] is not True
         or row["live_authority"] is not False

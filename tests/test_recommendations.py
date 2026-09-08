@@ -136,8 +136,28 @@ def test_newer_equivalent_checkpoint_keeps_expired_snapshot_actionable() -> None
 
     assert verified is True
     assert effective.items[0].action == "BUY"
+    assert effective.items[0].action_scope == "PAPER_REFERENCE"
+    assert effective.items[0].real_account_action == "NOT_ASSESSED"
+    assert effective.real_account_positions_verified is False
     assert effective.checkpoint_id == uuid.UUID(int=1)
     assert session.execute_count == 2
+
+
+@pytest.mark.parametrize("field,value", [
+    ("action_scope", "REAL_ACCOUNT"), ("real_account_action", "BUY"),
+])
+def test_paper_snapshot_cannot_grant_real_account_advice(field: str, value: str) -> None:
+    snapshot = _snapshot().as_json_value()
+    snapshot["items"][0][field] = value
+    with pytest.raises(RecommendationContractError):
+        parse_recommendation_snapshot(snapshot)
+
+
+def test_paper_checkpoint_cannot_claim_real_holdings_verified() -> None:
+    snapshot = _snapshot().as_json_value()
+    snapshot["real_account_positions_verified"] = True
+    with pytest.raises(RecommendationContractError):
+        parse_recommendation_snapshot(snapshot)
 
 
 def test_changed_position_or_lifecycle_downgrades_actionable_snapshot() -> None:

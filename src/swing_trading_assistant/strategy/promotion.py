@@ -7,7 +7,7 @@ import json
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
@@ -26,6 +26,7 @@ from swing_trading_assistant.strategy.champion_v1.models import (
     PARAMETER_SCHEMA_VERSION,
     TrendPullbackParameters,
 )
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE
 from swing_trading_assistant.strategy.shadow_challenger import (
     PRODUCTION_PLANNING_POLICY_HASH,
     PRODUCTION_RISK_ENVELOPE_HASH,
@@ -46,6 +47,8 @@ MAXIMUM_ACCEPTABLE_AVERAGE_R = Decimal("-0.25")
 MAXIMUM_ACCEPTABLE_DRAWDOWN_R = Decimal("4.00")
 MAXIMUM_CONSECUTIVE_LOSSES = 5
 MAXIMUM_CHECKPOINT_AGE = timedelta(minutes=10)
+RESEARCH_VERSION = "research-shallow-pullback-v1"
+RESEARCH_PARAMETERS = replace(BASELINE_RELEASE.parameters, pullback_depth_min=Decimal("0.02"))
 _EXIT_PURPOSES = frozenset(
     {
         "ENSURE_PROTECTIVE_STOP",
@@ -96,6 +99,91 @@ class PostgresPaperStrategyGovernor:
         self._factory = factory
         self._shadow_repository = shadow_repository
 
+    def activate_owner_research(
+        self, *, now: datetime, approval_reference: str,
+        expected_base_version: str, expected_base_parameter_hash: str,
+        execute: bool = False,
+    ) -> StrategyActivationCycleResult:
+        """Explicit one-shot owner authorization, never an earned promotion.
+
+        Only the fixed shallow-pullback experiment is supported. The scheduler
+        never invokes this entry point; default preflight performs no writes.
+        A previously ended experiment cannot be silently restarted by retrying.
+        """
+        _require_aware(now)
+        if not approval_reference or len(approval_reference) > 128 or any(
+            not (character.isascii() and (character.isalnum() or character in "-_.:"))
+            for character in approval_reference
+        ):
+            raise ValueError("A bounded owner approval reference is required.")
+        if (
+            expected_base_version != BASELINE_RELEASE.version
+            or expected_base_parameter_hash != BASELINE_RELEASE.parameter_hash
+        ):
+            raise ValueError("Research activation requires the unchanged baseline identity.")
+        occurred_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            session.execute(text(
+                "SELECT pg_advisory_xact_lock(hashtextextended('paper-strategy-activation', 0))"
+            ))
+            session.execute(text(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('portfolio-entry-claim:CHAMPION_PAPER', 0))"
+            ))
+            active = _latest_activation(session)
+            if active is None:
+                raise RuntimeError("Research activation requires existing Paper authority.")
+            _validate_active_identity(active)
+            if active["version"] == RESEARCH_VERSION and active["action"] == "EXPERIMENTAL":
+                if active["parameter_hash"] != RESEARCH_PARAMETERS.parameter_hash:
+                    raise RuntimeError("Research release identity is inconsistent.")
+                return StrategyActivationCycleResult(
+                    "IDLE", ("OWNER_PAPER_RESEARCH_ALREADY_ACTIVE",),
+                    action="EXPERIMENTAL", strategy_version=RESEARCH_VERSION,
+                )
+            if (
+                active["version"] != expected_base_version
+                or active["parameter_hash"] != expected_base_parameter_hash
+                or active["action"] == "FROZEN"
+            ):
+                raise RuntimeError("Paper authority changed; research activation was not applied.")
+            if session.execute(text(
+                "SELECT EXISTS (SELECT 1 FROM strategy_versions "
+                "WHERE strategy_id=:strategy_id AND version=:version)"
+            ), {"strategy_id": STRATEGY_ID, "version": RESEARCH_VERSION}).scalar_one():
+                raise RuntimeError("This research release already ran; a new approval is required.")
+            safety_reasons = _switch_safety_reasons(session, now=occurred_at)
+            if safety_reasons:
+                return StrategyActivationCycleResult("DEFERRED", safety_reasons)
+            if not execute:
+                return StrategyActivationCycleResult(
+                    "READY", ("OWNER_PAPER_RESEARCH_PREFLIGHT_ONLY",),
+                    action="EXPERIMENTAL", strategy_version=RESEARCH_VERSION,
+                )
+            provenance = {
+                "approval_reference": approval_reference,
+                "base_strategy_version": expected_base_version,
+                "base_parameter_hash": expected_base_parameter_hash,
+                "parameters": RESEARCH_PARAMETERS.as_json_value(),
+                "qualification": "UNPROVEN_OWNER_AUTHORIZED_RESEARCH",
+                "paper_authority": True, "live_authority": False,
+            }
+            evidence_hash = _hash_json(provenance)
+            result, activation_id = _activate_parameters(
+                session, active=active, parameters=RESEARCH_PARAMETERS,
+                hypothesis_id=None, source_trial_id=None, evidence_hash=evidence_hash,
+                reason_code="OWNER_AUTHORIZED_UNPROVEN_PAPER_RESEARCH",
+                now=occurred_at, assessment=None, version=RESEARCH_VERSION,
+                activation_action="EXPERIMENTAL",
+            )
+            _append_audit(
+                session, action="OWNER_PAPER_RESEARCH_AUTHORIZED",
+                entity_type="paper_strategy_activation", entity_id=activation_id,
+                event_data=provenance,
+                idempotency_key=f"owner-paper-research:{evidence_hash}", now=occurred_at,
+            )
+            return result
+
     def reconcile(self, *, now: datetime) -> StrategyActivationCycleResult:
         _require_aware(now)
         occurred_at = now.astimezone(UTC)
@@ -123,7 +211,7 @@ class PostgresPaperStrategyGovernor:
                 return _rollback_if_safe(session, active=active, now=occurred_at)
 
             assessment: RuntimeAssessment | None = None
-            if active["action"] == "PROMOTED":
+            if active["action"] in {"PROMOTED", "EXPERIMENTAL"}:
                 assessment = _assess_promoted_release(session, active=active, now=occurred_at)
                 _persist_assessment(session, active=active, assessment=assessment, now=occurred_at)
                 if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
@@ -265,7 +353,7 @@ def _validate_active_identity(active: Mapping[str, Any]) -> None:
         raise RuntimeError("Active Paper strategy parameters are unavailable.")
     parameters = TrendPullbackParameters.from_mapping(values)
     if (
-        active["action"] not in {"BASELINE", "PROMOTED", "ROLLED_BACK", "FROZEN"}
+        active["action"] not in {"BASELINE", "PROMOTED", "EXPERIMENTAL", "ROLLED_BACK", "FROZEN"}
         or bool(active["live_authority"])
         or active["strategy_id"] != STRATEGY_ID
         or active["code_hash"] != CODE_HASH
@@ -554,17 +642,35 @@ def _activate_verified_parameters(
     prospective Shadow must never borrow each other's qualification verdict.
     The returned activation ID allows atomic linkage to that exact evidence.
     """
+    return _activate_parameters(
+        session, active=active, parameters=parameters, hypothesis_id=hypothesis_id,
+        source_trial_id=source_trial_id, evidence_hash=evidence_hash,
+        reason_code=reason_code, now=now, assessment=assessment,
+        version=f"paper-{evidence_hash[:20]}", activation_action="PROMOTED",
+    )
+
+
+def _activate_parameters(
+    session: Session, *, active: Mapping[str, Any], parameters: TrendPullbackParameters,
+    hypothesis_id: object, source_trial_id: object, evidence_hash: str,
+    reason_code: str, now: datetime, assessment: RuntimeAssessment | None,
+    version: str, activation_action: str,
+) -> tuple[StrategyActivationCycleResult, uuid.UUID]:
+    """Common atomic persistence; callers establish their distinct authority."""
     if not _is_digest(evidence_hash):
-        raise RuntimeError("Promoted Paper evidence identity is invalid.")
-    version = f"paper-{evidence_hash[:20]}"
+        raise RuntimeError("Paper activation evidence identity is invalid.")
+    if activation_action not in {"PROMOTED", "EXPERIMENTAL"}:
+        raise RuntimeError("Paper activation action is invalid.")
     strategy_version_id = uuid.uuid5(
         ACTIVATION_NAMESPACE, f"strategy-version:{STRATEGY_ID}:{version}"
     )
     _retire_unsubmitted_plans(
         session,
         strategy_version_id=active["strategy_version_id"],
-        action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_PROMOTION",
-        reason_codes=("PAPER_STRATEGY_RELEASE_PROMOTED",),
+        action=("PAPER_TRADE_PLAN_CANCELED_FOR_RESEARCH_ACTIVATION"
+                if activation_action == "EXPERIMENTAL"
+                else "PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_PROMOTION"),
+        reason_codes=(reason_code,),
         now=now,
     )
     session.execute(
@@ -645,7 +751,7 @@ def _activate_verified_parameters(
         strategy_version_id=strategy_version_id,
         prior_strategy_version_id=active["strategy_version_id"],
         trial_id=source_trial_id,
-        action="PROMOTED",
+        action=activation_action,
         reason_codes=(reason_code,),
         paper_authority=True,
         now=now,
@@ -654,7 +760,7 @@ def _activate_verified_parameters(
     return StrategyActivationCycleResult(
         "COMPLETE",
         (reason_code,),
-        action="PROMOTED",
+        action=activation_action,
         strategy_version=version,
         trial_hash=evidence_hash,
         assessment_status=(assessment.status if assessment else None),

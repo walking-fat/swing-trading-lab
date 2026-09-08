@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0028_shadow_entry_interval"
+ALEMBIC_HEAD = "0029_owner_paper_research"
 
 
 @dataclass(frozen=True, slots=True)
