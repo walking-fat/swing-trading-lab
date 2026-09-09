@@ -70,7 +70,9 @@ conditional research never verifies the current price or real-account suitabilit
 ## Owner-authorized Paper research switch
 
 ADR 0026 authorizes only `research-shallow-pullback-v1` (minimum depth 3%→2%).
-After the reviewed 0029 deployment passes health/source checks, run this **read-only
+This switch was completed on September 8; routine deployments do not repeat it.
+For an authorized switch, after the reviewed deployment passes health/source checks,
+run this **read-only
 preflight** inside the existing non-execution governor role:
 
 ```bash
@@ -94,9 +96,10 @@ Non-baseline persistence uses the governor's stored strategy UUID, not the
 bootstrap identity namespace. Verify actual new-version evaluations after a switch,
 not only container health or `/review/strategy`.
 
-Schema 0029 is forward-only. After a migration failure or a post-migration code
+Schema 0030 (like 0029) is forward-only. After a migration failure or a post-migration code
 failure, stop affected application roles and preserve evidence/backup assets;
-0028 images cannot satisfy the new exact-head readiness check. Do not restore an
+older images, including the retained 0029 runtime, cannot satisfy the 0030 exact-head
+readiness check. Do not restore an
 old dump over newer trading records as an automatic rollback.
 
 ## Release packaging
@@ -163,8 +166,8 @@ also enter the application notification outbox as P1, deduplicated by sanitized
 failure code and UTC date. These alerts do not claim that all Paper trading has
 stopped: missing learning evidence blocks its own qualification path, while
 execution remains subject to the ordinary safety gates. Database/notifier outages
-are covered by the independent host checks below. With the local execution
-corrections installed, caught evidence failures also appear in the worker's
+are covered by the independent host checks below. Caught evidence failures also
+appear in the worker's
 `reason_codes`, so an otherwise idle heartbeat is unhealthy even if its audit
 write fails. A successful retry clears current-cycle degradation; it does not
 restore missing historical coverage. Do not restart merely to erase an alert.
