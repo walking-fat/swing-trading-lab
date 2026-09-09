@@ -27,7 +27,7 @@ services:
       PROVIDER_CONNECTIVITY_ENABLED: "true"
       UNIVERSE_DISCOVERY_ENABLED: "true"
       CORE_UNIVERSE_SYMBOLS: ""
-      CORE_UNIVERSE_MANIFEST: /app/config/core-universe-tech-v1.json
+      CORE_UNIVERSE_MANIFEST: /app/backend/config/core-universe-tech-v1.json
       CHAMPION_PAPER_EQUITY: "100000"
       CHAMPION_PAPER_SETTLED_CASH: "100000"
 

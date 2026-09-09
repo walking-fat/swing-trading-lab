@@ -1,16 +1,18 @@
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_ps_034_container_release_assets_and_nonroot_cache_policy() -> None:
-    dockerfile = (ROOT / "Dockerfile").read_text()
+    dockerfile = (ROOT / "backend/Dockerfile").read_text()
     compose = (ROOT / "compose.yaml").read_text()
 
-    assert "COPY pyproject.toml README.md Dockerfile compose.yaml ./" in dockerfile
-    assert "COPY docs ./docs" in dockerfile
-    assert "COPY deploy ./deploy" in dockerfile
-    assert "COPY config ./config" in dockerfile
+    assert "COPY backend/ ./" in dockerfile
+    assert "WORKDIR /app/backend" in dockerfile
+    assert "dockerfile: backend/Dockerfile" in compose
+    assert (ROOT / "backend/docs/10-paper-safety-scenario-catalog.md").is_file()
+    assert "COPY deploy /app/deploy" in dockerfile
+    assert (ROOT / "backend/config/core-universe-tech-v1.json").is_file()
     assert '["python", "-m", "pytest", "-p", "no:cacheprovider"]' in compose
     assert "python -m ruff check --no-cache ." in compose
     assert "python -m mypy --cache-dir=/tmp/mypy-cache" in compose
@@ -88,7 +90,7 @@ def test_cloud_planner_has_reads_enabled_but_every_execution_gate_disabled() -> 
     assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in planner
     assert 'LIVE_EXECUTION_ENABLED: "false"' in planner
     assert 'CORE_UNIVERSE_SYMBOLS: ""' in planner
-    assert "CORE_UNIVERSE_MANIFEST: /app/config/core-universe-tech-v1.json" in planner
+    assert "CORE_UNIVERSE_MANIFEST: /app/backend/config/core-universe-tech-v1.json" in planner
 
 
 def test_cloud_advisor_has_openai_only_and_no_execution_authority() -> None:
@@ -155,5 +157,6 @@ def test_host_healthcheck_uses_independent_root_email_alert_wrapper() -> None:
     service = (ROOT / "deploy/systemd/swing-healthcheck.service").read_text()
     assert "User=root" in service
     assert "UMask=0077" in service
+    assert "Environment=PYTHONPATH=/opt/swing-trading-assistant/backend" in service
     assert "ExecStart=/usr/bin/python3 -m scripts.cloud_health_alert" in service
     assert "ReadWritePaths=/var/lib/swing-trading-assistant" in service

@@ -13,7 +13,7 @@ __pycache__/
 .venv/
 *.egg-info/
 
-# Node.js / Next.js
+# Frontend
 node_modules/
 .next/
 out/
@@ -34,3 +34,9 @@ backups/
 
 # Local database state
 postgres-data/
+
+# Frontend build and test artifacts
+frontend/dist/
+frontend/test-results/
+frontend/playwright-report/
+*.tsbuildinfo

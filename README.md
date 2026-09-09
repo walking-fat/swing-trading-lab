@@ -1,85 +1,62 @@
 # Swing Trading Assistant
 
-Swing Trading Assistant is a private, self-hosted research and autonomous
-paper-trading system for US equities and ETFs. It is designed for one owner and
-the USD 100,000 Alpaca Paper account. Real-account connectivity and execution
-are not part of 1.x.
+Private research, autonomous Alpaca Paper experiments, and a read-only owner UI.
+Live-account execution is not implemented. The frontend never holds provider keys.
 
-The goal is not to promise a magical financial model. The system makes a
-versioned trading process observable, testable, risk-bounded, and capable of
-improving through evidence.
+## Repository
 
-## Current status
+| Directory | Owns |
+| --- | --- |
+| [backend/](backend/README.md) | Python/FastAPI, strategies, workers, database migrations, backend tests and operating documents |
+| [frontend/](frontend/README.md) | React/TypeScript/Vite, Tailwind/shadcn, TanStack Query, independent Node dependencies and build |
+| [docs/](docs/12-ui-product-and-technical-design.md) | Shared UI product requirements, architecture and implementation scope |
+| deploy/ | Shared deployment and host service configuration |
 
-Version 1.x is deployed on Lightsail as a cloud-autonomous loop:
+Compose, Make and ignored `.env` files stay at the repository root. Backend
+containers run in `/app/backend`. The frontend consumes the versioned HTTP
+contract; it does not import backend implementation or connect to PostgreSQL.
 
-`discovery -> validation -> Paper planning/execution -> outcomes -> OpenAI hypothesis -> deterministic replay/walk-forward/holdout -> Paper-only promotion/freeze/rollback -> owner recommendations and alerts`
+## Local development
 
-The daily immutable research universe contains 54 reviewed anchors and up to 46
-qualified dynamic equities. The portfolio permits at most 12 concurrent Paper
-positions, with per-position, aggregate-risk, gross-notional, bucket, ETF, and
-correlation limits. Entry, partial-fill protection, cancellation, exits,
-reconciliation, recovery, circuit breakers, and append-only audit evidence are
-implemented. OpenAI produces bounded analysis and structured hypotheses; an
-independent deterministic Governor decides whether a Challenger may receive
-Paper authority. No local Codex task is required for normal operation.
+Run commands below from this repository root. Docker is sufficient for backend
+development; frontend development also needs Node 22.12+ (Node 24 LTS recommended).
 
-Paper submission remains disabled by default in local development. Production
-requires `APP_ENV=paper`, explicit provider and submission gates, fresh complete
-broker reconciliation, and the separate in-process broker arm. Live execution
-is rejected and has no 1.x adapter.
+```sh
+make test
+make lint
+docker compose -f compose.yaml -f compose.ui-local.yaml up --build -d ui-api
+npm --prefix frontend ci
+npm --prefix frontend run dev
+```
 
-Every execution defect and credible failure mode receives a permanent scenario
-ID in the Paper Safety Scenario Catalog. Applicable scenario tests are release
-requirements for every strategy or execution change.
+This starts only the database, migrations and read API dependencies, not the
+Paper worker. The UI runs at `http://127.0.0.1:5173`, with a local proxy to the
+read API at `http://127.0.0.1:8001`. The development UI service is disabled unless
+explicitly opted in by the local Compose overlay. It receives no provider keys.
+Cloudflare Access verification and remote deployment are a later milestone;
+do not expose this development service through Tunnel or a public port.
 
-## 1.x operating model
+The initial UI connects research opportunities and the explicit “real-account
+guidance not assessed” state. Position observations, account totals, reports,
+daily history and production authentication are still pending. No sample
+holdings or fake profits are shown when data is absent.
 
-- Market: US stocks and ordinary ETFs
-- Holding period: approximately 1–10 trading days
-- Direction: long only
-- Leverage, short selling, and options: disabled
-- Broker-backed Champion Paper: Alpaca Paper
-- Challenger/Lab Paper: isolated deterministic replay and Paper-only releases
-- Paper execution: autonomous and continuously running on Lightsail
-- Real holdings, real broker connectivity, and real orders: deferred to 2.0+
-- Data: Massive Stocks plus Alpha Vantage earnings evidence
-- AI: concise daily analysis and schema-constrained strategy hypotheses; never
-  direct execution authority
+## Contracts and checks
 
-## Documentation map
+```sh
+make ui-contract
+npm --prefix frontend run test
+npm --prefix frontend run build
+```
 
-- [Product Vision](docs/00-product-vision.md)
-- [Business Requirements](docs/01-business-requirements.md)
-- [Trading and Risk Policy](docs/02-trading-and-risk-policy.md)
-- [1.x Product Requirements](docs/03-v1-product-requirements.md)
-- [High-Level Design](docs/04-high-level-design.md)
-- [Domain Model](docs/05-domain-model.md)
-- [Delivery Plan and Decision Register](docs/06-delivery-plan-and-decision-register.md)
-- [Champion Strategy](docs/07-champion-v1-strategy.md)
-- [Low-Level Design](docs/08-m1-low-level-design.md)
-- [Implementation Handoff](docs/09-implementation-handoff.md)
-- [Paper Safety Scenario Catalog](docs/10-paper-safety-scenario-catalog.md)
-- [Release Evidence Index](docs/11-offline-verification-report.md)
-- [Cloud Operations Runbook](docs/setup/cloud-operations.md)
-- [External Account Setup](docs/setup/external-account-checklist.md)
-- [Local Development Setup](docs/setup/local-development.md)
-- [Architecture Decision Records](docs/decisions/README.md)
+Pydantic and FastAPI generate the UI-only OpenAPI document; TypeScript types are
+generated from it. Commit both generated files when the contract changes.
+Backend execution coverage and release gates are described in the
+[backend setup](backend/docs/setup/local-development.md) and
+[safety scenario catalog](backend/docs/10-paper-safety-scenario-catalog.md).
 
-The current accepted release and verification baseline is maintained in the
-[release evidence index](docs/11-offline-verification-report.md). A private,
-minimal owner UI may be considered after its scope is agreed; it is not required
-for the autonomous Paper runtime.
+No cloud runtime or notification settings are changed by local implementation.
+Before deploying a migrated release, install the updated host service units
+along with the release; the Python tools now live under `backend/scripts/`.
 
-## Secret-handling rule
-
-Never commit API keys, brokerage credentials, session tokens, account numbers,
-or raw authentication payloads. Local development uses an ignored mode-600
-`.env`; deployment uses root-readable runtime environment files. The browser
-must never receive provider secrets.
-
-## Disclaimer
-
-This is personal research software, not a guarantee of profit or a substitute
-for professional financial, tax, or legal advice. Safety controls reduce
-operational risk; they do not eliminate market loss.
+Never commit account data, reports, credentials, environment files or backups.

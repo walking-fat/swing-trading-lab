@@ -4,20 +4,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
-WORKDIR /app
+WORKDIR /app/backend
 
 RUN groupadd --system app && useradd --system --gid app --home /app app
 
-COPY pyproject.toml README.md Dockerfile compose.yaml ./
-COPY compose.cloud-paper.yaml ./
-COPY docs ./docs
-COPY deploy ./deploy
-COPY config ./config
-COPY src ./src
-COPY migrations ./migrations
-COPY scripts ./scripts
-COPY tests ./tests
-COPY alembic.ini ./
+COPY compose.yaml compose.cloud-paper.yaml .dockerignore .gitignore /app/
+COPY deploy /app/deploy
+COPY backend/ ./
 
 FROM base AS dev
 RUN python -m pip install --no-cache-dir ".[dev]"

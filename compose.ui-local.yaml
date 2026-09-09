@@ -1,0 +1,17 @@
+# Local development only. Do not use this opt-in service as a Tunnel origin.
+services:
+  ui-api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+      target: runtime
+    environment:
+      DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
+      UI_LOCAL_DEVELOPMENT: "true"
+    command: ["uvicorn", "swing_trading_assistant.ui_api.app:app", "--host", "0.0.0.0", "--port", "8001"]
+    ports:
+      - "127.0.0.1:8001:8001"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: "no"

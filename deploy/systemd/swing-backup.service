@@ -8,4 +8,4 @@ Type=oneshot
 User=ubuntu
 WorkingDirectory=/opt/swing-trading-assistant
 UMask=0077
-ExecStart=/usr/bin/python3 /opt/swing-trading-assistant/scripts/cloud_backup.py
+ExecStart=/usr/bin/python3 /opt/swing-trading-assistant/backend/scripts/cloud_backup.py

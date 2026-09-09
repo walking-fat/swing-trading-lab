@@ -28,6 +28,7 @@ services:
   migrate:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: runtime
     env_file:
       - path: .env
@@ -48,6 +49,7 @@ services:
   api:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: runtime
     env_file:
       - path: .env
@@ -78,6 +80,7 @@ services:
   worker:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: runtime
     env_file:
       - path: .env
@@ -97,6 +100,7 @@ services:
   planner:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: runtime
     env_file:
       - path: .env
@@ -124,6 +128,7 @@ services:
   advisor:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: runtime
     env_file:
       - path: .env
@@ -152,6 +157,7 @@ services:
   governor:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: runtime
     env_file:
       - path: .env
@@ -182,6 +188,7 @@ services:
   notifier:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: runtime
     env_file:
       - path: .env.notification
@@ -211,6 +218,7 @@ services:
   test:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: dev
     command: ["python", "-m", "pytest", "-p", "no:cacheprovider"]
     profiles: ["tools"]
@@ -218,6 +226,7 @@ services:
   lint:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: dev
     command: ["sh", "-c", "python -m ruff check --no-cache . && python -m mypy --cache-dir=/tmp/mypy-cache"]
     profiles: ["tools"]
@@ -225,6 +234,7 @@ services:
   integration-test:
     build:
       context: .
+      dockerfile: backend/Dockerfile
       target: dev
     environment:
       DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
