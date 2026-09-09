@@ -3,9 +3,8 @@ import { createContext, useContext, useEffect, useState, type ReactNode } from "
 type Language = "en" | "zh";
 const copy = {
   en: {
-    refresh: "Refresh", refreshing: "Refreshing…", autoRefresh: "Auto-refresh enabled",
-    pageChecked: "Page checked", refreshFailed: "Some data could not be reloaded. Try again.",
-    refreshNote: "Refresh loads saved server data. Each section shows when its source was recorded.",
+    refresh: "Refresh", refreshing: "Refreshing…", refreshComplete: "Saved data refreshed",
+    refreshFailed: "Some data could not be reloaded. Try again.",
     experimental: "Experimental · Paper", moreEvidence: "More evidence needed",
     unprovenResearch: "Owner-authorized Paper research; performance has not yet been established.",
     insufficientSample: "The current strategy has too little completed Paper-trade evidence for a reliable assessment.",
@@ -47,7 +46,7 @@ const copy = {
     paperOnly: "Alpaca Paper", accountObservation: "Account observation",
 
     overview: "Overview", opportunities: "Opportunities", private: "Private workspace",
-    readOnly: "Read only", language: "切换到中文",
+    language: "切换到中文",
     research: "Conditional research", researchNote: "Setups to watch, with their entry and exit conditions.",
     positions: "Paper positions", positionsNote: "Account facts, strategy judgments and actual protection, together.",
     paperEquity: "Paper equity", openPositions: "Open positions", candidates: "Research candidates",
@@ -67,9 +66,8 @@ const copy = {
     notFound: "This page does not exist", batch: "Batch", sourceLanguage: "Original analysis language",
   },
   zh: {
-    refresh: "刷新", refreshing: "刷新中…", autoRefresh: "已启用自动刷新",
-    pageChecked: "页面核验于", refreshFailed: "部分数据未能重新读取，请重试。",
-    refreshNote: "刷新读取服务器已保存的数据，各区块显示来源实际记录时间。",
+    refresh: "刷新", refreshing: "刷新中…", refreshComplete: "已重新读取保存的数据",
+    refreshFailed: "部分数据未能重新读取，请重试。",
     experimental: "实验阶段 · Paper", moreEvidence: "仍需积累证据",
     unprovenResearch: "已获授权开展 Paper 研究，策略表现尚未得到验证。",
     insufficientSample: "当前策略已完成的 Paper 交易样本不足，暂无法做出可靠评估。",
@@ -111,7 +109,7 @@ const copy = {
     paperOnly: "Alpaca Paper", accountObservation: "账户观测",
 
     overview: "投资概览", opportunities: "研究机会", private: "私人工作台",
-    readOnly: "只读", language: "Switch to English",
+    language: "Switch to English",
     research: "候选机会", researchNote: "值得关注的标的，以及对应的进场与退出条件。",
     positions: "Paper 持仓", positionsNote: "一起查看账户事实、策略判断和实际保护。",
     paperEquity: "Paper 账户净值", openPositions: "当前持仓", candidates: "研究候选",

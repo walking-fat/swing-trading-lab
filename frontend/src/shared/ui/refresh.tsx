@@ -4,38 +4,31 @@ import { RefreshCw } from "lucide-react";
 import { canPoll } from "@/shared/api/query-client";
 import { refreshActiveQueries } from "@/shared/api/refresh";
 import { useLanguage } from "@/shared/i18n/context";
-import { tradingTime } from "@/features/opportunities/opportunity-table";
 import { Button } from "./button";
 
 export function RefreshControl() {
   const client = useQueryClient();
-  const { t, language } = useLanguage();
-  const [refreshing, setRefreshing] = useState(false);
-  const [checkedAt, setCheckedAt] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
+  const { t } = useLanguage();
+  const [status, setStatus] = useState<"idle" | "loading" | "complete" | "failed">("idle");
+  const refreshing = status === "loading";
 
   async function refresh() {
     if (refreshing || !canPoll()) return;
-    setRefreshing(true);
-    setFailed(false);
+    setStatus("loading");
     try {
       await refreshActiveQueries(client);
-      if (canPoll()) setCheckedAt(new Date().toISOString());
+      if (canPoll()) setStatus("complete");
     } catch {
-      setFailed(true);
-    } finally {
-      setRefreshing(false);
+      setStatus("failed");
     }
   }
 
-  return <div className="mb-5 flex flex-wrap items-center justify-between gap-3 text-xs text-muted-foreground">
-    <div aria-live="polite">
-      <p>{failed ? t("refreshFailed") : checkedAt ? `${t("pageChecked")}: ${tradingTime(checkedAt, language)} · NY` : t("autoRefresh")}</p>
-      <p className="mt-1">{t("refreshNote")}</p>
-    </div>
+  return <div className="flex flex-col items-end gap-2">
     <Button variant="outline" disabled={refreshing} onClick={() => void refresh()}>
       <RefreshCw size={15} className={refreshing ? "motion-safe:animate-spin" : ""} />
       {t(refreshing ? "refreshing" : "refresh")}
     </Button>
+    <span className="sr-only" aria-live="polite">{status === "complete" ? t("refreshComplete") : ""}</span>
+    {status === "failed" && <p role="alert" className="max-w-60 text-right text-xs text-destructive">{t("refreshFailed")}</p>}
   </div>;
 }
