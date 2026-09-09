@@ -37,8 +37,8 @@ Cloudflare Access verification and remote deployment are a later milestone;
 do not expose this development service through Tunnel or a public port.
 
 The initial UI connects research opportunities and the explicit “real-account
-guidance not assessed” state. Position observations, account totals, reports,
-daily history and production authentication are still pending. No sample
+guidance not assessed” state. Checkpoint-correlated Paper positions and account totals are connected. Persisted
+position prices, reports, daily history and production authentication remain pending. No sample
 holdings or fake profits are shown when data is absent.
 
 ## Contracts and checks

@@ -73,6 +73,31 @@ def test_route_evaluates_and_projects_the_same_cutoff(client):
 
 def test_openapi_contains_only_current_read_contracts():
     schema = app.openapi()
-    assert set(schema["paths"]) == {"/api/v1/guidance", "/api/v1/opportunities"}
+    assert set(schema["paths"]) == {
+        "/api/v1/guidance", "/api/v1/opportunities",
+        "/api/v1/positions", "/api/v1/positions/{position_id}",
+    }
     assert all(set(path) == {"get"} for path in schema["paths"].values())
     assert "503" in schema["paths"]["/api/v1/opportunities"]["get"]["responses"]
+
+
+
+def test_position_routes_keep_freshness_and_sanitize_source_errors(client):
+    from test_ui_positions import NOW, checkpoint, item
+
+    from swing_trading_assistant.ui_api.positions import project_positions
+
+    view = project_positions(checkpoint(), [item()], [], {}, now=NOW)
+    with patch("swing_trading_assistant.ui_api.positions.PostgresPositionsRepository.latest",
+               return_value=view):
+        assert client.get("/api/v1/positions").status_code == 200
+        detail = client.get(f"/api/v1/positions/{view.items[0].position_id}")
+        assert detail.json()["freshness"] == "FRESH"
+        assert detail.json()["fresh_until"] == view.fresh_until.isoformat().replace("+00:00", "Z")
+        missing = client.get("/api/v1/positions/00000000-0000-0000-0000-000000000099")
+        assert missing.status_code == 404
+    with patch("swing_trading_assistant.ui_api.positions.PostgresPositionsRepository.latest",
+               side_effect=SQLAlchemyError("secret connection detail")):
+        failed = client.get("/api/v1/positions")
+        assert failed.status_code == 503 and "secret" not in failed.text
+        assert failed.headers["cache-control"] == "private, no-store"

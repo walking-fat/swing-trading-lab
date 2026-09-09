@@ -38,10 +38,64 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/positions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Positions */
+        get: operations["positions_api_v1_positions_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/positions/{position_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Position Detail */
+        get: operations["position_detail_api_v1_positions__position_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** AccountView */
+        AccountView: {
+            /** Buying Power */
+            buying_power: string;
+            /** Cash */
+            cash: string;
+            /**
+             * Currency
+             * @default USD
+             * @constant
+             */
+            currency: "USD";
+            /** Equity */
+            equity: string;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+        };
         /** EntryWindow */
         EntryWindow: {
             /**
@@ -54,6 +108,194 @@ export interface components {
              * Format: date-time
              */
             opens_at: string;
+        };
+        /** HTTPValidationError */
+        HTTPValidationError: {
+            /** Detail */
+            detail?: components["schemas"]["ValidationError"][];
+        };
+        /** PositionCondition */
+        PositionCondition: {
+            /** Filled Quantity */
+            filled_quantity?: string | null;
+            /** Holding Day */
+            holding_day?: number | null;
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "INITIAL_STOP" | "PARTIAL_TAKE_PROFIT" | "TRAILING_STOP" | "TIME_EXIT";
+            /** Price */
+            price?: string | null;
+            /** Quantity */
+            quantity?: string | null;
+            /**
+             * State
+             * @default REFERENCE
+             * @enum {string}
+             */
+            state: "REFERENCE" | "COMPLETED";
+            /** Trigger Time Et */
+            trigger_time_et?: "15:45" | null;
+        };
+        /** PositionDetailView */
+        PositionDetailView: {
+            /** Fresh Until */
+            fresh_until: string | null;
+            /**
+             * Freshness
+             * @enum {string}
+             */
+            freshness: "FRESH" | "STALE" | "UNKNOWN";
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            position: components["schemas"]["PositionView"];
+            /**
+             * Reconciliation
+             * @enum {string}
+             */
+            reconciliation: "CLEAR" | "MISMATCH" | "UNKNOWN";
+        };
+        /** PositionView */
+        PositionView: {
+            /**
+             * Attention
+             * @default true
+             */
+            attention: boolean;
+            /** Average Entry */
+            average_entry: string;
+            /**
+             * Conditions
+             * @default []
+             */
+            conditions: components["schemas"]["PositionCondition"][];
+            /** Current Price */
+            current_price?: null;
+            /**
+             * Execution Authority
+             * @default false
+             * @constant
+             */
+            execution_authority: false;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Plan Id */
+            plan_id?: string | null;
+            /**
+             * Position Id
+             * Format: uuid
+             */
+            position_id: string;
+            /**
+             * Price Status
+             * @default NOT_RECORDED
+             * @constant
+             */
+            price_status: "NOT_RECORDED";
+            /** Protected Quantity */
+            protected_quantity?: string | null;
+            /**
+             * Protection
+             * @default UNKNOWN
+             * @enum {string}
+             */
+            protection: "COVERED" | "PARTIAL" | "NONE" | "UNKNOWN" | "CONFLICT";
+            /**
+             * Protective Orders
+             * @default []
+             */
+            protective_orders: components["schemas"]["ProtectiveOrder"][];
+            /** Quantity */
+            quantity: string;
+            /**
+             * Reason Codes
+             * @default []
+             */
+            reason_codes: string[];
+            /** Strategy Id */
+            strategy_id?: string | null;
+            /** Strategy Observed At */
+            strategy_observed_at?: string | null;
+            /** Strategy Phase */
+            strategy_phase?: string | null;
+            /** Strategy Version */
+            strategy_version?: string | null;
+            /** Symbol */
+            symbol: string;
+            /** Unrealized Pnl */
+            unrealized_pnl?: null;
+        };
+        /** PositionsView */
+        PositionsView: {
+            account?: components["schemas"]["AccountView"] | null;
+            /** Attention Total */
+            attention_total?: number | null;
+            /**
+             * Availability
+             * @enum {string}
+             */
+            availability: "AVAILABLE" | "EMPTY" | "UNAVAILABLE";
+            /**
+             * Execution Authority
+             * @default false
+             * @constant
+             */
+            execution_authority: false;
+            /** Fresh Until */
+            fresh_until?: string | null;
+            /**
+             * Freshness
+             * @default UNKNOWN
+             * @enum {string}
+             */
+            freshness: "FRESH" | "STALE" | "UNKNOWN";
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /**
+             * Items
+             * @default []
+             */
+            items: components["schemas"]["PositionView"][];
+            /** Observed At */
+            observed_at?: string | null;
+            /**
+             * Reason Codes
+             * @default []
+             */
+            reason_codes: string[];
+            /**
+             * Reconciliation
+             * @default UNKNOWN
+             * @enum {string}
+             */
+            reconciliation: "CLEAR" | "MISMATCH" | "UNKNOWN";
+            /**
+             * Schema Version
+             * @default ui-positions-v1
+             * @constant
+             */
+            schema_version: "ui-positions-v1";
+            /** Total */
+            total?: number | null;
+        };
+        /** ProtectiveOrder */
+        ProtectiveOrder: {
+            /** Quantity */
+            quantity: string;
+            /** Status */
+            status: string;
+            /** Stop Price */
+            stop_price: string;
         };
         /**
          * UiGuidanceView
@@ -284,6 +526,19 @@ export interface components {
             /** Valid From */
             valid_from: string | null;
         };
+        /** ValidationError */
+        ValidationError: {
+            /** Context */
+            ctx?: Record<string, never>;
+            /** Input */
+            input?: unknown;
+            /** Location */
+            loc: (string | number)[];
+            /** Message */
+            msg: string;
+            /** Error Type */
+            type: string;
+        };
     };
     responses: never;
     parameters: never;
@@ -338,6 +593,75 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UiOpportunitiesView"];
+                };
+            };
+        };
+    };
+    positions_api_v1_positions_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PositionsView"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PositionsView"];
+                };
+            };
+        };
+    };
+    position_detail_api_v1_positions__position_id__get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                position_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PositionDetailView"] | components["schemas"]["PositionsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PositionsView"];
                 };
             };
         };

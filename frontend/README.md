@@ -8,8 +8,10 @@ using the repository root README first. The development server listens only on
 loopback and proxies `/api/v1` to `127.0.0.1:8001`; it does not proxy operational
 `/review` or `/advisor` endpoints. Do not publish a Vite development server.
 
-Implemented routes: `/` and `/opportunities` (20 rows per page). Homepage
-opportunities show five rows. Row details display exact source entry windows,
+Implemented routes: `/`, `/positions` and `/opportunities` (20 rows per page).
+Homepage positions and opportunities show five rows. Holdings preserve checkpoint
+freshness, account reconciliation, matched exit conditions and actual stop quantities;
+the full attention count remains visible beyond the five-row preview. Row details display exact source entry windows,
 exit guidance and evidence. Unavailable data is distinct from a verified empty
 cohort. Error or expired-response states hide old research rows. Research is not
 real-account advice. Guidance remains explicitly `NOT_ASSESSED`.

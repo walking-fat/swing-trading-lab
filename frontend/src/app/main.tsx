@@ -8,6 +8,7 @@ import { LanguageProvider, useLanguage } from "@/shared/i18n/context";
 import { Button } from "@/shared/ui/button";
 import { Overview } from "@/pages/overview";
 import { OpportunitiesSection } from "@/features/opportunities/section";
+import { PositionsSection } from "@/features/positions/section";
 import "./styles.css";
 
 function App() {
@@ -23,13 +24,14 @@ function App() {
     <header className="border-b bg-card"><div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-8 gap-y-3 px-5 py-4 sm:px-8">
       <Link to="/" className="flex items-center gap-2.5 font-semibold tracking-tight"><span className="brand-mark" aria-hidden="true">s</span><span>Swing <span className="font-normal text-muted-foreground">Notes</span></span></Link>
       <nav className="order-3 flex w-full gap-6 text-sm sm:order-none sm:w-auto" aria-label="Main">
-        <NavLink to="/" end>{t("overview")}</NavLink><NavLink to="/opportunities">{t("opportunities")}</NavLink>
+        <NavLink to="/" end>{t("overview")}</NavLink><NavLink to="/positions">{t("positions")}</NavLink><NavLink to="/opportunities">{t("opportunities")}</NavLink>
       </nav>
       <div className="ml-auto flex items-center gap-4"><span className="hidden items-center gap-1.5 text-xs text-muted-foreground md:flex"><LockKeyhole size={13} />{t("private")}</span><Button variant="ghost" size="icon" aria-label={t("language")} title={t("language")} onClick={toggle}><Languages size={18} /></Button></div>
     </div></header>
     <main id="main" className="mx-auto max-w-6xl px-5 pb-10 pt-8 sm:px-8 sm:pt-10">
       {accessLost ? <section className="panel p-6" role="alert"><h1 className="text-xl">{t("login")}</h1><p className="mt-3 text-muted-foreground">{t("loginBody")}</p></section> : <Routes>
         <Route path="/" element={<Overview />} />
+        <Route path="/positions" element={<><div className="page-heading"><h1>{t("positions")}</h1></div><PositionsSection full /></>} />
         <Route path="/opportunities" element={<><Link className="mb-5 inline-flex items-center gap-2 text-sm text-muted-foreground" to="/"><ArrowLeft size={15} />{t("back")}</Link><div className="page-heading"><h1>{t("opportunities")}</h1></div><OpportunitiesSection full /></>} />
         <Route path="*" element={<><h1 className="mb-5 text-2xl">{t("notFound")}</h1><Link to="/">{t("back")}</Link></>} />
       </Routes>}
