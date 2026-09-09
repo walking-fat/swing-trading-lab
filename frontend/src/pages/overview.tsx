@@ -1,20 +1,16 @@
-import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { ContextSection, SystemAlerts } from "@/features/context/section";
 import { useLanguage } from "@/shared/i18n/context";
 import { AnalysisSection } from "@/features/reports/section";
-import { GuidanceSection } from "@/features/guidance/section";
 import { OpportunitiesSection } from "@/features/opportunities/section";
 import { opportunitiesQuery } from "@/features/opportunities/queries";
 
 import { PositionsSection } from "@/features/positions/section";
-import { positionsAreStale, positionsQuery } from "@/features/positions/queries";
+import { positionsQuery } from "@/features/positions/queries";
 import { money } from "@/features/positions/table";
 
 export function Overview() {
   const { t, language } = useLanguage();
-  const [clock, setClock] = useState(Date.now());
-  useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 5000); return () => clearInterval(timer); }, []);
   const holdings = useQuery(positionsQuery);
   const account = !holdings.isError ? holdings.data?.account : null;
   const query = useQuery(opportunitiesQuery);
@@ -26,13 +22,7 @@ export function Overview() {
       </div>)}
     </div>
     <div className="space-y-6">
-      {holdings.data && !holdings.isError && (positionsAreStale(holdings.data, clock) || holdings.data.reconciliation !== "CLEAR" || (holdings.data.attention_total ?? 0) > 0) && <aside className="rounded-xl border border-amber-600/30 bg-amber-500/5 p-5 text-sm" role="alert">
-        {positionsAreStale(holdings.data, clock) && <p>{t("stalePositions")}</p>}
-        {holdings.data.reconciliation !== "CLEAR" && <p>{t("reconciliationMismatch")}</p>}
-        {(holdings.data.attention_total ?? 0) > 0 && <p>{holdings.data.attention_total} {t("attentionPositions")}</p>}
-      </aside>}
       <SystemAlerts />
-      <GuidanceSection />
       <PositionsSection />
       <OpportunitiesSection />
       <AnalysisSection />

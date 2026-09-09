@@ -45,7 +45,7 @@ describe("position views", () => {
     const data = fixture();
     expect(positionsAreStale(data, Date.parse(data.fresh_until!) - 1)).toBe(false);
     expect(positionsAreStale(data, Date.parse(data.fresh_until!))).toBe(true);
-    expect(render({ ...data, freshness: "STALE" })).toContain("Past observation");
+    expect(render({ ...data, freshness: "STALE" })).toContain("Older snapshot");
   });
   it("does not render unavailable evidence as a verified empty account", () => {
     expect(render({ ...fixture(), availability: "UNAVAILABLE", items: [], total: null })).toContain("does not mean the account is empty");

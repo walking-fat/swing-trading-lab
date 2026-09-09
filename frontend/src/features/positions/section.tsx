@@ -25,8 +25,7 @@ export function PositionsSection({ full = false }: { full?: boolean }) {
       {!full && !query.isError && (data?.total ?? 0) > 5 && <Button variant="ghost" asChild><Link to="/positions">{t("all")} {data?.total}<ArrowUpRight /></Link></Button>}
     </div>
     {query.isPending ? <DataState loading /> : query.isError || !data || data.availability === "UNAVAILABLE" ? <div className="px-6 pb-7" role="alert"><p className="font-medium">{t("failed")}</p><p className="mt-2 text-sm text-muted-foreground">{t("positionsUnavailable")}</p></div> : <>
-      {(stale || data.reconciliation !== "CLEAR" || (data.attention_total ?? 0) > 0) && <div role="status" className="mx-6 mb-5 flex items-start gap-2 rounded-lg border border-amber-600/30 bg-amber-500/5 p-3 text-sm"><TriangleAlert className="mt-1 shrink-0" size={16} /><div>
-        {stale && <p>{t("stalePositions")}</p>}
+      {(data.reconciliation !== "CLEAR" || (data.attention_total ?? 0) > 0) && <div role="status" className="mx-6 mb-5 flex items-start gap-2 rounded-lg border border-amber-600/30 bg-amber-500/5 p-3 text-sm"><TriangleAlert className="mt-1 shrink-0" size={16} /><div>
         {data.reconciliation !== "CLEAR" && <p>{t("reconciliationMismatch")}</p>}
         {(data.attention_total ?? 0) > 0 && <p>{data.attention_total} {t("attentionPositions")}</p>}
       </div></div>}
@@ -34,7 +33,11 @@ export function PositionsSection({ full = false }: { full?: boolean }) {
         <PositionsTable items={data.items.slice(current * size, current * size + size)} />
         <p className="px-6 py-3 text-xs text-muted-foreground">{t(data.items.some(i => i.current_price != null) ? "brokerMarkNote" : "priceMissing")}</p>
       </>}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-4 text-xs text-muted-foreground"><span>{t("observedAt")}: {tradingTime(data.observed_at, language)} · NY</span><span>{t("paperOnly")}</span></div>
+      <div className="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-4 text-xs text-muted-foreground">
+        <div><p>{t("observedAt")}: {tradingTime(data.observed_at, language)} · NY</p>
+          {stale && <p role="status" className="mt-1 font-medium text-amber-700 dark:text-amber-400">{t("stalePositions")}</p>}
+        </div><span>{t("paperOnly")}</span>
+      </div>
       {full && pages > 1 && <div className="flex items-center justify-end gap-3 border-t px-6 py-3"><Button variant="outline" disabled={current === 0} onClick={() => setPage(current - 1)}>{t("previous")}</Button><span className="text-sm">{current + 1} / {pages}</span><Button variant="outline" disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>{t("next")}</Button></div>}
     </>}
   </section>;

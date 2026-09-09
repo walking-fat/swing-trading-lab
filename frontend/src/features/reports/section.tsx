@@ -15,11 +15,12 @@ function reportLink(item: Report) {
 
 export function ReportText({ report, detail = false }: { report: Report; detail?: boolean }) {
   const { t, language } = useLanguage();
+  const sentences = [...new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(report.summary)].map(item => item.segment.trim()).filter(Boolean);
   return <article>
     <div className="mb-4 flex flex-wrap items-center justify-between gap-3"><Link to={reportLink(report)} className="text-lg font-medium underline-offset-4 hover:underline">{report.session_date}</Link><span className="text-xs text-muted-foreground">{t("originalReport")}</span></div>
-    <p className="whitespace-pre-wrap break-words leading-7">{report.summary}</p>
+    {sentences.length > 1 ? <ul className="max-w-prose list-disc space-y-2 pl-5 leading-7 marker:text-muted-foreground">{sentences.map((sentence, i) => <li key={i} className="whitespace-pre-wrap break-words">{sentence}</li>)}</ul> : <p className="max-w-prose whitespace-pre-wrap break-words leading-7">{report.summary}</p>}
     <div className="mt-4 space-y-1 text-xs text-muted-foreground"><p>{t("reportCreated")}: {tradingTime(report.created_at, language)} · NY</p><p>{t("evidenceCutoff")}: {tradingTime(report.evidence_as_of, language)} · NY</p></div>
-    {detail && <div className="mt-8 space-y-7">{report.sections.filter(section => section.paragraphs.length > 0).map(section => <section key={section.kind}><h2 className="mb-3 font-semibold">{t(section.kind)}</h2>{section.paragraphs.map((paragraph, i) => <p key={i} className="mb-3 whitespace-pre-wrap break-words text-sm leading-7 text-muted-foreground">{paragraph}</p>)}</section>)}<details className="border-t pt-4 text-xs text-muted-foreground"><summary className="cursor-pointer">{t("details")}</summary><p className="mt-3 break-all">{report.strategy_id} / {report.strategy_version}</p><p className="mt-2 break-all">{t("sourceEvidence")}: {report.source_hash}</p><p className="mt-2 break-all">{t("reportEvidence")}: {report.report_hash}</p></details></div>}
+    {detail && <div className="mt-8 space-y-7">{report.sections.filter(section => section.paragraphs.length > 0).map(section => <section key={section.kind}><h2 className="mb-3 font-semibold">{t(section.kind)}</h2><ul className="max-w-prose list-disc space-y-3 pl-5 text-sm leading-7 marker:text-muted-foreground">{section.paragraphs.map((paragraph, i) => <li key={i} className="whitespace-pre-wrap break-words">{paragraph}</li>)}</ul></section>)}<details className="border-t pt-4 text-xs text-muted-foreground"><summary className="cursor-pointer">{t("details")}</summary><p className="mt-3 break-all">{report.strategy_id} / {report.strategy_version}</p><p className="mt-2 break-all">{t("sourceEvidence")}: {report.source_hash}</p><p className="mt-2 break-all">{t("reportEvidence")}: {report.report_hash}</p></details></div>}
   </article>;
 }
 

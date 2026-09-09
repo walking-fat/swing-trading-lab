@@ -1,13 +1,14 @@
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { BrowserRouter, NavLink, Route, Routes, Link } from "react-router-dom";
+import { BrowserRouter, NavLink, Route, Routes, Link, useLocation } from "react-router-dom";
 import { ArrowLeft, Languages, LockKeyhole } from "lucide-react";
 import { readApi } from "@/shared/api/client";
 import type { components } from "@/shared/api/schema";
 import { canPoll, stopForAccessLoss, queryClient } from "@/shared/api/query-client";
 import { LanguageProvider, useLanguage } from "@/shared/i18n/context";
 import { Button } from "@/shared/ui/button";
+import { RefreshControl } from "@/shared/ui/refresh";
 import { DailyPage } from "@/features/reports/section";
 import { Overview } from "@/pages/overview";
 import { OpportunitiesSection } from "@/features/opportunities/section";
@@ -15,6 +16,7 @@ import { PositionsSection } from "@/features/positions/section";
 import "./styles.css";
 
 function App() {
+  const location = useLocation();
   const { t, toggle } = useLanguage();
   const [accessLost, setAccessLost] = useState(!canPoll());
   const session = useQuery({ queryKey: ["session"], queryFn: ({ signal }) => readApi<components["schemas"]["Principal"]>("session", signal), enabled: canPoll, staleTime: 0, refetchInterval: () => canPoll() ? 30_000 : false });
@@ -38,14 +40,14 @@ function App() {
       <div className="ml-auto flex items-center gap-4"><span className="hidden items-center gap-1.5 text-xs text-muted-foreground md:flex"><LockKeyhole size={13} />{t("private")}</span><Button variant="ghost" size="icon" aria-label={t("language")} title={t("language")} onClick={toggle}><Languages size={18} /></Button></div>
     </div></header>
     <main id="main" className="mx-auto max-w-6xl px-5 pb-10 pt-8 sm:px-8 sm:pt-10">
-      {accessLost ? <section className="panel p-6" role="alert"><h1 className="text-xl">{t("login")}</h1><p className="mt-3 text-muted-foreground">{t("loginBody")}</p></section> : <Routes>
+      {accessLost ? <section className="panel p-6" role="alert"><h1 className="text-xl">{t("login")}</h1><p className="mt-3 text-muted-foreground">{t("loginBody")}</p></section> : <><RefreshControl key={location.pathname + location.search} /><Routes>
         <Route path="/" element={<Overview />} />
         <Route path="/daily" element={<DailyPage />} />
         <Route path="/daily/:sessionDate" element={<DailyPage />} />
         <Route path="/positions" element={<><div className="page-heading"><h1>{t("positions")}</h1></div><PositionsSection full /></>} />
         <Route path="/opportunities" element={<><Link className="mb-5 inline-flex items-center gap-2 text-sm text-muted-foreground" to="/"><ArrowLeft size={15} />{t("back")}</Link><div className="page-heading"><h1>{t("opportunities")}</h1></div><OpportunitiesSection full /></>} />
         <Route path="*" element={<><h1 className="mb-5 text-2xl">{t("notFound")}</h1><Link to="/">{t("back")}</Link></>} />
-      </Routes>}
+      </Routes></>}
     </main>
     <footer className="mx-auto flex max-w-6xl flex-wrap justify-between gap-3 px-5 pb-8 text-xs text-muted-foreground sm:px-8"><span>Swing Notes</span><span>{t("footer")}</span></footer>
   </>;
