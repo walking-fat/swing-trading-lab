@@ -51,6 +51,10 @@
   }
 }
 
+@media (forced-colors: active) {
+  nav a:focus-visible { outline: 2px solid Highlight; outline-offset: -2px; }
+}
+
 @media (max-width: 639px) {
   .responsive-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
   .responsive-table tbody, .responsive-table tr { display: block; }
