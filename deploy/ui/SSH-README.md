@@ -3,7 +3,8 @@
 The React build and FastAPI read API run together on Lightsail. Your computer
 only runs an SSH tunnel and a browser. No domain, Cloudflare account or Tailscale
 client is needed. SSH authenticates access using your existing private key;
-the application accepts loopback Host names to guard against DNS rebinding.
+the application accepts only loopback Host names and the exact local alias
+`swingnotes` to guard against DNS rebinding.
 
 ## Daily use
 
@@ -26,6 +27,19 @@ bash deploy/ui/ssh-preview.sh stop
 `SWING_SSH_KEY` optionally overrides the default private-key path. SSH uses strict
 host-key checking and fails if the local port is occupied. The separate 5173
 development preview remains independent.
+
+### Optional friendly name
+
+To use **http://swingnotes:5175**, add this one-time mapping on your Mac:
+
+```sh
+printf '\n127.0.0.1 swingnotes\n' | sudo tee -a /etc/hosts >/dev/null
+```
+
+This requires your Mac administrator password and affects only this computer.
+It does not register a public domain. Keep the SSH tunnel running as usual.
+Port 5175 avoids needing administrator privileges each time the tunnel starts;
+an HTTP URL without a port would require a listener on port 80.
 
 ## Deployment boundary
 

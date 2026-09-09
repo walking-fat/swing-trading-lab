@@ -45,8 +45,8 @@ def authenticate(request: Request) -> Principal:
             or os.environ.get("UI_LOCAL_DEVELOPMENT") == "true"
         ):
             raise HTTPException(status_code=503, detail="SSH-only configuration unavailable")
-        if request.url.hostname not in {"127.0.0.1", "localhost"}:
-            raise HTTPException(status_code=403, detail="Loopback host required")
+        if request.url.hostname not in {"127.0.0.1", "localhost", "swingnotes"}:
+            raise HTTPException(status_code=403, detail="Private preview host required")
         return Principal(provider="ssh", subject="ssh-owner")
     if provider != "cloudflare":
         if not provider and os.environ.get("UI_LOCAL_DEVELOPMENT") == "true":

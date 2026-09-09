@@ -134,8 +134,11 @@ def test_ssh_mode_requires_explicit_opt_in_and_loopback_host(monkeypatch):
     assert response.status_code == 200
     assert response.json()["provider"] == "ssh"
     assert response.json()["role"] == "reader"
+    for host in ("localhost:5175", "swingnotes:5175"):
+        assert client.get("/api/v1/session", headers={"Host": host}).status_code == 200
     assert client.post("/api/v1/guidance").status_code == 405
     assert client.get("/", headers={"Host": "attacker.example"}).status_code == 403
+    assert client.get("/", headers={"Host": "swingnotes.attacker.example"}).status_code == 403
     assert client.get("/", headers={"Host": "203.0.113.10"}).status_code == 403
     monkeypatch.setenv("UI_LOCAL_DEVELOPMENT", "true")
     assert client.get("/api/v1/session").status_code == 503
