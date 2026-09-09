@@ -66,6 +66,32 @@ with the Paper runtime release and its exact-head readiness check. Never run a
 migration merely to preview the UI. Do not deploy an old worker binary against a
 new readiness head or silently restart the existing Paper stack.
 
+### Data compatibility preflight
+
+The current UI read models were verified against the running Lightsail release
+`d379a83` on schema `0029_owner_paper_research` on September 9, 2026. Positions,
+opportunities, saved report details, strategy, system and funnel projections all
+read successfully without a schema change. The first UI deployment can therefore
+keep schema 0029, showing unknown broker marks where none were persisted; the
+0030 worker/schema upgrade is a separate release decision.
+
+The reusable checker below runs from the backend directory with `DATABASE_URL`
+supplied securely. Each connection defaults to read-only transactions and a
+five-second statement timeout. Output contains bounded status/count/timestamp
+metadata, not report prose, account balances or credentials. A nonzero exit means
+at least one read model was unavailable or failed; it does not by itself mean the
+worker is unhealthy. Re-run it with the dedicated reader account before launch
+to verify its grants as well as the data.
+
+```sh
+PYTHONPATH=src python scripts/check_ui_read_models.py
+```
+
+The checked host is x86-64 with 2 GiB RAM. Prepare a `linux/amd64` UI image locally
+and transfer it over SSH for the release, so frontend/package builds do not
+compete with the running Paper services. Start the UI/Tunnel as the separate
+project only after the domain, reader identity and Access policy are configured.
+
 ## Verification and revocation
 
 Before accepting publication, verify allowed OTP login, denied email, session
