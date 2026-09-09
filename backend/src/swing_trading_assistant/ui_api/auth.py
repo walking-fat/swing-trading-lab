@@ -1,4 +1,4 @@
-"""Cloudflare identity adapter with a locally revocable read-only allowlist."""
+"""Read-only identities for Cloudflare, SSH-only delivery and local development."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from swing_trading_assistant.ui_api.contracts import UiContract
 
 
 class Principal(UiContract):
-    provider: Literal["cloudflare", "local"]
+    provider: Literal["cloudflare", "ssh", "local"]
     subject: str = Field(min_length=1, max_length=256)
     role: Literal["reader"] = "reader"
     expires_at: AwareDatetime | None = None
@@ -38,6 +38,16 @@ def key_client(issuer: str) -> PyJWKClient:
 
 def authenticate(request: Request) -> Principal:
     provider = os.environ.get("UI_AUTH_PROVIDER", "")
+    if provider == "ssh":
+        # SSH authenticates the transport; deploy this mode only on host loopback.
+        if (
+            os.environ.get("UI_SSH_ONLY") != "true"
+            or os.environ.get("UI_LOCAL_DEVELOPMENT") == "true"
+        ):
+            raise HTTPException(status_code=503, detail="SSH-only configuration unavailable")
+        if request.url.hostname not in {"127.0.0.1", "localhost"}:
+            raise HTTPException(status_code=403, detail="Loopback host required")
+        return Principal(provider="ssh", subject="ssh-owner")
     if provider != "cloudflare":
         if not provider and os.environ.get("UI_LOCAL_DEVELOPMENT") == "true":
             return Principal(provider="local", subject="local-developer")

@@ -123,6 +123,24 @@ def test_production_cannot_enable_local_bypass(identity, monkeypatch):
     assert client.get("/api/v1/session").status_code == 503
 
 
+def test_ssh_mode_requires_explicit_opt_in_and_loopback_host(monkeypatch):
+    monkeypatch.setenv("UI_AUTH_PROVIDER", "ssh")
+    monkeypatch.setenv("UI_LOCAL_DEVELOPMENT", "false")
+    monkeypatch.delenv("UI_SSH_ONLY", raising=False)
+    client = TestClient(app, base_url="http://127.0.0.1:5175")
+    assert client.get("/api/v1/session").status_code == 503
+    monkeypatch.setenv("UI_SSH_ONLY", "true")
+    response = client.get("/api/v1/session")
+    assert response.status_code == 200
+    assert response.json()["provider"] == "ssh"
+    assert response.json()["role"] == "reader"
+    assert client.post("/api/v1/guidance").status_code == 405
+    assert client.get("/", headers={"Host": "attacker.example"}).status_code == 403
+    assert client.get("/", headers={"Host": "203.0.113.10"}).status_code == 403
+    monkeypatch.setenv("UI_LOCAL_DEVELOPMENT", "true")
+    assert client.get("/api/v1/session").status_code == 503
+
+
 def test_static_html_assets_and_deep_links_require_same_identity(identity, tmp_path):
     from swing_trading_assistant.ui_api.app import create_app
 

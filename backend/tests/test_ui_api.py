@@ -43,7 +43,7 @@ def test_ui_rejects_mutations(client, method):
 
 def test_unavailable_is_not_an_empty_cohort_and_errors_are_sanitized(client):
     for result in (None, SQLAlchemyError("secret database diagnostic")):
-        with patch("swing_trading_assistant.ui_api.routes.latest_signal_opportunities",
+        with patch("swing_trading_assistant.ui_api.routes.PostgresOpportunityRepository.latest",
                    **({"side_effect": result} if isinstance(result, Exception)
                       else {"return_value": result})):
             response = client.get("/api/v1/opportunities")
@@ -55,13 +55,13 @@ def test_unavailable_is_not_an_empty_cohort_and_errors_are_sanitized(client):
 
 
 def test_route_evaluates_and_projects_the_same_cutoff(client):
-    def latest(settings, *, now):
+    def latest(*, now):
         assert now.tzinfo == UTC
         assert abs((datetime.now(UTC) - now).total_seconds()) < 5
         return OpportunitySnapshot(generated_at=now, status="AVAILABLE", reasons=(),
                                    evaluated_symbols=100, items=())
 
-    with patch("swing_trading_assistant.ui_api.routes.latest_signal_opportunities",
+    with patch("swing_trading_assistant.ui_api.routes.PostgresOpportunityRepository.latest",
                side_effect=latest):
         response = client.get("/api/v1/opportunities")
     assert response.status_code == 200

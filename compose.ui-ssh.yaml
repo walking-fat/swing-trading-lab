@@ -1,0 +1,29 @@
+# Separate project; reachable only through SSH to the host's loopback listener.
+services:
+  ui-web:
+    image: ${UI_IMAGE:?Set the verified linux/amd64 UI image}
+    environment:
+      UI_AUTH_PROVIDER: ssh
+      UI_SSH_ONLY: "true"
+      UI_LOCAL_DEVELOPMENT: "false"
+    env_file:
+      - ${UI_DATABASE_ENV_FILE:?Set the private read-only database credential file}
+    ports:
+      - "127.0.0.1:8081:8080"
+    networks: [paper-data]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    cpus: 0.5
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped
+networks:
+  paper-data:
+    external: true
+    name: swing-trading-assistant_default

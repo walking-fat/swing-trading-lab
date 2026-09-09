@@ -703,6 +703,7 @@
           "provider": {
             "enum": [
               "cloudflare",
+              "ssh",
               "local"
             ],
             "title": "Provider",

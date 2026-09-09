@@ -1,4 +1,8 @@
-# Private Swing Notes deployment
+# Optional Cloudflare deployment
+
+The current owner-approved path is [SSH-only access](SSH-README.md). Domain
+purchase and Cloudflare deployment are deferred; the following is the optional
+future browser-login configuration.
 
 The UI runs as a separate Compose project on the existing Lightsail host. It does
 not start, stop, migrate, arm or configure Paper workers. It serves the React build
@@ -68,12 +72,10 @@ new readiness head or silently restart the existing Paper stack.
 
 ### Data compatibility preflight
 
-The current UI read models were verified against the running Lightsail release
-`d379a83` on schema `0029_owner_paper_research` on September 9, 2026. Positions,
-opportunities, saved report details, strategy, system and funnel projections all
-read successfully without a schema change. The first UI deployment can therefore
-keep schema 0029, showing unknown broker marks where none were persisted; the
-0030 worker/schema upgrade is a separate release decision.
+The earlier UI check verified compatibility with schema 0029. The accepted
+backend release has since upgraded production to `0030_position_marks`
+(runtime `670b2f4`). Do not schedule that migration again. UI deployment remains
+independent of the already accepted backend release.
 
 The reusable checker below runs from the backend directory with `DATABASE_URL`
 supplied securely. Each connection defaults to read-only transactions and a

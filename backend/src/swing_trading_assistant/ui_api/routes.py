@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
-from swing_trading_assistant.opportunities import OpportunityError, latest_signal_opportunities
+from swing_trading_assistant.opportunities import OpportunityError, PostgresOpportunityRepository
 from swing_trading_assistant.review import StrategyReviewError
 from swing_trading_assistant.ui_api.context import (
     FunnelView,
@@ -58,7 +58,7 @@ def guidance() -> UiGuidanceView:
 def opportunities(response: Response) -> UiOpportunitiesView:
     now = datetime.now(UTC)
     try:
-        source = latest_signal_opportunities(Settings.from_env(), now=now)
+        source = PostgresOpportunityRepository(ui_session_factory()).latest(now=now)
         view = build_opportunities_view(source, now=now)
     except (SQLAlchemyError, OpportunityError, ValueError):
         # Never send database/provider diagnostics to the browser.

@@ -461,7 +461,7 @@ export interface components {
              * Provider
              * @enum {string}
              */
-            provider: "cloudflare" | "local";
+            provider: "cloudflare" | "ssh" | "local";
             /**
              * Role
              * @default reader
