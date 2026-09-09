@@ -76,6 +76,9 @@ def test_openapi_contains_only_current_read_contracts():
     assert set(schema["paths"]) == {
         "/api/v1/guidance", "/api/v1/opportunities",
         "/api/v1/positions", "/api/v1/positions/{position_id}",
+        "/api/v1/analyses/latest", "/api/v1/daily-reviews",
+        "/api/v1/daily-reviews/{session_date}",
+        "/api/v1/strategy", "/api/v1/system", "/api/v1/session", "/api/v1/funnel",
     }
     assert all(set(path) == {"get"} for path in schema["paths"].values())
     assert "503" in schema["paths"]["/api/v1/opportunities"]["get"]["responses"]

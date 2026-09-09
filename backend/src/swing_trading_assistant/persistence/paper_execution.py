@@ -957,6 +957,9 @@ class PositionLine:
     quantity: Decimal
     average_entry: Decimal
     available_quantity: Decimal
+    # Display-only broker marks. Never used for execution authority or reconciliation.
+    current_price: Decimal | None = None
+    market_value: Decimal | None = None
 
     def __post_init__(self) -> None:
         if self.quantity < 0 or self.average_entry < 0:
@@ -1392,9 +1395,9 @@ class PostgresPaperExecutionRepository:
                         """
                         INSERT INTO paper_position_snapshot_items
                           (id, snapshot_id, instrument_id, quantity, average_entry,
-                           available_quantity)
+                           available_quantity, current_price, market_value)
                         VALUES (:id, :snapshot_id, :instrument_id, :quantity,
-                                :average_entry, :available_quantity)
+                                :average_entry, :available_quantity, :current_price, :market_value)
                         ON CONFLICT (snapshot_id, instrument_id) DO NOTHING
                         """
                     ),
@@ -1407,6 +1410,8 @@ class PostgresPaperExecutionRepository:
                         "quantity": line.quantity,
                         "average_entry": line.average_entry,
                         "available_quantity": line.available_quantity,
+                        "current_price": line.current_price,
+                        "market_value": line.market_value,
                     },
                 )
             discrepancy_rows = tuple({"code": code} for code in codes)

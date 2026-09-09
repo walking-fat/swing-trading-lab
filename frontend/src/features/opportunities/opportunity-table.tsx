@@ -16,7 +16,7 @@ export function tradingTime(value: string | null | undefined, language: string) 
 export function OpportunityTable({ items }: { items: Opportunity[] }) {
   const { t, language } = useLanguage();
   const [expanded, setExpanded] = useState<string | null>(null);
-  return <Table>
+  return <Table className="responsive-table">
     <TableHeader><TableRow>
       <TableHead className="pl-6">{t("symbol")}</TableHead><TableHead>{t("entry")}</TableHead>
       <TableHead>{t("stop")}</TableHead><TableHead>{t("state")}</TableHead>
@@ -27,10 +27,10 @@ export function OpportunityTable({ items }: { items: Opportunity[] }) {
       return <Fragment key={item.evaluation_id}>
         <TableRow>
           <TableCell className="pl-6 font-semibold tracking-wide">{item.symbol}</TableCell>
-          <TableCell className="tabular-nums">${item.entry_trigger} <span className="text-muted-foreground">–</span> ${item.maximum_entry}</TableCell>
-          <TableCell className="tabular-nums">${item.initial_stop}</TableCell>
-          <TableCell><Badge variant="outline" className="font-normal">{t(item.entry_status)}</Badge></TableCell>
-          <TableCell className="text-muted-foreground tabular-nums">{tradingTime(item.expires_at, language)}</TableCell>
+          <TableCell data-label={t("entry")} className="tabular-nums">${item.entry_trigger} <span className="text-muted-foreground">–</span> ${item.maximum_entry}</TableCell>
+          <TableCell data-label={t("stop")} className="tabular-nums">${item.initial_stop}</TableCell>
+          <TableCell data-label={t("state")}><Badge variant="outline" className="font-normal">{t(item.entry_status)}</Badge></TableCell>
+          <TableCell data-label={t("until")} className="text-muted-foreground tabular-nums">{tradingTime(item.expires_at, language)}</TableCell>
           <TableCell className="pr-4"><Button variant="ghost" size="icon" aria-label={`${item.symbol} · ${t("details")}`} aria-expanded={open} aria-controls={`details-${item.evaluation_id}`} onClick={() => setExpanded(open ? null : item.evaluation_id)}>{open ? <ChevronUp /> : <ChevronDown />}</Button></TableCell>
         </TableRow>
         {open && <TableRow id={`details-${item.evaluation_id}`}><TableCell colSpan={6} className="whitespace-normal bg-muted/40 px-6 py-6">

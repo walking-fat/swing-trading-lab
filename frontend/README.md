@@ -8,7 +8,8 @@ using the repository root README first. The development server listens only on
 loopback and proxies `/api/v1` to `127.0.0.1:8001`; it does not proxy operational
 `/review` or `/advisor` endpoints. Do not publish a Vite development server.
 
-Implemented routes: `/`, `/positions` and `/opportunities` (20 rows per page).
+Implemented routes: `/`, `/positions`, `/opportunities`, `/daily` and
+`/daily/:sessionDate`. Full lists show 20 rows per page.
 Homepage positions and opportunities show five rows. Holdings preserve checkpoint
 freshness, account reconciliation, matched exit conditions and actual stop quantities;
 the full attention count remains visible beyond the five-row preview. Row details display exact source entry windows,
@@ -36,5 +37,9 @@ rendering semantics. Run `make ui-contract` from the repository root after any
 Python contract change. Do not edit generated `schema.d.ts` manually. The
 frontend can build without Python, PostgreSQL or provider credentials.
 
-Remote Access/JWT verification, production Web delivery, persisted position
-prices and P&L, and report pages remain separate implementation milestones.
+Saved reports preserve their original text, evidence cutoff and generation time.
+Report history uses bounded server cursors; report links retain the exact saved
+record ID. Strategy, funnel and system observations reuse read-only backend
+projections. Production authentication and static Web delivery are implemented;
+see `../deploy/ui/README.md` for the separate deployment configuration. Local
+development still uses an explicit loopback-only identity.

@@ -146,3 +146,14 @@ def test_verified_lifecycle_preserves_partial_target_and_rejects_ambiguous_plan(
     for plans in ([row, {**row, "id": UUID(int=99)}], [{**row, "exit_hash": "f" * 64}]):
         view = project_positions(cp, [observed], plans, {}, now=NOW).items[0]
         assert view.plan_id is None and view.conditions == ()
+
+
+def test_retained_marks_compute_signed_pnl_and_do_not_claim_quote_time():
+    observed = {**item(), "current_price": "90", "market_value": "450"}
+    view = project_positions(checkpoint(), [observed], [], {}, now=NOW).items[0]
+    assert view.current_price == "90" and view.market_value == "450"
+    assert Decimal(view.unrealized_pnl) == Decimal("-50.00000005")
+    assert view.price_as_of is None and view.price_status == "BROKER_MARK"
+    invalid = project_positions(checkpoint(), [{**observed, "current_price": "NaN"}],
+                                [], {}, now=NOW)
+    assert invalid.total == 1 and invalid.items[0].current_price is None

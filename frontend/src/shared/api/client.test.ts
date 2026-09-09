@@ -29,3 +29,15 @@ describe("read API boundary", () => {
     await expect(readApi("opportunities")).rejects.toThrow("API request failed");
   });
 });
+
+it("clears cached account data and disables all polling on permission loss", async () => {
+  vi.resetModules();
+  vi.stubGlobal("window", { dispatchEvent: vi.fn() });
+  const { queryClient, canPoll } = await import("./query-client");
+  const { ApiError: CurrentApiError } = await import("./client");
+  queryClient.setQueryData(["positions"], { account: { equity: "100000" } });
+  await expect(queryClient.fetchQuery({ queryKey: ["session"], queryFn: () => Promise.reject(new CurrentApiError(403)) })).rejects.toMatchObject({ status: 403 });
+  expect(canPoll()).toBe(false);
+  expect(queryClient.getQueryData(["positions"])).toBeUndefined();
+  expect(window.dispatchEvent).toHaveBeenCalledOnce();
+});

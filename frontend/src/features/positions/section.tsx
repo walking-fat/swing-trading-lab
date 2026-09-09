@@ -32,7 +32,7 @@ export function PositionsSection({ full = false }: { full?: boolean }) {
       </div></div>}
       {data.items.length === 0 ? <p className="px-6 pb-7 text-muted-foreground">{t("emptyPositions")}</p> : <>
         <PositionsTable items={data.items.slice(current * size, current * size + size)} />
-        <p className="px-6 py-3 text-xs text-muted-foreground">{t("priceMissing")}</p>
+        <p className="px-6 py-3 text-xs text-muted-foreground">{t(data.items.some(i => i.current_price != null) ? "brokerMarkNote" : "priceMissing")}</p>
       </>}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-4 text-xs text-muted-foreground"><span>{t("observedAt")}: {tradingTime(data.observed_at, language)} · NY</span><span>{t("paperOnly")}</span></div>
       {full && pages > 1 && <div className="flex items-center justify-end gap-3 border-t px-6 py-3"><Button variant="outline" disabled={current === 0} onClick={() => setPage(current - 1)}>{t("previous")}</Button><span className="text-sm">{current + 1} / {pages}</span><Button variant="outline" disabled={current + 1 === pages} onClick={() => setPage(current + 1)}>{t("next")}</Button></div>}

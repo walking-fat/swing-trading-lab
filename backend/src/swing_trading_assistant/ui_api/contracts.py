@@ -65,9 +65,14 @@ class UiOpportunitiesView(UiContract):
     @model_validator(mode="after")
     def _validate_counts_and_availability(self) -> Self:
         if self.availability == "UNAVAILABLE":
-            if self.items or any(value is not None for value in (
-                self.evaluated_symbols, self.total, self.active_total,
-            )):
+            if self.items or any(
+                value is not None
+                for value in (
+                    self.evaluated_symbols,
+                    self.total,
+                    self.active_total,
+                )
+            ):
                 raise ValueError("Unknown evidence must not supply zero or positive counts.")
             return self
         if self.source_checked_at is None or self.source_checked_at != self.generated_at:
@@ -82,9 +87,15 @@ class UiOpportunitiesView(UiContract):
 
 
 def _active_count(items: tuple[UiOpportunityView, ...]) -> int:
-    return sum(item.entry_status in {
-        "UPCOMING", "WINDOW_OPEN_PRICE_UNCHECKED", "BETWEEN_SESSIONS",
-    } for item in items)
+    return sum(
+        item.entry_status
+        in {
+            "UPCOMING",
+            "WINDOW_OPEN_PRICE_UNCHECKED",
+            "BETWEEN_SESSIONS",
+        }
+        for item in items
+    )
 
 
 def build_guidance_view(*, now: datetime) -> UiGuidanceView:
@@ -92,18 +103,22 @@ def build_guidance_view(*, now: datetime) -> UiGuidanceView:
 
 
 def build_opportunities_view(
-    snapshot: OpportunitySnapshot | None, *, now: datetime,
+    snapshot: OpportunitySnapshot | None,
+    *,
+    now: datetime,
 ) -> UiOpportunitiesView:
     """Project a source evaluated at `now`; never refresh old evidence by relabeling it.
 
-The caller must evaluate the existing repository at the same cutoff. A cached
-snapshot could miss new invalidation or strategy activation, so it is unavailable
-until re-evaluated, even if its time windows still appear open.
-"""
+    The caller must evaluate the existing repository at the same cutoff. A cached
+    snapshot could miss new invalidation or strategy activation, so it is unavailable
+    until re-evaluated, even if its time windows still appear open.
+    """
 
     def unavailable(reason: str) -> UiOpportunitiesView:
         return UiOpportunitiesView(
-            generated_at=now, availability="UNAVAILABLE", reason_codes=(reason,),
+            generated_at=now,
+            availability="UNAVAILABLE",
+            reason_codes=(reason,),
         )
 
     if snapshot is None:

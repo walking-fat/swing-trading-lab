@@ -41,6 +41,16 @@
   .page-heading h1 { @apply text-3xl font-semibold tracking-tight; }
   .guidance-panel { border-top: 3px solid var(--primary); }
   .brand-mark { @apply flex size-8 items-center justify-center rounded-lg bg-primary text-xl font-semibold text-primary-foreground; font-style: italic; }
-  nav a { @apply py-1 text-muted-foreground; }
-  nav a.active { @apply font-medium text-foreground; box-shadow: 0 2px 0 var(--primary); }
+  nav a { @apply py-1 text-muted-foreground; border-bottom: 2px solid transparent; }
+  nav a.active { @apply font-medium text-foreground; border-bottom-color: var(--primary); }
+  nav a:focus-visible { outline-offset: -2px; }
+}
+
+@media (max-width: 639px) {
+  .responsive-table thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .responsive-table tbody, .responsive-table tr { display: block; }
+  .responsive-table tr { padding: 1rem 1.5rem; }
+  .responsive-table td { display: block; max-width: none; padding: .4rem 0; white-space: normal; overflow-wrap: anywhere; }
+  .responsive-table td[data-label]::before { content: attr(data-label); display: block; margin-bottom: .2rem; color: var(--muted-foreground); font-size: .75rem; }
+  .responsive-table td[colspan] { padding: 0; }
 }

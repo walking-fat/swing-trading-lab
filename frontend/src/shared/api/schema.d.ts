@@ -4,6 +4,74 @@
  */
 
 export interface paths {
+    "/api/v1/analyses/latest": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Latest Analysis */
+        get: operations["latest_analysis_api_v1_analyses_latest_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/daily-reviews": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Daily Reviews */
+        get: operations["daily_reviews_api_v1_daily_reviews_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/daily-reviews/{session_date}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Daily Review */
+        get: operations["daily_review_api_v1_daily_reviews__session_date__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/funnel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Funnel */
+        get: operations["funnel_api_v1_funnel_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/guidance": {
         parameters: {
             query?: never;
@@ -72,6 +140,57 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/session": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Session */
+        get: operations["session_api_v1_session_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/strategy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Strategy */
+        get: operations["strategy_api_v1_strategy_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/system": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** System */
+        get: operations["system_api_v1_system_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
@@ -109,6 +228,48 @@ export interface components {
              */
             opens_at: string;
         };
+        /** FunnelView */
+        FunnelView: {
+            /** Active Windows */
+            active_windows?: number | null;
+            /**
+             * Availability
+             * @enum {string}
+             */
+            availability: "AVAILABLE" | "UNAVAILABLE";
+            /** Capacity Skipped */
+            capacity_skipped?: number | null;
+            /** Entry Order Symbols */
+            entry_order_symbols?: number | null;
+            /** Evaluated */
+            evaluated?: number | null;
+            /**
+             * Execution Authority
+             * @default false
+             * @constant
+             */
+            execution_authority: false;
+            /** Filled Symbols */
+            filled_symbols?: number | null;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Last Execution Observed At */
+            last_execution_observed_at?: string | null;
+            /** Qualified */
+            qualified?: number | null;
+            /**
+             * Reason Codes
+             * @default []
+             */
+            reason_codes: string[];
+            /** Saved Plan Symbols */
+            saved_plan_symbols?: number | null;
+            /** Session Date */
+            session_date?: string | null;
+        };
         /** HTTPValidationError */
         HTTPValidationError: {
             /** Detail */
@@ -124,7 +285,7 @@ export interface components {
              * Kind
              * @enum {string}
              */
-            kind: "INITIAL_STOP" | "PARTIAL_TAKE_PROFIT" | "TRAILING_STOP" | "TIME_EXIT";
+            kind: "INITIAL_STOP" | "PARTIAL_TAKE_PROFIT" | "TRAILING_STOP" | "TIME_EXIT" | "EVENT_EXIT";
             /** Price */
             price?: string | null;
             /** Quantity */
@@ -174,13 +335,15 @@ export interface components {
              */
             conditions: components["schemas"]["PositionCondition"][];
             /** Current Price */
-            current_price?: null;
+            current_price?: string | null;
             /**
              * Execution Authority
              * @default false
              * @constant
              */
             execution_authority: false;
+            /** Market Value */
+            market_value?: string | null;
             /**
              * Observed At
              * Format: date-time
@@ -193,12 +356,14 @@ export interface components {
              * Format: uuid
              */
             position_id: string;
+            /** Price As Of */
+            price_as_of?: null;
             /**
              * Price Status
              * @default NOT_RECORDED
-             * @constant
+             * @enum {string}
              */
-            price_status: "NOT_RECORDED";
+            price_status: "NOT_RECORDED" | "BROKER_MARK";
             /** Protected Quantity */
             protected_quantity?: string | null;
             /**
@@ -230,7 +395,7 @@ export interface components {
             /** Symbol */
             symbol: string;
             /** Unrealized Pnl */
-            unrealized_pnl?: null;
+            unrealized_pnl?: string | null;
         };
         /** PositionsView */
         PositionsView: {
@@ -288,6 +453,24 @@ export interface components {
             /** Total */
             total?: number | null;
         };
+        /** Principal */
+        Principal: {
+            /** Expires At */
+            expires_at?: string | null;
+            /**
+             * Provider
+             * @enum {string}
+             */
+            provider: "cloudflare" | "local";
+            /**
+             * Role
+             * @default reader
+             * @constant
+             */
+            role: "reader";
+            /** Subject */
+            subject: string;
+        };
         /** ProtectiveOrder */
         ProtectiveOrder: {
             /** Quantity */
@@ -296,6 +479,213 @@ export interface components {
             status: string;
             /** Stop Price */
             stop_price: string;
+        };
+        /** ReportSection */
+        ReportSection: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "paper_activity_summary" | "strategy_observations" | "risk_observations" | "data_quality_observations" | "next_review_actions" | "strategy_change_rationale" | "candidate_notes";
+            /** Paragraphs */
+            paragraphs: string[];
+        };
+        /** ReportView */
+        ReportView: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Evidence As Of
+             * Format: date-time
+             */
+            evidence_as_of: string;
+            /**
+             * Execution Authority
+             * @default false
+             * @constant
+             */
+            execution_authority: false;
+            /**
+             * Historical
+             * @default true
+             * @constant
+             */
+            historical: true;
+            /**
+             * Language
+             * @default und
+             * @constant
+             */
+            language: "und";
+            /** Report Hash */
+            report_hash: string;
+            /**
+             * Report Id
+             * Format: uuid
+             */
+            report_id: string;
+            /**
+             * Sections
+             * @default []
+             */
+            sections: components["schemas"]["ReportSection"][];
+            /**
+             * Session Date
+             * Format: date
+             */
+            session_date: string;
+            /** Source Hash */
+            source_hash: string;
+            /** Strategy Id */
+            strategy_id: string;
+            /** Strategy Version */
+            strategy_version: string;
+            /** Summary */
+            summary: string;
+        };
+        /** ReportsView */
+        ReportsView: {
+            /**
+             * Availability
+             * @enum {string}
+             */
+            availability: "AVAILABLE" | "EMPTY" | "UNAVAILABLE";
+            /**
+             * Execution Authority
+             * @default false
+             * @constant
+             */
+            execution_authority: false;
+            /**
+             * Freshness
+             * @default NOT_APPLICABLE
+             * @constant
+             */
+            freshness: "NOT_APPLICABLE";
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /**
+             * Items
+             * @default []
+             */
+            items: components["schemas"]["ReportView"][];
+            /** Next Cursor */
+            next_cursor?: string | null;
+        };
+        /** SourceObservation */
+        SourceObservation: {
+            /** Observed At */
+            observed_at: string | null;
+            /**
+             * Process Health
+             * @default UNKNOWN
+             * @constant
+             */
+            process_health: "UNKNOWN";
+            /**
+             * Source
+             * @enum {string}
+             */
+            source: "BROKER_CHECKPOINT" | "SAVED_REPORT" | "STRATEGY_ASSESSMENT";
+        };
+        /** StrategyView */
+        StrategyView: {
+            /** Action */
+            action?: string | null;
+            /** Activated At */
+            activated_at?: string | null;
+            /** Assessment As Of */
+            assessment_as_of?: string | null;
+            /** Assessment Fresh Until */
+            assessment_fresh_until?: string | null;
+            /**
+             * Assessment Reasons
+             * @default []
+             */
+            assessment_reasons: string[];
+            /** Assessment Status */
+            assessment_status?: string | null;
+            /**
+             * Availability
+             * @enum {string}
+             */
+            availability: "AVAILABLE" | "UNAVAILABLE";
+            /**
+             * Execution Authority
+             * @default false
+             * @constant
+             */
+            execution_authority: false;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /** Parameter Hash */
+            parameter_hash?: string | null;
+            /**
+             * Reason Codes
+             * @default []
+             */
+            reason_codes: string[];
+            /** Strategy Id */
+            strategy_id?: string | null;
+            /** Version */
+            version?: string | null;
+        };
+        /** SystemAlert */
+        SystemAlert: {
+            /** Kind */
+            kind: string;
+            /**
+             * Observed At
+             * Format: date-time
+             */
+            observed_at: string;
+            /** Reason Code */
+            reason_code: string;
+            /**
+             * State
+             * @enum {string}
+             */
+            state: "OPEN" | "HALF_OPEN";
+        };
+        /** SystemView */
+        SystemView: {
+            /** Alert Total */
+            alert_total?: number | null;
+            /**
+             * Alerts
+             * @default []
+             */
+            alerts: components["schemas"]["SystemAlert"][];
+            /**
+             * Availability
+             * @enum {string}
+             */
+            availability: "AVAILABLE" | "UNAVAILABLE";
+            /**
+             * Execution Authority
+             * @default false
+             * @constant
+             */
+            execution_authority: false;
+            /**
+             * Generated At
+             * Format: date-time
+             */
+            generated_at: string;
+            /**
+             * Sources
+             * @default []
+             */
+            sources: components["schemas"]["SourceObservation"][];
         };
         /**
          * UiGuidanceView
@@ -548,6 +938,147 @@ export interface components {
 }
 export type $defs = Record<string, never>;
 export interface operations {
+    latest_analysis_api_v1_analyses_latest_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReportsView"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReportsView"];
+                };
+            };
+        };
+    };
+    daily_reviews_api_v1_daily_reviews_get: {
+        parameters: {
+            query?: {
+                limit?: number;
+                cursor?: string | null;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReportsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReportsView"];
+                };
+            };
+        };
+    };
+    daily_review_api_v1_daily_reviews__session_date__get: {
+        parameters: {
+            query?: {
+                report_id?: string | null;
+            };
+            header?: never;
+            path: {
+                session_date: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReportsView"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ReportsView"];
+                };
+            };
+        };
+    };
+    funnel_api_v1_funnel_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FunnelView"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["FunnelView"];
+                };
+            };
+        };
+    };
     guidance_api_v1_guidance_get: {
         parameters: {
             query?: never;
@@ -662,6 +1193,84 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PositionsView"];
+                };
+            };
+        };
+    };
+    session_api_v1_session_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Principal"];
+                };
+            };
+        };
+    };
+    strategy_api_v1_strategy_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategyView"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["StrategyView"];
+                };
+            };
+        };
+    };
+    system_api_v1_system_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemView"];
+                };
+            };
+            /** @description Service Unavailable */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SystemView"];
                 };
             };
         };

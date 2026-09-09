@@ -1,0 +1,5 @@
+{
+  "emails": ["owner@example.com"],
+  "revoked_subjects": [],
+  "not_before": null
+}

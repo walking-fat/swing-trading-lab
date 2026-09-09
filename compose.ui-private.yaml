@@ -1,0 +1,40 @@
+# Separate project: never starts or migrates the Paper worker stack.
+services:
+  ui-web:
+    build:
+      context: .
+      dockerfile: deploy/ui/Dockerfile
+    environment:
+      UI_AUTH_PROVIDER: cloudflare
+      UI_LOCAL_DEVELOPMENT: "false"
+      UI_ACCESS_ISSUER: ${UI_ACCESS_ISSUER:?Set the Cloudflare team issuer}
+      UI_ACCESS_AUDIENCE: ${UI_ACCESS_AUDIENCE:?Set the Access application audience}
+      UI_PUBLIC_HOST: ${UI_PUBLIC_HOST:?Set the final hostname}
+      UI_ACCESS_POLICY_FILE: /run/ui-policy/access.json
+    env_file:
+      - ${UI_DATABASE_ENV_FILE:?Set a private file containing read-only DATABASE_URL}
+    volumes:
+      - ${UI_ACCESS_POLICY_DIR:?Set a private policy directory}:/run/ui-policy:ro
+    networks: [paper-data, ui-tunnel]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+  tunnel:
+    image: ${UI_TUNNEL_IMAGE:?Set a reviewed cloudflare/cloudflared version or digest}
+    command: [tunnel, --no-autoupdate, run, --token-file, /run/secrets/tunnel_token]
+    secrets: [tunnel_token]
+    networks: [ui-tunnel]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+networks:
+  paper-data:
+    external: true
+    name: swing-trading-assistant_default
+  ui-tunnel: {}
+secrets:
+  tunnel_token:
+    file: ${UI_TUNNEL_TOKEN_FILE:?Set the private tunnel token file}

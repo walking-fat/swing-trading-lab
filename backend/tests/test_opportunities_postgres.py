@@ -116,6 +116,14 @@ def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(sig
         repository = PostgresOpportunityRepository(factory)
         with Session(bind=connection, join_transaction_mode="create_savepoint") as session:
             result = repository._latest(session, now)
+            from swing_trading_assistant.ui_api.context import _funnel
+
+            funnel = _funnel(session, result, now=now)
+            assert funnel.availability == "AVAILABLE" and funnel.qualified == 1
+            assert funnel.saved_plan_symbols == 0
+            assert funnel.entry_order_symbols == 0
+            assert funnel.filled_symbols == 0
+            assert funnel.last_execution_observed_at is None
             assert result is not None and result.status == "AVAILABLE"
             assert result.evaluated_symbols == 100 and len(result.items) == 1
             item = result.items[0]

@@ -29,17 +29,30 @@ npm --prefix frontend ci
 npm --prefix frontend run dev
 ```
 
-This starts only the database, migrations and read API dependencies, not the
-Paper worker. The UI runs at `http://127.0.0.1:5173`, with a local proxy to the
+The UI command starts only the database and read API. It does not start the
+Paper worker or migrate an existing database. For a new empty database, run
+`docker compose run --rm migrate` explicitly before starting the UI. The UI runs at `http://127.0.0.1:5173`, with a local proxy to the
 read API at `http://127.0.0.1:8001`. The development UI service is disabled unless
 explicitly opted in by the local Compose overlay. It receives no provider keys.
-Cloudflare Access verification and remote deployment are a later milestone;
-do not expose this development service through Tunnel or a public port.
+Production Access verification and a separate Web/Tunnel configuration are
+implemented in [deploy/ui](deploy/ui/README.md), but have not been deployed.
+Do not expose this development service through Tunnel or a public port.
 
-The initial UI connects research opportunities and the explicit “real-account
-guidance not assessed” state. Checkpoint-correlated Paper positions and account totals are connected. Persisted
-position prices, reports, daily history and production authentication remain pending. No sample
-holdings or fake profits are shown when data is absent.
+The four UI tabs connect checkpoint-correlated Paper holdings, research
+opportunities and saved daily reports. Overview adds account totals, report
+summaries, strategy, research funnel and system observations. Real-account
+qualification remains explicitly `NOT_ASSESSED`. Broker marks and unrealized
+P&L are retained for new checkpoints after migration 0030; historical records
+remain unknown where those fields were never saved. No sample holdings or fake
+profits are shown when data is absent. Local UI reads the local database, not
+the cloud runtime; unavailable or stale evidence is displayed explicitly.
+
+For a persistent local review, stop Vite and run
+`docker compose -f compose.yaml -f compose.ui-local.yaml up --build -d ui-preview`.
+This serves the compiled UI and read API together at `http://127.0.0.1:5173`
+and restarts with Docker. It does not depend on an open terminal or change the
+Paper worker. Rebuild it after code changes. Stop `ui-preview` before returning
+to Vite development on the same port.
 
 ## Contracts and checks
 

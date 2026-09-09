@@ -2724,6 +2724,8 @@ def _position_lines(
                 quantity=value.quantity,
                 average_entry=value.average_entry_price,
                 available_quantity=value.available_quantity,
+                current_price=value.current_price,
+                market_value=value.market_value,
             )
         )
     return tuple(lines)
