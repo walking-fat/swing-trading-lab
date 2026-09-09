@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+import os
 import uuid
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.execution_starvation import (
     CycleExecutionHealth,
@@ -12,6 +16,7 @@ from swing_trading_assistant.execution_starvation import (
     PlanActivationObservation,
     PlanExecutionEvidenceCollector,
     PlanExecutionObservationBucket,
+    PostgresPlanExecutionBucketSink,
     classify_execution_starvation,
 )
 
@@ -45,7 +50,7 @@ def _observation(
     *,
     cycle_started_at: datetime | None = None,
     expected_start: datetime = START,
-    expected_end: datetime = START + timedelta(minutes=5),
+    expected_end: datetime = START + timedelta(hours=1),
 ) -> PlanActivationObservation:
     return PlanActivationObservation(
         trade_plan_id=PLAN_ID,
@@ -80,7 +85,7 @@ def _record_cycle(
     received_at: datetime,
     *,
     expected_start: datetime = START,
-    expected_end: datetime = START + timedelta(minutes=5),
+    expected_end: datetime = START + timedelta(hours=1),
 ) -> None:
     collector.begin_cycle(started_at=received_at)
     collector.observe(
@@ -131,7 +136,7 @@ def test_partial_plan_bucket_uses_clipped_expected_boundaries() -> None:
     collector = PlanExecutionEvidenceCollector(sink)
     expected_start = START + timedelta(minutes=2)
     expected_end = START + timedelta(minutes=4)
-    for offset in range(120, 241, 30):
+    for offset in range(120, 240, 30):
         _record_cycle(
             collector,
             START + timedelta(seconds=offset),
@@ -168,6 +173,118 @@ def test_healthy_broker_reconciliation_requires_exact_checkpoint_hash() -> None:
         )
 
 
+def test_authoritative_quote_crossing_bucket_boundary_keeps_correct_window() -> None:
+    """PS-060: final receipt time determines the persisted evidence bucket."""
+    sink = RecordingSink()
+    _assert_authoritative_bucket_boundary(sink)
+
+
+def _assert_authoritative_bucket_boundary(sink: RecordingSink) -> None:
+    collector = PlanExecutionEvidenceCollector(sink)
+    _record_cycle(collector, START + timedelta(minutes=4, seconds=30))
+    _record_cycle(collector, START + timedelta(minutes=4, seconds=59))
+    received = START + timedelta(minutes=5, seconds=1)
+    collector.replace_with_authoritative(
+        plan_decision_hash=HASH, cycle_received_at=received,
+        provider_quote_at=received, provider_trade_at=received, feed="iex",
+        bid=Decimal("100"), ask=Decimal("100.05"), last_trade=Decimal("100.02"),
+        outcome="WAIT", reason_codes=("ENTRY_TRIGGER_NOT_REACHED",),
+    )
+    _record_cycle(
+        collector, START + timedelta(minutes=5, seconds=30),
+        expected_start=START + timedelta(minutes=5),
+        expected_end=START + timedelta(minutes=10),
+    )
+    collector.begin_cycle(started_at=START + timedelta(minutes=10))
+    assert len(sink.items) == 2
+    bucket = sink.items[1]
+    assert bucket.expected_window_started_at == START + timedelta(minutes=5)
+    assert bucket.expected_window_ended_at == START + timedelta(minutes=10)
+    assert bucket.observation_count == 2
+    assert bucket.first_cycle_received_at == received
+    assert bucket.complete is False  # Missing coverage is never backfilled.
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="Requires the isolated PostgreSQL integration database",
+)
+def test_authoritative_bucket_boundary_persists_and_retries_idempotently_in_postgres() -> None:
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                values = {
+                    "instrument_id": uuid.uuid4(), "strategy_id": uuid.uuid4(),
+                    "signal_id": uuid.uuid4(), "plan_id": PLAN_ID, "hash": HASH,
+                    "at": START, "end": START + timedelta(hours=1), "day": START.date(),
+                }
+                connection.execute(text("""
+                    INSERT INTO instruments
+                        (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                    VALUES (:instrument_id, 'AMZN', 'EQUITY_OR_ETF', 'NASDAQ', 'USD', true, :at)
+                    ON CONFLICT (symbol) DO NOTHING
+                """), values)
+                connection.execute(text("""
+                    INSERT INTO strategy_versions
+                        (id, strategy_id, version, parameter_hash, code_hash, status)
+                    VALUES (:strategy_id, 'champion_trend_pullback', '1.3.0', :hash, :hash, 'DRAFT')
+                    ON CONFLICT (strategy_id, version) DO NOTHING
+                """), values)
+                connection.execute(text("""
+                    INSERT INTO signals
+                        (id, instrument_id, strategy_version_id, signal_session, pivot_session,
+                         decision_snapshot, created_at, setup_key, decision_hash)
+                    SELECT :signal_id, i.id, s.id, :day, :day, '{}', :at, :hash, :hash
+                    FROM instruments i CROSS JOIN strategy_versions s
+                    WHERE i.symbol='AMZN' AND s.strategy_id='champion_trend_pullback'
+                      AND s.version='1.3.0'
+                """), values)
+                connection.execute(text("""
+                    INSERT INTO trade_plans
+                        (id, signal_id, portfolio, revision, state, entry_trigger, maximum_entry,
+                         initial_stop, quantity, valid_from, expires_at,
+                         published_at, decision_hash)
+                    VALUES (:plan_id, :signal_id, 'CHAMPION_PAPER', 1, 'PUBLISHED_NO_SUBMISSION',
+                            100, 101, 95, 1, :at, :end, :at, :hash)
+                """), values)
+                factory = sessionmaker(
+                    bind=connection, class_=Session, expire_on_commit=False,
+                    join_transaction_mode="create_savepoint",
+                )
+                postgres_sink = PostgresPlanExecutionBucketSink(factory)
+
+                class DurableRecordingSink(RecordingSink):
+                    def append_bucket(self, bucket: PlanExecutionObservationBucket) -> None:
+                        postgres_sink.append_bucket(bucket)
+                        super().append_bucket(bucket)
+
+                sink = DurableRecordingSink()
+                _assert_authoritative_bucket_boundary(sink)
+                # A retry with identical immutable content must not duplicate a row.
+                for bucket in sink.items:
+                    postgres_sink.append_bucket(bucket)
+                rows = connection.execute(text("""
+                    SELECT bucket_hash, expected_window_started_at, expected_window_ended_at,
+                           first_cycle_received_at, observation_count, complete
+                    FROM paper_plan_execution_observation_buckets
+                    WHERE trade_plan_id=:plan_id ORDER BY bucket_started_at
+                """), values).mappings().all()
+                assert len(rows) == 2
+                for row, bucket in zip(rows, sink.items, strict=True):
+                    assert row["bucket_hash"] == bucket.bucket_hash
+                    assert row["expected_window_started_at"] == bucket.expected_window_started_at
+                    assert row["expected_window_ended_at"] == bucket.expected_window_ended_at
+                    assert row["first_cycle_received_at"] == bucket.first_cycle_received_at
+                    assert row["observation_count"] == bucket.observation_count
+                    assert row["complete"] is False
+            finally:
+                transaction.rollback()
+    finally:
+        engine.dispose()
+
+
 def test_failed_bucket_append_remains_retryable() -> None:
     sink = FailOnceSink()
     collector = PlanExecutionEvidenceCollector(sink)
@@ -178,6 +295,50 @@ def test_failed_bucket_append_remains_retryable() -> None:
 
     collector.begin_cycle(started_at=START + timedelta(minutes=5))
     assert len(sink.items) == 1
+
+
+@pytest.mark.parametrize("late_seconds", [0, 1, 300])
+def test_late_authoritative_quote_does_not_extend_plan_or_early_close_window(late_seconds) -> None:
+    sink = RecordingSink()
+    collector = PlanExecutionEvidenceCollector(sink)
+    end = START + timedelta(minutes=4)
+    _record_cycle(collector, end - timedelta(seconds=1), expected_end=end)
+    received = end + timedelta(seconds=late_seconds)
+    collector.replace_with_authoritative(
+        plan_decision_hash=HASH, cycle_received_at=received,
+        provider_quote_at=received, provider_trade_at=received, feed="iex",
+        bid=Decimal("100"), ask=Decimal("100.05"), last_trade=Decimal("100.02"),
+        outcome="CANCEL", reason_codes=("PLAN_EXPIRED",),
+    )
+    collector.begin_cycle(started_at=START + timedelta(minutes=10))
+    assert sink.items[0].last_cycle_received_at == end - timedelta(seconds=1)
+    assert sink.items[0].expected_window_ended_at == end
+    assert sink.items[0].outcome_counts == {"WAIT": 1}
+
+
+def test_invalid_bucket_cannot_starve_other_plans_or_later_buckets() -> None:
+    sink = RecordingSink()
+    collector = PlanExecutionEvidenceCollector(sink)
+    _record_cycle(collector, START)
+    # Simulate an inconsistent recorded window. Never repair it by inventing data.
+    _record_cycle(
+        collector, START + timedelta(seconds=30),
+        expected_start=START + timedelta(seconds=1),
+    )
+    other = replace(_observation(START + timedelta(seconds=30)), trade_plan_id=uuid.uuid4())
+    collector.observe(other)
+    with pytest.raises(ValueError, match="changed its expected"):
+        collector.begin_cycle(started_at=START + timedelta(minutes=5))
+    assert [item.trade_plan_id for item in sink.items] == [other.trade_plan_id]
+    collector.observe(_observation(START + timedelta(minutes=5)))
+    with pytest.raises(ValueError, match="changed its expected"):
+        collector.begin_cycle(started_at=START + timedelta(minutes=10))
+    assert len(sink.items) == 2
+    assert sink.items[1].bucket_started_at == START + timedelta(minutes=5)
+    # The failed bucket remains detectable on retry rather than silently disappearing.
+    with pytest.raises(ValueError, match="changed its expected"):
+        collector.begin_cycle(started_at=START + timedelta(minutes=15))
+    assert len(sink.items) == 2
 
 
 def test_process_restart_does_not_freeze_a_partial_bucket_or_conflict() -> None:

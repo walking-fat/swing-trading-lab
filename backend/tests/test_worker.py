@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from uuid import UUID
 
 import pytest
 
+from scripts.cloud_healthcheck import _runtime_report_healthy
 from swing_trading_assistant.brokers import (
     AlpacaPaperAccount,
     PaperOrderRequest,
@@ -661,6 +662,25 @@ def _runtime(
         ),
         claims,
     )
+
+
+def test_diagnostic_failure_reaches_idle_heartbeat_without_disabling_exit_work() -> None:
+    events: list[str] = []
+    runtime, _ = _runtime(events, preflight=_preflight(candidate_plan=None))
+    runtime = replace(
+        runtime, diagnostic_reason_codes=lambda: ("EXECUTION_EVIDENCE_VALUEERROR",),
+    )
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True),
+        factory=FakeFactory(paper=runtime), now=NOW,
+    )
+    assert "EXECUTION_EVIDENCE_VALUEERROR" in report.reason_codes
+    assert report.submission_attempted is False
+    assert "preflight" in events
+    heartbeat = json.loads(json.dumps(asdict(report)))
+    assert not _runtime_report_healthy("worker", heartbeat)
+    healthy = {**heartbeat, "reason_codes": ["NO_PENDING_PLAN"]}
+    assert _runtime_report_healthy("worker", healthy)
 
 
 def test_shadow_observation_runs_after_preflight_without_execution_authority() -> None:

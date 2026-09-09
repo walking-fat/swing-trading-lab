@@ -1,5 +1,8 @@
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+
+import pytest
 
 from swing_trading_assistant.execution import (
     ActivationObservation,
@@ -171,6 +174,43 @@ def test_approval_is_bound_to_the_immutable_plan_hash() -> None:
     )
     assert review.outcome is EligibilityOutcome.CANCEL_PERMANENTLY
     assert review.reasons == ("APPROVAL_PLAN_HASH_MISMATCH",)
+
+
+def test_wide_mrk_quote_cannot_permanently_cancel_an_untriggered_setup() -> None:
+    """PS-059: an ask-only anomaly must not retire an otherwise valid setup."""
+    plan = replace(
+        _plan(), symbol="MRK", entry_trigger=Decimal("149.61"),
+        maximum_entry=Decimal("151.42"), initial_stop=Decimal("145.28"),
+        pullback_low=Decimal("146.281"),
+    )
+    execution = new_paper_execution(plan)
+    review = _review(plan, execution, observation=_observation(
+        symbol="MRK", bid=Decimal("143.15"), ask=Decimal("153.77"),
+        last_trade=Decimal("148.565"),
+    ))
+    assert review.outcome is EligibilityOutcome.WAIT
+    assert review.reasons == ("SPREAD_TOO_WIDE",)
+    assert request_submission(execution, plan, review).commands == ()
+
+    recovered = _review(plan, execution, observation=_observation(
+        symbol="MRK", bid=Decimal("149.65"), ask=Decimal("149.70"),
+        last_trade=Decimal("149.68"),
+    ))
+    assert recovered.outcome is EligibilityOutcome.ELIGIBLE
+
+
+@pytest.mark.parametrize(("bid", "ask", "last", "reason"), [
+    ("99.95", "100.05", "99.99", "MAXIMUM_ENTRY_EXCEEDED"),
+    ("90", "110", "101", "MAXIMUM_ENTRY_EXCEEDED"),
+    ("90", "110", "95", "SETUP_PRICE_FLOOR_BREACHED"),
+])
+def test_quote_fix_preserves_genuine_price_invalidations(bid, ask, last, reason) -> None:
+    plan = _plan()
+    review = _review(plan, new_paper_execution(plan), observation=_observation(
+        bid=Decimal(bid), ask=Decimal(ask), last_trade=Decimal(last),
+    ))
+    assert review.outcome is EligibilityOutcome.CANCEL_PERMANENTLY
+    assert review.reasons == (reason,)
 
 
 def test_submit_once_binds_simple_limit_day_without_attached_protection() -> None:

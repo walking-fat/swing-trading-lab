@@ -14,6 +14,7 @@ from typing import Protocol, cast
 
 from sqlalchemy import text
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 BUCKET_DURATION = timedelta(minutes=5)
@@ -51,6 +52,8 @@ class PlanActivationObservation:
     strategy_version: str
     symbol: str
     market_session: date
+    # Full plan/session intersection, not a pre-clipped five-minute bucket.
+    # Final quote receipt can move an observation across a bucket boundary.
     expected_window_started_at: datetime
     expected_window_ended_at: datetime
     cycle_started_at: datetime
@@ -234,6 +237,14 @@ class PlanExecutionEvidenceCollector:
             raise ValueError("Authoritative observation has no active worker cycle.")
         for index, item in enumerate(self._cycle.observations):
             if item.plan_decision_hash == plan_decision_hash:
+                received = _aware(cycle_received_at, "cycle_received_at")
+                if received < item.cycle_received_at:
+                    raise ValueError("Authoritative receipt precedes the pending observation.")
+                if not item.expected_window_started_at <= received < item.expected_window_ended_at:
+                    # A late quote cannot extend the recorded plan/session window.
+                    # Keep the actual pending read; terminal outcomes are still
+                    # recorded separately by the execution journal.
+                    return
                 self._cycle.observations[index] = replace(
                     item,
                     cycle_received_at=cycle_received_at,
@@ -308,10 +319,20 @@ class PlanExecutionEvidenceCollector:
             (key for key, aggregate in self._buckets.items() if aggregate.ended_at <= boundary),
             key=lambda item: (item[2], str(item[0])),
         )
+        failure: SQLAlchemyError | RuntimeError | ValueError | None = None
         for key in keys:
             aggregate = self._buckets[key]
-            self._sink.append_bucket(_build_bucket(aggregate))
+            try:
+                self._sink.append_bucket(_build_bucket(aggregate))
+            except (SQLAlchemyError, RuntimeError, ValueError) as error:
+                # Preserve failed evidence for retry, but do not let one bucket
+                # prevent independent, valid buckets from being persisted.
+                if failure is None:
+                    failure = error
+                continue
             del self._buckets[key]
+        if failure is not None:
+            raise failure
 
 
 def _build_bucket(aggregate: _Aggregate) -> PlanExecutionObservationBucket:
@@ -340,12 +361,20 @@ def _build_bucket(aggregate: _Aggregate) -> PlanExecutionObservationBucket:
     ):
         raise ValueError("A bucket cannot combine different plan identities.")
     received = [item.cycle_received_at for item in observations]
-    expected_starts = {item.expected_window_started_at for item in observations}
-    expected_ends = {item.expected_window_ended_at for item in observations}
+    expected_starts = {
+        max(item.expected_window_started_at, aggregate.started_at) for item in observations
+    }
+    expected_ends = {
+        min(item.expected_window_ended_at, aggregate.ended_at) for item in observations
+    }
     if len(expected_starts) != 1 or len(expected_ends) != 1:
         raise ValueError("A bucket changed its expected plan/session boundary.")
     expected_start = expected_starts.pop()
     expected_end = expected_ends.pop()
+    if expected_start >= expected_end or any(
+        not expected_start <= item.cycle_received_at < expected_end for item in observations
+    ):
+        raise ValueError("Observation is outside its expected plan/session bucket.")
     gaps = [
         (later - earlier).total_seconds()
         for earlier, later in zip(received, received[1:], strict=False)

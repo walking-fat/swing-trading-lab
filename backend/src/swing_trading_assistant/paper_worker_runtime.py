@@ -1038,12 +1038,14 @@ class PostgresPendingPlanInputSource:
         self._evidence = evidence
         self._starvation_assessor = starvation_assessor
         self._diagnostic_failure_recorder = diagnostic_failure_recorder
+        self._diagnostic_codes: set[str] = set()
         self._clock = clock or _utc_now
         self._limit = limit
         self._active_cycle_started_at: datetime | None = None
 
     def inputs_for_cycle(self, *, now: datetime) -> PaperBootstrapInputs | None:
         _require_aware(now)
+        self._diagnostic_codes.clear()
         self._active_cycle_started_at = now
         if self._evidence is not None:
             try:
@@ -1185,14 +1187,18 @@ class PostgresPendingPlanInputSource:
         )
 
     def _record_diagnostic_failure(self, *, error: Exception, observed_at: datetime) -> None:
+        failure_code = f"EXECUTION_EVIDENCE_{type(error).__name__.upper()}"
+        self._diagnostic_codes.add(failure_code)
         if self._diagnostic_failure_recorder is None:
             return
-        failure_code = f"EXECUTION_EVIDENCE_{type(error).__name__.upper()}"
         with suppress(SQLAlchemyError, RuntimeError, ValueError):
             self._diagnostic_failure_recorder(
                 failure_code=failure_code,
                 observed_at=observed_at,
             )
+
+    def diagnostic_reason_codes(self) -> tuple[str, ...]:
+        return tuple(sorted(self._diagnostic_codes))
 
     def _record_observation(
         self,
@@ -1296,15 +1302,11 @@ def _execution_evidence_window(
     inputs: PaperBootstrapInputs,
     received_at: datetime,
 ) -> tuple[datetime, datetime]:
-    observed = received_at.astimezone(UTC)
-    minute = observed.minute - observed.minute % 5
-    bucket_start = observed.replace(minute=minute, second=0, microsecond=0)
-    bucket_end = bucket_start + timedelta(minutes=5)
     assert inputs.market_session_open_at is not None
     assert inputs.market_session_close_at is not None
-    expected_start = max(bucket_start, plan.valid_from, inputs.market_session_open_at)
-    expected_end = min(bucket_end, plan.expires_at, inputs.market_session_close_at)
-    if expected_start >= expected_end:
+    expected_start = max(plan.valid_from, inputs.market_session_open_at)
+    expected_end = min(plan.expires_at, inputs.market_session_close_at)
+    if not expected_start <= received_at < expected_end:
         raise ValueError("Plan observation is outside its exact activation window.")
     return expected_start, expected_end
 
@@ -2202,6 +2204,7 @@ class PostgresPaperRuntimeFactory:
                     failure_sink=diagnostic_failures,
                 ),
                 safety=POSTGRES_SUPERVISOR_SAFETY,
+                diagnostic_reason_codes=pending.diagnostic_reason_codes,
                 close_callback=lambda: _close_paper_resources(
                     factory, alpaca, market_data, massive, alpha_vantage
                 ),

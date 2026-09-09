@@ -390,7 +390,7 @@ def check_plan_eligibility(
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("INVALID_LAST_TRADE",), gate_checks
         )
-    if observation.ask > plan.maximum_entry or observation.last_trade > plan.maximum_entry:
+    if observation.last_trade > plan.maximum_entry:
         return EligibilityReview(
             EligibilityOutcome.CANCEL_PERMANENTLY,
             ("MAXIMUM_ENTRY_EXCEEDED",),
@@ -405,12 +405,21 @@ def check_plan_eligibility(
     spread = (observation.ask - observation.bid) / (
         (observation.ask + observation.bid) / Decimal(2)
     )
+    # A wide venue quote can prohibit entry without invalidating the setup.
+    # Actual trade-price breaches above remain terminal; an ask-only breach
+    # requires an executable-quality spread before it can retire the plan.
+    if spread > Decimal("0.0025"):
+        return EligibilityReview(EligibilityOutcome.WAIT, ("SPREAD_TOO_WIDE",), gate_checks)
+    if observation.ask > plan.maximum_entry:
+        return EligibilityReview(
+            EligibilityOutcome.CANCEL_PERMANENTLY,
+            ("MAXIMUM_ENTRY_EXCEEDED",),
+            gate_checks,
+        )
     if observation.last_trade < plan.entry_trigger:
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("ENTRY_TRIGGER_NOT_REACHED",), gate_checks
         )
-    if spread > Decimal("0.0025"):
-        return EligibilityReview(EligibilityOutcome.WAIT, ("SPREAD_TOO_WIDE",), gate_checks)
     return EligibilityReview(EligibilityOutcome.ELIGIBLE, (), gate_checks)
 
 

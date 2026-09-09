@@ -1115,15 +1115,111 @@ def test_execution_diagnostic_failure_is_observable_without_blocking_worker() ->
     def record_failure(*, failure_code: str, observed_at: datetime) -> None:
         failures.append((failure_code, observed_at))
 
-    result = PostgresPendingPlanInputSource(
+    source = PostgresPendingPlanInputSource(
         repository=FakeRepository(),
         context=PerPlanCandidateContext(),
         starvation_assessor=BrokenAssessor(),  # type: ignore[arg-type]
         diagnostic_failure_recorder=record_failure,
-    ).inputs_for_cycle(now=NOW)
+    )
+    result = source.inputs_for_cycle(now=NOW)
 
     assert result is None
     assert failures == [("EXECUTION_EVIDENCE_RUNTIMEERROR", NOW)]
+    assert source.diagnostic_reason_codes() == ("EXECUTION_EVIDENCE_RUNTIMEERROR",)
+
+
+def test_evidence_failure_remains_visible_if_its_audit_sink_also_fails() -> None:
+    class BrokenCollector:
+        def begin_cycle(self, *, started_at: datetime) -> None:
+            raise ValueError("private diagnostic details")
+
+    def unavailable_sink(**values: object) -> None:
+        raise RuntimeError("private database details")
+
+    source = PostgresPendingPlanInputSource(
+        repository=FakeRepository(), context=PerPlanCandidateContext(),
+        evidence=BrokenCollector(),  # type: ignore[arg-type]
+        diagnostic_failure_recorder=unavailable_sink,
+    )
+    assert source.inputs_for_cycle(now=NOW) is None
+    assert source.diagnostic_reason_codes() == ("EXECUTION_EVIDENCE_VALUEERROR",)
+
+
+def test_successful_bucket_retry_clears_current_cycle_diagnostic_health() -> None:
+    class RetryCollector:
+        calls = 0
+
+        def begin_cycle(self, *, started_at: datetime) -> None:
+            self.calls += 1
+            if self.calls == 1:
+                raise ValueError("retry needed")
+
+    source = PostgresPendingPlanInputSource(
+        repository=FakeRepository(), context=PerPlanCandidateContext(),
+        evidence=RetryCollector(),  # type: ignore[arg-type]
+    )
+    assert source.inputs_for_cycle(now=NOW) is None
+    assert source.diagnostic_reason_codes() == ("EXECUTION_EVIDENCE_VALUEERROR",)
+    assert source.inputs_for_cycle(now=NOW + timedelta(seconds=30)) is None
+    assert source.diagnostic_reason_codes() == ()
+
+
+def test_pending_to_authoritative_claim_crosses_bucket_without_poisoning_evidence() -> None:
+    class Context:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs:
+            return _inputs(
+                plan, market_session_open_at=NOW - timedelta(minutes=30),
+                market_session_close_at=NOW + timedelta(hours=6),
+            )
+
+    class Sink:
+        def __init__(self) -> None:
+            self.items: list[PlanExecutionObservationBucket] = []
+
+        def append_bucket(self, bucket: PlanExecutionObservationBucket) -> None:
+            self.items.append(bucket)
+
+    plan = _plan()
+    repository = FakeRepository()
+    repository.pending = (_pending(plan),)
+    sink = Sink()
+    evidence = PlanExecutionEvidenceCollector(sink)
+    at = NOW + timedelta(minutes=4, seconds=59)
+    quotes = BatchQuoteSource({plan.symbol: Decimal("98")}, observed_at=at)
+    pending = PostgresPendingPlanInputSource(
+        repository=repository, context=Context(), quote_source=quotes,
+        evidence=evidence, clock=lambda: at,
+    )
+    assert pending.inputs_for_cycle(now=at) is not None
+    received = NOW + timedelta(minutes=5, seconds=1)
+    claims = PostgresTriggeredClaimAdapter(
+        repository=repository,
+        quote_source=PerSymbolQuoteSource({plan.symbol: Decimal("98")}, observed_at=received),
+        evidence=evidence, clock=lambda: received,
+    )
+    assert claims.claim_next(
+        now=at, submission_enabled=True, account=_account(), checkpoint_id=CHECKPOINT_ID,
+        known_terminal_recent_orders_snapshot_hash=KNOWN_ORDERS_HASH,
+        recent_order_semantic_snapshot_hash=RECENT_SEMANTIC_HASH,
+        known_open_orders_snapshot_hash=KNOWN_OPEN_ORDERS_HASH,
+        portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
+        candidate_plan=plan, gates=_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), regular_session_open=True,
+    ) is None
+    at = NOW + timedelta(minutes=5, seconds=30)
+    quotes.observed_at = at
+    assert pending.inputs_for_cycle(now=at) is not None
+    evidence.begin_cycle(started_at=NOW + timedelta(minutes=10))
+    assert len(sink.items) == 1
+    assert sink.items[0].observation_count == 2
+    assert sink.items[0].first_cycle_received_at == received
+    assert sink.items[0].expected_window_started_at == NOW + timedelta(minutes=5)
+    assert sink.items[0].expected_window_ended_at == NOW + timedelta(minutes=10)
+    assert pending.diagnostic_reason_codes() == ()
+    assert "claim-triggered" not in repository.events
+    assert "cancel-pending" not in repository.events
 
 
 def test_authoritative_closed_session_writes_no_activation_bucket() -> None:
@@ -1935,6 +2031,8 @@ def test_injected_paper_composition_arms_exactly_and_closes_all_clients() -> Non
     runtime = runtime_factory.create_paper(settings, order_submission_enabled=True)
 
     assert runtime.safety == POSTGRES_SUPERVISOR_SAFETY
+    assert runtime.diagnostic_reason_codes is not None
+    assert runtime.diagnostic_reason_codes() == ()
     assert isinstance(runtime.shadow_observer, PostgresShadowObservationAdapter)
     assert events == [
         "session",

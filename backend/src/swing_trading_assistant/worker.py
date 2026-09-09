@@ -506,6 +506,7 @@ class PaperWorkerRuntime:
     shadow_observer: ShadowObservationSource | None = None
     safety: PaperRuntimeSafety = PaperRuntimeSafety()
     close_callback: Callable[[], None] | None = None
+    diagnostic_reason_codes: Callable[[], tuple[str, ...]] | None = None
 
     def close(self) -> None:
         if self.close_callback is not None:
@@ -556,7 +557,15 @@ def run_worker_cycle(
             order_submission_enabled=settings.paper_order_submission_enabled,
         )
         try:
-            return _run_paper_cycle(runtime, settings, now)
+            report = _run_paper_cycle(runtime, settings, now)
+            if runtime.diagnostic_reason_codes is not None:
+                report = replace(
+                    report,
+                    reason_codes=tuple(dict.fromkeys((
+                        *report.reason_codes, *runtime.diagnostic_reason_codes(),
+                    ))),
+                )
+            return report
         finally:
             runtime.close()
     except Exception:

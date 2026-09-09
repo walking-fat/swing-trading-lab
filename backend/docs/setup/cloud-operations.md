@@ -163,7 +163,11 @@ also enter the application notification outbox as P1, deduplicated by sanitized
 failure code and UTC date. These alerts do not claim that all Paper trading has
 stopped: missing learning evidence blocks its own qualification path, while
 execution remains subject to the ordinary safety gates. Database/notifier outages
-are covered by the independent host checks below.
+are covered by the independent host checks below. With the local execution
+corrections installed, caught evidence failures also appear in the worker's
+`reason_codes`, so an otherwise idle heartbeat is unhealthy even if its audit
+write fails. A successful retry clears current-cycle degradation; it does not
+restore missing historical coverage. Do not restart merely to erase an alert.
 
 The host health wrapper treats an explicit absence of a pending or triggered
 plan as an expected idle state. It sends an immediate P1 email for a new or changed
