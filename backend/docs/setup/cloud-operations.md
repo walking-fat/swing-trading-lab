@@ -155,6 +155,25 @@ An unexpected position/order, incomplete reconciliation, missing protection,
 stale evidence, or failed authority check is a reason to stop new Paper entries.
 Never repair a discrepancy by editing or deleting audit/journal rows.
 
+Broker observation must continue even when candidate execution context, portfolio
+commitment or known-order evidence is incomplete. The read-only fallback has no
+candidate and cannot authorize an entry; its checkpoint remains `MISMATCH` until
+authoritative journal/broker facts agree. Idle refresh is due after 60 seconds,
+within the private UI's unchanged 120-second freshness threshold.
+
+Initial protection belongs to entry recovery before exit ownership freezes fills.
+The September 10 repair recognizes only the exact pristine historical
+`UNPROTECTED_POSITION` / `EXIT_TRANSITION_NOT_ACTIONABLE` quarantine. After fresh
+complete broker facts confirm the normal entry workflow's full planned stop, it
+may append a command-free `INITIAL_PROTECTION` event. This is not a general
+unquarantine procedure; all other quarantine evidence remains blocked.
+
+An IEX quote can be fresh while its last trade is older than the exit policy's
+five-second limit. `EXIT_FACTS_UNAVAILABLE` then represents genuine degraded
+dynamic-exit evidence, not a crashed worker or proof of missing broker protection.
+Verify the broker GTC stop separately. Do not substitute quote time for trade
+time, relax freshness, or suppress the health alert merely to obtain green status.
+
 Database dumps matching `swing-YYYYMMDDTHHMMSSZ.dump` have an automated eight-day
 retention policy. Docker and journald output are operational diagnostics rather
 than trading evidence; inspect disk usage periodically and configure bounded
