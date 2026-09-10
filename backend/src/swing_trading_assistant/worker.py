@@ -1388,4 +1388,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # Provider adapters import the canonical module's typed facts. Running the
+    # supervisor defined under __main__ would create a second, incompatible class
+    # identity and reject those facts despite an identical source definition.
+    from swing_trading_assistant.worker import main as worker_main
+
+    worker_main()
