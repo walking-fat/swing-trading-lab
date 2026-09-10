@@ -9,6 +9,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 from test_champion_workflow import _candidate_response, _sensor_response
+from test_entry_claim_postgres import assert_real_research_plan_claim
 from test_paper_research_activation import NOW, REQUEST, _seed_checkpoint
 from test_plan_only_runtime import _settings
 
@@ -193,6 +194,10 @@ def test_default_factory_processes_activated_research_after_same_session_baselin
                 .already_processed
             )
             assert stored_activation_calendar() == expected_calendar
+            assert_real_research_plan_claim(
+                database_factory, connection, decision_hash,
+                NOW + timedelta(minutes=1),
+            )
             outer.rollback()
     finally:
         engine.dispose()

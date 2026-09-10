@@ -301,11 +301,12 @@ JOIN strategy_evaluations evaluation
  AND evaluation.signal_session = signal.signal_session
 JOIN portfolios portfolio ON portfolio.portfolio_key = 'CHAMPION_PAPER'
 JOIN LATERAL (
-  SELECT candidate.id, candidate.account_observation_id, candidate.broker,
+  SELECT candidate.id, candidate.portfolio_id, candidate.account_observation_id, candidate.broker,
          candidate.position_snapshot_id, candidate.required_notional,
          candidate.status, candidate.broker_observed_at,
          candidate.account_status, candidate.currency,
          candidate.open_orders_complete, candidate.recent_orders_complete,
+         candidate.known_terminal_recent_order_client_ids,
          candidate.known_terminal_recent_orders_complete,
          candidate.known_terminal_recent_orders_snapshot_hash,
          candidate.known_terminal_recent_orders_observed_after,
@@ -3003,19 +3004,19 @@ def _portfolio_policy_evidence_from_row(
     if not isinstance(bucket, str):
         raise PersistenceConflict("Portfolio-policy bucket evidence is invalid.")
     expected_hashes = tuple(cast(str, value) for value in bar_hashes)
+    # SQL and the signal snapshot are both oldest-first. Reversing here
+    # rejects valid lineage and violates PortfolioPolicyEvidence chronology.
     rows = tuple(
-        reversed(
-            session.execute(
-                text(PORTFOLIO_POLICY_BARS_SQL),
-                {
-                    "instrument_id": row["instrument_id"],
-                    "signal_session": row["signal_session"],
-                    "bar_hashes": list(expected_hashes),
-                },
-            )
-            .mappings()
-            .all()
+        session.execute(
+            text(PORTFOLIO_POLICY_BARS_SQL),
+            {
+                "instrument_id": row["instrument_id"],
+                "signal_session": row["signal_session"],
+                "bar_hashes": list(expected_hashes),
+            },
         )
+        .mappings()
+        .all()
     )
     actual_hashes = tuple(str(item["raw_content_hash"]) for item in rows)
     if len(rows) != len(expected_hashes) or actual_hashes != expected_hashes:

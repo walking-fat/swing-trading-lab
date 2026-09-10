@@ -135,7 +135,9 @@ def _seed_baseline(session: Session) -> uuid.UUID:
     return base_id
 
 
-def _seed_checkpoint(session: Session, observed_at: datetime) -> None:
+def _seed_checkpoint(
+    session: Session, observed_at: datetime, *, claim_hashes: dict[str, str] | None = None,
+) -> None:
     portfolio_id = session.execute(
         text("SELECT id FROM portfolios WHERE portfolio_key='CHAMPION_PAPER'")
     ).scalar_one()
@@ -172,9 +174,11 @@ def _seed_checkpoint(session: Session, observed_at: datetime) -> None:
             "recent_order_semantic_snapshot_hash,known_open_order_semantic_snapshot,"
             "known_open_orders_complete,known_open_orders_snapshot_hash,"
             "portfolio_commitment_snapshot_hash) "
-            "VALUES (:id,:portfolio,:account,:snapshot,'ALPACA_PAPER','ACTIVE','USD',0,'CLEAR',"
+            "VALUES (:id,:portfolio,:account,:snapshot,'ALPACA_PAPER','ACTIVE','USD',"
+            ":notional,'CLEAR',"
             "'{}'::jsonb,'{}'::jsonb,'[]'::jsonb,true,'[]'::jsonb,true,'[]'::jsonb,:hash,:key,:now,:now,"
-            "'[]'::jsonb,true,:hash,:after,:now,'[]'::jsonb,:hash,'[]'::jsonb,true,:hash,:hash)"
+            "'[]'::jsonb,true,:known,:after,:now,'[]'::jsonb,:semantic,'[]'::jsonb,true,:opened,"
+            ":commitment)"
         ),
         {
             **common,
@@ -183,6 +187,9 @@ def _seed_checkpoint(session: Session, observed_at: datetime) -> None:
             "snapshot": snapshot_id,
             "after": observed_at - timedelta(days=1),
             "key": f"research-test:{checkpoint_id}",
+            "notional": 100000 if claim_hashes is not None else 0,
+            **dict.fromkeys(("known", "semantic", "opened", "commitment"), common["hash"]),
+            **(claim_hashes or {}),
         },
     )
 

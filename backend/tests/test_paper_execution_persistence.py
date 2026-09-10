@@ -581,9 +581,9 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
                 "raw_content_hash": content_hash,
             }
             for session, close, content_hash in zip(
-                reversed(expected.sessions),
-                reversed(expected.closes),
-                reversed(expected.bar_content_hashes),
+                expected.sessions,
+                expected.closes,
+                expected.bar_content_hashes,
                 strict=True,
             )
         )
@@ -611,6 +611,13 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         self.assertIn("ANY(CAST(:bar_hashes AS text[]))", session.statement)
         self.assertEqual(session.parameters["signal_session"], row["signal_session"])
         self.assertEqual(session.parameters["bar_hashes"], list(expected.bar_content_hashes))
+        # Match PostgreSQL's explicit ascending order, and reject reversed evidence.
+        self.assertIn(
+            "ORDER BY available.session_date, available.raw_content_hash", session.statement
+        )
+        bar_rows = tuple(reversed(bar_rows))
+        with self.assertRaisesRegex(PersistenceConflict, "daily-bar lineage"):
+            _portfolio_policy_evidence_from_row(session, row=row, plan=plan)  # type: ignore[arg-type]
 
         corrupted = dict(row)
         corrupted["signal_decision_hash"] = "a" * 64
