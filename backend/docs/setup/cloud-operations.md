@@ -187,14 +187,21 @@ stopped: missing learning evidence blocks its own qualification path, while
 execution remains subject to the ordinary safety gates. Database/notifier outages
 are covered by the independent host checks below. Caught evidence failures also
 appear in the worker's
-`reason_codes`, so an otherwise idle heartbeat is unhealthy even if its audit
+`reason_codes`, so otherwise idle execution health is unhealthy even if its audit
 write fails. A successful retry clears current-cycle degradation; it does not
 restore missing historical coverage. Do not restart merely to erase an alert.
 
 The host health wrapper treats an explicit absence of a pending or triggered
 plan as an expected idle state. It sends an immediate P1 email for a new or changed
 application failure, repeats an unchanged failure after one hour, and sends one
-P2 recovery email. It deliberately runs outside Compose so PostgreSQL or the
+P2 recovery email only after five minutes of consecutive healthy checks. A failed
+check, non-increasing timestamp, or gap over two minutes resets that window;
+failure resets are persisted even if email delivery fails. Brief good samples
+retain the incident and hourly failure-notification clock. `worker_heartbeat`
+reports current process output; separate `worker_execution_health` retains the
+strict execution/data checks and still makes overall health unhealthy. A running
+worker with degraded execution/data gets an explicit P1 subject, not a recovery.
+It deliberately runs outside Compose so PostgreSQL or the
 notifier can fail without suppressing the alert. Its sanitized root-only state
 and append-only event journal are:
 
@@ -202,6 +209,12 @@ and append-only event journal are:
 /var/lib/swing-trading-assistant/health-alert-state.json
 /var/lib/swing-trading-assistant/health-alert-events.jsonl
 ```
+
+Host-monitor-only updates replace the two reviewed health scripts with the timer
+paused and any in-flight oneshot completed, then restore the timer. Preserve state,
+events and SMTP configuration; do not restart trading/UI containers or reset state
+to simulate recovery. `.host-monitor-revision` tracks these scripts separately
+from the application image's `.release-revision`.
 
 Inspect only metadata or sanitized content; never print `.env.notification`:
 
