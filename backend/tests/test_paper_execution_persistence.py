@@ -143,6 +143,8 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
             "activation_evidence_hash": "a" * 64,
             "known_terminal_recent_orders_snapshot_hash": "b" * 64,
             "recent_order_semantic_snapshot_hash": "c" * 64,
+            "known_open_orders_snapshot_hash": "d" * 64,
+            "portfolio_commitment_snapshot_hash": "e" * 64,
         }
         intent_hash = canonical_hash(
             {
@@ -808,6 +810,8 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
                         "activation_evidence_hash": "a" * 64,
                         "known_terminal_recent_orders_snapshot_hash": "b" * 64,
                         "recent_order_semantic_snapshot_hash": "c" * 64,
+                        "known_open_orders_snapshot_hash": "d" * 64,
+                        "portfolio_commitment_snapshot_hash": "e" * 64,
                     }
                     if purpose == "ENTRY"
                     else attempt_snapshot
