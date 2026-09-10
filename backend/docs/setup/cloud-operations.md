@@ -174,6 +174,14 @@ dynamic-exit evidence, not a crashed worker or proof of missing broker protectio
 Verify the broker GTC stop separately. Do not substitute quote time for trade
 time, relax freshness, or suppress the health alert merely to obtain green status.
 
+Outside regular sessions, dynamic-exit prices are not expected to remain fresh.
+The worker uses a separate broker-only closed-session assessment: a fresh broker
+clock and agreeing calendar, complete order/fill/position evidence, and exact
+standing stop coverage for a stable INITIAL_PROTECTION/RUNNER position. This
+does not claim current market evidence or append an exit transition. Missing or
+mismatched protection, emergencies, quarantine and pending exit actions still
+block and alert. Reopening requires the unchanged fresh intraday evidence path.
+
 Database dumps matching `swing-YYYYMMDDTHHMMSSZ.dump` have an automated eight-day
 retention policy. Docker and journald output are operational diagnostics rather
 than trading evidence; inspect disk usage periodically and configure bounded
@@ -197,7 +205,10 @@ application failure, repeats an unchanged failure after one hour, and sends one
 P2 recovery email only after five minutes of consecutive healthy checks. A failed
 check, non-increasing timestamp, or gap over two minutes resets that window;
 failure resets are persisted even if email delivery fails. Brief good samples
-retain the incident and hourly failure-notification clock. `worker_heartbeat`
+retain the incident and hourly failure-notification clock. Each host check reads
+all worker cycles in an overlapping two-minute history, not just the latest
+sample; a failed 30-second cycle between minute polls must prevent recovery.
+Observation timestamps are taken after collection. `worker_heartbeat`
 reports current process output; separate `worker_execution_health` retains the
 strict execution/data checks and still makes overall health unhealthy. A running
 worker with degraded execution/data gets an explicit P1 subject, not a recovery.

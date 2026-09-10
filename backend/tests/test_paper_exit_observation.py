@@ -36,6 +36,7 @@ from swing_trading_assistant.providers import (
 )
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
 from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.worker import PaperExitClosedSessionFacts
 
 NOW = datetime(2026, 9, 2, 18, 0, tzinfo=UTC)
 
@@ -295,6 +296,9 @@ class Broker:
         self.position_calls += 1
         return self.positions
 
+    def clock(self) -> dict[str, object]:
+        return {"is_open": True}
+
     def calendar(self, start: date, end: date) -> list[dict[str, str]]:
         self.calendar_calls += 1
         rows: list[dict[str, str]] = []
@@ -412,6 +416,77 @@ def test_typed_exit_source_builds_coherent_entry_protection_market_and_calendar_
     assert facts.broker_snapshot.aggregate_open_sell_quantity == 4
     assert facts.broker_snapshot.recent_orders == broker.orders
     assert facts.broker_snapshot.recent_fills == (broker.fills[-1],)
+
+
+@pytest.mark.parametrize("closed_at", [
+    datetime(2026, 9, 2, 20, 0, tzinfo=UTC),
+    datetime(2026, 9, 2, 23, 0, tzinfo=UTC),
+    datetime(2026, 9, 3, 13, 29, 59, tzinfo=UTC),
+])
+def test_closed_session_uses_fresh_broker_facts_without_market_polling(
+    monkeypatch: pytest.MonkeyPatch, closed_at: datetime,
+) -> None:
+    plan = _plan()
+    broker, market, events = Broker(plan), Market(), Events()
+    monkeypatch.setattr(broker, "clock", lambda: {
+        "is_open": False, "timestamp": closed_at.isoformat(),
+        "next_open": "2026-09-03T13:30:00Z",
+    })
+    facts = _source(broker, market, events, clock=lambda: closed_at).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=closed_at,
+    )
+    assert isinstance(facts, PaperExitClosedSessionFacts)
+    assert facts.broker_snapshot.position_quantity == 4
+    assert facts.confirmed_protective_quantity == 4
+    assert facts.confirmed_stop == Decimal("94")
+    assert market.calls == events.daily_calls == events.profile_calls == 0
+
+
+@pytest.mark.parametrize("clock_patch", [
+    {"is_open": None}, {"timestamp": None},
+    {"timestamp": "2026-09-02T19:59:54Z"},
+    {"timestamp": "2026-09-02T20:00:01Z"},
+    {"next_open": "2026-09-03T14:30:00Z"},
+    {"next_open": "2026-09-02T20:00:00Z"},
+])
+def test_closed_session_rejects_unknown_stale_or_conflicting_clock(
+    monkeypatch: pytest.MonkeyPatch, clock_patch: dict[str, object],
+) -> None:
+    plan = _plan()
+    broker, market = Broker(plan), Market()
+    closed_at = datetime(2026, 9, 2, 20, 0, tzinfo=UTC)
+    monkeypatch.setattr(broker, "clock", lambda: {
+        "is_open": False, "timestamp": closed_at.isoformat(),
+        "next_open": "2026-09-03T13:30:00Z", **clock_patch,
+    })
+    assert _source(broker, market, Events(), clock=lambda: closed_at).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=closed_at,
+    ) is None
+    assert market.calls == 0
+
+
+def test_closed_clock_cannot_override_open_calendar(monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = _plan()
+    broker, market = Broker(plan), Market()
+    monkeypatch.setattr(broker, "clock", lambda: {
+        "is_open": False, "timestamp": NOW.isoformat(),
+        "next_open": "2026-09-03T13:30:00Z",
+    })
+    assert _source(broker, market, Events()).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    ) is None
+    assert market.calls == 0
+
+
+def test_reopening_requires_fresh_market_data_again(monkeypatch: pytest.MonkeyPatch) -> None:
+    plan = _plan()
+    broker, market = Broker(plan), Market()
+    open_at = datetime(2026, 9, 3, 13, 30, tzinfo=UTC)
+    monkeypatch.setattr(broker, "clock", lambda: {"is_open": True})
+    assert _source(broker, market, Events(), clock=lambda: open_at).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=open_at,
+    ) is None
+    assert market.calls == 1
 
 
 def test_ps_009_partial_protective_fill_reconciles_net_position_and_remaining_coverage() -> None:
@@ -1160,3 +1235,19 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
     assert brokers[1].closed and markets[1].closed and events[1].closed
     assert earnings_clients[1].closed
     assert factory_constructions == 1
+    # The production factory exposes the typed closed branch without requiring
+    # a market/event client call or manufacturing a current-price observation.
+    closed_at = datetime(2026, 9, 2, 20, 0, tzinfo=UTC)
+    monkeypatch.setattr(observation_module, "_utc_now", lambda: closed_at)
+    third_runtime = default_factory.create_paper(settings, order_submission_enabled=True)
+    monkeypatch.setattr(brokers[2], "clock", lambda: {
+        "is_open": False, "timestamp": closed_at.isoformat(),
+        "next_open": "2026-09-03T13:30:00Z",
+    })
+    assert third_runtime.exit_observations is not None
+    closed_facts = third_runtime.exit_observations.facts_for_exit(
+        plan=plan, exit=exit, now=closed_at,
+    )
+    assert isinstance(closed_facts, PaperExitClosedSessionFacts)
+    assert markets[2].calls == events[2].daily_calls == earnings_clients[2].event_calls == 0
+    third_runtime.close()

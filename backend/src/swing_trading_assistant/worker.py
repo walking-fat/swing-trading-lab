@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
@@ -21,6 +22,7 @@ from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution import (
     ActivationObservation,
     ApprovalStatus,
+    EntryFillFact,
     ExecutionApproval,
     ExitObservation,
     PaperExecution,
@@ -280,6 +282,22 @@ class PaperExitCycleFacts:
 
 
 @dataclass(frozen=True, slots=True)
+class PaperExitClosedSessionFacts:
+    """Fresh broker-only assessment; deliberately contains no current market claim."""
+
+    setup_key: str
+    plan_decision_hash: str
+    entry_client_order_id: str
+    broker_snapshot: PaperExitBrokerSnapshot
+    clock_observed_at: datetime
+    next_open: datetime
+    entry_fills: tuple[EntryFillFact, ...]
+    confirmed_protective_quantity: int
+    confirmed_stop: Decimal | None
+    emergency_exit_required: bool
+
+
+@dataclass(frozen=True, slots=True)
 class PaperExitSupervisorResult:
     recovered_exits: int = 0
     stable: bool = True
@@ -392,7 +410,7 @@ class PaperExitObservationSource(Protocol):
 
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
-    ) -> PaperExitCycleFacts | None: ...
+    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | None: ...
 
 
 class PaperExitApplicationRunner(Protocol):
@@ -988,6 +1006,22 @@ def _run_exit_supervision(
             statuses.append(ExitApplicationStatus.BLOCKED.value)
             codes.append("EXIT_FACTS_UNAVAILABLE")
             continue
+        if isinstance(facts, PaperExitClosedSessionFacts):
+            closed_codes = _closed_exit_assessment_codes(work, facts, now)
+            if not closed_codes:
+                closed_codes = application.record_broker_observations(
+                    broker_snapshot=facts.broker_snapshot,
+                    observed_at=facts.broker_snapshot.observed_at,
+                )
+            if closed_codes:
+                all_stable = False
+                statuses.append(ExitApplicationStatus.BLOCKED.value)
+                codes.extend(closed_codes)
+            else:
+                # No lifecycle mutation or dispatch can be derived from broker-only
+                # facts. Dynamic exits resume with fresh market evidence at open.
+                statuses.append(ExitApplicationStatus.APPLIED.value)
+            continue
         if not _exit_facts_are_current(work, facts, now):
             all_stable = False
             statuses.append(ExitApplicationStatus.BLOCKED.value)
@@ -1084,6 +1118,56 @@ def _run_exit_supervision(
             if _exit_owns_execution(work, state)
         ),
     )
+
+
+def _closed_exit_assessment_codes(
+    work: PaperExitRecoveryWork,
+    facts: PaperExitClosedSessionFacts,
+    now: datetime,
+) -> tuple[str, ...]:
+    snapshot = facts.broker_snapshot
+    timestamps = (now, snapshot.observed_at, facts.clock_observed_at, facts.next_open)
+    if any(value.tzinfo is None or value.utcoffset() is None for value in timestamps):
+        return ("CLOSED_SESSION_FACTS_INVALID",)
+    if (
+        facts.setup_key != work.plan.setup_key
+        or facts.plan_decision_hash != work.plan.decision_hash
+        or facts.entry_client_order_id != work.exit.entry_client_order_id
+        or snapshot.symbol != work.plan.symbol
+        or not snapshot.complete
+        or snapshot.regular_session_open
+        or not timedelta(0) <= snapshot.observed_at - now <= MAX_EXIT_FACT_AGE
+        or not timedelta(0) <= snapshot.observed_at - facts.clock_observed_at <= MAX_EXIT_FACT_AGE
+        or facts.next_open <= snapshot.observed_at
+        or (
+            work.exit.last_observed_at is not None
+            and snapshot.observed_at <= work.exit.last_observed_at
+        )
+    ):
+        return ("CLOSED_SESSION_FACTS_INVALID",)
+    if (
+        work.exit.phase not in {PaperExitPhase.INITIAL_PROTECTION, PaperExitPhase.RUNNER}
+        or work.exit.discrepancy_codes
+        or work.exit.pending_command_id is not None
+        or any(item.should_dispatch or item.requires_lookup for item in work.dispatches)
+        or facts.emergency_exit_required
+    ):
+        return ("CLOSED_SESSION_EXIT_REQUIRES_ATTENTION",)
+    expected_quantity = (
+        work.exit.frozen_entry_quantity - work.exit.first_reduction_filled_quantity
+    )
+    expected_stop = work.exit.previous_confirmed_stop or work.plan.initial_stop
+    if (
+        facts.entry_fills != work.exit.frozen_entry_fills
+        or expected_quantity <= 0
+        or snapshot.position_quantity != expected_quantity
+        or facts.confirmed_protective_quantity != expected_quantity
+        or snapshot.aggregate_open_sell_quantity != expected_quantity
+        or snapshot.available_long_quantity != 0
+        or facts.confirmed_stop != expected_stop
+    ):
+        return ("CLOSED_SESSION_PROTECTION_MISMATCH",)
+    return ()
 
 
 def _exit_facts_are_current(

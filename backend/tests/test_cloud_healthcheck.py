@@ -60,12 +60,64 @@ def test_collect_health_separates_liveness_without_clearing_data_failure(
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
     monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: report)
+    monkeypatch.setattr(
+        cloud_healthcheck, "_recent_reports",
+        lambda name, **kwargs: () if report is None else (report,),
+    )
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         original_runtime_check(role, value) if role == "worker" else True
     ))
     result = cloud_healthcheck.collect_health()
     assert result["failed"] == expected_failed
     assert result["status"] == ("unhealthy" if expected_failed else "healthy")
+
+
+@pytest.mark.parametrize("middle", (
+    {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+     "reason_codes": ["EXIT_FACTS_UNAVAILABLE"]},
+    {"mode": "PAPER", "status": "FAILED_CLOSED", "submission_attempted": False,
+     "reason_codes": ["ENTRY_PREFLIGHT_FAILED"]},
+    {"unexpected": "malformed worker report"},
+))
+def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypatch, middle):
+    import json
+
+    healthy = {"mode": "PAPER", "status": "IDLE", "submission_attempted": False,
+               "reason_codes": ["NO_TRIGGERED_PLAN"]}
+    worker = cloud_healthcheck.CONTAINERS["worker"]
+    reports = [healthy, middle, healthy]
+    calls = []
+
+    def run(*args):
+        calls.append(args)
+        if args[:2] == ("docker", "logs"):
+            assert args == ("docker", "logs", "--since", "2m", worker)
+            return "\n".join(json.dumps(report) for report in reports)
+        return "healthy"
+
+    monkeypatch.setattr(cloud_healthcheck, "_run", run)
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: healthy)
+    original_check = _runtime_report_healthy
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        original_check(role, value) if role == "worker" else True
+    ))
+    result = cloud_healthcheck.collect_health()
+    assert result["checks"]["worker_heartbeat"] is True
+    assert result["failed"] == ["worker_execution_health"]
+    assert result["status"] == "unhealthy"
+    assert sum(args[:2] == ("docker", "logs") for args in calls) == 1
+    # Recovery is possible only after the failed cycle leaves the overlap window.
+    reports[:] = [healthy, healthy]
+    assert cloud_healthcheck.collect_health()["status"] == "healthy"
+    reports.clear()
+    assert cloud_healthcheck.collect_health()["failed"] == [
+        "worker_execution_health", "worker_heartbeat",
+    ]
 
 
 def test_advisor_has_analysis_only_authority() -> None:
