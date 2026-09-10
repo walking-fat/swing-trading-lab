@@ -181,6 +181,21 @@ def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:
     return None
 
 
+def _worker_heartbeat_current(report: Mapping[str, Any] | None) -> bool:
+    """A recent valid cycle proves liveness, even when execution is fail-closed."""
+    return bool(
+        report is not None
+        and report.get("mode") == "PAPER"
+        and isinstance(report.get("status"), str)
+        and report.get("status") in {
+            "IDLE", "BLOCKED", "FAILED_CLOSED", "PAPER_CYCLE_COMPLETE", "RECOVERY_COMPLETE"
+        }
+        and isinstance(report.get("submission_attempted"), bool)
+        and isinstance(report.get("reason_codes"), list)
+        and all(isinstance(code, str) for code in report["reason_codes"])
+    )
+
+
 def _api_ready() -> bool:
     try:
         with urlopen("http://127.0.0.1:8000/health/ready", timeout=5) as response:
@@ -232,7 +247,15 @@ def collect_health() -> dict[str, Any]:
                 else "2m"
             ),
         )
-        checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
+        if role == "worker":
+            checks["worker_heartbeat"] = (
+                checks["worker_running"] and _worker_heartbeat_current(report)
+            )
+            checks["worker_execution_health"] = (
+                checks["worker_heartbeat"] and _runtime_report_healthy(role, report)
+            )
+        else:
+            checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
 
     failed = sorted(name for name, passed in checks.items() if not passed)
     return {

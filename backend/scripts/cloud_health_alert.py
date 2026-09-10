@@ -18,7 +18,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -31,6 +31,8 @@ DEFAULT_ENV_FILE = Path("/opt/swing-trading-assistant/.env.notification")
 DEFAULT_STATE_FILE = Path("/var/lib/swing-trading-assistant/health-alert-state.json")
 DEFAULT_EVENT_FILE = Path("/var/lib/swing-trading-assistant/health-alert-events.jsonl")
 REPEAT_INTERVAL = timedelta(hours=1)
+RECOVERY_INTERVAL = timedelta(minutes=5)
+RECOVERY_MAX_CHECK_GAP = timedelta(minutes=2)
 SAFE_CHECK = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
 REQUIRED_EMAIL_VALUES = (
     "NOTIFICATION_EMAIL_ENABLED",
@@ -49,6 +51,7 @@ class HealthAlertState:
     failed: tuple[str, ...] = ()
     last_failure_email_at: str | None = None
     updated_at: str | None = None
+    recovery_started_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +82,7 @@ def decide_alert(
     *,
     now: datetime,
 ) -> tuple[AlertDecision | None, HealthAlertState]:
-    """Choose first-failure, changed-failure, hourly-repeat, or recovery email."""
+    """Alert failures immediately; announce recovery only after sustained checks."""
     observed_at = _utc_text(now)
     status = report.get("status")
     if status not in {"healthy", "unhealthy"}:
@@ -94,13 +97,34 @@ def decide_alert(
         current = HealthAlertState(status="healthy", updated_at=observed_at)
         if previous.status != "unhealthy":
             return None, current
+        started = _optional_timestamp(previous.recovery_started_at)
+        last_checked = _optional_timestamp(previous.updated_at)
+        if (
+            started is None
+            or last_checked is None
+            or not started <= last_checked < now.astimezone(UTC)
+            or now.astimezone(UTC) - last_checked > RECOVERY_MAX_CHECK_GAP
+        ):
+            started = now.astimezone(UTC)
+        if now.astimezone(UTC) - started < RECOVERY_INTERVAL:
+            # Retain the incident and its notification clock through brief good
+            # samples. A following failure must not start a new alert cycle.
+            return None, HealthAlertState(
+                status="unhealthy",
+                failed=previous.failed,
+                last_failure_email_at=previous.last_failure_email_at,
+                updated_at=observed_at,
+                recovery_started_at=_utc_text(started),
+            )
         return (
             AlertDecision(
                 priority="P2",
                 subject=f"{EMAIL_SUBJECT_PREFIX} P2 operational health restored",
                 body=(
-                    "Swing Trading Assistant host health has recovered.\n\n"
+                    "Swing Trading Assistant operational health has recovered after "
+                    "at least five minutes of consecutive successful checks.\n\n"
                     f"Observed at: {observed_at}\n"
+                    f"Healthy checks since: {_utc_text(started)}\n"
                     f"Previously failed checks: {', '.join(previous.failed)}\n\n"
                     "Paper execution remains governed by reconciliation and circuit-breaker "
                     "gates. No real-account action was authorized."
@@ -114,13 +138,24 @@ def decide_alert(
     repeat_due = last_sent is None or now.astimezone(UTC) - last_sent >= REPEAT_INTERVAL
     decision = None
     if changed or repeat_due:
+        execution_only = (
+            failed == ("worker_execution_health",)
+            and isinstance(report.get("checks"), Mapping)
+            and report["checks"].get("worker_running") is True
+            and report["checks"].get("worker_heartbeat") is True
+        )
         decision = AlertDecision(
             priority="P1",
-            subject=f"{EMAIL_SUBJECT_PREFIX} P1 operational health failure",
+            subject=(
+                f"{EMAIL_SUBJECT_PREFIX} P1 Paper execution/data degraded"
+                if execution_only
+                else f"{EMAIL_SUBJECT_PREFIX} P1 operational health failure"
+            ),
             body=(
                 "Swing Trading Assistant host health is UNHEALTHY.\n\n"
                 f"Observed at: {observed_at}\n"
                 f"Failed checks: {', '.join(failed)}\n\n"
+                f"{_worker_health_summary(report)}"
                 "Safe default: new Paper entries remain blocked whenever required "
                 "health, reconciliation, authority, or broker evidence is unavailable. "
                 "Real-account execution remains manual only."
@@ -135,6 +170,24 @@ def decide_alert(
         updated_at=observed_at,
     )
     return decision, current
+
+
+def _worker_health_summary(report: Mapping[str, Any]) -> str:
+    """Describe only typed health flags, never raw runtime logs or provider errors."""
+    checks = report.get("checks")
+    if not isinstance(checks, Mapping) or "worker_execution_health" not in checks:
+        return ""
+    running = "running" if checks.get("worker_running") is True else "not confirmed running"
+    heartbeat = "current" if checks.get("worker_heartbeat") is True else "missing or invalid"
+    execution = (
+        "healthy" if checks.get("worker_execution_health") is True else "degraded or blocked"
+    )
+    return (
+        f"Worker process: {running}.\n"
+        f"Worker heartbeat: {heartbeat}.\n"
+        f"Paper execution/data checks: {execution}.\n"
+        "A current heartbeat does not establish execution readiness or broker protection.\n\n"
+    )
 
 
 def _optional_timestamp(value: str | None) -> datetime | None:
@@ -156,16 +209,27 @@ def load_state(path: Path) -> HealthAlertState:
     failed = value.get("failed")
     last_failure_email_at = value.get("last_failure_email_at")
     updated_at = value.get("updated_at")
+    recovery_started_at = value.get("recovery_started_at")
     if status not in {"unknown", "healthy", "unhealthy"}:
         raise ValueError("Stored health-alert status is invalid.")
     if not isinstance(failed, list):
         raise ValueError("Stored health-alert failures are invalid.")
     normalized = _failed_checks({"failed": failed})
-    for timestamp in (last_failure_email_at, updated_at):
+    for timestamp in (last_failure_email_at, updated_at, recovery_started_at):
         if timestamp is not None and not isinstance(timestamp, str):
             raise ValueError("Stored health-alert timestamp is invalid.")
         _optional_timestamp(timestamp)
-    return HealthAlertState(status, normalized, last_failure_email_at, updated_at)
+    recovery_start = _optional_timestamp(recovery_started_at)
+    last_checked = _optional_timestamp(updated_at)
+    if recovery_start is not None and (
+        status != "unhealthy"
+        or last_checked is None
+        or recovery_start > last_checked
+    ):
+        raise ValueError("Stored recovery window is invalid.")
+    return HealthAlertState(
+        status, normalized, last_failure_email_at, updated_at, recovery_started_at
+    )
 
 
 def save_state(path: Path, state: HealthAlertState) -> None:
@@ -285,6 +349,12 @@ def run(
     try:
         previous = load_state(state_file)
         decision, current = decide_alert(report, previous, now=observed_at)
+        if report["status"] == "unhealthy" and previous.recovery_started_at is not None:
+            # An observed failure ends recovery even if SMTP/config delivery
+            # fails. Retain the last notified signature/clock so P1 can retry.
+            save_state(state_file, replace(
+                previous, recovery_started_at=None, updated_at=_utc_text(observed_at)
+            ))
         action = "NONE"
         if decision is not None:
             config = read_email_config(env_file)
@@ -295,12 +365,14 @@ def run(
         save_state(state_file, current)
         output = {
             "health": report,
+            "incident_status": current.status,
+            "recovery_pending": current.recovery_started_at is not None,
             "notification_action": action,
             "state_fingerprint": hashlib.sha256(
                 json.dumps(asdict(current), sort_keys=True).encode()
             ).hexdigest(),
         }
-        return output, 0 if report["status"] == "healthy" else 1
+        return output, 0 if current.status == "healthy" else 1
     except (OSError, ValueError, json.JSONDecodeError, smtplib.SMTPException) as error:
         output = {
             "health": report,

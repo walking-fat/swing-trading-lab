@@ -1,4 +1,71 @@
-from scripts.cloud_healthcheck import _gates_match, _runtime_report_healthy
+import pytest
+
+from scripts import cloud_healthcheck
+from scripts.cloud_healthcheck import (
+    _gates_match,
+    _runtime_report_healthy,
+    _worker_heartbeat_current,
+)
+
+
+@pytest.mark.parametrize("status,reason", (
+    ("BLOCKED", "EXIT_FACTS_UNAVAILABLE"),
+    ("BLOCKED", "EXISTING_EXIT_QUARANTINED"),
+    ("FAILED_CLOSED", "ENTRY_PREFLIGHT_FAILED"),
+))
+def test_live_worker_can_have_unhealthy_execution(status, reason):
+    report = {
+        "mode": "PAPER", "status": status, "reason_codes": [reason],
+        "submission_attempted": False,
+    }
+    assert _worker_heartbeat_current(report)
+    assert not _runtime_report_healthy("worker", report)
+
+
+@pytest.mark.parametrize("report", (
+    None, {}, {"mode": "PAPER", "status": []},
+    {"mode": "PAPER", "status": "UNKNOWN", "submission_attempted": False, "reason_codes": []},
+    {"mode": "LIVE", "status": "IDLE", "submission_attempted": False, "reason_codes": []},
+))
+def test_missing_or_malformed_cycle_is_not_a_heartbeat(report):
+    assert not _worker_heartbeat_current(report)
+
+
+@pytest.mark.parametrize("running,report,expected_failed", (
+    (True, {
+        "mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+        "reason_codes": ["EXIT_FACTS_UNAVAILABLE"],
+    }, ["worker_execution_health"]),
+    (True, None, ["worker_execution_health", "worker_heartbeat"]),
+    (False, {
+        "mode": "PAPER", "status": "IDLE", "submission_attempted": False,
+        "reason_codes": ["NO_TRIGGERED_PLAN"],
+    }, ["worker_execution_health", "worker_heartbeat", "worker_running"]),
+    (True, {
+        "mode": "PAPER", "status": "IDLE", "submission_attempted": False,
+        "reason_codes": ["NO_TRIGGERED_PLAN"],
+    }, []),
+))
+def test_collect_health_separates_liveness_without_clearing_data_failure(
+    monkeypatch, running, report, expected_failed,
+):
+    worker = cloud_healthcheck.CONTAINERS["worker"]
+    original_runtime_check = _runtime_report_healthy
+    monkeypatch.setattr(
+        cloud_healthcheck, "_container_running", lambda name: running or name != worker
+    )
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: report)
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        original_runtime_check(role, value) if role == "worker" else True
+    ))
+    result = cloud_healthcheck.collect_health()
+    assert result["failed"] == expected_failed
+    assert result["status"] == ("unhealthy" if expected_failed else "healthy")
 
 
 def test_advisor_has_analysis_only_authority() -> None:
