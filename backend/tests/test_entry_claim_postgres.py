@@ -142,3 +142,64 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
     assert_postgres_handoff_chain(
         database_factory, connection, claimable.paper_trade_plan, now
     )
+    _assert_postgres_filled_entry_reconciliation(
+        database_factory, claimable.paper_trade_plan, portfolio_id, now
+    )
+
+
+def _assert_postgres_filled_entry_reconciliation(factory, plan, portfolio_id, now):
+    """PS-063: current claim writer→attempt→fill journal→known-order verifier."""
+    from decimal import Decimal
+
+    from swing_trading_assistant.brokers import AlpacaPaperOrder, PaperOrderSide
+    from swing_trading_assistant.execution import (
+        BrokerOrderObservation,
+        BrokerOrderStatus,
+        EligibilityOutcome,
+        EligibilityReview,
+        apply_broker_observation,
+        request_submission,
+    )
+    from swing_trading_assistant.persistence.paper_workflow import PostgresPaperExecutionJournal
+    from swing_trading_assistant.workflows.paper_execution import DispatchOutcome
+
+    requested = request_submission(
+        new_paper_execution(plan), plan, EligibilityReview(EligibilityOutcome.ELIGIBLE, (), ())
+    )
+    journal = PostgresPaperExecutionJournal(factory)
+    dispatch = journal.prepare_entry_submission(
+        plan=plan, execution=requested.execution, command=requested.commands[0], prepared_at=now
+    )
+    assert journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=now)
+    filled_at = now + timedelta(seconds=1)
+    order = AlpacaPaperOrder(
+        broker_order_id=str(uuid4()), client_order_id=requested.execution.client_order_id,
+        symbol=plan.symbol, quantity=Decimal(plan.quantity), filled_quantity=Decimal(plan.quantity),
+        side=PaperOrderSide.BUY, order_type="limit", time_in_force="day", status="filled",
+        limit_price=plan.maximum_entry, stop_price=None, submitted_at=now.isoformat(),
+        filled_at=filled_at.isoformat(), canceled_at=None,
+    )
+    journal.record_dispatch_outcome(
+        dispatch_id=dispatch.dispatch_id, outcome=DispatchOutcome.ACKNOWLEDGED,
+        broker_order=order, recorded_at=filled_at,
+    )
+    filled = apply_broker_observation(requested.execution, plan, BrokerOrderObservation(
+        broker_order_id=order.broker_order_id, client_order_id=order.client_order_id,
+        symbol=plan.symbol, side="BUY", requested_quantity=plan.quantity,
+        limit_price=plan.maximum_entry, status=BrokerOrderStatus.FILLED,
+        cumulative_filled_quantity=plan.quantity, observed_at=filled_at,
+    ))
+    assert not filled.discrepancy_codes
+    journal.journal_transition(
+        plan=plan, transition=filled, broker_order=order, recorded_at=filled_at,
+    )
+    # Reuse the fixture's transaction; the production public reader creates its
+    # own read-only transaction before calling this exact query/verifier.
+    with factory.begin() as session:
+        known = _known_terminal_recent_orders_from_session(
+            session, portfolio_id=portfolio_id, observed_after=now - timedelta(days=1),
+            observed_through=filled_at, limit=500,
+        )
+    assert known.complete, known.discrepancy_codes
+    assert known.client_order_ids == (order.client_order_id,)
+    assert known.identities[0].filled_quantity == plan.quantity

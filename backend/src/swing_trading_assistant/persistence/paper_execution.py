@@ -3467,7 +3467,19 @@ def _recent_order_request_semantics_match(
                 "activation_evidence_hash",
                 "known_terminal_recent_orders_snapshot_hash",
                 "recent_order_semantic_snapshot_hash",
+                "known_open_orders_snapshot_hash",
+                "portfolio_commitment_snapshot_hash",
             }
+            for field in (
+                "known_open_orders_snapshot_hash", "portfolio_commitment_snapshot_hash"
+            ):
+                value = intent.get(field)
+                if (
+                    not isinstance(value, str)
+                    or len(value) != 64
+                    or any(character not in "0123456789abcdef" for character in value)
+                ):
+                    return False
             if (
                 set(attempt) != command_fields
                 or set(intent) != intent_fields
