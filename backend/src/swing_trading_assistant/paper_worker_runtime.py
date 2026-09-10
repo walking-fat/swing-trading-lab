@@ -155,7 +155,7 @@ from swing_trading_assistant.workflows.paper_exit_application import (
 )
 
 _RECENT_ORDER_LOOKBACK = timedelta(days=7)
-_IDLE_RECONCILIATION_MIN_INTERVAL = timedelta(minutes=5)
+_IDLE_RECONCILIATION_MIN_INTERVAL = timedelta(seconds=60)
 _PENDING_QUOTE_RECEIVE_MAX_DELAY = timedelta(seconds=60)
 _EVENT_CALENDAR_LOOKAHEAD = timedelta(days=14)
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -483,6 +483,8 @@ class PaperBootstrapInputs:
     exposure_eligible: bool | None = None
     kill_switch_engaged: bool = True
     checkpoint_refresh_due: bool = True
+    portfolio_commitment_complete: bool = True
+    entry_context_unavailable: bool = False
 
     @property
     def checkpoint_complete(self) -> bool:
@@ -507,7 +509,11 @@ class PaperBootstrapInputs:
             self.research_eligible,
             self.exposure_eligible,
         )
-        return self.checkpoint_complete and all(value is not None for value in required)
+        return (
+            self.checkpoint_complete
+            and self.portfolio_commitment_complete
+            and all(value is not None for value in required)
+        )
 
 
 class PaperBootstrapInputSource(Protocol):
@@ -1182,6 +1188,21 @@ class PostgresPendingPlanInputSource:
             ):
                 return replace(selected, checkpoint_refresh_due=False)
             return selected
+        # A blocked candidate must not starve broker observation or existing
+        # entry protection recovery.  This fallback cannot authorize a new entry.
+        if self._idle is not None:
+            observation_inputs = self._idle.inputs_for_cycle(now=now)
+            if observation_inputs is not None:
+                return replace(
+                    observation_inputs,
+                    candidate_plan=None,
+                    market_session_open=False,
+                    data_eligible=False,
+                    event_eligible=False,
+                    research_eligible=False,
+                    exposure_eligible=False,
+                    entry_context_unavailable=True,
+                )
         raise PaperRuntimeUnavailable(
             "Pending Paper plans exist but none has a verified execution context."
         )
@@ -1426,8 +1447,7 @@ class PostgresPaperReconciliationInputSource:
         except (KeyError, TypeError, ValueError, ArithmeticError):
             return None
         if (
-            not commitment.complete
-            or commitment.portfolio_id != portfolio_id
+            commitment.portfolio_id != portfolio_id
             or any(
                 instrument_id not in frozenset(instrument_ids.values())
                 for instrument_id in commitment.positions
@@ -1441,10 +1461,11 @@ class PostgresPaperReconciliationInputSource:
             portfolio_commitment_snapshot_hash=commitment.snapshot_hash,
             kill_switch_engaged=False,
             checkpoint_refresh_due=refresh_due,
+            portfolio_commitment_complete=commitment.complete,
         )
 
     def refresh_due(self, *, now: datetime) -> bool:
-        """Refresh at most every five minutes unless validity cannot be proved."""
+        """Keep broker observations within the UI's 120-second freshness budget."""
         _require_aware(now)
         try:
             with self._factory.begin() as session:
@@ -1599,12 +1620,16 @@ class PostgresPaperPreflightAdapter:
         research_eligible = inputs.research_eligible is True
         exposure_eligible = inputs.exposure_eligible is True
         reasons: list[str] = []
-        if plan is None:
+        if inputs.entry_context_unavailable:
+            reasons.append("PLAN_CONTEXT_UNAVAILABLE")
+        elif plan is None:
             reasons.append("NO_PENDING_PLAN")
         elif not market_session_open:
             reasons.append("MARKET_SESSION_CLOSED")
         if inputs.kill_switch_engaged:
             reasons.append("KILL_SWITCH_ENGAGED")
+        if not inputs.portfolio_commitment_complete:
+            reasons.append("PORTFOLIO_COMMITMENT_INCOMPLETE")
         if not inputs.checkpoint_refresh_due:
             return PaperCyclePreflight(
                 candidate_plan=plan,
@@ -1625,32 +1650,14 @@ class PostgresPaperPreflightAdapter:
             limit=500,
         )
         if not known_orders.complete:
-            return PaperCyclePreflight(
-                candidate_plan=plan,
-                market_session_open=market_session_open,
-                data_eligible=data_eligible,
-                event_eligible=event_eligible,
-                research_eligible=research_eligible,
-                exposure_eligible=exposure_eligible,
-                kill_switch_engaged=inputs.kill_switch_engaged,
-                reason_codes=tuple(reasons),
-            )
+            reasons.append("KNOWN_TERMINAL_RECENT_ORDERS_INCOMPLETE")
         known_open_orders = self._repository.list_known_open_orders(
             portfolio_id=inputs.portfolio_id,
             observed_through=now,
             limit=500,
         )
         if not known_open_orders.complete:
-            return PaperCyclePreflight(
-                candidate_plan=plan,
-                market_session_open=market_session_open,
-                data_eligible=data_eligible,
-                event_eligible=event_eligible,
-                research_eligible=research_eligible,
-                exposure_eligible=exposure_eligible,
-                kill_switch_engaged=inputs.kill_switch_engaged,
-                reason_codes=tuple(reasons),
-            )
+            reasons.append("KNOWN_OPEN_ORDERS_INCOMPLETE")
         inverse_instruments = {
             instrument_id: symbol for symbol, instrument_id in instrument_ids.items()
         }
@@ -1779,7 +1786,10 @@ class PostgresPaperPreflightAdapter:
             freshness_seconds=self._freshness_seconds,
         )
         checkpoint_clear = (
-            report.status is PaperBootstrapStatus.CLEAR
+            inputs.portfolio_commitment_complete
+            and known_orders.complete
+            and known_open_orders.complete
+            and report.status is PaperBootstrapStatus.CLEAR
             and report.clean
             and checkpoint.status == "CLEAR"
             and checkpoint.known_terminal_recent_orders_snapshot_hash == known_orders.snapshot_hash
@@ -1814,15 +1824,7 @@ class PostgresPaperPreflightAdapter:
             account_eligible=report.account_policy_eligible,
             market_session_open=market_session_open,
             reconciliation_complete=True,
-            reconciliation_clear=(
-                checkpoint.status == "CLEAR"
-                and checkpoint.known_terminal_recent_orders_snapshot_hash
-                == known_orders.snapshot_hash
-                and checkpoint.recent_order_semantic_snapshot_hash == recent_semantic_hash
-                and checkpoint.known_open_orders_snapshot_hash == known_open_orders.snapshot_hash
-                and checkpoint.portfolio_commitment_snapshot_hash
-                == inputs.portfolio_commitment_snapshot_hash
-            ),
+            reconciliation_clear=checkpoint_clear,
             bootstrap_clear=checkpoint_clear,
             broker_observed_at=report.snapshot.observed_at,
             checkpoint_id=checkpoint.checkpoint_id,

@@ -32,6 +32,10 @@ from swing_trading_assistant.execution import (
     apply_exit_observation,
     new_paper_exit,
 )
+from swing_trading_assistant.execution.paper_exit import (
+    initial_protection_pending,
+    initial_protection_quarantine,
+)
 from swing_trading_assistant.paper_account_policy import (
     paper_account_policy_reason_codes,
 )
@@ -999,7 +1003,14 @@ def _run_exit_supervision(
             statuses.append(ExitApplicationStatus.BLOCKED.value)
             codes.extend(observation_codes)
             continue
-        if work.exit.phase is PaperExitPhase.QUARANTINED:
+        if initial_protection_pending(work.exit, work.plan, facts.observation):
+            all_stable = False
+            statuses.append(ExitApplicationStatus.BLOCKED.value)
+            codes.append("INITIAL_PROTECTION_PENDING")
+            continue
+        if work.exit.phase is PaperExitPhase.QUARANTINED and not initial_protection_quarantine(
+            work.exit, work.plan
+        ):
             all_stable = False
             statuses.append(ExitApplicationStatus.QUARANTINED.value)
             codes.append("EXISTING_EXIT_QUARANTINED")
@@ -1032,6 +1043,17 @@ def _run_exit_supervision(
                 continue
 
         transition = apply_exit_observation(work.exit, work.plan, facts.observation)
+        if (
+            initial_protection_quarantine(work.exit, work.plan)
+            and transition.exit.phase is PaperExitPhase.QUARANTINED
+        ):
+            # A recoverable legacy quarantine remains inert until fresh facts
+            # confirm protection. Do not append duplicate quarantine events.
+            all_stable = False
+            states[-1] = transition.exit.phase.value
+            statuses.append(ExitApplicationStatus.QUARANTINED.value)
+            codes.extend(transition.exit.discrepancy_codes)
+            continue
         applied = application.apply(
             plan=work.plan,
             previous_exit=work.exit,

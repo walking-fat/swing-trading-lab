@@ -165,6 +165,28 @@ def apply_exit_observation(
     observation: ExitObservation,
 ) -> PaperExitTransition:
     """Apply one complete observation under the documented exit precedence."""
+    if initial_protection_quarantine(exit, plan):
+        # Only the historical pre-handoff race may recover, and only after the
+        # entry workflow has installed broker-confirmed initial protection.
+        pristine = new_paper_exit(plan)
+        if (
+            not _observation_codes(pristine, plan, observation)
+            and observation.entry_intent_status.terminal
+            and observation.broker_position_quantity > 0
+            and observation.confirmed_protective_quantity == observation.broker_position_quantity
+            and observation.confirmed_stop == plan.initial_stop
+            and not observation.protective_triggered_or_filled
+        ):
+            frozen = _freeze_entry(
+                replace(
+                    pristine, last_broker_position_quantity=observation.broker_position_quantity
+                ),
+                plan,
+                observation,
+            )
+            if isinstance(frozen, PaperExit):
+                return PaperExitTransition(frozen)
+        return PaperExitTransition(exit)
     if exit.phase in {PaperExitPhase.CLOSED, PaperExitPhase.QUARANTINED}:
         return PaperExitTransition(exit)
     codes = _observation_codes(exit, plan, observation)
@@ -264,6 +286,71 @@ def apply_exit_observation(
     if observation.regular_session_open and observation.last_trade >= current.first_target:
         return _request_first_reduction(current, plan, observation)
     return PaperExitTransition(replace(current, last_observed_at=observation.observed_at))
+
+
+def initial_protection_pending(
+    exit: PaperExit, plan: PaperTradePlan, observation: ExitObservation
+) -> bool:
+    """Defer only missing initial protection still owned by entry recovery."""
+    return (
+        exit.phase is PaperExitPhase.AWAITING_ENTRY_TERMINAL
+        and not exit.frozen_entry_fills
+        and exit.pending_command_id is None
+        and not exit.discrepancy_codes
+        and _observation_codes(exit, plan, observation) == ["UNPROTECTED_POSITION"]
+    )
+
+
+def initial_protection_quarantine(exit: PaperExit, plan: PaperTradePlan) -> bool:
+    """Recognize the exact pristine quarantine produced by the old handoff race."""
+    return exit == replace(
+        new_paper_exit(plan),
+        phase=PaperExitPhase.QUARANTINED,
+        discrepancy_codes=("UNPROTECTED_POSITION", "EXIT_TRANSITION_NOT_ACTIONABLE"),
+    )
+
+
+def initial_protection_recovery_transition(
+    previous: PaperExit, plan: PaperTradePlan, transition: PaperExitTransition
+) -> bool:
+    """Shared durable predecessor invariant; this transition grants no command."""
+    current = transition.exit
+    if (
+        not initial_protection_quarantine(previous, plan)
+        or transition.commands
+        or transition.discrepancy_codes
+        or not current.frozen_entry_fills
+        or current.last_observed_at is None
+        or current.last_observed_at.tzinfo is None
+        or any(
+            fill.quantity <= 0
+            or not fill.price.is_finite()
+            or not 0 < fill.price <= plan.maximum_entry
+            or fill.filled_at.tzinfo is None
+            or fill.filled_at > current.last_observed_at
+            for fill in current.frozen_entry_fills
+        )
+    ):
+        return False
+    quantity = sum(fill.quantity for fill in current.frozen_entry_fills)
+    if not 0 < quantity <= plan.quantity:
+        return False
+    actual, risk, target = _entry_metrics(plan, current.frozen_entry_fills)
+    return actual is not None and current == replace(
+        new_paper_exit(plan),
+        phase=PaperExitPhase.INITIAL_PROTECTION,
+        frozen_entry_fills=current.frozen_entry_fills,
+        frozen_entry_quantity=quantity,
+        frozen_entry_notional=sum(
+            (fill.price * fill.quantity for fill in current.frozen_entry_fills), Decimal(0)
+        ),
+        actual_entry=actual,
+        initial_risk=risk,
+        first_target=target,
+        previous_confirmed_stop=plan.initial_stop,
+        last_broker_position_quantity=quantity,
+        last_observed_at=current.last_observed_at,
+    )
 
 
 def _while_entry_working(

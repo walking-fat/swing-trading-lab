@@ -253,3 +253,90 @@ def test_worker_position_mapping_persists_marks_without_changing_execution_evide
         PostgresPositionsRepository(factory).latest(now=at).items[0].current_price == "95.00000000"
     )
     engine.dispose()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_UI_POSTGRES_INTEGRATION") != "1",
+    reason="requires isolated UI PostgreSQL database",
+)
+def test_blocked_postfill_preflight_persists_fresh_holdings_without_clearing_execution(monkeypatch):
+    """Exercise the runtime→real checkpoint writer→UI path, not just display fixtures."""
+    from dataclasses import replace
+    from decimal import Decimal
+
+    from test_paper_worker_runtime import CandidateContext, FakeBootstrapBroker, _pending, _plan
+
+    from swing_trading_assistant.brokers.alpaca import AlpacaPaperPosition, AlpacaPositionSide
+    from swing_trading_assistant.paper_worker_runtime import (
+        PostgresPaperPreflightAdapter,
+        PostgresPaperReconciliationInputSource,
+        PostgresPendingPlanInputSource,
+    )
+    from swing_trading_assistant.persistence.paper_execution import PostgresPaperExecutionRepository
+    from swing_trading_assistant.workflows.paper_bootstrap import PaperBootstrapWorkflow
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    assert engine.url.database.startswith("swing_ui_positions_")
+    factory = sessionmaker(bind=engine)
+    repository = PostgresPaperExecutionRepository(factory)
+    instrument = uuid4()
+    symbol = "PF" + instrument.hex[:10].upper()
+    with engine.begin() as connection:
+        latest = connection.execute(
+            text("SELECT max(broker_observed_at) FROM paper_broker_checkpoints")
+        ).scalar_one()
+        at = (latest or datetime(2060, 1, 5, tzinfo=UTC)) + timedelta(minutes=1)
+        connection.execute(text(
+            "INSERT INTO instruments(id,symbol,asset_type,exchange,created_at) "
+            "VALUES(:id,:symbol,'EQUITY_OR_ETF','NYSE',:at)"
+        ), dict(id=instrument, symbol=symbol, at=at))
+
+    real_commitment = repository.portfolio_commitment
+
+    def incomplete_commitment(*, portfolio_id):
+        value = real_commitment(portfolio_id=portfolio_id)
+        return replace(value, complete=False, discrepancy_codes=("EXIT_QUARANTINED",))
+
+    monkeypatch.setattr(repository, "portfolio_commitment", incomplete_commitment)
+    monkeypatch.setattr(
+        repository, "list_pending_entry_plans", lambda **kwargs: (_pending(_plan()),)
+    )
+
+    class FilledBroker(FakeBootstrapBroker):
+        def list_positions(self):
+            self.events.append("positions")
+            return (AlpacaPaperPosition(
+                asset_id="postfill-observation", symbol=symbol, quantity=Decimal(26),
+                available_quantity=Decimal(26), side=AlpacaPositionSide.LONG,
+                average_entry_price=Decimal("165.43"), current_price=Decimal("166"),
+                market_value=Decimal("4316"),
+            ),)
+
+    broker = FilledBroker()
+    inputs = PostgresPendingPlanInputSource(
+        repository=repository, context=CandidateContext(None),
+        idle=PostgresPaperReconciliationInputSource(factory=factory, commitments=repository),
+    )
+    adapter = PostgresPaperPreflightAdapter(
+        repository=repository, bootstrap=PaperBootstrapWorkflow(broker), inputs=inputs,
+    )
+    try:
+        for checked_at in (at, at + timedelta(seconds=60)):
+            result = adapter.run_preflight(now=checked_at)
+            assert result.candidate_plan is None
+            assert not result.safe_for_new_entry and not result.reconciliation_clear
+            assert "PORTFOLIO_COMMITMENT_INCOMPLETE" in result.reason_codes
+            view = PostgresPositionsRepository(factory).latest(now=checked_at)
+            assert view.freshness == "FRESH"
+            assert view.total == 1 and view.items[0].symbol == symbol
+            assert Decimal(view.items[0].quantity) == 26
+            with engine.connect() as connection:
+                checkpoint = connection.execute(text(
+                    "SELECT status,broker_observed_at,discrepancy_codes "
+                    "FROM paper_broker_checkpoints WHERE id=:id"
+                ), {"id": result.checkpoint_id}).mappings().one()
+            assert checkpoint["status"] == "MISMATCH"
+            assert checkpoint["broker_observed_at"] == checked_at
+            assert "PORTFOLIO_COMMITMENT_SNAPSHOT_MISMATCH" in checkpoint["discrepancy_codes"]
+    finally:
+        engine.dispose()

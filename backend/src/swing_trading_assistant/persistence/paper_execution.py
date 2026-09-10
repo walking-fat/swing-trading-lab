@@ -492,7 +492,7 @@ FOR UPDATE OF plan, intent
 """
 
 RECOVERABLE_PAPER_WORK_SQL = """
-SELECT intent.id AS order_intent_id, intent.trade_plan_id,
+SELECT intent.id AS order_intent_id, intent.trade_plan_id, plan.id AS id,
        COALESCE(intent_event.state, intent.state) AS latest_intent_state,
        plan.decision_hash, plan.quantity, plan.entry_trigger, plan.maximum_entry,
        plan.initial_stop, plan.valid_from, plan.expires_at, plan.published_at,

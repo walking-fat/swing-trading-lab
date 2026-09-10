@@ -36,6 +36,7 @@ from swing_trading_assistant.execution import (
     PaperExitPhase,
     PaperExitTransition,
 )
+from swing_trading_assistant.execution.paper_exit import initial_protection_recovery_transition
 from swing_trading_assistant.planning import PaperTradePlan
 
 _BROKER_FACT_MAX_AGE = timedelta(seconds=5)
@@ -805,6 +806,11 @@ def _application_codes(
     exit = transition.exit
     codes.extend(_predecessor_codes(plan, previous_exit, transition))
     if (
+        previous_exit.phase is PaperExitPhase.QUARANTINED
+        and exit.phase is not PaperExitPhase.QUARANTINED
+    ):
+        codes.extend(_initial_protection_recovery_codes(plan, transition, snapshot))
+    if (
         exit.plan_decision_hash != plan.decision_hash
         or exit.setup_key != plan.setup_key
         or exit.symbol != plan.symbol
@@ -863,6 +869,75 @@ def _application_codes(
             )
         )
     return list(dict.fromkeys(codes))
+
+
+def _initial_protection_recovery_codes(
+    plan: PaperTradePlan,
+    transition: PaperExitTransition,
+    snapshot: PaperExitBrokerSnapshot,
+) -> list[str]:
+    entry = snapshot.entry_order
+    quantity = transition.exit.frozen_entry_quantity
+    if (
+        entry is None
+        or entry.client_order_id != transition.exit.entry_client_order_id
+        or entry.symbol != plan.symbol
+        or entry.side is not PaperOrderSide.BUY
+        or entry.order_type != PaperOrderType.LIMIT.value
+        or entry.time_in_force != PaperTimeInForce.DAY.value
+        or entry.quantity != plan.quantity
+        or entry.filled_quantity != quantity
+        or _status(entry.status)
+        not in {AlpacaOrderStatusClass.FILLED, AlpacaOrderStatusClass.TERMINAL_UNFILLED}
+        or snapshot.position_quantity != quantity
+        or snapshot.aggregate_open_sell_quantity != quantity
+        or snapshot.available_long_quantity != 0
+    ):
+        return ["INITIAL_PROTECTION_RECOVERY_BROKER_MISMATCH"]
+    stops = snapshot.protective_orders
+    expected_stop_ids = {
+        client_order_id_for(f"protect:{entry.client_order_id}:{filled}")
+        for filled in range(1, quantity + 1)
+    }
+    if (
+        not stops
+        or len({order.broker_order_id for order in stops}) != len(stops)
+        or len({order.client_order_id for order in stops}) != len(stops)
+        or any(
+            order.symbol != plan.symbol
+            or order.client_order_id not in expected_stop_ids
+            or order.side is not PaperOrderSide.SELL
+            or order.order_type != PaperOrderType.STOP.value
+            or order.time_in_force != PaperTimeInForce.GTC.value
+            or order.stop_price != plan.initial_stop
+            or order.filled_quantity != 0
+            or _whole(order.quantity) is None
+            or _status(order.status) is not AlpacaOrderStatusClass.WORKING
+            for order in stops
+        )
+        or sum((order.quantity for order in stops), Decimal(0)) != quantity
+    ):
+        return ["INITIAL_PROTECTION_RECOVERY_PROTECTION_MISMATCH"]
+    fills = tuple(
+        sorted(
+            (
+                (fill.activity_id, int(fill.quantity), fill.price, fill.transaction_at)
+                for fill in snapshot.recent_fills
+                if fill.broker_order_id == entry.broker_order_id
+                and fill.symbol == plan.symbol
+                and fill.side is PaperOrderSide.BUY
+                and _whole(fill.quantity) is not None
+            ),
+            key=lambda row: (row[3], row[0]),
+        )
+    )
+    expected = tuple(
+        (fill.fill_id, fill.quantity, fill.price, fill.filled_at)
+        for fill in transition.exit.frozen_entry_fills
+    )
+    if fills != expected:
+        return ["INITIAL_PROTECTION_RECOVERY_FILLS_MISMATCH"]
+    return []
 
 
 def _dispatch_failure_requires_quarantine(code: str) -> bool:
@@ -952,7 +1027,9 @@ def _predecessor_codes(
         PaperExitPhase.QUARANTINED: {PaperExitPhase.QUARANTINED},
     }
     codes: list[str] = []
-    if current.phase not in allowed[previous.phase]:
+    if current.phase not in allowed[previous.phase] and not (
+        initial_protection_recovery_transition(previous, plan, transition)
+    ):
         codes.append("EXIT_PREDECESSOR_PHASE_MISMATCH")
     if previous.frozen_entry_fills and (current.frozen_entry_fills != previous.frozen_entry_fills):
         codes.append("EXIT_PREDECESSOR_FROZEN_FILLS_CHANGED")
