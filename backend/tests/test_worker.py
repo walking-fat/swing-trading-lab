@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -8,6 +9,7 @@ from uuid import UUID
 
 import pytest
 
+import swing_trading_assistant.worker as worker_module
 from scripts.cloud_healthcheck import _runtime_report_healthy
 from swing_trading_assistant.brokers import (
     AlpacaPaperAccount,
@@ -1061,6 +1063,55 @@ def test_closed_session_supervision_is_broker_only_and_never_dispatches(
         assert report.status == WorkerCycleStatus.IDLE
     else:
         assert report.status == WorkerCycleStatus.BLOCKED
+
+
+def test_module_entrypoint_uses_canonical_closed_fact_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    work = _stable_exit_work(_plan())
+    facts = PaperExitClosedSessionFacts(
+        setup_key=work.plan.setup_key,
+        plan_decision_hash=work.plan.decision_hash,
+        entry_client_order_id=work.exit.entry_client_order_id,
+        broker_snapshot=replace(_exit_facts(work).broker_snapshot, regular_session_open=False),
+        clock_observed_at=NOW,
+        next_open=NOW + timedelta(hours=20),
+        entry_fills=work.exit.frozen_entry_fills,
+        confirmed_protective_quantity=work.plan.quantity,
+        confirmed_stop=work.plan.initial_stop,
+        emergency_exit_required=False,
+    )
+    runtime, _ = _runtime(events, exit_batch=PaperExitRecoveryBatch((work,)), exit_facts=facts)
+    emitted: list[str] = []
+
+    def one_cycle(*, settings: Settings, factory: FakeFactory) -> None:
+        run_worker_loop(
+            settings=settings, factory=factory, clock=lambda: NOW,
+            emit=emitted.append, max_cycles=1,
+        )
+
+    def forbid_unbounded_loop(_: float) -> None:
+        raise AssertionError("The module entrypoint bypassed the canonical one-cycle harness.")
+
+    monkeypatch.setattr(worker_module, "run_worker_loop", one_cycle)
+    monkeypatch.setattr(worker_module.time, "sleep", forbid_unbounded_loop)
+    monkeypatch.setattr(Settings, "from_env", lambda: _settings(provider=True, paper=True))
+    monkeypatch.setattr(
+        "swing_trading_assistant.plan_only_runtime.DefaultWorkerRuntimeFactory",
+        lambda: FakeFactory(paper=runtime),
+    )
+    # Executes the same __main__ branch as `python -m ...worker`; no network,
+    # sleeps, or open-ended worker loop are permitted by the harness.
+    with pytest.warns(RuntimeWarning, match="found in sys.modules"):
+        runpy.run_module("swing_trading_assistant.worker", run_name="__main__", alter_sys=True)
+    assert len(emitted) == 1
+    report = json.loads(emitted[0])
+    assert report["status"] == "IDLE"
+    assert report["exit_application_statuses"] == ["APPLIED"]
+    assert not report["submission_attempted"]
+    assert "exit-journal-observations" in events
+    assert "exit-apply" not in events and "exit-recover" not in events
 
 
 def test_exit_supervision_accepts_facts_received_after_cycle_start() -> None:
