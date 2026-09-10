@@ -226,6 +226,11 @@ paused and any in-flight oneshot completed, then restore the timer. Preserve sta
 events and SMTP configuration; do not restart trading/UI containers or reset state
 to simulate recovery. `.host-monitor-revision` tracks these scripts separately
 from the application image's `.release-revision`.
+For a worker-only overlay, `.worker-revision` records that role's exact source
+revision; other roles may remain on the common base. Acceptance must exercise
+the deployed `python -m` entrypoint, not just imported functions. During a scoped
+cutover, resume the paused monitor after a bounded first-cycle check, including
+when that check fails; always restore its timer on deployment errors.
 
 Inspect only metadata or sanitized content; never print `.env.notification`:
 
