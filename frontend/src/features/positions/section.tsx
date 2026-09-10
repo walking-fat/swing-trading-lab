@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { ArrowUpRight, TriangleAlert } from "lucide-react";
-import { positionsAreStale, positionsQuery } from "./queries";
+import { usePositionsStale, positionsQuery } from "./queries";
 import { PositionsTable } from "./table";
 import { tradingTime } from "@/features/opportunities/opportunity-table";
 import { useLanguage } from "@/shared/i18n/context";
@@ -13,13 +13,11 @@ export function PositionsSection({ full = false }: { full?: boolean }) {
   const { t, language } = useLanguage();
   const query = useQuery(positionsQuery);
   const [page, setPage] = useState(0);
-  const [clock, setClock] = useState(Date.now());
-  useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 5_000); return () => clearInterval(timer); }, []);
   const data = query.data;
   const size = full ? 20 : 5;
   const pages = Math.max(1, Math.ceil((data?.items.length ?? 0) / size));
   const current = Math.min(page, pages - 1);
-  const stale = data ? positionsAreStale(data, Math.max(clock, Date.now())) : false;
+  const stale = usePositionsStale(data);
   return <section className="panel overflow-hidden" aria-labelledby="positions-heading">
     <div className="section-heading"><div><h2 id="positions-heading">{t("positions")}</h2><p>{t("positionsNote")}</p></div>
       {!full && !query.isError && (data?.total ?? 0) > 5 && <Button variant="ghost" asChild><Link to="/positions">{t("all")} {data?.total}<ArrowUpRight /></Link></Button>}
@@ -29,7 +27,7 @@ export function PositionsSection({ full = false }: { full?: boolean }) {
         {data.reconciliation !== "CLEAR" && <p>{t("reconciliationMismatch")}</p>}
         {(data.attention_total ?? 0) > 0 && <p>{data.attention_total} {t("attentionPositions")}</p>}
       </div></div>}
-      {data.items.length === 0 ? <p className="px-6 pb-7 text-muted-foreground">{t("emptyPositions")}</p> : <>
+      {data.items.length === 0 ? <p className="px-6 pb-7 text-muted-foreground">{t(stale ? "staleEmptyPositions" : "emptyPositions")}</p> : <>
         <PositionsTable items={data.items.slice(current * size, current * size + size)} />
         <p className="px-6 py-3 text-xs text-muted-foreground">{t(data.items.some(i => i.current_price != null) ? "brokerMarkNote" : "priceMissing")}</p>
       </>}

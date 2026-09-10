@@ -15,7 +15,7 @@ export function OpportunitiesSection({ full = false }: { full?: boolean }) {
   const [page, setPage] = useState(0);
   const [clock, setClock] = useState(Date.now());
   useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 5_000); return () => clearInterval(timer); }, []);
-  // Never keep a previously open window actionable while refreshes fail or time advances.
+  // Recheck research windows as time advances, even if refreshes fail.
   const cutoff = query.data?.generated_at ? Date.parse(query.data.generated_at) : 0;
   const stale = !!query.data && Math.max(clock, Date.now()) - cutoff > 90_000;
   const items = query.data?.items ?? [];
@@ -29,9 +29,17 @@ export function OpportunitiesSection({ full = false }: { full?: boolean }) {
       <div><h2 id="opportunity-heading">{t("research")}</h2><p>{t("researchNote")}</p></div>
       {!full && !query.isError && !stale && (query.data?.total ?? 0) > 5 && <Button variant="ghost" asChild><Link to="/opportunities">{t("all")} {query.data?.total}<ArrowUpRight /></Link></Button>}
     </div>
-    {query.isPending ? <DataState loading /> : query.isError ? <DataState error={query.error} /> : stale || unavailable ? <DataState error={new Error("unverified")} /> : items.length === 0 ? <DataState /> : <>
-      <div className="px-6 pb-5"><Badge variant="secondary">{t("priceUnchecked")}</Badge><p className="mt-2 text-sm text-muted-foreground">{t("noPrice")}</p></div>
-      <OpportunityTable items={visible} />
+    {query.isPending ? <DataState loading /> : query.isError ? <DataState error={query.error} /> : stale || unavailable ? <DataState error={new Error("unverified")} /> : <>
+      <div className="px-6 pb-5">
+        <dl className="mb-4 flex flex-wrap gap-x-6 gap-y-2 text-sm">
+          <div className="flex gap-2"><dt className="text-muted-foreground">{t("evaluated")}</dt><dd className="font-medium tabular-nums">{query.data.evaluated_symbols ?? "—"}</dd></div>
+          <div className="flex gap-2"><dt className="text-muted-foreground">{t("qualified")}</dt><dd className="font-medium tabular-nums">{query.data.total ?? "—"}</dd></div>
+        </dl>
+        <Badge variant="secondary">{t("priceUnchecked")}</Badge>
+        <p className="mt-2 text-sm text-muted-foreground">{t("noPrice")}</p>
+        <p className="mt-2 text-sm text-muted-foreground">{t("researchWindowNote")}</p>
+      </div>
+      {items.length === 0 ? <DataState /> : <OpportunityTable items={visible} />}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-4 text-xs text-muted-foreground">
         <span>{t("checked")}: {tradingTime(query.data?.source_checked_at, language)} · NY</span>
         <span>{t("signalDate")}: {query.data?.signal_session ?? "—"}</span>

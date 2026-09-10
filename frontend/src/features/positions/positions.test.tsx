@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { LanguageProvider } from "@/shared/i18n/context";
 import { positionsAreStale, positionsQuery, type Position, type Positions } from "./queries";
 import { PositionsSection } from "./section";
+import { Overview } from "@/pages/overview";
 
 function fixture(): Positions {
   const now = new Date().toISOString();
@@ -21,10 +22,10 @@ function fixture(): Positions {
     reconciliation: "CLEAR", account: null, total: 6, attention_total: 6, items,
     reason_codes: [], execution_authority: false };
 }
-function render(data: Positions, full = false) {
+function render(data: Positions, content = <PositionsSection />) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   client.setQueryData(positionsQuery.queryKey, data);
-  const html = renderToStaticMarkup(<LanguageProvider><MemoryRouter><QueryClientProvider client={client}><PositionsSection full={full} /></QueryClientProvider></MemoryRouter></LanguageProvider>);
+  const html = renderToStaticMarkup(<LanguageProvider><MemoryRouter><QueryClientProvider client={client}>{content}</QueryClientProvider></MemoryRouter></LanguageProvider>);
   client.clear();
   return html;
 }
@@ -39,7 +40,7 @@ describe("position views", () => {
     expect(html).toContain("including rows not shown");
   });
   it("shows the complete list on its separate page", () => {
-    expect(render(fixture(), true)).toContain("P06");
+    expect(render(fixture(), <PositionsSection full />)).toContain("P06");
   });
   it("ages evidence independently of successful HTTP requests", () => {
     const data = fixture();
@@ -49,5 +50,22 @@ describe("position views", () => {
   });
   it("does not render unavailable evidence as a verified empty account", () => {
     expect(render({ ...fixture(), availability: "UNAVAILABLE", items: [], total: null })).toContain("does not mean the account is empty");
+  });
+  it("does not present an old empty snapshot as current absence of holdings", () => {
+    const data: Positions = { ...fixture(), availability: "EMPTY", items: [], total: 0, attention_total: 0,
+      fresh_until: new Date(Date.now() - 1_000).toISOString() };
+    const html = render(data);
+    expect(html).toContain("Current holdings are not confirmed");
+    expect(html).not.toContain("No holdings in this complete account observation");
+    expect(html).toContain("Older snapshot");
+  });
+  it("withholds stale account KPIs even when the cached response originally said fresh", () => {
+    const data = fixture();
+    data.account = { equity: "100000.00", cash: "100000.00", buying_power: "100000.00", currency: "USD", observed_at: data.observed_at! };
+    expect(render(data, <Overview />)).toContain("$100,000.00");
+    const html = render({ ...data, fresh_until: new Date(Date.now() - 1_000).toISOString() }, <Overview />);
+    expect(html).not.toContain("$100,000.00");
+    expect(html).toContain("Awaiting current account data");
+    expect(html).toMatch(/Open positions<\/p>[\s\S]*?>—<\/span>/);
   });
 });
