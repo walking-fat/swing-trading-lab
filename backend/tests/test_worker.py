@@ -37,6 +37,7 @@ from swing_trading_assistant.execution import (
     ReconciliationReport,
     build_review_report,
     new_paper_execution,
+    new_paper_exit,
 )
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.planning import (
@@ -878,6 +879,130 @@ def test_ps_033_exit_supervision_precedes_entry_preflight_failure() -> None:
     exit_application = runtime.exit_application_workflow
     assert isinstance(exit_application, FakeExitApplication)
     assert exit_application.applied_at == NOW + timedelta(seconds=2)
+
+
+def test_initial_protection_handoff_reconciles_even_with_blocked_entry_preflight() -> None:
+    for legacy_quarantine in (False, True):
+        events: list[str] = []
+        plan = _plan()
+        initial = new_paper_exit(plan)
+        if legacy_quarantine:
+            initial = replace(
+                initial,
+                phase=PaperExitPhase.QUARANTINED,
+                discrepancy_codes=("UNPROTECTED_POSITION", "EXIT_TRANSITION_NOT_ACTIONABLE"),
+            )
+        work = PaperExitRecoveryWork(
+            plan=plan, previous_exit=initial,
+            transition=PaperExitTransition(initial), exit_event_version=2,
+        )
+        protected_facts = _exit_facts(_stable_exit_work(plan))
+        facts = replace(
+            protected_facts,
+            observation=replace(
+                protected_facts.observation,
+                confirmed_protective_quantity=0, confirmed_stop=None,
+                aggregate_open_sell_quantity=0, broker_available_long_quantity=plan.quantity,
+            ),
+            broker_snapshot=replace(
+                protected_facts.broker_snapshot,
+                aggregate_open_sell_quantity=0, available_long_quantity=plan.quantity,
+            ),
+        )
+        execution = replace(
+            new_paper_execution(plan), state=PaperExecutionState.SUBMITTED,
+            submission_requested=True, broker_order_id="11111111-1111-4111-8111-111111111111",
+        )
+        runtime, _ = _runtime(
+            events, exit_batch=PaperExitRecoveryBatch((work,)), exit_facts=facts,
+            preflight=_preflight(
+                candidate_plan=None, reconciliation_clear=False, bootstrap_clear=False,
+                data_eligible=False, cash_eligible=False, exposure_eligible=False,
+                research_eligible=False, event_eligible=False,
+            ),
+            recovery=(PaperExecutionWork(plan, execution),),
+            reconcile_result=_workflow_result(execution),
+        )
+        report = run_worker_cycle(
+            settings=_settings(provider=True, paper=True),
+            factory=FakeFactory(paper=runtime), now=NOW,
+        )
+        assert events == [
+            "exit-recovery", "exit-observe", "exit-journal-observations",
+            "preflight", "recovery", "exit-init", "reconcile",
+        ]
+        assert report.recovered_intents == 1
+        assert not report.claimed_new_intent
+        assert not report.submission_attempted
+        assert report.status == WorkerCycleStatus.BLOCKED
+        assert "INITIAL_PROTECTION_PENDING" in report.reason_codes or legacy_quarantine
+
+
+def test_blocked_preflight_still_runs_real_protection_workflow_idempotently() -> None:
+    from test_paper_execution_workflow import (
+        FakeBroker as EntryBroker,
+    )
+    from test_paper_execution_workflow import (
+        FakeJournal as EntryJournal,
+    )
+    from test_paper_execution_workflow import FakeQuoteSource, _alpaca_order
+
+    from swing_trading_assistant.workflows.paper_execution import PaperExecutionWorkflow
+
+    class CapturingWorkflow(PaperExecutionWorkflow):
+        def reconcile(self, **values):
+            result = super().reconcile(**values)
+            self.latest = result.execution
+            return result
+
+    events: list[str] = []
+    plan = _plan()
+    initial = new_paper_exit(plan)
+    exit_work = PaperExitRecoveryWork(
+        plan=plan, previous_exit=initial,
+        transition=PaperExitTransition(initial), exit_event_version=1,
+    )
+    facts = _exit_facts(_stable_exit_work(plan))
+    facts = replace(facts, observation=replace(
+        facts.observation, confirmed_protective_quantity=0, confirmed_stop=None,
+        aggregate_open_sell_quantity=0, broker_available_long_quantity=plan.quantity,
+    ), broker_snapshot=replace(
+        facts.broker_snapshot, aggregate_open_sell_quantity=0,
+        available_long_quantity=plan.quantity,
+    ))
+    submitted = replace(
+        new_paper_execution(plan), state=PaperExecutionState.SUBMITTED,
+        submission_requested=True, broker_order_id="11111111-1111-4111-8111-111111111111",
+    )
+    broker = EntryBroker(events)
+    broker.lookup_order = _alpaca_order(submitted, status="filled", filled=str(plan.quantity))
+    workflow = CapturingWorkflow(
+        journal=EntryJournal(events), broker=broker, quote_source=FakeQuoteSource(events),
+    )
+    for execution in (submitted, None):
+        if execution is None:
+            execution = workflow.latest
+        runtime, _ = _runtime(
+            events, exit_batch=PaperExitRecoveryBatch((exit_work,)), exit_facts=facts,
+            preflight=_preflight(
+                candidate_plan=None, reconciliation_clear=False, bootstrap_clear=False,
+                data_eligible=False, cash_eligible=False, exposure_eligible=False,
+                research_eligible=False, event_eligible=False,
+            ),
+            recovery=(PaperExecutionWork(plan, execution),),
+        )
+        report = run_worker_cycle(
+            settings=_settings(provider=True, paper=True),
+            factory=FakeFactory(paper=replace(runtime, execution_workflow=workflow)), now=NOW,
+        )
+        assert not report.claimed_new_intent and not report.submission_attempted
+        assert workflow.latest.protected_quantity == plan.quantity
+    assert len(broker.submissions) == 1
+    assert broker.submissions[0].side is PaperOrderSide.SELL
+    assert broker.submissions[0].quantity == plan.quantity
+    assert broker.submissions[0].stop_price == plan.initial_stop
+    assert events.index("journal:transition:FILLED") < events.index("broker:submit:sell")
+    assert not any(event == "broker:submit:buy" or event.startswith("quote:") for event in events)
 
 
 def test_exit_supervision_accepts_facts_received_after_cycle_start() -> None:

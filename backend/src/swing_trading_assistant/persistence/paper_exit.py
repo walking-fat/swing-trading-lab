@@ -38,6 +38,7 @@ from swing_trading_assistant.execution import (
     PaperExitTransition,
     new_paper_exit,
 )
+from swing_trading_assistant.execution.paper_exit import initial_protection_recovery_transition
 from swing_trading_assistant.persistence.paper_execution import (
     FillObservation,
     PersistenceConflict,
@@ -1800,7 +1801,9 @@ def _validate_exit_transition(
         PaperExitPhase.CLOSED: {PaperExitPhase.CLOSED},
         PaperExitPhase.QUARANTINED: {PaperExitPhase.QUARANTINED},
     }
-    if transition.exit.phase not in allowed[previous.phase]:
+    if transition.exit.phase not in allowed[previous.phase] and not (
+        initial_protection_recovery_transition(previous, plan, transition)
+    ):
         raise PersistenceConflict("Paper exit phase transition is invalid.")
     if (
         previous.frozen_entry_fills

@@ -1318,6 +1318,56 @@ def test_pending_plan_source_distinguishes_absence_from_unverified_context() -> 
         source.inputs_for_cycle(now=NOW)
 
 
+@pytest.mark.parametrize("incomplete", ("commitment", "open_orders", "terminal_orders"))
+def test_blocked_pending_context_still_refreshes_broker_without_authorizing_entry(
+    incomplete: str,
+) -> None:
+    repository = FakeRepository()
+    repository.pending = (_pending(_plan()),)
+    if incomplete == "open_orders":
+        repository.known_open_orders = replace(
+            repository.known_open_orders, complete=False, discrepancy_codes=("JOURNAL_INCOMPLETE",)
+        )
+    if incomplete == "terminal_orders":
+        repository.known_orders = replace(
+            repository.known_orders, complete=False, discrepancy_codes=("JOURNAL_INCOMPLETE",)
+        )
+    broker = FakeBootstrapBroker()
+    source = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=CandidateContext(None),
+        # Even an accidentally candidate-bearing fallback must stay observation-only.
+        idle=FixedInputs(replace(
+            _inputs(_plan()),
+            portfolio_commitment_complete=incomplete != "commitment",
+        )),
+    )
+    result = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=source,
+    ).run_preflight(now=NOW)
+
+    assert result.candidate_plan is None
+    assert not result.safe_for_new_entry
+    assert "PLAN_CONTEXT_UNAVAILABLE" in result.reason_codes
+    assert "NO_PENDING_PLAN" not in result.reason_codes
+    assert not result.reconciliation_clear
+    assert not result.bootstrap_clear
+    assert result.reconciliation_complete
+    assert result.broker_observed_at == NOW
+    assert broker.events == ["account", "positions", "orders", "orders"]
+    assert repository.checkpoint_draft is not None
+    assert repository.checkpoint_draft.required_notional == Decimal("0")
+    assert repository.checkpoint_draft.known_open_orders_are_complete is (
+        incomplete != "open_orders"
+    )
+    assert repository.checkpoint_draft.known_terminal_recent_orders_are_complete is (
+        incomplete != "terminal_orders"
+    )
+    assert repository.claim_values is None
+
+
 def test_ineligible_pending_plan_is_throttled_but_entry_eligible_plan_is_not() -> None:
     plan = _plan()
     repository = FakeRepository()
@@ -1405,12 +1455,17 @@ def test_closed_market_persists_read_only_checkpoint_without_opening_entry_gate(
     assert blocked.reason_codes == ("MARKET_SESSION_CLOSED", "KILL_SWITCH_ENGAGED")
 
 
-def test_idle_reconciliation_source_loads_only_verified_portfolio_facts() -> None:
+@pytest.mark.parametrize("commitment_complete", (True, False))
+def test_idle_reconciliation_source_loads_observations_even_if_commitment_incomplete(
+    commitment_complete: bool,
+) -> None:
     repository = FakeRepository()
     instrument_id = UUID("99999999-9999-4999-8999-999999999999")
     repository.commitment = replace(
         repository.commitment,
         positions={instrument_id: Decimal("2")},
+        complete=commitment_complete,
+        discrepancy_codes=() if commitment_complete else ("EXIT_QUARANTINED",),
     )
     session = CandidateSession(
         [
@@ -1420,10 +1475,10 @@ def test_idle_reconciliation_source_loads_only_verified_portfolio_facts() -> Non
                     {
                         "status": "CLEAR",
                         "broker": "ALPACA_PAPER",
-                        "broker_observed_at": NOW - timedelta(minutes=2),
+                        "broker_observed_at": NOW - timedelta(seconds=30),
                         "position_snapshot_complete": True,
                         "position_snapshot_broker": "ALPACA_PAPER",
-                        "position_snapshot_observed_at": NOW - timedelta(minutes=2),
+                        "position_snapshot_observed_at": NOW - timedelta(seconds=30),
                     },
                 )
             ),
@@ -1462,6 +1517,7 @@ def test_idle_reconciliation_source_loads_only_verified_portfolio_facts() -> Non
     assert result is not None
     assert result.checkpoint_complete is True
     assert result.complete is False
+    assert result.portfolio_commitment_complete is commitment_complete
     assert result.checkpoint_refresh_due is False
     assert result.candidate_plan is None
     assert result.instrument_ids == {"TEST": instrument_id}
@@ -1469,8 +1525,11 @@ def test_idle_reconciliation_source_loads_only_verified_portfolio_facts() -> Non
     assert repository.events == ["portfolio-commitment"]
 
 
-def test_idle_reconciliation_throttle_is_due_at_exactly_five_minutes() -> None:
-    observed_at = NOW - timedelta(minutes=5)
+@pytest.mark.parametrize("age,due_expected", ((59, False), (60, True), (120, True)))
+def test_idle_reconciliation_refreshes_before_ui_becomes_stale(
+    age: int, due_expected: bool,
+) -> None:
+    observed_at = NOW - timedelta(seconds=age)
     session = CandidateSession(
         [
             CandidateResult(),
@@ -1494,7 +1553,7 @@ def test_idle_reconciliation_throttle_is_due_at_exactly_five_minutes() -> None:
         commitments=FakeRepository(),
     ).refresh_due(now=NOW)
 
-    assert due is True
+    assert due is due_expected
 
 
 def test_throttled_idle_checkpoint_skips_all_broker_reads_and_append() -> None:

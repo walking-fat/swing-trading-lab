@@ -2,7 +2,7 @@
 
 import os
 from datetime import UTC, datetime, timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -12,9 +12,11 @@ from swing_trading_assistant.execution import new_paper_execution
 from swing_trading_assistant.persistence.paper_execution import (
     CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
     LIST_CLAIMABLE_ENTRY_PLANS_SQL,
+    RECOVERABLE_PAPER_WORK_SQL,
     PersistenceConflict,
     PostgresPaperExecutionRepository,
     _claimable_plan,
+    _hydrate_paper_execution,
     _known_open_orders_from_session,
     _known_terminal_recent_orders_from_session,
     _portfolio_commitment_from_session,
@@ -121,3 +123,22 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
         "SELECT state FROM trade_plans WHERE id=:id"
     ), {"id": claimable.trade_plan_id}).scalar_one() == "ACTIVE"
     assert connection.execute(text("SELECT count(*) FROM broker_orders")).scalar_one() == 0
+    # Outer rollback fixture cannot begin the reader's standalone read-only
+    # transaction. Exercise its actual SQL projection and concrete hydrators.
+    recovered_rows = connection.execute(
+        text(RECOVERABLE_PAPER_WORK_SQL), {"limit": 100}
+    ).mappings().all()
+    assert len(recovered_rows) == 1
+    row = dict(recovered_rows[0])
+    row["checkpoint_id"] = UUID(str(row["checkpoint_id"]))
+    assert row["trade_plan_id"] == claimable.trade_plan_id
+    assert row["order_intent_id"] == first.order_intent_id
+    assert _claimable_plan(row).paper_trade_plan == claimable.paper_trade_plan
+    assert _hydrate_paper_execution(
+        row["execution_snapshot"], row["execution_hash"], claimable.paper_trade_plan
+    ) == new_paper_execution(claimable.paper_trade_plan)
+    from test_initial_protection_handoff import assert_postgres_handoff_chain
+
+    assert_postgres_handoff_chain(
+        database_factory, connection, claimable.paper_trade_plan, now
+    )
