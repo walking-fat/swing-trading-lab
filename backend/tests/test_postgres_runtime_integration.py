@@ -725,6 +725,36 @@ def test_execution_starvation_assesses_promoted_authority_once_per_drought_episo
         assert all(row.parameter_hash and not row.promotable for row in first_rows)
         assert all(not row.paper_authority and not row.live_authority for row in first_rows)
 
+        # A cold start after entry-window semantics change must preserve the
+        # entire original immutable snapshot. Newly settled windows still use
+        # the current semantics. No historical assessment is updated/deleted.
+        snapshots = connection.execute(text(
+            "SELECT to_jsonb(a) FROM paper_execution_starvation_assessments a "
+            "WHERE strategy_version_id=:id ORDER BY window_sessions"
+        ), {"id": first_version_id}).scalars().all()
+        with connection.begin_nested() as changed_windows:
+            connection.execute(text(
+                "UPDATE market_sessions SET open_at=open_at-interval '15 minutes', "
+                "close_at=close_at-interval '15 minutes' "
+                "WHERE session_date BETWEEN :first AND :last"
+            ), {"first": session_dates[0], "last": session_dates[-1]})
+            restarted = PostgresExecutionStarvationAssessor(factory)
+            assert restarted.assess_and_persist(as_of=day10_assessed_at) == 0
+            assert connection.execute(text(
+                "SELECT to_jsonb(a) FROM paper_execution_starvation_assessments a "
+                "WHERE strategy_version_id=:id ORDER BY window_sessions"
+            ), {"id": first_version_id}).scalars().all() == snapshots
+            assert restarted.assess_and_persist(
+                as_of=market_rows[10]["close_at"] + timedelta(minutes=15)
+            ) == 2
+            assert set(connection.execute(text(
+                "SELECT status FROM paper_execution_starvation_assessments "
+                "WHERE strategy_version_id=:id AND window_ended_on=:day"
+            ), {"id": first_version_id, "day": session_dates[10]}).scalars()) == {
+                "NOT_ASSESSABLE"
+            }
+            changed_windows.rollback()
+
         # A continuing 11th-session drought must not emit rolling duplicates.
         day11_assessed_at = market_rows[10]["close_at"] + timedelta(minutes=15)
         assert assessor.assess_and_persist(as_of=day11_assessed_at) == 0

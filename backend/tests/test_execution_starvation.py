@@ -5,24 +5,81 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.execution_starvation import (
+    EXECUTION_STARVATION_NAMESPACE,
     CycleExecutionHealth,
     ExecutionStarvationWindow,
     PlanActivationObservation,
     PlanExecutionEvidenceCollector,
     PlanExecutionObservationBucket,
+    PostgresExecutionStarvationAssessor,
     PostgresPlanExecutionBucketSink,
+    _canonical_hash,
+    _MarketSession,
+    _StrategyIdentity,
     classify_execution_starvation,
 )
 
 PLAN_ID = uuid.UUID("1d575aa4-4c65-49b7-b5b7-d37c5b073ffe")
 HASH = "a" * 64
 START = datetime(2026, 9, 4, 14, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("defect", [None, "hash", "id", "identity", "parameters", "authority"])
+def test_persisted_assessment_validates_original_snapshot(defect: str | None) -> None:
+    identity = _StrategyIdentity(uuid.uuid4(), "strategy", "v1", HASH)
+    market = _MarketSession(START.date(), START, START + timedelta(hours=1))
+    payload = {
+        "strategy_version_id": str(identity.strategy_version_id),
+        "strategy_id": identity.strategy_id,
+        "strategy_version": identity.strategy_version,
+        "parameter_hash": identity.parameter_hash,
+        "window_ended_on": market.session_date.isoformat(),
+        "window_sessions": 5,
+        "status": "NOT_ASSESSABLE",
+        "reason_codes": ["EXECUTION_SESSION_COVERAGE_INCOMPLETE"],
+        "metrics": {"sessions": 5, "complete_sessions": 0},
+        "source_plan_hashes": [],
+        "source_bucket_hashes": [],
+        "source_activity_hashes": [],
+        "complete": False,
+        "promotable": False,
+        "paper_authority": False,
+        "live_authority": False,
+    }
+    if defect == "identity":
+        payload["strategy_version_id"] = str(uuid.uuid4())
+    if defect == "parameters":
+        payload["parameter_hash"] = "b" * 64
+    if defect == "authority":
+        payload["paper_authority"] = True
+    evidence_hash = _canonical_hash(payload)
+    row = {
+        **payload,
+        "strategy_version_id": uuid.UUID(str(payload["strategy_version_id"])),
+        "window_ended_on": market.session_date,
+        "evidence_hash": "c" * 64 if defect == "hash" else evidence_hash,
+        "id": uuid.uuid4() if defect == "id" else uuid.uuid5(
+            EXECUTION_STARVATION_NAMESPACE, evidence_hash
+        ),
+    }
+    session = MagicMock(spec=Session)
+    session.execute.return_value.mappings.return_value.one_or_none.return_value = row
+    if defect is None:
+        assert PostgresExecutionStarvationAssessor._persisted_window_exists(
+            session, identity=identity, sessions=(market,) * 5
+        )
+    else:
+        with pytest.raises(RuntimeError, match="assessment is inconsistent"):
+            PostgresExecutionStarvationAssessor._persisted_window_exists(
+                session, identity=identity, sessions=(market,) * 5
+            )
 
 
 class RecordingSink:

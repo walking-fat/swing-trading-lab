@@ -803,6 +803,11 @@ class PostgresExecutionStarvationAssessor:
         sessions: tuple[_MarketSession, ...],
         created_at: datetime,
     ) -> int:
+        # A settled window is an immutable assessment made with the facts and
+        # rules available at creation. A restart (including a rules deployment)
+        # must validate that snapshot, not replace it with a new interpretation.
+        if self._persisted_window_exists(session, identity=identity, sessions=sessions):
+            return 0
         plans = tuple(
             _PlanWindow(
                 trade_plan_id=row.id,
@@ -1074,6 +1079,56 @@ class PostgresExecutionStarvationAssessor:
         if existing != evidence_hash:
             raise RuntimeError("Execution-starvation assessment evidence changed.")
         return 0
+
+    @staticmethod
+    def _persisted_window_exists(
+        session: Session,
+        *,
+        identity: _StrategyIdentity,
+        sessions: tuple[_MarketSession, ...],
+    ) -> bool:
+        row = session.execute(
+            text(
+                """
+                SELECT * FROM paper_execution_starvation_assessments
+                WHERE strategy_id = :strategy_id
+                  AND strategy_version = :strategy_version
+                  AND window_ended_on = :window_ended_on
+                  AND window_sessions = :window_sessions
+                """
+            ),
+            {
+                "strategy_id": identity.strategy_id,
+                "strategy_version": identity.strategy_version,
+                "window_ended_on": sessions[-1].session_date,
+                "window_sessions": len(sessions),
+            },
+        ).mappings().one_or_none()
+        if row is None:
+            return False
+        payload = {
+            key: row[key]
+            for key in (
+                "strategy_id", "strategy_version", "parameter_hash",
+                "window_sessions", "status", "reason_codes", "metrics",
+                "source_plan_hashes", "source_bucket_hashes", "source_activity_hashes",
+                "complete", "promotable", "paper_authority", "live_authority",
+            )
+        }
+        payload["strategy_version_id"] = str(row["strategy_version_id"])
+        payload["window_ended_on"] = row["window_ended_on"].isoformat()
+        evidence_hash = _canonical_hash(payload)
+        if (
+            row["strategy_version_id"] != identity.strategy_version_id
+            or row["parameter_hash"] != identity.parameter_hash
+            or row["evidence_hash"] != evidence_hash
+            or row["id"] != uuid.uuid5(EXECUTION_STARVATION_NAMESPACE, evidence_hash)
+            or row["promotable"] is not False
+            or row["paper_authority"] is not False
+            or row["live_authority"] is not False
+        ):
+            raise RuntimeError("Persisted execution-starvation assessment is inconsistent.")
+        return True
 
     @staticmethod
     def _episode_notice_exists(
