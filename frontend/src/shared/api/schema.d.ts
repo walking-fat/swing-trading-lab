@@ -867,6 +867,7 @@ export interface components {
             market_observation?: null;
             /** Maximum Entry */
             maximum_entry: string;
+            paper_plan?: components["schemas"]["UiPaperPlanView"] | null;
             /** Parameter Hash */
             parameter_hash: string;
             /**
@@ -915,6 +916,24 @@ export interface components {
             symbol: string;
             /** Valid From */
             valid_from: string | null;
+        };
+        /** UiPaperPlanView */
+        UiPaperPlanView: {
+            /**
+             * Checked At
+             * Format: date-time
+             */
+            checked_at: string;
+            /**
+             * Plan Id
+             * Format: uuid
+             */
+            plan_id: string;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "PLAN_PENDING" | "PLAN_CANCELED" | "PLAN_EXPIRED" | "ENTRY_PENDING" | "ENTRY_SUBMITTED" | "FILL_RECORDED" | "ENTRY_CANCELED" | "ENTRY_EXPIRED" | "ENTRY_REJECTED" | "UNKNOWN";
         };
         /** ValidationError */
         ValidationError: {

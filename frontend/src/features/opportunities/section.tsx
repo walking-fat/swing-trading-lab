@@ -8,10 +8,14 @@ import { useLanguage } from "@/shared/i18n/context";
 import { Button } from "@/shared/ui/button";
 import { Badge } from "@/shared/ui/badge";
 import { DataState } from "@/shared/ui/data-state";
+import { positionsQuery, usePositionsStale } from "@/features/positions/queries";
 
 export function OpportunitiesSection({ full = false }: { full?: boolean }) {
   const { t, language } = useLanguage();
   const query = useQuery(opportunitiesQuery);
+  const holdings = useQuery(positionsQuery);
+  const holdingsStale = usePositionsStale(holdings.data);
+  const holdingsVerified = !holdings.isError && !holdingsStale && holdings.data?.availability !== "UNAVAILABLE";
   const [page, setPage] = useState(0);
   const [clock, setClock] = useState(Date.now());
   useEffect(() => { const timer = setInterval(() => setClock(Date.now()), 5_000); return () => clearInterval(timer); }, []);
@@ -39,7 +43,7 @@ export function OpportunitiesSection({ full = false }: { full?: boolean }) {
         <p className="mt-2 text-sm text-muted-foreground">{t("noPrice")}</p>
         <p className="mt-2 text-sm text-muted-foreground">{t("researchWindowNote")}</p>
       </div>
-      {items.length === 0 ? <DataState /> : <OpportunityTable items={visible} />}
+      {items.length === 0 ? <DataState /> : <OpportunityTable items={visible} positions={holdings.data?.items ?? []} holdingsVerified={holdingsVerified} />}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-4 text-xs text-muted-foreground">
         <span>{t("checked")}: {tradingTime(query.data?.source_checked_at, language)} · NY</span>
         <span>{t("signalDate")}: {query.data?.signal_session ?? "—"}</span>

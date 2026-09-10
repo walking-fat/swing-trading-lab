@@ -25,6 +25,7 @@ from swing_trading_assistant.ui_api.contracts import (
     build_guidance_view,
     build_opportunities_view,
 )
+from swing_trading_assistant.ui_api.paper_context import with_paper_plans
 from swing_trading_assistant.ui_api.positions import (
     PositionDetailView,
     PositionsView,
@@ -60,6 +61,7 @@ def opportunities(response: Response) -> UiOpportunitiesView:
     try:
         source = PostgresOpportunityRepository(ui_session_factory()).latest(now=now)
         view = build_opportunities_view(source, now=now)
+        view = with_paper_plans(ui_session_factory(), view, now=now)
     except (SQLAlchemyError, OpportunityError, ValueError):
         # Never send database/provider diagnostics to the browser.
         view = UiOpportunitiesView(

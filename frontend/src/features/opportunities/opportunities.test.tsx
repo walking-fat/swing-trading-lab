@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import { LanguageProvider } from "@/shared/i18n/context";
 import { opportunitiesQuery, type Opportunities, type Opportunity } from "./queries";
 import { OpportunitiesSection } from "./section";
+import { PaperContext } from "./paper-context";
 
 function fixture(): Opportunities {
   const now = new Date().toISOString();
@@ -39,7 +40,7 @@ describe("research context", () => {
     expect(html).toMatch(/Research qualified<\/dt><dd[^>]*>4<\/dd>/);
     expect(html).toContain("Research time window");
     expect(html).toContain("Window open · price unchecked");
-    expect(html).toContain("Paper plan status is not checked here; a plan may already be canceled.");
+    expect(html).toContain("Paper holdings and plan records are shown separately.");
     expect(html).toContain("Latest price not checked");
     expect(html).toContain("They are not a current quote");
     expect(html).toContain("Source checked:");
@@ -53,5 +54,24 @@ describe("research context", () => {
     expect(empty).toMatch(/Research qualified<\/dt><dd[^>]*>0<\/dd>/);
     const unavailable = render({ ...data, availability: "UNAVAILABLE", items: [], total: null, active_total: null, evaluated_symbols: null });
     expect(unavailable).not.toContain("<dd");
+  });
+
+  it("links fresh Paper holdings without treating a recorded fill as current ownership", () => {
+    const item = fixture().items[0];
+    item.paper_plan = { plan_id: "plan-1", status: "FILL_RECORDED", checked_at: new Date().toISOString() };
+    const renderContext = (holdingsVerified: boolean, held: boolean) => renderToStaticMarkup(
+      <LanguageProvider><MemoryRouter><PaperContext item={item} holdingsVerified={holdingsVerified}
+        position={held ? { position_id: "position-1" } : undefined} /></MemoryRouter></LanguageProvider>);
+    const held = renderContext(true, true);
+    expect(held).toContain("Paper position open");
+    expect(held).toContain('/positions#holding-position-1');
+    expect(held).toContain("Entry fill recorded");
+    const closed = renderContext(true, false);
+    expect(closed).toContain("No position observed");
+    expect(closed).not.toContain("Paper position open");
+    const stale = renderContext(false, true);
+    expect(stale).toContain("Holdings not verified");
+    expect(stale).not.toContain("Paper position open");
+    expect(stale).not.toContain("No position observed");
   });
 });

@@ -54,7 +54,7 @@ export function PositionsTable({ items }: { items: Position[] }) {
         : phase ? t("transitionPending") : t("UNVERIFIED");
       const coverage = { COVERED: t("covered"), PARTIAL: t("partial"), NONE: t("noStop"), UNKNOWN: t("UNVERIFIED"), CONFLICT: t("coverageConflict") };
       return <Fragment key={item.position_id}>
-        <TableRow><TableCell className="pl-6 font-semibold tracking-wide">{item.symbol}</TableCell>
+        <TableRow id={`holding-${item.position_id}`} className="scroll-mt-4 target:bg-accent"><TableCell className="pl-6 font-semibold tracking-wide">{item.symbol}</TableCell>
           <TableCell data-label={t("quantity")} className="tabular-nums">{Number(item.quantity).toLocaleString(language)}</TableCell>
           <TableCell data-label={t("cost")} className="tabular-nums" title={item.average_entry}>{money(item.average_entry, language)}</TableCell>
           <TableCell data-label={t("lastPricePnl")} className="tabular-nums">{money(item.current_price, language)} / {money(item.unrealized_pnl, language)}{item.current_price != null && <p className="mt-1 text-xs text-muted-foreground">{t("brokerMark")}</p>}</TableCell>

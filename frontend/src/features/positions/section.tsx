@@ -1,6 +1,6 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { ArrowUpRight, TriangleAlert } from "lucide-react";
 import { usePositionsStale, positionsQuery } from "./queries";
 import { PositionsTable } from "./table";
@@ -18,6 +18,20 @@ export function PositionsSection({ full = false }: { full?: boolean }) {
   const pages = Math.max(1, Math.ceil((data?.items.length ?? 0) / size));
   const current = Math.min(page, pages - 1);
   const stale = usePositionsStale(data);
+  const { hash } = useLocation();
+  const focusedHash = useRef("");
+  useEffect(() => {
+    if (!full || !hash.startsWith("#holding-") || focusedHash.current === hash) return;
+    const index = data?.items.findIndex(item => `#holding-${item.position_id}` === hash) ?? -1;
+    if (index < 0) return;
+    const targetPage = Math.floor(index / size);
+    if (current !== targetPage) { setPage(targetPage); return; }
+    const row = document.getElementById(hash.slice(1));
+    if (row) {
+      row.scrollIntoView({ block: "center" });
+      focusedHash.current = hash;
+    }
+  }, [full, hash, current, data, size]);
   return <section className="panel overflow-hidden" aria-labelledby="positions-heading">
     <div className="section-heading"><div><h2 id="positions-heading">{t("positions")}</h2><p>{t("positionsNote")}</p></div>
       {!full && !query.isError && (data?.total ?? 0) > 5 && <Button variant="ghost" asChild><Link to="/positions">{t("all")} {data?.total}<ArrowUpRight /></Link></Button>}

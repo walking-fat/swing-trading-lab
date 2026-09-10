@@ -69,7 +69,7 @@ def test_projection_keeps_prices_exact_and_signal_distinct_from_live_price_or_pa
     assert item.exit_guidance == "Partial exit at 1.5R."
     assert item.real_account_action == "NOT_ASSESSED" and item.execution_authority is False
     assert item.action == "RESEARCH" and item.research_only is True
-    assert "paper_plan" not in item.model_dump()
+    assert item.paper_plan is None
 
 
 @pytest.mark.parametrize("state,expected", [

@@ -8,7 +8,7 @@ GRANT SELECT ON
   alembic_version, portfolios, instruments,
   paper_broker_checkpoints, paper_account_observations,
   paper_position_snapshots, paper_position_snapshot_items,
-  signals, trade_plans, paper_exit_events, order_intents, paper_order_attempts,
+  signals, trade_plans, paper_exit_events, order_intents, order_intent_events, paper_order_attempts,
   paper_order_observations, paper_fill_observations,
   advisor_reports, circuit_breaker_events,
   paper_universe_releases, paper_strategy_activation_events,

@@ -1535,6 +1535,16 @@
             "title": "Maximum Entry",
             "type": "string"
           },
+          "paper_plan": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UiPaperPlanView"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "parameter_hash": {
             "pattern": "^[0-9a-f]{64}$",
             "title": "Parameter Hash",
@@ -1646,6 +1656,44 @@
           "entry_status"
         ],
         "title": "UiOpportunityView",
+        "type": "object"
+      },
+      "UiPaperPlanView": {
+        "additionalProperties": false,
+        "properties": {
+          "checked_at": {
+            "format": "date-time",
+            "title": "Checked At",
+            "type": "string"
+          },
+          "plan_id": {
+            "format": "uuid",
+            "title": "Plan Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "PLAN_PENDING",
+              "PLAN_CANCELED",
+              "PLAN_EXPIRED",
+              "ENTRY_PENDING",
+              "ENTRY_SUBMITTED",
+              "FILL_RECORDED",
+              "ENTRY_CANCELED",
+              "ENTRY_EXPIRED",
+              "ENTRY_REJECTED",
+              "UNKNOWN"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "plan_id",
+          "status",
+          "checked_at"
+        ],
+        "title": "UiPaperPlanView",
         "type": "object"
       },
       "ValidationError": {

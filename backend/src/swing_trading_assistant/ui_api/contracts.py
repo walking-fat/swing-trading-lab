@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from typing import Literal, Self
+from uuid import UUID
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, model_validator
 
@@ -34,11 +35,22 @@ class UiGuidanceView(UiContract):
     execution_authority: Literal[False] = False
 
 
+class UiPaperPlanView(UiContract):
+    plan_id: UUID
+    status: Literal[
+        "PLAN_PENDING", "PLAN_CANCELED", "PLAN_EXPIRED", "ENTRY_PENDING",
+        "ENTRY_SUBMITTED", "FILL_RECORDED", "ENTRY_CANCELED", "ENTRY_EXPIRED",
+        "ENTRY_REJECTED", "UNKNOWN",
+    ]
+    checked_at: AwareDatetime
+
+
 class UiOpportunityView(Opportunity):
     """Existing validated research plus explicit absence of a current-price check."""
 
     price_check: Literal["NOT_CHECKED"] = "NOT_CHECKED"
     market_observation: None = None
+    paper_plan: UiPaperPlanView | None = None
 
 
 class UiOpportunitiesView(UiContract):
