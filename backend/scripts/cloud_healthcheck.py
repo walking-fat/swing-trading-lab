@@ -170,15 +170,22 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
 
 
 def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:
+    reports = _recent_reports(name, since=since)
+    return reports[-1] if reports else None
+
+
+def _recent_reports(name: str, *, since: str = "2m") -> tuple[dict[str, Any], ...]:
+    """Keep all cycles in the overlap window, not just the most recent sample."""
     raw = _run("docker", "logs", "--since", since, name)
-    for line in reversed(raw.splitlines()):
+    reports: list[dict[str, Any]] = []
+    for line in raw.splitlines():
         try:
             value = json.loads(line)
         except json.JSONDecodeError:
             continue
         if isinstance(value, dict):
-            return value
-    return None
+            reports.append(value)
+    return tuple(reports)
 
 
 def _worker_heartbeat_current(report: Mapping[str, Any] | None) -> bool:
@@ -237,6 +244,20 @@ def collect_health() -> dict[str, Any]:
     for role in ("advisor", "governor", "notifier", "planner", "worker"):
         environment = _container_environment(CONTAINERS[role])
         checks[f"{role}_gates"] = _gates_match(role, environment)
+        if role == "worker":
+            # Polls may be up to two minutes apart during recovery. Overlapping
+            # history must include failed 30-second cycles between host polls.
+            reports = _recent_reports(CONTAINERS[role], since="2m")
+            checks["worker_heartbeat"] = (
+                checks["worker_running"]
+                and bool(reports)
+                and _worker_heartbeat_current(reports[-1])
+            )
+            checks["worker_execution_health"] = (
+                checks["worker_heartbeat"]
+                and all(_runtime_report_healthy(role, value) for value in reports)
+            )
+            continue
         report = _latest_report(
             CONTAINERS[role],
             since=(
@@ -247,15 +268,7 @@ def collect_health() -> dict[str, Any]:
                 else "2m"
             ),
         )
-        if role == "worker":
-            checks["worker_heartbeat"] = (
-                checks["worker_running"] and _worker_heartbeat_current(report)
-            )
-            checks["worker_execution_health"] = (
-                checks["worker_heartbeat"] and _runtime_report_healthy(role, report)
-            )
-        else:
-            checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
+        checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
 
     failed = sorted(name for name, passed in checks.items() if not passed)
     return {

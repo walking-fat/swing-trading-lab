@@ -58,7 +58,7 @@ from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
     AlpacaMarketDataClient,
 )
-from swing_trading_assistant.worker import PaperExitCycleFacts
+from swing_trading_assistant.worker import PaperExitClosedSessionFacts, PaperExitCycleFacts
 from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
 
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -192,7 +192,7 @@ class PostgresPaperExitObservationSource:
 
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
-    ) -> PaperExitCycleFacts | None:
+    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | None:
         if not _local_identity_valid(plan, exit, now):
             return None
         started_at = monotonic()
@@ -224,6 +224,73 @@ class PostgresPaperExitObservationSource:
             positions = self._broker.list_positions()
             if len(orders) >= _ORDER_LIMIT:
                 return None
+            clock = self._broker.clock()
+            if not isinstance(clock.get("is_open"), bool):
+                return None
+            if clock["is_open"] is False:
+                if not isinstance(clock.get("timestamp"), str) or not isinstance(
+                    clock.get("next_open"), str
+                ):
+                    return None
+                received_at = self._clock()
+                clock_at = datetime.fromisoformat(clock["timestamp"].replace("Z", "+00:00"))
+                next_open = datetime.fromisoformat(clock["next_open"].replace("Z", "+00:00"))
+                if (
+                    not all(_aware(value) for value in (received_at, clock_at, next_open))
+                    or not timedelta(0) <= received_at - now <= _MARKET_MAX_AGE
+                    or not timedelta(0) <= received_at - clock_at <= _MARKET_MAX_AGE
+                    or not received_at < next_open <= received_at + timedelta(days=10)
+                ):
+                    return None
+                sessions = normalize_market_calendar(
+                    self._broker.calendar(
+                        received_at.astimezone(_NEW_YORK).date(),
+                        next_open.astimezone(_NEW_YORK).date(),
+                    )
+                )
+                if (
+                    _regular_session_open(sessions, received_at)
+                    or not any(session.open_at == next_open for session in sessions)
+                    or any(received_at < session.open_at < next_open for session in sessions)
+                ):
+                    return None
+                completed_at = self._clock()
+                if (
+                    not _aware(completed_at)
+                    or not timedelta(0) <= completed_at - received_at <= _MARKET_MAX_AGE
+                    or not timedelta(0) <= completed_at - clock_at <= _MARKET_MAX_AGE
+                    or not timedelta(0) <= completed_at - now <= _MARKET_MAX_AGE
+                    or completed_at >= next_open
+                    or monotonic() - started_at > _SNAPSHOT_ASSEMBLY_MAX_SECONDS
+                ):
+                    return None
+                broker_facts = _broker_facts(plan, exit, orders, fills, positions, completed_at)
+                if broker_facts is None:
+                    return None
+                return PaperExitClosedSessionFacts(
+                    setup_key=plan.setup_key,
+                    plan_decision_hash=plan.decision_hash,
+                    entry_client_order_id=exit.entry_client_order_id,
+                    broker_snapshot=PaperExitBrokerSnapshot(
+                        observed_at=completed_at,
+                        complete=True,
+                        regular_session_open=False,
+                        symbol=plan.symbol,
+                        position_quantity=broker_facts.position_quantity,
+                        available_long_quantity=broker_facts.available_quantity,
+                        aggregate_open_sell_quantity=broker_facts.open_sell_quantity,
+                        entry_order=broker_facts.entry_order,
+                        protective_orders=broker_facts.open_protective_orders,
+                        recent_orders=broker_facts.recent_orders,
+                        recent_fills=broker_facts.recent_fills,
+                    ),
+                    clock_observed_at=clock_at,
+                    next_open=next_open,
+                    entry_fills=broker_facts.entry_fills,
+                    confirmed_protective_quantity=broker_facts.protective_quantity,
+                    confirmed_stop=broker_facts.confirmed_stop,
+                    emergency_exit_required=emergency,
+                )
             market = self._market_data.activation_snapshot(plan.symbol)
             market_received_at = self._clock()
             if not _aware(market_received_at) or market_received_at < now:
@@ -271,7 +338,7 @@ class PostgresPaperExitObservationSource:
             holding_day = _holding_day(slow.sessions, broker_facts.entry_fills, received_at)
             if holding_day is None:
                 return None
-        except (ArithmeticError, BarIngestionError, RuntimeError, TypeError, ValueError):
+        except (ArithmeticError, BarIngestionError, KeyError, RuntimeError, TypeError, ValueError):
             return None
         if monotonic() - started_at > _SNAPSHOT_ASSEMBLY_MAX_SECONDS:
             return None

@@ -341,11 +341,13 @@ def run(
     collect: Callable[[], dict[str, Any]] = collect_health,
     deliver: Callable[[Mapping[str, str], AlertDecision], None] = send_email,
 ) -> tuple[dict[str, Any], int]:
-    observed_at = (now or datetime.now(UTC)).astimezone(UTC)
     try:
         report = collect()
     except (OSError, RuntimeError, subprocess.SubprocessError) as error:
         report = _runtime_failure(error)
+    # Timestamp the completed observation, not the start of a potentially slow
+    # collection. Recovery gap checks must track when worker history was read.
+    observed_at = (now or datetime.now(UTC)).astimezone(UTC)
     try:
         previous = load_state(state_file)
         decision, current = decide_alert(report, previous, now=observed_at)

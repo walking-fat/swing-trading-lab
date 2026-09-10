@@ -33,6 +33,30 @@ def _unhealthy(*failed: str) -> dict[str, object]:
     }
 
 
+def test_observation_timestamp_is_taken_after_collection(monkeypatch, tmp_path):
+    from scripts import cloud_health_alert
+
+    current = [NOW]
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return current[0]
+
+    def collect():
+        current[0] = NOW + timedelta(minutes=3)
+        return _healthy()
+
+    monkeypatch.setattr(cloud_health_alert, "datetime", Clock)
+    state_file = tmp_path / "state.json"
+    output, status = run(
+        state_file=state_file, event_file=tmp_path / "events.jsonl", collect=collect,
+    )
+    assert status == 0
+    assert output["notification_action"] == "NONE"
+    assert load_state(state_file).updated_at == "2042-01-02T03:03:00Z"
+
+
 def _env(path: Path) -> None:
     path.write_text(
         "\n".join(

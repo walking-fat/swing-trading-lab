@@ -49,6 +49,7 @@ from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
 from swing_trading_assistant.worker import (
     PaperCyclePreflight,
     PaperExecutionWork,
+    PaperExitClosedSessionFacts,
     PaperExitCycleFacts,
     PaperExitRecoveryBatch,
     PaperExitRecoveryWork,
@@ -444,14 +445,14 @@ class FakeExitObservations:
     def __init__(
         self,
         events: list[str],
-        facts: PaperExitCycleFacts | None = None,
+        facts: PaperExitCycleFacts | PaperExitClosedSessionFacts | None = None,
     ) -> None:
         self.events = events
         self.facts = facts
 
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
-    ) -> PaperExitCycleFacts | None:
+    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | None:
         self.events.append("exit-observe")
         return self.facts
 
@@ -636,7 +637,7 @@ def _runtime(
     activate_result: PaperExecutionWorkflowResult | None = None,
     reconcile_result: PaperExecutionWorkflowResult | None = None,
     exit_batch: PaperExitRecoveryBatch | None = None,
-    exit_facts: PaperExitCycleFacts | None = None,
+    exit_facts: PaperExitCycleFacts | PaperExitClosedSessionFacts | None = None,
     safety: PaperRuntimeSafety = SAFE_RUNTIME,
     shadow_observer: FakeShadowObserver | None = None,
 ) -> tuple[PaperWorkerRuntime, FakeClaims]:
@@ -1003,6 +1004,63 @@ def test_blocked_preflight_still_runs_real_protection_workflow_idempotently() ->
     assert broker.submissions[0].stop_price == plan.initial_stop
     assert events.index("journal:transition:FILLED") < events.index("broker:submit:sell")
     assert not any(event == "broker:submit:buy" or event.startswith("quote:") for event in events)
+
+
+@pytest.mark.parametrize("failure", [
+    None, "missing_stop", "wrong_stop", "position_mismatch", "emergency",
+    "pending", "quarantine", "journal_failure", "stale_clock", "next_open",
+])
+def test_closed_session_supervision_is_broker_only_and_never_dispatches(
+    failure: str | None,
+) -> None:
+    events: list[str] = []
+    work = _stable_exit_work(_plan())
+    open_facts = _exit_facts(work)
+    facts = PaperExitClosedSessionFacts(
+        setup_key=work.plan.setup_key,
+        plan_decision_hash=work.plan.decision_hash,
+        entry_client_order_id=work.exit.entry_client_order_id,
+        broker_snapshot=replace(open_facts.broker_snapshot, regular_session_open=False),
+        clock_observed_at=NOW,
+        next_open=NOW + timedelta(hours=20),
+        entry_fills=work.exit.frozen_entry_fills,
+        confirmed_protective_quantity=work.plan.quantity,
+        confirmed_stop=work.plan.initial_stop,
+        emergency_exit_required=False,
+    )
+    if failure == "missing_stop":
+        facts = replace(facts, confirmed_stop=None, confirmed_protective_quantity=0)
+    elif failure == "wrong_stop":
+        facts = replace(facts, confirmed_stop=work.plan.initial_stop - 1)
+    elif failure == "position_mismatch":
+        facts = replace(facts, broker_snapshot=replace(facts.broker_snapshot, position_quantity=1))
+    elif failure == "emergency":
+        facts = replace(facts, emergency_exit_required=True)
+    elif failure in {"pending", "quarantine"}:
+        exit = replace(work.exit, phase=(
+            PaperExitPhase.FULL_EXIT_PENDING if failure == "pending" else PaperExitPhase.QUARANTINED
+        ))
+        work = replace(work, previous_exit=exit, transition=PaperExitTransition(exit))
+    elif failure == "stale_clock":
+        facts = replace(facts, clock_observed_at=NOW - timedelta(seconds=6))
+    elif failure == "next_open":
+        facts = replace(facts, next_open=NOW)
+    runtime, _ = _runtime(events, exit_batch=PaperExitRecoveryBatch((work,)), exit_facts=facts)
+    application = runtime.exit_application_workflow
+    assert isinstance(application, FakeExitApplication)
+    if failure == "journal_failure":
+        application.observation_codes = ("ORDER_OWNERSHIP_MISMATCH",)
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True),
+        factory=FakeFactory(paper=runtime), now=NOW,
+    )
+    assert not report.submission_attempted
+    assert "exit-apply" not in events and "exit-recover" not in events
+    if failure is None:
+        assert "exit-journal-observations" in events
+        assert report.status == WorkerCycleStatus.IDLE
+    else:
+        assert report.status == WorkerCycleStatus.BLOCKED
 
 
 def test_exit_supervision_accepts_facts_received_after_cycle_start() -> None:
