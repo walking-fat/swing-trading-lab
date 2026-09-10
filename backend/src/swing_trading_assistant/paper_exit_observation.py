@@ -291,21 +291,18 @@ class PostgresPaperExitObservationSource:
                     confirmed_stop=broker_facts.confirmed_stop,
                     emergency_exit_required=emergency,
                 )
-            market = self._market_data.activation_snapshot(plan.symbol)
-            market_received_at = self._clock()
-            if not _aware(market_received_at) or market_received_at < now:
+            broker_received_at = self._clock()
+            if not _aware(broker_received_at) or broker_received_at < now:
                 return None
             broker_facts = _broker_facts(
-                plan, exit, orders, fills, positions, market_received_at
+                plan, exit, orders, fills, positions, broker_received_at
             )
-            if broker_facts is None or not _market_is_current(
-                market, plan.symbol, market_received_at
-            ):
+            if broker_facts is None:
                 return None
             calendar_start = _calendar_start(
-                plan, broker_facts.entry_fills, market_received_at
+                plan, broker_facts.entry_fills, broker_received_at
             )
-            calendar_end = market_received_at.astimezone(_NEW_YORK).date() + timedelta(
+            calendar_end = broker_received_at.astimezone(_NEW_YORK).date() + timedelta(
                 days=_EVENT_LOOKAHEAD_DAYS
             )
             if not 0 <= (calendar_end - calendar_start).days <= _MAX_CALENDAR_DAYS:
@@ -315,14 +312,17 @@ class PostgresPaperExitObservationSource:
                 calendar_start=calendar_start,
                 calendar_end=calendar_end,
                 entry_fills=broker_facts.entry_fills,
-                now=market_received_at,
+                now=broker_received_at,
             )
             if slow is None:
                 return None
+            # Read prices last: a cold calendar/history/event refresh must not
+            # consume the market snapshot's five-second freshness budget.
+            market = self._market_data.activation_snapshot(plan.symbol)
             received_at = self._clock()
             if not _aware(received_at):
                 return None
-            clock_elapsed = received_at - market_received_at
+            clock_elapsed = received_at - broker_received_at
             if (
                 not timedelta(0)
                 <= clock_elapsed

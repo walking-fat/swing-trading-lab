@@ -30,6 +30,7 @@ from swing_trading_assistant.brokers import (
 )
 from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.entry_window import entry_session_window
 from swing_trading_assistant.execution import (
     ApprovalStatus,
     CommandKind,
@@ -689,7 +690,7 @@ class VerifiedCandidateProviderContext:
                 raise ValueError("Open market context requires exact session boundaries.")
             _require_aware(self.market_session_open_at)
             _require_aware(self.market_session_close_at)
-            if not self.market_session_open_at <= self.observed_at <= self.market_session_close_at:
+            if not self.market_session_open_at <= self.observed_at < self.market_session_close_at:
                 raise ValueError("Market context is outside its exact session boundaries.")
         if not self.symbol or any(
             not isinstance(value, bool)
@@ -776,7 +777,7 @@ class ProviderPaperCandidateContextSource:
         ):
             return None
         current_session = next(
-            (session for session in sessions if session.open_at <= now <= session.close_at),
+            (session for session in sessions if session.open_at <= now < session.close_at),
             None,
         )
         return VerifiedCandidateProviderContext(
@@ -824,7 +825,7 @@ class ProviderShadowPlanContextSource:
                 (
                     session
                     for session in sessions
-                    if session.open_at <= now <= session.close_at
+                    if session.open_at <= now < session.close_at
                 ),
                 None,
             )
@@ -1283,6 +1284,12 @@ class PostgresPendingPlanInputSource:
         return self._active_cycle_started_at
 
 
+def _session_open_at_receipt(inputs: PaperBootstrapInputs, received_at: datetime) -> bool:
+    return inputs.market_session_open is True and (
+        inputs.market_session_close_at is None or received_at < inputs.market_session_close_at
+    )
+
+
 def _pending_plan_review(
     *,
     plan: PaperTradePlan,
@@ -1293,7 +1300,7 @@ def _pending_plan_review(
     observation = activation_observation_from_alpaca(
         snapshot,
         observed_at=received_at,
-        regular_session_open=inputs.market_session_open is True,
+        regular_session_open=_session_open_at_receipt(inputs, received_at),
     )
     return check_plan_eligibility(
         plan=plan,
@@ -1325,11 +1332,11 @@ def _execution_evidence_window(
 ) -> tuple[datetime, datetime]:
     assert inputs.market_session_open_at is not None
     assert inputs.market_session_close_at is not None
-    expected_start = max(plan.valid_from, inputs.market_session_open_at)
-    expected_end = min(plan.expires_at, inputs.market_session_close_at)
-    if not expected_start <= received_at < expected_end:
-        raise ValueError("Plan observation is outside its exact activation window.")
-    return expected_start, expected_end
+    return entry_session_window(
+        valid_from=plan.valid_from, expires_at=plan.expires_at,
+        session_date=inputs.market_session_open_at.astimezone(_NEW_YORK).date(),
+        open_at=inputs.market_session_open_at, close_at=inputs.market_session_close_at,
+    )
 
 
 def _execution_evidence_outcome(outcome: EligibilityOutcome) -> str:
@@ -1367,7 +1374,7 @@ def _pending_plan_is_actionable(
         observation = activation_observation_from_alpaca(
             snapshot,
             observed_at=received_at,
-            regular_session_open=inputs.market_session_open is True,
+            regular_session_open=_session_open_at_receipt(inputs, received_at),
         )
         review = check_plan_eligibility(
             plan=plan,
@@ -1634,6 +1641,7 @@ class PostgresPaperPreflightAdapter:
             return PaperCyclePreflight(
                 candidate_plan=plan,
                 market_session_open=market_session_open,
+                market_session_close_at=inputs.market_session_close_at,
                 data_eligible=data_eligible,
                 event_eligible=event_eligible,
                 research_eligible=research_eligible,
@@ -1697,6 +1705,7 @@ class PostgresPaperPreflightAdapter:
             return PaperCyclePreflight(
                 candidate_plan=plan,
                 market_session_open=market_session_open,
+                market_session_close_at=inputs.market_session_close_at,
                 data_eligible=data_eligible,
                 event_eligible=event_eligible,
                 research_eligible=research_eligible,
@@ -1713,6 +1722,7 @@ class PostgresPaperPreflightAdapter:
                 account_complete=report.snapshot.account_read_complete,
                 account_eligible=report.account_policy_eligible,
                 market_session_open=market_session_open,
+                market_session_close_at=inputs.market_session_close_at,
                 broker_observed_at=report.snapshot.observed_at,
                 data_eligible=data_eligible,
                 event_eligible=event_eligible,
@@ -1823,6 +1833,7 @@ class PostgresPaperPreflightAdapter:
             account_complete=report.snapshot.account_read_complete,
             account_eligible=report.account_policy_eligible,
             market_session_open=market_session_open,
+            market_session_close_at=inputs.market_session_close_at,
             reconciliation_complete=True,
             reconciliation_clear=checkpoint_clear,
             bootstrap_clear=checkpoint_clear,
@@ -1879,6 +1890,7 @@ class PostgresTriggeredClaimAdapter:
         gates: PaperExecutionGates,
         approval: ExecutionApproval,
         regular_session_open: bool,
+        regular_session_close_at: datetime | None = None,
     ) -> PaperExecutionWork | None:
         _require_aware(now)
         if not submission_enabled or paper_account_policy_reason_codes(
@@ -1897,6 +1909,9 @@ class PostgresTriggeredClaimAdapter:
             <= timedelta(seconds=self._reconciliation_max_age_seconds)
         ):
             return None
+        if regular_session_close_at is not None:
+            _require_aware(regular_session_close_at)
+            regular_session_open = regular_session_open and received_at < regular_session_close_at
         observation = activation_observation_from_alpaca(
             snapshot,
             observed_at=received_at,

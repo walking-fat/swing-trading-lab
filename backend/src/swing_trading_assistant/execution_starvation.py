@@ -17,6 +17,8 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant.entry_window import entry_session_window
+
 BUCKET_DURATION = timedelta(minutes=5)
 POLL_INTERVAL_SECONDS = 30
 MAX_BUCKET_RECEIVE_GAP_SECONDS = 90
@@ -302,6 +304,14 @@ class PlanExecutionEvidenceCollector:
         if cycle is None:
             return
         for observation in cycle.observations:
+            if not (
+                observation.expected_window_started_at <= observation.cycle_received_at
+                < observation.expected_window_ended_at
+            ):
+                # Monitoring can cancel a setup outside entry hours. Keep it
+                # available for the authoritative recheck within this cycle,
+                # but never count it as entry-window coverage.
+                continue
             started = _bucket_start(observation.cycle_received_at)
             key = (observation.trade_plan_id, observation.market_session, started)
             aggregate = self._buckets.get(key)
@@ -912,18 +922,20 @@ class PostgresExecutionStarvationAssessor:
         terminal = 0
         for market_session in sessions:
             session_plans = tuple(
-                plan
+                (plan, window)
                 for plan in plans
-                if plan.valid_from < market_session.close_at
-                and plan.expires_at > market_session.open_at
+                for window in (entry_session_window(
+                    valid_from=plan.valid_from, expires_at=plan.expires_at,
+                    session_date=market_session.session_date,
+                    open_at=market_session.open_at, close_at=market_session.close_at,
+                ),)
+                if window[0] < window[1]
             )
             if not session_plans:
                 continue
             published_plan_sessions += 1
             session_complete = True
-            for plan in session_plans:
-                expected_start = max(plan.valid_from, market_session.open_at)
-                expected_end = min(plan.expires_at, market_session.close_at)
+            for plan, (expected_start, expected_end) in session_plans:
                 bucket_start = _bucket_start(expected_start)
                 while bucket_start < expected_end:
                     clipped_start = max(expected_start, bucket_start)

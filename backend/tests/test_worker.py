@@ -540,6 +540,7 @@ class FakeClaims:
         gates: object,
         approval: object,
         regular_session_open: bool,
+        regular_session_close_at: datetime | None = None,
     ) -> PaperExecutionWork | None:
         self.events.append("claim")
         self.account = account

@@ -338,6 +338,15 @@ WHERE plan.portfolio = 'CHAMPION_PAPER'
   AND plan.quantity >= 2
   AND plan.valid_from <= :now
   AND plan.expires_at > :now
+  AND EXISTS (
+    SELECT 1 FROM market_sessions entry_session
+    WHERE entry_session.session_date = (CAST(:now AS timestamptz)
+                                        AT TIME ZONE 'America/New_York')::date
+      AND entry_session.open_at <= :now
+      AND entry_session.close_at > :now
+      AND (CAST(:now AS timestamptz) AT TIME ZONE 'America/New_York')::time >= TIME '09:45'
+      AND (CAST(:now AS timestamptz) AT TIME ZONE 'America/New_York')::time < TIME '15:45'
+  )
   AND NOT EXISTS (
     SELECT 1 FROM order_intents intent
     WHERE intent.trade_plan_id = plan.id AND intent.purpose = 'ENTRY'

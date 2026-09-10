@@ -120,6 +120,7 @@ class PaperCyclePreflight:
     account_complete: bool = False
     account_eligible: bool = False
     market_session_open: bool = False
+    market_session_close_at: datetime | None = None
     reconciliation_complete: bool = False
     reconciliation_clear: bool = False
     bootstrap_clear: bool = False
@@ -477,6 +478,7 @@ class PaperClaimSource(Protocol):
         gates: PaperExecutionGates,
         approval: ExecutionApproval,
         regular_session_open: bool,
+        regular_session_close_at: datetime | None = None,
     ) -> PaperExecutionWork | None: ...
 
 
@@ -491,6 +493,8 @@ class PaperExecutionRunner(Protocol):
         now: datetime,
         regular_session_open: bool,
         activation_observation: ActivationObservation,
+        regular_session_close_at: datetime | None = None,
+        context_observed_at: datetime | None = None,
     ) -> PaperExecutionWorkflowResult: ...
 
     def reconcile(
@@ -512,6 +516,9 @@ class PaperExecutionRunner(Protocol):
         gates: PaperExecutionGates,
         approval: ExecutionApproval,
         now: datetime,
+        regular_session_open: bool = False,
+        regular_session_close_at: datetime | None = None,
+        context_observed_at: datetime | None = None,
     ) -> PaperExecutionWorkflowResult: ...
 
 
@@ -716,6 +723,9 @@ def _run_paper_cycle(
                     plan=work.plan,
                     execution=work.execution,
                     dispatches=work.recovery_dispatches,
+                    regular_session_open=preflight.market_session_open,
+                    regular_session_close_at=preflight.market_session_close_at,
+                    context_observed_at=preflight.broker_observed_at,
                     gates=gates,
                     approval=approval,
                     now=now,
@@ -861,6 +871,7 @@ def _run_paper_cycle(
         gates=gates,
         approval=approval,
         regular_session_open=preflight.market_session_open,
+        regular_session_close_at=preflight.market_session_close_at,
     )
     if claimed is None:
         return _with_exit_result(
@@ -938,6 +949,8 @@ def _run_paper_cycle(
         now=observation.observed_at,
         regular_session_open=preflight.market_session_open,
         activation_observation=observation,
+        regular_session_close_at=preflight.market_session_close_at,
+        context_observed_at=preflight.broker_observed_at,
     )
     return _with_exit_result(
         WorkerCycleReport(

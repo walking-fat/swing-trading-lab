@@ -13,6 +13,7 @@ from decimal import Decimal
 from enum import StrEnum
 
 from swing_trading_assistant.brokers import client_order_id_for
+from swing_trading_assistant.entry_window import entry_clock_open
 from swing_trading_assistant.planning import CHAMPION_PORTFOLIO, PaperTradePlan
 
 
@@ -318,7 +319,7 @@ def check_plan_eligibility(
             gate_checks,
         )
 
-    if now > plan.expires_at:
+    if now >= plan.expires_at:
         return EligibilityReview(
             EligibilityOutcome.CANCEL_PERMANENTLY, ("PLAN_EXPIRED",), gate_checks
         )
@@ -415,6 +416,13 @@ def check_plan_eligibility(
             EligibilityOutcome.CANCEL_PERMANENTLY,
             ("MAXIMUM_ENTRY_EXCEEDED",),
             gate_checks,
+        )
+    # Continue trustworthy pre-fill invalidation after the first activation
+    # opens, including the second session's opening and the first day's tail.
+    # The daily clock restricts new orders, not permanent setup monitoring.
+    if not entry_clock_open(now):
+        return EligibilityReview(
+            EligibilityOutcome.WAIT, ("OUTSIDE_DAILY_ENTRY_WINDOW",), gate_checks
         )
     if observation.last_trade < plan.entry_trigger:
         return EligibilityReview(

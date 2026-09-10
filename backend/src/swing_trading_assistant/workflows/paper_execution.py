@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from datetime import datetime
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
@@ -32,6 +33,7 @@ from swing_trading_assistant.execution import (
     ExecutionReviewReport,
     PaperExecution,
     PaperExecutionGates,
+    PaperExecutionState,
     ReconciliationReport,
     Transition,
     apply_broker_observation,
@@ -40,6 +42,7 @@ from swing_trading_assistant.execution import (
     confirm_protection,
     mark_submission_rejected,
     mark_submission_uncertain,
+    new_paper_execution,
     quarantine_execution,
     request_submission,
 )
@@ -258,7 +261,11 @@ def _entry_recovery_dispatch_matches(
         return False
     if command.kind is CommandKind.SUBMIT_ENTRY:
         return bool(
-            command.idempotency_key == f"paper-entry:{plan.decision_hash}"
+            (dispatch.requires_lookup or (
+                execution.state is PaperExecutionState.SUBMISSION_PENDING
+                and execution.broker_order_id is None and execution.filled_quantity == 0
+            ))
+            and command.idempotency_key == f"paper-entry:{plan.decision_hash}"
             and command.quantity == plan.quantity == execution.requested_quantity
             and command.maximum_limit_price == plan.maximum_entry
             and command.broker_order_id is None
@@ -349,10 +356,12 @@ class PaperExecutionWorkflow:
         journal: PaperExecutionJournal,
         quote_source: ActivationQuoteSource,
         broker: PaperBroker,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._journal = journal
         self._quote_source = quote_source
         self._broker = broker
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     def activate(
         self,
@@ -364,7 +373,10 @@ class PaperExecutionWorkflow:
         now: datetime,
         regular_session_open: bool,
         activation_observation: ActivationObservation | None = None,
+        regular_session_close_at: datetime | None = None,
+        context_observed_at: datetime | None = None,
     ) -> PaperExecutionWorkflowResult:
+        observation = activation_observation
         eligibility = check_plan_eligibility(
             plan=plan,
             execution=execution,
@@ -409,11 +421,13 @@ class PaperExecutionWorkflow:
                     recorded_at=now,
                 )
             elif prepared.should_dispatch:
-                execution, broker_calls, entry_submission_attempted = self._dispatch_entry(
+                (execution, broker_calls, entry_submission_attempted,
+                 eligibility) = self._dispatch_entry(
                     plan=plan,
                     execution=execution,
-                    prepared=prepared,
-                    now=now,
+                    prepared=prepared, now=context_observed_at or now,
+                    gates=gates, approval=approval,
+                    observation=observation, regular_session_close_at=regular_session_close_at,
                 )
             elif prepared.requires_lookup:
                 execution, broker_calls = self._lookup_entry_after_sent(
@@ -482,6 +496,9 @@ class PaperExecutionWorkflow:
         gates: PaperExecutionGates,
         approval: ExecutionApproval,
         now: datetime,
+        regular_session_open: bool = False,
+        regular_session_close_at: datetime | None = None,
+        context_observed_at: datetime | None = None,
     ) -> PaperExecutionWorkflowResult:
         """Resume durable entry-lifecycle work without replaying sent mutations."""
         eligibility = check_plan_eligibility(
@@ -538,15 +555,22 @@ class PaperExecutionWorkflow:
                     plan, execution, dispatch, now
                 )
             elif dispatch.should_dispatch and _recovery_submission_allowed(gates):
+                snapshot = self._quote_source.activation_snapshot(plan.symbol)
+                received_at = self._clock()
+                observation = activation_observation_from_alpaca(
+                    snapshot, observed_at=received_at, regular_session_open=regular_session_open,
+                )
                 (
                     execution,
                     broker_calls,
                     entry_submission_attempted,
+                    eligibility,
                 ) = self._dispatch_entry(
                     plan=plan,
                     execution=execution,
-                    prepared=dispatch,
-                    now=now,
+                    prepared=dispatch, now=context_observed_at or now,
+                    gates=gates, approval=approval,
+                    observation=observation, regular_session_close_at=regular_session_close_at,
                 )
             else:
                 broker_calls = 0
@@ -593,7 +617,21 @@ class PaperExecutionWorkflow:
         execution: PaperExecution,
         prepared: JournaledDispatch,
         now: datetime,
-    ) -> tuple[PaperExecution, int, bool]:
+        gates: PaperExecutionGates,
+        approval: ExecutionApproval,
+        observation: ActivationObservation | None,
+        regular_session_close_at: datetime | None,
+    ) -> tuple[PaperExecution, int, bool, EligibilityReview]:
+        context_at = now
+        dispatch_at = self._clock()
+        eligibility = self._unsent_entry_review(
+            plan, gates, approval, observation, now, dispatch_at, regular_session_close_at,
+        )
+        if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
+            if eligibility.outcome is EligibilityOutcome.CANCEL_PERMANENTLY:
+                execution = self._quarantine_unsent_entry(plan, execution, dispatch_at)
+            return execution, 0, False, eligibility
+        now = dispatch_at
         command = prepared.command
         request = PaperOrderRequest(
             symbol=plan.symbol,
@@ -612,14 +650,24 @@ class PaperExecutionWorkflow:
                 broker_order=None,
                 recorded_at=now,
             )
-            return transition.execution, 0, False
+            return transition.execution, 0, False, eligibility
         if not self._journal.mark_dispatch_sent(
             dispatch_id=prepared.dispatch_id, sent_at=now
         ):
             recovered, calls = self._lookup_entry_after_sent(
                 plan, execution, prepared, now
             )
-            return recovered, calls, False
+            return recovered, calls, False, eligibility
+        # The SENT transaction itself may have crossed a boundary. Once SENT
+        # is durable we cannot retry a mutation; retain explicit quarantine.
+        sent_at = self._clock()
+        eligibility = self._unsent_entry_review(
+            plan, gates, approval, observation, context_at, sent_at, regular_session_close_at,
+        )
+        if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
+            execution = self._quarantine_unsent_entry(plan, execution, sent_at)
+            return execution, 0, False, eligibility
+        now = sent_at
         try:
             order = self._broker.submit_order(request)
         except AlpacaPaperAmbiguousSubmission:
@@ -642,7 +690,7 @@ class PaperExecutionWorkflow:
                 dispatches=dispatches,
                 now=now,
             )
-            return reconciled, 1 + calls, True
+            return reconciled, 1 + calls, True, eligibility
         except AlpacaPaperError:
             self._journal.record_dispatch_outcome(
                 dispatch_id=prepared.dispatch_id,
@@ -657,7 +705,7 @@ class PaperExecutionWorkflow:
                 broker_order=None,
                 recorded_at=now,
             )
-            return transition.execution, 1, True
+            return transition.execution, 1, True, eligibility
 
         self._journal.record_dispatch_outcome(
             dispatch_id=prepared.dispatch_id,
@@ -678,7 +726,36 @@ class PaperExecutionWorkflow:
             dispatches=dispatches,
             now=now,
         )
-        return execution, 1 + calls, True
+        return execution, 1 + calls, True, eligibility
+
+    def _quarantine_unsent_entry(
+        self, plan: PaperTradePlan, execution: PaperExecution, now: datetime,
+    ) -> PaperExecution:
+        transition = quarantine_execution(execution, "ENTRY_DISPATCH_REVALIDATION_FAILED")
+        self._journal.journal_transition(
+            plan=plan, transition=transition, broker_order=None, recorded_at=now,
+        )
+        return transition.execution
+
+    @staticmethod
+    def _unsent_entry_review(
+        plan: PaperTradePlan, gates: PaperExecutionGates, approval: ExecutionApproval,
+        observation: ActivationObservation | None, cycle_at: datetime, now: datetime,
+        close_at: datetime | None,
+    ) -> EligibilityReview:
+        if not timedelta(0) <= now - cycle_at <= timedelta(seconds=60):
+            return EligibilityReview(EligibilityOutcome.WAIT, ("DISPATCH_CONTEXT_STALE",), ())
+        if observation is not None and close_at is not None:
+            observation = replace(
+                observation,
+                regular_session_open=observation.regular_session_open and now < close_at,
+            )
+        # Inspect a pristine view only. The persisted submit-once identity and
+        # durable attempt remain consumed, including on wait or quarantine.
+        return check_plan_eligibility(
+            plan=plan, execution=new_paper_execution(plan), gates=gates, approval=approval,
+            observation=observation, now=now,
+        )
 
     def _lookup_entry_after_sent(
         self,

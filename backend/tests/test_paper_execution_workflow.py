@@ -4,6 +4,8 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
 from swing_trading_assistant.brokers import (
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperError,
@@ -317,6 +319,7 @@ def _workflow(
         journal=journal,
         quote_source=FakeQuoteSource(events, symbol=symbol),
         broker=broker,
+        clock=lambda: NOW,
     )
     return workflow, journal, broker
 
@@ -514,6 +517,7 @@ def test_worker_recovers_persisted_sent_entry_with_lookup_only() -> None:
         plan=plan,
         execution=execution,
         dispatches=(dispatch,),
+        regular_session_open=True,
         gates=_open_gates(),
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
         now=NOW,
@@ -558,6 +562,7 @@ def test_worker_may_send_genuinely_pending_entry_once_after_sent_boundary() -> N
         plan=plan,
         execution=execution,
         dispatches=(dispatch,),
+        regular_session_open=True,
         gates=_open_gates(),
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
         now=NOW,
@@ -601,6 +606,7 @@ def test_pending_recovery_respects_current_kill_switch_without_broker_side_effec
         plan=plan,
         execution=execution,
         dispatches=(dispatch,),
+        regular_session_open=True,
         gates=_open_gates(kill_switch_engaged=True),
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
         now=NOW,
@@ -979,3 +985,103 @@ def test_protection_rejection_quarantines_but_still_cancels_entry_remainder() ->
     assert result.execution.state is PaperExecutionState.QUARANTINED
     assert result.execution.risk_increase_frozen
     assert "PROTECTIVE_SUBMISSION_REJECTED" in result.execution.discrepancy_codes
+
+
+@pytest.mark.parametrize('at,closed,expected', [
+    ('2025-03-10T19:50:00+00:00', False, PaperExecutionState.SUBMISSION_PENDING),
+    ('2025-03-11T13:35:00+00:00', False, PaperExecutionState.SUBMISSION_PENDING),
+    ('2025-03-11T19:45:00+00:00', False, PaperExecutionState.QUARANTINED),
+    ('2025-03-10T17:00:00+00:00', True, PaperExecutionState.SUBMISSION_PENDING),
+])
+def test_ps_065_never_sent_recovery_rechecks_daily_window_expiry_and_exchange_close(
+    monkeypatch, at, closed, expected,
+):
+    monkeypatch.setitem(globals(), 'NOW', datetime.fromisoformat(at))
+    plan = _plan()
+    execution = replace(new_paper_execution(plan), state=PaperExecutionState.SUBMISSION_PENDING,
+                        submission_requested=True)
+    command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY, f'paper-entry:{plan.decision_hash}', plan.quantity,
+        maximum_limit_price=plan.maximum_entry, order_type='LIMIT', time_in_force='DAY',
+    )
+    dispatch = JournaledDispatch('pending', command, True, True, True, True)
+    events = []
+    workflow, _, broker = _workflow(events)
+    result = workflow.recover_entry_dispatches(
+        plan=plan, execution=execution, dispatches=(dispatch,), gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True, regular_session_close_at=NOW if closed else None,
+    )
+    assert not broker.submissions
+    assert not any(event.startswith('journal:sent:') for event in events)
+    assert result.execution.state is expected
+    if expected is PaperExecutionState.QUARANTINED:
+        # A later price/time reversal cannot resurrect a consumed invalid intent.
+        monkeypatch.setitem(globals(), 'NOW', datetime(2025, 3, 11, 14, tzinfo=UTC))
+        workflow.recover_entry_dispatches(
+            plan=plan, execution=result.execution, dispatches=(dispatch,), gates=_open_gates(),
+            approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+            regular_session_open=True,
+        )
+        assert not broker.submissions
+
+
+@pytest.mark.parametrize('stage', ['prepared', 'sent'])
+@pytest.mark.parametrize('boundary', ['daily', 'early_close', 'freshness'])
+def test_dispatch_revalidates_after_database_work_without_future_health(
+    monkeypatch, stage, boundary,
+):
+    at = datetime(2025, 3, 10, 19, 44, 59, tzinfo=UTC)
+    if boundary == 'early_close':
+        at = at.replace(hour=16, minute=59)
+    if boundary == 'freshness':
+        at = at.replace(hour=14, minute=0)
+    monkeypatch.setitem(globals(), 'NOW', at)
+    current = [at]
+    events = []
+    workflow, journal, broker = _workflow(events)
+    workflow._clock = lambda: current[0]
+    method = 'prepare_entry_submission' if stage == 'prepared' else 'mark_dispatch_sent'
+    original = getattr(journal, method)
+
+    def delayed(**kwargs):
+        result = original(**kwargs)
+        current[0] += timedelta(seconds=6 if boundary == 'freshness' else 2)
+        return result
+
+    monkeypatch.setattr(journal, method, delayed)
+    result = workflow.activate(
+        plan=_plan(), execution=new_paper_execution(_plan()), gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=at,
+        regular_session_open=True,
+        regular_session_close_at=at + timedelta(seconds=1) if boundary == 'early_close' else None,
+    )
+    assert not broker.submissions
+    assert not result.entry_submission_attempted
+    assert result.execution.state is (
+        PaperExecutionState.QUARANTINED
+        if stage == 'sent' else PaperExecutionState.SUBMISSION_PENDING
+    )
+
+
+@pytest.mark.parametrize('delay', [0, 2])
+def test_dispatch_keeps_original_checkpoint_age_across_sent_transaction(monkeypatch, delay):
+    events = []
+    workflow, journal, broker = _workflow(events)
+    current = [NOW]
+    workflow._clock = lambda: current[0]
+    original = journal.mark_dispatch_sent
+
+    def delayed(**kwargs):
+        result = original(**kwargs)
+        current[0] += timedelta(seconds=delay)
+        return result
+
+    monkeypatch.setattr(journal, 'mark_dispatch_sent', delayed)
+    workflow.activate(
+        plan=_plan(), execution=new_paper_execution(_plan()), gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+        context_observed_at=NOW - timedelta(seconds=61 if delay == 0 else 59),
+    )
+    assert not broker.submissions

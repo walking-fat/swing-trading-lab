@@ -483,7 +483,12 @@ def test_reopening_requires_fresh_market_data_again(monkeypatch: pytest.MonkeyPa
     broker, market = Broker(plan), Market()
     open_at = datetime(2026, 9, 3, 13, 30, tzinfo=UTC)
     monkeypatch.setattr(broker, "clock", lambda: {"is_open": True})
-    assert _source(broker, market, Events(), clock=lambda: open_at).facts_for_exit(
+    events = Events()
+    events.daily_results = (*events.daily_results, {
+        "t": int(datetime(2026, 9, 2, 4, tzinfo=UTC).timestamp() * 1000),
+        "o": 102, "h": 106, "l": 101, "c": 104, "v": 100001,
+    })
+    assert _source(broker, market, events, clock=lambda: open_at).facts_for_exit(
         plan=plan, exit=new_paper_exit(plan), now=open_at,
     ) is None
     assert market.calls == 1
@@ -1251,3 +1256,30 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
     assert isinstance(closed_facts, PaperExitClosedSessionFacts)
     assert markets[2].calls == events[2].daily_calls == earnings_clients[2].event_calls == 0
     third_runtime.close()
+
+
+def test_ps_066_cold_slow_fact_refresh_precedes_market_read_without_relaxing_freshness() -> None:
+    plan = _plan()
+    times = [NOW]
+
+    class SlowEvents(Events):
+        def daily_bars_response(self, symbol, start, end):
+            times[0] += timedelta(seconds=3)
+            return super().daily_bars_response(symbol, start, end)
+
+    class TimedMarket(Market):
+        def activation_snapshot(self, symbol):
+            self.snapshot = replace(
+                self.snapshot, quote_at=times[0] - timedelta(seconds=3),
+                trade_at=times[0] - timedelta(seconds=3),
+            )
+            return super().activation_snapshot(symbol)
+
+    market = TimedMarket()
+    facts = _source(Broker(plan), market, SlowEvents(), clock=lambda: times[0]).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    )
+    assert facts is not None
+    assert facts.observation.observed_at == NOW + timedelta(seconds=3)
+    assert facts.observation.last_trade_at == NOW
+    assert market.calls == 1

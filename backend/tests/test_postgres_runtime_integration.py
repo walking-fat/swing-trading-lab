@@ -479,9 +479,9 @@ def test_execution_starvation_assesses_promoted_authority_once_per_drought_episo
         {
             "session_date": session_date,
             "open_at": datetime.combine(session_date, datetime.min.time(), tzinfo=UTC)
-            + timedelta(hours=14, minutes=30),
+            + timedelta(hours=14, minutes=45),
             "close_at": datetime.combine(session_date, datetime.min.time(), tzinfo=UTC)
-            + timedelta(hours=14, minutes=35),
+            + timedelta(hours=14, minutes=50),
             "ingested_at": datetime(2110, 1, 1, tzinfo=UTC),
         }
         for session_date in session_dates
@@ -688,8 +688,23 @@ def test_execution_starvation_assesses_promoted_authority_once_per_drought_episo
             label="11111111111111111111",
             occurred_at=datetime(2110, 1, 1, tzinfo=UTC),
         )
-        assessor = PostgresExecutionStarvationAssessor(factory)
         day10_assessed_at = market_rows[9]["close_at"] + timedelta(minutes=15)
+        # PS-065: the old fixture's 09:30–09:35 session has no daily entry
+        # intersection and must never count as healthy execution coverage.
+        with connection.begin_nested() as empty_window:
+            connection.execute(text(
+                "UPDATE market_sessions SET open_at=open_at-interval '15 minutes', "
+                "close_at=close_at-interval '15 minutes' "
+                "WHERE session_date BETWEEN :first AND :last"
+            ), {"first": session_dates[0], "last": session_dates[-1]})
+            empty_assessor = PostgresExecutionStarvationAssessor(factory)
+            assert empty_assessor.assess_and_persist(as_of=day10_assessed_at) == 2
+            assert set(connection.execute(text(
+                "SELECT status FROM paper_execution_starvation_assessments "
+                "WHERE strategy_version_id=:id"
+            ), {"id": first_version_id}).scalars()) == {"NOT_ASSESSABLE"}
+            empty_window.rollback()
+        assessor = PostgresExecutionStarvationAssessor(factory)
         assert assessor.assess_and_persist(as_of=day10_assessed_at) == 2
         first_rows = connection.execute(
             text(

@@ -90,6 +90,10 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
         assert claimable.decision_hash == decision_hash
         assert rows[0]["checkpoint_portfolio_id"] == portfolio_id
 
+    _assert_daily_entry_sql_windows(database_factory, claimable.paper_trade_plan, {
+        "known": known.snapshot_hash, "opened": opened.snapshot_hash,
+        "commitment": commitment.snapshot_hash, "semantic": semantic_hash,
+    })
     repository = PostgresPaperExecutionRepository(database_factory)
     request = dict(
         decision_hash=decision_hash, checkpoint_id=checkpoint["id"],
@@ -203,3 +207,55 @@ def _assert_postgres_filled_entry_reconciliation(factory, plan, portfolio_id, no
     assert known.complete, known.discrepancy_codes
     assert known.client_order_ids == (order.client_order_id,)
     assert known.identities[0].filled_quantity == plan.quantity
+
+
+def _assert_daily_entry_sql_windows(factory, plan, hashes):
+    """Current planner artifacts + fresh checkpoints: only the window gate differs."""
+    from zoneinfo import ZoneInfo
+
+    local = plan.valid_from.astimezone(ZoneInfo("America/New_York"))
+    second = plan.expires_at.astimezone(ZoneInfo("America/New_York"))
+    for at, calendar_change, eligible in (
+        (local.replace(hour=15, minute=44, second=59), None, True),
+        (local.replace(hour=15, minute=45), None, False),
+        (local.replace(hour=15, minute=50), None, False),
+        (second.replace(hour=9, minute=35), None, False),
+        (second.replace(hour=9, minute=45), None, True),
+        (local.replace(hour=13, minute=0), "early_close", False),
+        (local.replace(hour=12, minute=59, second=59), "early_close", True),
+        (second.replace(hour=10, minute=0), "missing", False),
+    ):
+        with factory() as session:
+            # Each independent fixture mutation is discarded, not committed.
+            transaction = session.begin_nested()
+            try:
+                _seed_checkpoint(session, at, claim_hashes=hashes)
+                checkpoint_id = session.execute(text(
+                    "SELECT id FROM paper_broker_checkpoints WHERE broker_observed_at=:now"
+                ), {"now": at}).scalar_one()
+                if calendar_change == "early_close":
+                    session.execute(text(
+                        "UPDATE market_sessions SET close_at=:close WHERE session_date=:day"
+                    ), {"day": at.date(), "close": at.replace(hour=13, minute=0, second=0)})
+                elif calendar_change == "missing":
+                    session.execute(text(
+                        "DELETE FROM market_sessions WHERE session_date=:day"
+                    ), {"day": at.date()})
+                params = {
+                    "now": at, "reconciliation_fresh_after": at - timedelta(seconds=60),
+                    "decision_hash": plan.decision_hash, "checkpoint_id": checkpoint_id,
+                    "known_terminal_recent_orders_snapshot_hash": hashes["known"],
+                    "known_open_orders_snapshot_hash": hashes["opened"],
+                    "portfolio_commitment_snapshot_hash": hashes["commitment"],
+                    "recent_order_semantic_snapshot_hash": hashes["semantic"], "limit": 24,
+                }
+                for sql in (LIST_CLAIMABLE_ENTRY_PLANS_SQL, CLAIM_TRIGGERED_ENTRY_PLAN_SQL):
+                    # Negative control reproduces the installed SQL: the same
+                    # otherwise-eligible real plan passes when this gate is absent.
+                    begin = sql.index("  AND EXISTS (\n    SELECT 1 FROM market_sessions")
+                    finish = sql.index("  AND NOT EXISTS", begin)
+                    old_sql = sql[:begin] + sql[finish:]
+                    assert len(session.execute(text(old_sql), params).all()) == 1
+                    assert bool(session.execute(text(sql), params).all()) is eligible
+            finally:
+                transaction.rollback()
