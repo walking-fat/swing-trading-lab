@@ -375,6 +375,7 @@ class PaperExecutionWorkflow:
         activation_observation: ActivationObservation | None = None,
         regular_session_close_at: datetime | None = None,
         context_observed_at: datetime | None = None,
+        portfolio_entry_valid_until: datetime | None = None,
     ) -> PaperExecutionWorkflowResult:
         observation = activation_observation
         eligibility = check_plan_eligibility(
@@ -428,6 +429,7 @@ class PaperExecutionWorkflow:
                     prepared=prepared, now=context_observed_at or now,
                     gates=gates, approval=approval,
                     observation=observation, regular_session_close_at=regular_session_close_at,
+                    portfolio_entry_valid_until=portfolio_entry_valid_until,
                 )
             elif prepared.requires_lookup:
                 execution, broker_calls = self._lookup_entry_after_sent(
@@ -499,6 +501,7 @@ class PaperExecutionWorkflow:
         regular_session_open: bool = False,
         regular_session_close_at: datetime | None = None,
         context_observed_at: datetime | None = None,
+        portfolio_entry_valid_until: datetime | None = None,
     ) -> PaperExecutionWorkflowResult:
         """Resume durable entry-lifecycle work without replaying sent mutations."""
         eligibility = check_plan_eligibility(
@@ -571,6 +574,7 @@ class PaperExecutionWorkflow:
                     prepared=dispatch, now=context_observed_at or now,
                     gates=gates, approval=approval,
                     observation=observation, regular_session_close_at=regular_session_close_at,
+                    portfolio_entry_valid_until=portfolio_entry_valid_until,
                 )
             else:
                 broker_calls = 0
@@ -621,11 +625,13 @@ class PaperExecutionWorkflow:
         approval: ExecutionApproval,
         observation: ActivationObservation | None,
         regular_session_close_at: datetime | None,
+        portfolio_entry_valid_until: datetime | None = None,
     ) -> tuple[PaperExecution, int, bool, EligibilityReview]:
         context_at = now
         dispatch_at = self._clock()
         eligibility = self._unsent_entry_review(
             plan, gates, approval, observation, now, dispatch_at, regular_session_close_at,
+            portfolio_entry_valid_until,
         )
         if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
             if eligibility.outcome is EligibilityOutcome.CANCEL_PERMANENTLY:
@@ -663,6 +669,7 @@ class PaperExecutionWorkflow:
         sent_at = self._clock()
         eligibility = self._unsent_entry_review(
             plan, gates, approval, observation, context_at, sent_at, regular_session_close_at,
+            portfolio_entry_valid_until,
         )
         if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
             execution = self._quarantine_unsent_entry(plan, execution, sent_at)
@@ -741,8 +748,16 @@ class PaperExecutionWorkflow:
     def _unsent_entry_review(
         plan: PaperTradePlan, gates: PaperExecutionGates, approval: ExecutionApproval,
         observation: ActivationObservation | None, cycle_at: datetime, now: datetime,
-        close_at: datetime | None,
+        close_at: datetime | None, portfolio_entry_valid_until: datetime | None = None,
     ) -> EligibilityReview:
+        if portfolio_entry_valid_until is not None and (
+            portfolio_entry_valid_until.tzinfo is None
+            or portfolio_entry_valid_until.utcoffset() is None
+            or not cycle_at <= now < portfolio_entry_valid_until
+        ):
+            return EligibilityReview(
+                EligibilityOutcome.WAIT, ("PROTECTED_EXIT_DEGRADATION_EXPIRED",), (),
+            )
         if not timedelta(0) <= now - cycle_at <= timedelta(seconds=60):
             return EligibilityReview(EligibilityOutcome.WAIT, ("DISPATCH_CONTEXT_STALE",), ())
         if observation is not None and close_at is not None:

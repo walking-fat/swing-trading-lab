@@ -941,7 +941,7 @@ def test_exit_source_caches_slow_facts_but_keeps_market_reads_fresh() -> None:
     market = Market()
     events = Events()
     later = NOW + timedelta(seconds=30)
-    receive_times = iter((NOW, NOW, later, later))
+    receive_times = iter((NOW, NOW, NOW, later, later, later))
     source = _source(broker, market, events, clock=lambda: next(receive_times))
     exit = new_paper_exit(plan)
 
@@ -970,7 +970,7 @@ def test_exit_source_refreshes_slow_facts_at_event_decision_boundary() -> None:
     exit = new_paper_exit(plan)
     before = datetime(2026, 9, 2, 19, 44, 59, tzinfo=UTC)
     boundary = before + timedelta(seconds=1)
-    receive_times = iter((before, before, boundary, boundary))
+    receive_times = iter((before, before, before, boundary, boundary, boundary))
     source = _source(broker, market, events, clock=lambda: next(receive_times))
     market.snapshot = replace(
         market.snapshot,
@@ -1011,7 +1011,9 @@ def test_exit_source_refreshes_at_new_complete_close_and_never_uses_expired_cach
     before = datetime(2026, 9, 2, 20, 19, 59, tzinfo=UTC)
     boundary = before + timedelta(seconds=1)
     expired = boundary + timedelta(minutes=5)
-    receive_times = iter((before, before, boundary, boundary, expired, expired))
+    receive_times = iter((
+        before, before, before, boundary, boundary, boundary, expired, expired, expired,
+    ))
     source = _source(broker, market, events, clock=lambda: next(receive_times))
     market.snapshot = replace(
         market.snapshot,
@@ -1123,7 +1125,7 @@ def test_ps_031_default_factory_reuses_only_slow_facts_across_runtime_lifetimes(
 ) -> None:
     plan = _plan()
     later = NOW + timedelta(seconds=30)
-    receive_times = iter((NOW, NOW, later, later))
+    receive_times = iter((NOW, NOW, NOW, later, later, later))
     monkeypatch.setattr(observation_module, "_utc_now", lambda: next(receive_times))
     brokers: list[Broker] = []
     markets: list[Market] = []
@@ -1283,3 +1285,46 @@ def test_ps_066_cold_slow_fact_refresh_precedes_market_read_without_relaxing_fre
     assert facts.observation.observed_at == NOW + timedelta(seconds=3)
     assert facts.observation.last_trade_at == NOW
     assert market.calls == 1
+
+
+@pytest.mark.parametrize('failure', [None, 'quote_stale', 'bad_conditions', 'unknown_feed',
+                                    'trade_future', 'trade_too_old', 'event_unknown'])
+def test_ps_069_collector_preserves_stale_trade_without_fabricating_freshness(failure):
+    from swing_trading_assistant.execution import apply_exit_observation
+    from swing_trading_assistant.worker import PaperExitDegradedFacts
+
+    plan = _plan()
+    broker, market, events = Broker(plan), Market(), Events()
+    fresh = _source(broker, market, events).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    )
+    assert fresh is not None
+    exit = apply_exit_observation(new_paper_exit(plan), plan, fresh.observation).exit
+    assert exit.phase is PaperExitPhase.INITIAL_PROTECTION
+    at = NOW + timedelta(seconds=1)
+    trade_at = at - timedelta(seconds=10)
+    market.snapshot = replace(market.snapshot, quote_at=at, trade_at=trade_at)
+    if failure == 'quote_stale':
+        market.snapshot = replace(market.snapshot, quote_at=at - timedelta(seconds=6))
+    elif failure == 'bad_conditions':
+        market.snapshot = replace(market.snapshot, trade_conditions=('',))
+    elif failure == 'unknown_feed':
+        market.snapshot = replace(market.snapshot, feed='unknown')
+    elif failure == 'trade_future':
+        market.snapshot = replace(market.snapshot, trade_at=at + timedelta(seconds=1))
+    elif failure == 'trade_too_old':
+        market.snapshot = replace(market.snapshot, trade_at=at - timedelta(seconds=61))
+    elif failure == 'event_unknown':
+        events.earnings_events = lambda *args, **kwargs: None
+    facts = _source(broker, market, events, clock=lambda: at).facts_for_exit(
+        plan=plan, exit=exit, now=at,
+    )
+    if failure:
+        assert facts is None
+    else:
+        assert isinstance(facts, PaperExitDegradedFacts)
+        assert facts.observation.last_trade_at == trade_at
+        assert not facts.observation.market_snapshot_current
+        assert facts.observation.confirmed_protective_quantity == 4
+        assert facts.observation.confirmed_stop == Decimal('94')
+        assert exit.last_observed_at == NOW

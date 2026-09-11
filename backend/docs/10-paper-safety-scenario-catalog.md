@@ -96,6 +96,8 @@ no implementation path in this milestone.
 
 | PS-068 | P1 | Valid Alpaca partial-fill activity history is rejected, preventing exit reconciliation and blocking later entries | Accept the documented fill and partial_fill activity types; retain exact per-execution quantities, cumulative/remaining reconciliation, identity, history and malformed-payload rejection | `tests/test_alpaca_reconciliation_reads.py::AlpacaReconciliationReadsTest::test_partial_fill_history_preserves_each_execution_without_double_counting`, `tests/test_alpaca_reconciliation_reads.py::AlpacaReconciliationReadsTest::test_partial_fill_support_still_rejects_invalid_activity_fields` |
 
+| PS-069 | P0 | Stale trade data on a protected holding blocks unrelated entries, or an exception bypasses protection/mandatory exits or outlives its evidence | Permit only canonical initial protection with exact broker/fill/stop proof, no obligations or pending actions, fresh bounded quotes, and original sixty-second trade/full-observation budgets; carry the earliest expiry through claim and pre/post-SENT dispatch without resetting durable full evidence | `tests/test_protected_exit_degradation.py`, `tests/test_paper_exit_observation.py::test_ps_069_collector_preserves_stale_trade_without_fabricating_freshness`, `tests/test_paper_execution_workflow.py::test_ps_069_protected_exit_deadline_survives_prepared_and_sent_delays` |
+
 ## Adding or changing strategy logic
 
 For every change:

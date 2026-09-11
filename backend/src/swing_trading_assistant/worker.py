@@ -24,6 +24,7 @@ from swing_trading_assistant.execution import (
     ApprovalStatus,
     CommandKind,
     EntryFillFact,
+    EntryIntentStatus,
     ExecutionApproval,
     ExitObservation,
     PaperExecution,
@@ -36,6 +37,9 @@ from swing_trading_assistant.execution import (
     new_paper_exit,
 )
 from swing_trading_assistant.execution.paper_exit import (
+    _entry_metrics,
+    _observation_codes,
+    _time_exit_due,
     initial_protection_pending,
     initial_protection_quarantine,
 )
@@ -53,6 +57,7 @@ from swing_trading_assistant.workflows.paper_exit_application import (
     PaperExitApplicationGates,
     PaperExitApplicationResult,
     PaperExitBrokerSnapshot,
+    _initial_protection_recovery_codes,
 )
 
 DEFAULT_POLL_SECONDS = 30.0
@@ -284,6 +289,18 @@ class PaperExitCycleFacts:
 
 
 @dataclass(frozen=True, slots=True)
+class PaperExitDegradedFacts(PaperExitCycleFacts):
+    """Verified protection with stale trade data; never an executable exit observation."""
+
+    quote_at: datetime
+    bid: Decimal
+    ask: Decimal
+    facts_started_at: datetime
+    events_valid_until: datetime
+    session_close_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class PaperExitClosedSessionFacts:
     """Fresh broker-only assessment; deliberately contains no current market claim."""
 
@@ -310,6 +327,8 @@ class PaperExitSupervisorResult:
     owned_plan_decision_hashes: tuple[str, ...] = ()
     unstable_plan_decision_hashes: tuple[str, ...] = ()
     clean_entry_placeholder_hashes: tuple[str, ...] = ()
+    entry_valid_until: datetime | None = None
+    degraded_symbols: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -385,6 +404,7 @@ class WorkerCycleReport:
     exit_states: tuple[str, ...] = ()
     exit_application_statuses: tuple[str, ...] = ()
     exit_broker_calls: int = 0
+    degraded_exit_symbols: tuple[str, ...] = ()
 
 
 class PlanOnlyRunner(Protocol):
@@ -504,6 +524,7 @@ class PaperExecutionRunner(Protocol):
         activation_observation: ActivationObservation,
         regular_session_close_at: datetime | None = None,
         context_observed_at: datetime | None = None,
+        portfolio_entry_valid_until: datetime | None = None,
     ) -> PaperExecutionWorkflowResult: ...
 
     def reconcile(
@@ -528,6 +549,7 @@ class PaperExecutionRunner(Protocol):
         regular_session_open: bool = False,
         regular_session_close_at: datetime | None = None,
         context_observed_at: datetime | None = None,
+        portfolio_entry_valid_until: datetime | None = None,
     ) -> PaperExecutionWorkflowResult: ...
 
 
@@ -581,7 +603,8 @@ def worker_mode(settings: Settings) -> WorkerMode:
 
 
 def run_worker_cycle(
-    *, settings: Settings, factory: WorkerRuntimeFactory, now: datetime
+    *, settings: Settings, factory: WorkerRuntimeFactory, now: datetime,
+    clock: Callable[[], datetime] | None = None,
 ) -> WorkerCycleReport:
     """Run exactly one cycle and convert runtime failures to a sanitized report."""
     try:
@@ -596,7 +619,7 @@ def run_worker_cycle(
             order_submission_enabled=settings.paper_order_submission_enabled,
         )
         try:
-            report = _run_paper_cycle(runtime, settings, now)
+            report = _run_paper_cycle(runtime, settings, now, clock or (lambda: datetime.now(UTC)))
             if runtime.diagnostic_reason_codes is not None:
                 report = replace(
                     report,
@@ -653,7 +676,8 @@ def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> W
 
 
 def _run_paper_cycle(
-    runtime: PaperWorkerRuntime, settings: Settings, now: datetime
+    runtime: PaperWorkerRuntime, settings: Settings, now: datetime,
+    clock: Callable[[], datetime],
 ) -> WorkerCycleReport:
     if not runtime.safety.safe_for_recovery:
         return _report(
@@ -770,6 +794,7 @@ def _run_paper_cycle(
                     regular_session_open=recovery_preflight.market_session_open,
                     regular_session_close_at=recovery_preflight.market_session_close_at,
                     context_observed_at=recovery_preflight.broker_observed_at,
+                    portfolio_entry_valid_until=exit_result.entry_valid_until,
                     gates=_execution_gates(settings, recovery_preflight),
                     approval=approval,
                     now=now,
@@ -903,6 +928,13 @@ def _run_paper_cycle(
             ),
             exit_result,
         )
+    if exit_result.entry_valid_until is not None:
+        claim_at = clock()
+        if not now <= claim_at < exit_result.entry_valid_until:
+            return _with_exit_result(
+                _report(WorkerMode.PAPER, WorkerCycleStatus.BLOCKED,
+                        ("PROTECTED_EXIT_DEGRADATION_EXPIRED",)), exit_result,
+            )
     claimed = runtime.claims.claim_next(
         now=now,
         submission_enabled=settings.paper_order_submission_enabled,
@@ -996,6 +1028,7 @@ def _run_paper_cycle(
         activation_observation=observation,
         regular_session_close_at=preflight.market_session_close_at,
         context_observed_at=preflight.broker_observed_at,
+        portfolio_entry_valid_until=exit_result.entry_valid_until,
     )
     return _with_exit_result(
         WorkerCycleReport(
@@ -1050,6 +1083,8 @@ def _run_exit_supervision(
     all_stable = True
     stable_plans: set[str] = set()
     clean_placeholders: set[str] = set()
+    degraded_symbols: list[str] = []
+    entry_deadlines: list[datetime] = []
     gates = PaperExitApplicationGates(
         provider_connectivity_enabled=settings.provider_connectivity_enabled,
         paper_order_submission_enabled=settings.paper_order_submission_enabled,
@@ -1072,6 +1107,26 @@ def _run_exit_supervision(
             all_stable = False
             statuses.append(ExitApplicationStatus.BLOCKED.value)
             codes.append("EXIT_FACTS_UNAVAILABLE")
+            continue
+        if isinstance(facts, PaperExitDegradedFacts):
+            deadline, degraded_codes = _degraded_exit_assessment(work, facts, now)
+            if not degraded_codes:
+                degraded_codes = application.record_broker_observations(
+                    broker_snapshot=facts.broker_snapshot,
+                    observed_at=facts.broker_snapshot.observed_at,
+                )
+            if degraded_codes or deadline is None:
+                all_stable = False
+                statuses.append(ExitApplicationStatus.BLOCKED.value)
+                codes.extend(degraded_codes or ("PROTECTED_EXIT_DEGRADATION_INVALID",))
+            else:
+                # Broker observations are journaled, but no exit lifecycle event is
+                # advanced. The durable last full observation bounds restart/replay.
+                statuses.append("DEGRADED")
+                stable_plans.add(work.plan.decision_hash)
+                degraded_symbols.append(work.plan.symbol)
+                entry_deadlines.append(deadline)
+                codes.append("PROTECTED_EXIT_TRADE_STALE")
             continue
         if isinstance(facts, PaperExitClosedSessionFacts):
             closed_codes = _closed_exit_assessment_codes(work, facts, now)
@@ -1182,6 +1237,8 @@ def _run_exit_supervision(
     return PaperExitSupervisorResult(
         recovered_exits=len(batch.work_items),
         stable=all_stable,
+        entry_valid_until=min(entry_deadlines) if entry_deadlines else None,
+        degraded_symbols=tuple(degraded_symbols),
         unstable_plan_decision_hashes=tuple(
             work.plan.decision_hash for work in batch.work_items
             if work.plan.decision_hash not in stable_plans
@@ -1204,6 +1261,108 @@ def _clean_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
     return exit.last_broker_position_quantity in (None, 0) and replace(
         exit, last_observed_at=None, last_broker_position_quantity=None,
     ) == new_paper_exit(plan)
+
+
+def _degraded_exit_assessment(
+    work: PaperExitRecoveryWork, facts: PaperExitDegradedFacts, now: datetime,
+) -> tuple[datetime | None, tuple[str, ...]]:
+    """PS-069: bounded Paper-only exception; no stale-price exit authority."""
+    o, snapshot, exit, plan = facts.observation, facts.broker_snapshot, work.exit, work.plan
+    invalid = (None, ("PROTECTED_EXIT_DEGRADATION_INVALID",))
+    # Preserve every ordinary observation invariant except the two explicit
+    # stale-market flags. Future/invalid trades are rejected separately below.
+    if set(_observation_codes(exit, plan, o)) != {"MARKET_SNAPSHOT_STALE", "LAST_TRADE_STALE"}:
+        return invalid
+    if exit.last_observed_at is None or not o.entry_fills:
+        return invalid
+    actual, risk, target = _entry_metrics(plan, o.entry_fills)
+    quantity = sum(fill.quantity for fill in o.entry_fills)
+    canonical = replace(
+        new_paper_exit(plan), phase=PaperExitPhase.INITIAL_PROTECTION,
+        frozen_entry_fills=o.entry_fills, frozen_entry_quantity=quantity,
+        frozen_entry_notional=sum((f.price * f.quantity for f in o.entry_fills), Decimal(0)),
+        actual_entry=actual, initial_risk=risk, first_target=target,
+        previous_confirmed_stop=plan.initial_stop,
+        last_broker_position_quantity=quantity, last_observed_at=exit.last_observed_at,
+    )
+    if (
+        plan.portfolio != "CHAMPION_PAPER" or exit != canonical or target is None
+        or quantity != plan.quantity or o.entry_intent_status is not EntryIntentStatus.FILLED
+        or work.transition.commands or work.transition.discrepancy_codes or work.dispatches
+        or o.entry_fills != exit.frozen_entry_fills
+        or o.emergency_exit_required or o.mandatory_event_exit_due or _time_exit_due(o)
+        or o.protective_triggered_or_filled or not o.regular_session_open
+        or o.confirmed_stop != plan.initial_stop or o.confirmed_protective_quantity != quantity
+        or snapshot.position_quantity != quantity
+        or snapshot.aggregate_open_sell_quantity != quantity
+        or snapshot.available_long_quantity != 0
+        or o.first_reduction_filled_quantity or o.first_reduction_client_order_id is not None
+        or o.runner_stop_client_order_id is not None or o.full_exit_client_order_id is not None
+    ):
+        return invalid
+    # This branch does not enter the exit application, so independently repeat
+    # the concrete broker proof rather than trusting observation summary flags.
+    from swing_trading_assistant.brokers import PaperOrderSide
+    from swing_trading_assistant.paper_exit_observation import (
+        _valid_entry_order,
+        _validated_order_fills,
+    )
+    snapshot_codes = _initial_protection_recovery_codes(plan, work.transition, snapshot)
+    if snapshot_codes:
+        return None, tuple(snapshot_codes)
+    entry = snapshot.entry_order
+    if (
+        entry is None or not _valid_entry_order(plan, entry) or entry.status != "filled"
+        or entry not in snapshot.recent_orders
+        or any(stop not in snapshot.recent_orders for stop in snapshot.protective_orders)
+        or any(fill.broker_order_id != entry.broker_order_id for fill in snapshot.recent_fills)
+        or _validated_order_fills(
+            entry, list(snapshot.recent_fills), expected_side=PaperOrderSide.BUY,
+        ) is None
+        or work.previous_exit.setup_key != exit.setup_key
+        or work.previous_exit.plan_decision_hash != exit.plan_decision_hash
+        or work.previous_exit.entry_client_order_id != exit.entry_client_order_id
+        or work.previous_exit.symbol != exit.symbol or work.previous_exit.discrepancy_codes
+        or work.previous_exit.phase not in {
+            PaperExitPhase.AWAITING_ENTRY_TERMINAL, PaperExitPhase.INITIAL_PROTECTION,
+        }
+        or (work.previous_exit.frozen_entry_fills
+            and work.previous_exit.frozen_entry_fills != exit.frozen_entry_fills)
+        or (work.previous_exit.last_observed_at is not None
+            and work.previous_exit.last_observed_at > exit.last_observed_at)
+    ):
+        return invalid
+    timestamps = (facts.quote_at, facts.facts_started_at, facts.events_valid_until,
+                  facts.session_close_at, exit.last_observed_at)
+    if any(t.tzinfo is None or t.utcoffset() is None for t in timestamps):
+        return invalid
+    if (
+        not now <= facts.facts_started_at <= o.observed_at
+        or not timedelta(0) <= o.observed_at - facts.facts_started_at <= MAX_EXIT_FACT_AGE
+        or not timedelta(0) <= o.observed_at - facts.quote_at <= MAX_EXIT_FACT_AGE
+        or not MAX_EXIT_FACT_AGE < o.observed_at - o.last_trade_at <= timedelta(seconds=60)
+        or not timedelta(0) < o.observed_at - exit.last_observed_at <= timedelta(seconds=60)
+        or not all(p.is_finite() and p > 0 for p in (facts.bid, facts.ask))
+        or not plan.initial_stop < facts.bid < facts.ask < target
+        or not plan.initial_stop < o.last_trade < target
+        or (facts.ask - facts.bid) / ((facts.ask + facts.bid) / 2) > Decimal("0.0025")
+    ):
+        return invalid
+    # Day ten's mandatory exit starts at15:45 NY, even if the exchange closes later.
+    from zoneinfo import ZoneInfo
+    local = o.observed_at.astimezone(ZoneInfo("America/New_York"))
+    time_boundary = local.replace(hour=15, minute=45, second=0, microsecond=0)
+    deadline = min(
+        facts.quote_at + MAX_EXIT_FACT_AGE,
+        facts.facts_started_at + MAX_EXIT_FACT_AGE,
+        o.last_trade_at + timedelta(seconds=60),
+        exit.last_observed_at + timedelta(seconds=60),
+        facts.events_valid_until, facts.session_close_at,
+        time_boundary if o.holding_day == 10 else facts.session_close_at,
+    )
+    if deadline <= o.observed_at:
+        return None, ("PROTECTED_EXIT_DEGRADATION_EXPIRED",)
+    return deadline, ()
 
 
 def _closed_exit_assessment_codes(
@@ -1330,6 +1489,8 @@ def _with_exit_result(
         exit_states=result.exit_states,
         exit_application_statuses=result.application_statuses,
         exit_broker_calls=result.broker_calls,
+        degraded_exit_symbols=result.degraded_symbols,
+        reason_codes=tuple(dict.fromkeys((*report.reason_codes, *result.reason_codes))),
     )
 
 

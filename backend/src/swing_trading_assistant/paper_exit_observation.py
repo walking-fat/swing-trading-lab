@@ -58,7 +58,11 @@ from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
     AlpacaMarketDataClient,
 )
-from swing_trading_assistant.worker import PaperExitClosedSessionFacts, PaperExitCycleFacts
+from swing_trading_assistant.worker import (
+    PaperExitClosedSessionFacts,
+    PaperExitCycleFacts,
+    PaperExitDegradedFacts,
+)
 from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
 
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -196,6 +200,7 @@ class PostgresPaperExitObservationSource:
         if not _local_identity_valid(plan, exit, now):
             return None
         started_at = monotonic()
+        facts_started_at = self._clock()
         try:
             emergency = self._emergency.emergency_exit_required(plan=plan, now=now)
             if emergency is None:
@@ -327,7 +332,7 @@ class PostgresPaperExitObservationSource:
                 not timedelta(0)
                 <= clock_elapsed
                 <= timedelta(seconds=_SNAPSHOT_ASSEMBLY_MAX_SECONDS)
-                or not _market_is_current(market, plan.symbol, received_at)
+                or not _quote_is_current(market, plan.symbol, received_at)
                 or not slow.refreshed_at <= received_at < slow.expires_at
                 or calendar_end
                 != received_at.astimezone(_NEW_YORK).date()
@@ -351,7 +356,7 @@ class PostgresPaperExitObservationSource:
             broker_observed_at=received_at,
             broker_snapshot_complete=True,
             event_snapshot_current=True,
-            market_snapshot_current=True,
+            market_snapshot_current=_market_is_current(market, plan.symbol, received_at),
             regular_session_open=regular_session_open,
             entry_client_order_id=exit.entry_client_order_id,
             entry_intent_status=broker_facts.entry_status,
@@ -391,6 +396,17 @@ class PostgresPaperExitObservationSource:
             recent_fills=broker_facts.recent_fills,
         )
         try:
+            if not observation.market_snapshot_current:
+                if exit.phase is not PaperExitPhase.INITIAL_PROTECTION:
+                    return None
+                close_at = next((session.close_at for session in slow.sessions
+                                 if session.open_at <= received_at < session.close_at), None)
+                if close_at is None:
+                    return None
+                return PaperExitDegradedFacts(
+                    observation, snapshot, market.quote_at, market.bid, market.ask,
+                    facts_started_at, slow.expires_at, close_at,
+                )
             return PaperExitCycleFacts(observation, snapshot)
         except ValueError:
             return None
@@ -952,6 +968,12 @@ def _first_reduction_id(plan: PaperTradePlan, exit: PaperExit) -> str | None:
 
 
 def _market_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: datetime) -> bool:
+    return _quote_is_current(snapshot, symbol, now) and (
+        timedelta(0) <= now - snapshot.trade_at <= _MARKET_MAX_AGE
+    )
+
+
+def _quote_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: datetime) -> bool:
     conditions = (*snapshot.quote_conditions, *snapshot.trade_conditions)
     return bool(
         snapshot.symbol == symbol
@@ -965,7 +987,7 @@ def _market_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: dat
         and all(isinstance(value, str) and bool(value) and value.isascii() for value in conditions)
         and all(_aware(value) for value in (snapshot.quote_at, snapshot.trade_at))
         and timedelta(0) <= now - snapshot.quote_at <= _MARKET_MAX_AGE
-        and timedelta(0) <= now - snapshot.trade_at <= _MARKET_MAX_AGE
+        and timedelta(0) <= now - snapshot.trade_at <= timedelta(seconds=60)
     )
 
 

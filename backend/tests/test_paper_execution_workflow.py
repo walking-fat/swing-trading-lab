@@ -24,7 +24,9 @@ from swing_trading_assistant.execution import (
     PaperExecutionState,
     ReconciliationReport,
     Transition,
+    check_plan_eligibility,
     new_paper_execution,
+    request_submission,
 )
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.persistence import (
@@ -1085,3 +1087,64 @@ def test_dispatch_keeps_original_checkpoint_age_across_sent_transaction(monkeypa
         context_observed_at=NOW - timedelta(seconds=61 if delay == 0 else 59),
     )
     assert not broker.submissions
+
+
+@pytest.mark.parametrize('recovery', [False, True])
+@pytest.mark.parametrize('stage', ['before', 'prepared', 'sent', 'unexpired'])
+def test_ps_069_protected_exit_deadline_survives_prepared_and_sent_delays(
+    monkeypatch, recovery, stage,
+):
+    events = []
+    workflow, journal, broker = _workflow(events)
+    current = [NOW]
+    workflow._clock = lambda: current[0]
+    deadline = NOW + timedelta(seconds=1)
+    if stage == 'before':
+        current[0] += timedelta(seconds=1)
+    elif stage in {'prepared', 'sent'}:
+        method = 'prepare_entry_submission' if stage == 'prepared' else 'mark_dispatch_sent'
+        original = getattr(journal, method)
+
+        def delayed(**kwargs):
+            result = original(**kwargs)
+            current[0] += timedelta(seconds=1)
+            return result
+
+        monkeypatch.setattr(journal, method, delayed)
+    plan = _plan()
+    broker.entry_order = _alpaca_order(new_paper_execution(plan))
+    if recovery:
+        execution = new_paper_execution(plan)
+        eligibility = check_plan_eligibility(
+            plan=plan, execution=execution, gates=_open_gates(),
+            approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+            observation=activation_observation_from_alpaca(
+                FakeQuoteSource(events).activation_snapshot(plan.symbol),
+                observed_at=NOW, regular_session_open=True,
+            ), now=NOW,
+        )
+        transition = request_submission(execution, plan, eligibility)
+        dispatch = journal.prepare_entry_submission(
+            plan=plan, execution=transition.execution,
+            command=transition.commands[0], prepared_at=NOW,
+        )
+        result = workflow.recover_entry_dispatches(
+            plan=plan, execution=transition.execution, dispatches=(dispatch,),
+            gates=_open_gates(), approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
+            now=NOW, regular_session_open=True, portfolio_entry_valid_until=deadline,
+        )
+    else:
+        result = workflow.activate(
+            plan=plan, execution=new_paper_execution(plan), gates=_open_gates(),
+            approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+            regular_session_open=True, portfolio_entry_valid_until=deadline,
+        )
+    if stage == 'unexpired':
+        assert result.entry_submission_attempted
+    else:
+        assert not result.entry_submission_attempted and not broker.submissions
+        assert 'PROTECTED_EXIT_DEGRADATION_EXPIRED' in result.eligibility.reasons
+        if stage == 'sent':
+            assert result.execution.state is PaperExecutionState.QUARANTINED
+        else:
+            assert not any(event.startswith('journal:sent:') for event in events)
