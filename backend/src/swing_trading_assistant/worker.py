@@ -22,6 +22,7 @@ from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution import (
     ActivationObservation,
     ApprovalStatus,
+    CommandKind,
     EntryFillFact,
     ExecutionApproval,
     ExitObservation,
@@ -307,6 +308,8 @@ class PaperExitSupervisorResult:
     application_statuses: tuple[str, ...] = ()
     broker_calls: int = 0
     owned_plan_decision_hashes: tuple[str, ...] = ()
+    unstable_plan_decision_hashes: tuple[str, ...] = ()
+    clean_entry_placeholder_hashes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +401,12 @@ class PaperRecoverySource(Protocol):
     """Hydrates nonterminal intents without creating a new intent."""
 
     def recoverable_work(self, *, now: datetime) -> PaperRecoveryBatch: ...
+
+
+class PaperEntryRecoveryPreflightRunner(Protocol):
+    def run_recovery_preflight(
+        self, *, plan: PaperTradePlan, now: datetime,
+    ) -> PaperCyclePreflight: ...
 
 
 class PaperExitRecoverySource(Protocol):
@@ -536,6 +545,7 @@ class PaperWorkerRuntime:
     safety: PaperRuntimeSafety = PaperRuntimeSafety()
     close_callback: Callable[[], None] | None = None
     diagnostic_reason_codes: Callable[[], tuple[str, ...]] | None = None
+    entry_recovery_preflight: PaperEntryRecoveryPreflightRunner | None = None
 
     def close(self) -> None:
         if self.close_callback is not None:
@@ -716,17 +726,51 @@ def _run_paper_cycle(
             exit_result,
         )
     recovery_results: list[PaperExecutionWorkflowResult] = []
+    recovery_preflight_codes: list[str] = []
     for work in work_items:
+        recovery_preflight = preflight
+        if any(
+            dispatch.command.kind is CommandKind.SUBMIT_ENTRY and dispatch.should_dispatch
+            for dispatch in work.recovery_dispatches
+        ):
+            recovery_preflight = PaperCyclePreflight(
+                reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",),
+            )
+            if runtime.entry_recovery_preflight is not None:
+                try:
+                    recovery_preflight = runtime.entry_recovery_preflight.run_recovery_preflight(
+                        plan=work.plan, now=now,
+                    )
+                except Exception:
+                    recovery_preflight = PaperCyclePreflight(
+                        reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",),
+                    )
+            if recovery_preflight.candidate_plan != work.plan:
+                recovery_preflight = PaperCyclePreflight(
+                    reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",),
+                )
+            if not exit_result.stable and (
+                not exit_result.unstable_plan_decision_hashes
+                or any(identity != work.plan.decision_hash
+                       for identity in exit_result.unstable_plan_decision_hashes)
+                or work.plan.decision_hash not in exit_result.clean_entry_placeholder_hashes
+            ):
+                recovery_preflight = replace(
+                    recovery_preflight, exposure_eligible=False,
+                    reason_codes=(*recovery_preflight.reason_codes,
+                                  "OTHER_EXIT_REQUIRES_ATTENTION"),
+                )
+            recovery_preflight_codes.extend(recovery_preflight.reason_codes)
         if work.recovery_dispatches:
             recovery_results.append(
                 runtime.execution_workflow.recover_entry_dispatches(
                     plan=work.plan,
                     execution=work.execution,
                     dispatches=work.recovery_dispatches,
-                    regular_session_open=preflight.market_session_open,
-                    regular_session_close_at=preflight.market_session_close_at,
-                    context_observed_at=preflight.broker_observed_at,
-                    gates=gates,
+                    regular_session_open=recovery_preflight.market_session_open,
+                    regular_session_close_at=recovery_preflight.market_session_close_at,
+                    context_observed_at=recovery_preflight.broker_observed_at,
+                    gates=_execution_gates(settings, recovery_preflight),
                     approval=approval,
                     now=now,
                 )
@@ -772,6 +816,7 @@ def _run_paper_cycle(
                                         else ("EXISTING_INTENT_REQUIRES_ATTENTION",)
                                     ),
                                     *exit_result.reason_codes,
+                                    *recovery_preflight_codes,
                                 )
                             )
                         )
@@ -1003,18 +1048,27 @@ def _run_exit_supervision(
     codes: list[str] = []
     broker_calls = 0
     all_stable = True
+    stable_plans: set[str] = set()
+    clean_placeholders: set[str] = set()
     gates = PaperExitApplicationGates(
         provider_connectivity_enabled=settings.provider_connectivity_enabled,
         paper_order_submission_enabled=settings.paper_order_submission_enabled,
     )
     for work in batch.work_items:
         states.append(work.exit.phase.value)
+        clean_placeholder = (
+            _clean_entry_placeholder(work.exit, work.plan)
+            and _clean_entry_placeholder(work.previous_exit, work.plan)
+            and not work.dispatches and not work.transition.commands
+        )
         facts = observations.facts_for_exit(
             plan=work.plan,
             exit=work.exit,
             now=now,
         )
         if facts is None:
+            if clean_placeholder:
+                clean_placeholders.add(work.plan.decision_hash)
             all_stable = False
             statuses.append(ExitApplicationStatus.BLOCKED.value)
             codes.append("EXIT_FACTS_UNAVAILABLE")
@@ -1034,6 +1088,7 @@ def _run_exit_supervision(
                 # No lifecycle mutation or dispatch can be derived from broker-only
                 # facts. Dynamic exits resume with fresh market evidence at open.
                 statuses.append(ExitApplicationStatus.APPLIED.value)
+                stable_plans.add(work.plan.decision_hash)
             continue
         if not _exit_facts_are_current(work, facts, now):
             all_stable = False
@@ -1112,7 +1167,13 @@ def _run_exit_supervision(
         broker_calls += applied.broker_calls
         states[-1] = applied.exit.phase.value
         statuses.append(applied.status.value)
-        if not _exit_application_is_stable(applied):
+        if (clean_placeholder and _clean_entry_placeholder(applied.exit, work.plan)
+                and applied.status is ExitApplicationStatus.APPLIED
+                and not applied.discrepancy_codes and not applied.broker_calls):
+            clean_placeholders.add(work.plan.decision_hash)
+        if _exit_application_is_stable(applied):
+            stable_plans.add(work.plan.decision_hash)
+        else:
             all_stable = False
             codes.extend(applied.discrepancy_codes)
             if not applied.discrepancy_codes:
@@ -1121,6 +1182,11 @@ def _run_exit_supervision(
     return PaperExitSupervisorResult(
         recovered_exits=len(batch.work_items),
         stable=all_stable,
+        unstable_plan_decision_hashes=tuple(
+            work.plan.decision_hash for work in batch.work_items
+            if work.plan.decision_hash not in stable_plans
+        ),
+        clean_entry_placeholder_hashes=tuple(sorted(clean_placeholders)),
         reason_codes=tuple(dict.fromkeys(codes)),
         exit_states=tuple(states),
         application_statuses=tuple(statuses),
@@ -1131,6 +1197,13 @@ def _run_exit_supervision(
             if _exit_owns_execution(work, state)
         ),
     )
+
+
+def _clean_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
+    # Observing zero exposure may advance these two fields without creating risk.
+    return exit.last_broker_position_quantity in (None, 0) and replace(
+        exit, last_observed_at=None, last_broker_position_quantity=None,
+    ) == new_paper_exit(plan)
 
 
 def _closed_exit_assessment_codes(

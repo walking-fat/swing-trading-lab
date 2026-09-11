@@ -141,6 +141,13 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
     assert _hydrate_paper_execution(
         row["execution_snapshot"], row["execution_hash"], claimable.paper_trade_plan
     ) == new_paper_execution(claimable.paper_trade_plan)
+    from test_unsent_entry_reservation import assert_unsent_reservation_recovery
+
+    with connection.begin_nested() as reservation_rollback:
+        assert_unsent_reservation_recovery(
+            database_factory, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        reservation_rollback.rollback()
     from test_initial_protection_handoff import assert_postgres_handoff_chain
 
     assert_postgres_handoff_chain(

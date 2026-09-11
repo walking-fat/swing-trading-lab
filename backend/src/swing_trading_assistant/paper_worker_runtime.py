@@ -79,6 +79,7 @@ from swing_trading_assistant.persistence import (
 from swing_trading_assistant.persistence.paper_execution import (
     canonical_hash,
     validate_circuit_transition,
+    verified_unsent_entry_reservation,
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
@@ -609,8 +610,9 @@ class PortfolioCommitmentSource(Protocol):
 class PostgresCandidateDatabaseContextSource:
     """Verify one candidate from a single repeatable-read PostgreSQL snapshot."""
 
-    def __init__(self, factory: sessionmaker[Session]) -> None:
+    def __init__(self, factory: sessionmaker[Session], *, recovering_entry: bool = False) -> None:
         self._factory = factory
+        self._recovering_entry = recovering_entry
 
     def candidate_context(
         self, *, decision_hash: str, symbol: str, evaluated_at: datetime
@@ -632,6 +634,11 @@ class PostgresCandidateDatabaseContextSource:
                 if len(plan_rows) != 1:
                     return None
                 plan_row = plan_rows[0]
+                if self._recovering_entry and verified_unsent_entry_reservation(
+                    session, portfolio_id=plan_row["portfolio_id"],
+                    decision_hash=decision_hash, observed_through=evaluated_at,
+                ) is None:
+                    return None
                 instrument_rows = tuple(
                     session.execute(text(CANDIDATE_ACTIVE_INSTRUMENTS_SQL)).mappings().all()
                 )
@@ -670,6 +677,7 @@ class PostgresCandidateDatabaseContextSource:
             bars=bar_rows,
             lifecycle=lifecycle_rows[0],
             breakers=breaker_rows,
+            reserved_entry=self._recovering_entry,
         )
 
 
@@ -1592,6 +1600,7 @@ class PostgresPaperPreflightAdapter:
         inputs: PaperBootstrapInputSource,
         evidence: PlanExecutionEvidenceCollector | None = None,
         freshness_seconds: int = 60,
+        recovery_context: PaperCandidateContextSource | None = None,
     ) -> None:
         if not 1 <= freshness_seconds <= 300:
             raise ValueError("Freshness must be between 1 and 300 seconds.")
@@ -1600,6 +1609,7 @@ class PostgresPaperPreflightAdapter:
         self._inputs = inputs
         self._evidence = evidence
         self._freshness_seconds = freshness_seconds
+        self._recovery_context = recovery_context
 
     def run_preflight(self, *, now: datetime) -> PaperCyclePreflight:
         _require_aware(now)
@@ -1609,6 +1619,22 @@ class PostgresPaperPreflightAdapter:
                 kill_switch_engaged=False,
                 reason_codes=("NO_PENDING_PLAN",),
             )
+        return self._preflight_from_inputs(inputs, now=now)
+
+    def run_recovery_preflight(
+        self, *, plan: PaperTradePlan, now: datetime,
+    ) -> PaperCyclePreflight:
+        _require_aware(now)
+        if self._recovery_context is None:
+            return PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",))
+        inputs = self._recovery_context.inputs_for_candidate(plan=plan, now=now)
+        if inputs is None or inputs.candidate_plan != plan or not inputs.complete:
+            return PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",))
+        return self._preflight_from_inputs(inputs, now=now, record_cycle_evidence=False)
+
+    def _preflight_from_inputs(
+        self, inputs: PaperBootstrapInputs, *, now: datetime, record_cycle_evidence: bool = True,
+    ) -> PaperCyclePreflight:
         if not inputs.checkpoint_complete:
             return PaperCyclePreflight(reason_codes=("PREFLIGHT_INPUT_INCOMPLETE",))
 
@@ -1812,7 +1838,7 @@ class PostgresPaperPreflightAdapter:
             account.cash >= plan.maximum_notional
             and account.non_marginable_buying_power >= plan.maximum_notional
         )
-        if self._evidence is not None:
+        if record_cycle_evidence and self._evidence is not None:
             self._evidence.mark_cycle_health(
                 CycleExecutionHealth(
                     broker_healthy=(
@@ -2179,13 +2205,21 @@ class PostgresPaperRuntimeFactory:
                     massive,
                     alpha_vantage,
                 )
-            runtime = PaperWorkerRuntime(
-                preflight=PostgresPaperPreflightAdapter(
-                    repository=repository,
-                    bootstrap=PaperBootstrapWorkflow(alpaca),
-                    inputs=pending,
-                    evidence=execution_evidence,
+            preflight = PostgresPaperPreflightAdapter(
+                repository=repository,
+                bootstrap=PaperBootstrapWorkflow(alpaca),
+                inputs=pending,
+                evidence=execution_evidence,
+                recovery_context=VerifiedPaperCandidateContextSource(
+                    database=PostgresCandidateDatabaseContextSource(
+                        factory, recovering_entry=True,
+                    ),
+                    provider=provider_context, commitments=repository,
                 ),
+            )
+            runtime = PaperWorkerRuntime(
+                preflight=preflight,
+                entry_recovery_preflight=preflight,
                 recovery=PostgresPaperRecoveryAdapter(repository),
                 claims=PostgresTriggeredClaimAdapter(
                     repository=repository,
@@ -2265,6 +2299,7 @@ def _candidate_context_from_rows(
     bars: tuple[RowMapping, ...],
     lifecycle: RowMapping,
     breakers: tuple[RowMapping, ...],
+    reserved_entry: bool = False,
 ) -> VerifiedCandidateDatabaseContext | None:
     try:
         plan_snapshot = _object_mapping(plan["plan_snapshot"])
@@ -2279,6 +2314,7 @@ def _candidate_context_from_rows(
             evaluated_at=evaluated_at,
             row=plan,
             snapshot=plan_snapshot,
+            reserved_entry=reserved_entry,
         ):
             return None
         if not _evaluation_identity_is_verified(plan, plan_snapshot, evaluation_snapshot):
@@ -2292,7 +2328,9 @@ def _candidate_context_from_rows(
             return None
         if not _bar_lineage_is_verified(plan, evaluation_snapshot, bars):
             return None
-        lifecycle_clear = _lifecycle_allows_candidate(lifecycle, plan_snapshot)
+        lifecycle_clear = _lifecycle_allows_candidate(
+            lifecycle, plan_snapshot, reserved_entry=reserved_entry,
+        )
         breaker_complete, kill_switch_engaged = _verified_breaker_state(breakers, evaluated_at)
         if not breaker_complete:
             return None
@@ -2333,6 +2371,7 @@ def _plan_identity_is_verified(
     evaluated_at: datetime,
     row: RowMapping,
     snapshot: Mapping[str, object],
+    reserved_entry: bool = False,
 ) -> bool:
     if (
         row["plan_decision_hash"] != decision_hash
@@ -2345,8 +2384,8 @@ def _plan_identity_is_verified(
         or row["broker"] != "ALPACA_PAPER"
         or row["execution_mode"] != "JOURNAL_FIRST"
         or row["policy_version"] != _CHAMPION_POLICY_VERSION
-        or row["plan_state"] != "PUBLISHED_NO_SUBMISSION"
-        or snapshot["state"] != row["plan_state"]
+        or row["plan_state"] != ("ACTIVE" if reserved_entry else "PUBLISHED_NO_SUBMISSION")
+        or snapshot["state"] != "PUBLISHED_NO_SUBMISSION"
         or snapshot["side"] != "BUY_LONG"
         or snapshot["entry_order_type"] != "BOUNDED_MARKETABLE_LIMIT"
         or row["asset_type"] != "EQUITY_OR_ETF"
@@ -2585,7 +2624,9 @@ def _bar_lineage_is_verified(
     return bool(input_hash == plan["evaluation_input_hash"])
 
 
-def _lifecycle_allows_candidate(row: RowMapping, plan_snapshot: Mapping[str, object]) -> bool:
+def _lifecycle_allows_candidate(
+    row: RowMapping, plan_snapshot: Mapping[str, object], *, reserved_entry: bool = False,
+) -> bool:
     try:
         active_count = _nonnegative_int(row["active_plan_count"])
         same_symbol = _nonnegative_int(row["active_same_symbol_count"])
@@ -2602,11 +2643,16 @@ def _lifecycle_allows_candidate(row: RowMapping, plan_snapshot: Mapping[str, obj
         return False
     return all(
         (
-            active_count < MAX_ACTIVE_OR_PENDING_POSITIONS,
-            same_symbol == 0,
-            candidate_intents == 0,
-            active_risk + candidate_risk <= equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
-            active_notional + candidate_notional <= equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
+            0 <= active_count - int(reserved_entry) < MAX_ACTIVE_OR_PENDING_POSITIONS,
+            same_symbol == int(reserved_entry),
+            candidate_intents == int(reserved_entry),
+            active_risk + (0 if reserved_entry else candidate_risk)
+            <= equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+            active_notional + (0 if reserved_entry else candidate_notional)
+            <= equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
+            not reserved_entry or (
+                active_risk >= candidate_risk and active_notional >= candidate_notional
+            ),
         )
     )
 

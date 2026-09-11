@@ -12,7 +12,7 @@ import hashlib
 import json
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, cast
@@ -34,6 +34,8 @@ from swing_trading_assistant.execution import (
     ExecutionCommand,
     PaperExecution,
     PaperExecutionState,
+    new_paper_execution,
+    new_paper_exit,
 )
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
@@ -2879,28 +2881,44 @@ def _portfolio_commitment_from_session(
             plan = _hydrate_paper_trade_plan(row)
             _validate_hydrated_plan_columns(row, plan)
             exit_snapshot = row["exit_snapshot"]
-            if (
-                plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
-                or str(row["state"]) != "ACTIVE"
-                or not isinstance(exit_snapshot, dict)
-                or set(exit_snapshot) != required_exit_fields
-                or canonical_hash(exit_snapshot) != str(row["exit_hash"])
-                or str(exit_snapshot["plan_decision_hash"]) != plan.decision_hash
-                or str(exit_snapshot["symbol"]) != plan.symbol
-                or str(exit_snapshot["phase"]) != str(row["exit_phase"])
-                or str(row["exit_phase"]) in {"CLOSED", "QUARANTINED"}
-                or int(row["exit_event_version"]) <= 0
-            ):
-                raise ValueError("active plan or exit snapshot does not verify")
-            quantity_raw = exit_snapshot["last_broker_position_quantity"]
-            observed_raw = exit_snapshot["last_observed_at"]
-            if quantity_raw is None or observed_raw is None:
-                raise ValueError("active exit lacks a broker position observation")
-            quantity = Decimal(str(quantity_raw))
-            if not quantity.is_finite() or quantity < 0 or quantity != quantity.to_integral_value():
-                raise ValueError("active exit position quantity is invalid")
-            observed_at = datetime.fromisoformat(str(observed_raw))
-            _aware(observed_at, "last_observed_at")
+            reservation = verified_unsent_entry_reservation(
+                session, portfolio_id=portfolio_id, decision_hash=plan.decision_hash,
+                observed_through=datetime.max.replace(tzinfo=UTC),
+            )
+            observed_at: datetime | None
+            if reservation is not None:
+                # This is reserved capacity with zero locally possible exposure,
+                # not a fabricated broker observation. Bootstrap still requires
+                # a fresh complete broker snapshot matching that absence.
+                if (plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+                        or str(row["state"]) != "ACTIVE"):
+                    raise ValueError("reservation plan does not verify")
+                quantity = Decimal(0)
+                observed_at = None
+            else:
+                if (
+                    plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+                    or str(row["state"]) != "ACTIVE"
+                    or not isinstance(exit_snapshot, dict)
+                    or set(exit_snapshot) != required_exit_fields
+                    or canonical_hash(exit_snapshot) != str(row["exit_hash"])
+                    or str(exit_snapshot["plan_decision_hash"]) != plan.decision_hash
+                    or str(exit_snapshot["symbol"]) != plan.symbol
+                    or str(exit_snapshot["phase"]) != str(row["exit_phase"])
+                    or str(row["exit_phase"]) in {"CLOSED", "QUARANTINED"}
+                    or int(row["exit_event_version"]) <= 0
+                ):
+                    raise ValueError("active plan or exit snapshot does not verify")
+                quantity_raw = exit_snapshot["last_broker_position_quantity"]
+                observed_raw = exit_snapshot["last_observed_at"]
+                if quantity_raw is None or observed_raw is None:
+                    raise ValueError("active exit lacks a broker position observation")
+                quantity = Decimal(str(quantity_raw))
+                if (not quantity.is_finite() or quantity < 0
+                        or quantity != quantity.to_integral_value()):
+                    raise ValueError("active exit position quantity is invalid")
+                observed_at = datetime.fromisoformat(str(observed_raw))
+                _aware(observed_at, "last_observed_at")
             instrument_id = cast(uuid.UUID, row["instrument_id"])
             if instrument_id.int == 0:
                 raise ValueError("active plan instrument is invalid")
@@ -2928,6 +2946,9 @@ def _portfolio_commitment_from_session(
                     "exit_phase": row["exit_phase"],
                     "last_broker_position_quantity": quantity,
                     "last_observed_at": observed_at,
+                    "unsent_reservation_hash": (
+                        reservation.evidence_hash if reservation is not None else None
+                    ),
                     "policy_evidence": {
                         "bucket": plan_policy_evidence.bucket,
                         "sessions": plan_policy_evidence.sessions,
@@ -3042,6 +3063,188 @@ def _portfolio_policy_evidence_from_row(
         raise PersistenceConflict("Portfolio-policy daily-bar evidence is invalid.") from error
 
 
+@dataclass(frozen=True, slots=True)
+class UnsentEntryReservation:
+    """Verified local reservation with no possible journaled broker submission."""
+
+    plan_decision_hash: str
+    client_order_id: str
+    evidence_hash: str
+
+
+def verified_unsent_entry_reservation(
+    session: Session, *, portfolio_id: uuid.UUID, decision_hash: str,
+    observed_through: datetime,
+) -> UnsentEntryReservation | None:
+    rows = session.execute(text(KNOWN_OPEN_ORDERS_SQL), {
+        "portfolio_id": portfolio_id, "observed_after": datetime(1970, 1, 1, tzinfo=UTC),
+        "observed_through": observed_through, "row_limit": 501,
+    }).mappings().all()
+    matches = [row for row in rows if row["plan_decision_hash"] == decision_hash
+               and row["purpose"] == "ENTRY"]
+    if len(rows) > 500 or len(matches) != 1:
+        return None
+    return _unsent_entry_reservation(session, matches[0])
+
+
+def _unsent_entry_reservation(
+    session: Session, row: RowMapping,
+) -> UnsentEntryReservation | None:
+    if (
+        row["purpose"] != "ENTRY" or row["latest_intent_state"] != "SUBMITTING"
+        or row["attempt_number"] != 1 or row["latest_attempt_event"] is not None
+        or row["attempt_event_count"] != 0 or row["broker_order_id"] is not None
+    ):
+        return None
+    # Absence of broker evidence is expected only after all local lineage has
+    # been validated. It is never a generic exemption for incomplete orders.
+    expected_absences = {
+        "RECENT_ORDER_ATTEMPT_HISTORY_INCOMPLETE", "RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED",
+        "RECENT_ORDER_BROKER_OBSERVATION_CORRUPT", "RECENT_ORDER_REQUEST_SEMANTIC_MISMATCH",
+        "RECENT_ORDER_ATTEMPT_OUTCOME_IDENTITY_MISMATCH", "OPEN_ORDER_BROKER_STATUS_NOT_OPEN",
+    }
+    if set(_known_open_order_codes(row)) - expected_absences:
+        return None
+    intended_terms = {
+        "quantity": row["plan_quantity"], "side": "BUY", "order_type": "limit",
+        "time_in_force": "day", "limit_price": row["plan_maximum_entry"], "stop_price": None,
+    }
+    if not _recent_order_request_semantics_match(row, intended_terms, row["client_order_id"]):
+        return None
+    intent_id = row["order_intent_id"]
+    key = f"paper-entry:{row['plan_decision_hash']}"
+    if intent_id != stable_id(f"intent:{key}"):
+        return None
+    lineage = session.execute(text("""
+        SELECT d.id, d.trade_plan_id, d.attempt_id, d.outbox_action_id, d.command_kind,
+               d.idempotency_key, d.command_hash, d.command_snapshot,
+               o.state AS outbox_state, o.payload, o.action_type, o.leased_until,
+               o.idempotency_key AS outbox_key, o.attempt AS outbox_attempt,
+               (SELECT count(*) FROM paper_order_attempts a
+                WHERE a.order_intent_id=:intent_id) AS attempts,
+               (SELECT count(*) FROM paper_order_attempt_events e
+                JOIN paper_order_attempts a ON a.id=e.attempt_id
+                WHERE a.order_intent_id=:intent_id) AS attempt_events,
+               (SELECT count(*) FROM paper_order_observations b
+                WHERE b.order_intent_id=:intent_id) AS observations,
+               (SELECT count(*) FROM paper_fill_observations f
+                WHERE f.order_intent_id=:intent_id) AS fills
+        FROM paper_dispatches d JOIN outbox_actions o ON o.id=d.outbox_action_id
+        WHERE d.order_intent_id=:intent_id
+    """), {"intent_id": intent_id}).mappings().all()
+    if len(lineage) != 1:
+        return None
+    dispatch = lineage[0]
+    if (
+        dispatch["attempts"] != 1 or dispatch["attempt_events"] != 0
+        or dispatch["observations"] != 0 or dispatch["fills"] != 0
+        or dispatch["trade_plan_id"] != row["trade_plan_id"]
+        or dispatch["leased_until"] is not None
+        or dispatch["id"] != stable_id(f"dispatch:{key}")
+        or dispatch["attempt_id"] != row["attempt_id"]
+        or dispatch["attempt_id"] != stable_id(f"attempt:{key}:1")
+        or dispatch["outbox_action_id"] != stable_id(f"outbox:{key}")
+        or dispatch["idempotency_key"] != key or dispatch["outbox_key"] != f"paper-dispatch:{key}"
+        or dispatch["command_kind"] != "SUBMIT_ENTRY" or dispatch["action_type"] != "SUBMIT_ENTRY"
+        or dispatch["outbox_state"] != "PENDING" or dispatch["outbox_attempt"] != 0
+        or dispatch["command_snapshot"] != row["attempt_request_snapshot"]
+        or dispatch["payload"] != row["attempt_request_snapshot"]
+        or dispatch["command_hash"] != row["attempt_request_hash"]
+    ):
+        return None
+    events = session.execute(text("""
+        SELECT state, event_version, event_hash, reason_code, event_data
+        FROM order_intent_events WHERE order_intent_id=:intent_id ORDER BY event_version
+    """), {"intent_id": intent_id}).mappings().all()
+    if tuple(event["state"] for event in events) != (
+        "PROPOSED", "RISK_ACCEPTED", "OUTBOXED", "SUBMITTING"
+    ):
+        return None
+    for version, event in enumerate(events, 1):
+        event_row = dict(row)
+        event_row.update({
+            "latest_intent_state": event["state"], "latest_intent_hash": event["event_hash"],
+            "latest_intent_reason": event["reason_code"], "latest_intent_data": event["event_data"],
+        })
+        if event["event_version"] != version or not _intent_event_hash_matches(
+            cast(RowMapping, event_row)
+        ):
+            return None
+    work_rows = session.execute(text(
+        f"SELECT * FROM ({RECOVERABLE_PAPER_WORK_SQL}) work "
+        "WHERE order_intent_id=:intent_id"
+    ), {"intent_id": intent_id, "limit": 100}).mappings().all()
+    if len(work_rows) != 1:
+        return None
+    work = dict(work_rows[0])
+    try:
+        work["checkpoint_id"] = uuid.UUID(str(work["checkpoint_id"]))
+        plan = _claimable_plan(cast(RowMapping, work)).paper_trade_plan
+        execution = _hydrate_paper_execution(
+            work["execution_snapshot"], str(work["execution_hash"]), plan
+        )
+    except (PersistenceConflict, ValueError, TypeError, KeyError):
+        return None
+    pristine = new_paper_execution(plan)
+    pending = replace(
+        pristine, state=PaperExecutionState.SUBMISSION_PENDING, submission_requested=True,
+    )
+    if execution != pending:
+        return None
+    execution_events = session.execute(text("""
+        SELECT state, event_version, execution_snapshot, execution_hash
+        FROM paper_execution_events WHERE order_intent_id=:intent_id ORDER BY event_version
+    """), {"intent_id": intent_id}).mappings().all()
+    if tuple(event["state"] for event in execution_events) != ("PUBLISHED", "SUBMISSION_PENDING"):
+        return None
+    for version, event in enumerate(execution_events, 1):
+        try:
+            state = _hydrate_paper_execution(
+                event["execution_snapshot"], str(event["execution_hash"]), plan
+            )
+        except (PersistenceConflict, ValueError, TypeError, KeyError):
+            return None
+        if event["event_version"] != version or state != (pristine if version == 1 else pending):
+            return None
+    # A pre-entry placeholder may record zero exposure, but must never hide an
+    # exit command, quarantine, fill, or unexplained state change.
+    from swing_trading_assistant.persistence.paper_exit import (
+        _hydrate_exit,
+        _verify_exit_event_chain,
+    )
+
+    exit_events = session.execute(text("""
+        SELECT exit_snapshot, exit_hash, command_hashes, action_hashes, discrepancy_codes
+        FROM paper_exit_events WHERE trade_plan_id=:plan_id ORDER BY event_version
+    """), {"plan_id": row["trade_plan_id"]}).mappings().all()
+    exit_dispatches = session.execute(text(
+        "SELECT count(*) FROM paper_exit_commands WHERE trade_plan_id=:plan_id"
+    ), {"plan_id": row["trade_plan_id"]}).scalar_one()
+    if exit_dispatches:
+        return None
+    try:
+        if exit_events:
+            _verify_exit_event_chain(session, row["trade_plan_id"], plan)
+        for event in exit_events:
+            exit = _hydrate_exit(event["exit_snapshot"], str(event["exit_hash"]), plan)
+            if (event["command_hashes"] or event["action_hashes"] or event["discrepancy_codes"]
+                    or exit.last_broker_position_quantity not in (None, 0)
+                    or replace(exit, last_observed_at=None, last_broker_position_quantity=None)
+                    != new_paper_exit(plan)):
+                return None
+    except (PersistenceConflict, ValueError, TypeError, KeyError):
+        return None
+    return UnsentEntryReservation(
+        plan.decision_hash, execution.client_order_id,
+        canonical_hash({
+            "kind": "VERIFIED_UNSENT_ENTRY_RESERVATION", "intent_hash": row["intent_request_hash"],
+            "intent_events": tuple(dict(event) for event in events),
+            "dispatch": dict(dispatch), "execution_hash": work["execution_hash"],
+            "exit_events": tuple(dict(event) for event in exit_events),
+        }),
+    )
+
+
 def _known_open_orders_from_session(
     session: Session,
     *,
@@ -3091,6 +3294,10 @@ def _known_open_orders_from_session(
         codes.append("OPEN_ORDER_JOURNAL_SATURATED")
         rows = rows[:limit]
     for row in rows:
+        reservation = _unsent_entry_reservation(session, row)
+        if reservation is not None:
+            evidence_commitments.append((reservation.client_order_id, reservation.evidence_hash))
+            continue
         row_codes = _known_open_order_codes(row)
         codes.extend(row_codes)
         if not row_codes:

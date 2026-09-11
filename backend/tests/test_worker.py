@@ -1689,3 +1689,79 @@ def test_naive_cycle_timestamp_fails_closed_without_constructing_runtime() -> No
     assert report.status == WorkerCycleStatus.FAILED_CLOSED
     assert factory.create_plan_only_calls == 0
     assert factory.create_paper_calls == 0
+
+
+@pytest.mark.parametrize("lookup_only", [False, True])
+@pytest.mark.parametrize("condition", ["stable", "unavailable", "stale", "pending", "advanced",
+                                       "own_quarantine", "own_dispatch"])
+def test_unsent_recovery_waits_for_other_exit_protection(condition, lookup_only):
+    from swing_trading_assistant.workflows.paper_execution import _recovery_submission_allowed
+
+    events = []
+    plan = _plan()
+    pristine = new_paper_exit(plan)
+    own = PaperExitRecoveryWork(plan, pristine, PaperExitTransition(pristine))
+    if condition == "own_quarantine":
+        quarantined = replace(pristine, phase=PaperExitPhase.QUARANTINED,
+                              discrepancy_codes=("UNVERIFIED",))
+        own = PaperExitRecoveryWork(plan, pristine, PaperExitTransition(quarantined))
+    elif condition == "own_dispatch":
+        own = _pending_exit_work(plan)
+    other_plan = replace(plan, decision_hash="b" * 64, symbol="XOM", setup_key="other-position")
+    other = (_pending_exit_work(other_plan) if condition == "advanced"
+             else _stable_exit_work(other_plan))
+    facts = _exit_facts(other)
+    if condition == "pending":
+        facts = replace(facts, observation=replace(facts.observation,
+                                                  confirmed_protective_quantity=0))
+    elif condition == "stale":
+        facts = _exit_facts(other, observed_at=NOW - timedelta(minutes=2))
+
+    class Observations:
+        def facts_for_exit(self, *, plan, **kwargs):
+            if plan == own.plan or condition == "unavailable":
+                return None
+            return facts
+
+    pending = replace(new_paper_execution(plan), state=PaperExecutionState.SUBMISSION_PENDING,
+                      submission_requested=True)
+    dispatch = JournaledDispatch(
+        "persisted-entry", ExecutionCommand(
+            CommandKind.SUBMIT_ENTRY, f"paper-entry:{plan.decision_hash}", plan.quantity,
+            maximum_limit_price=plan.maximum_entry, order_type="LIMIT", time_in_force="DAY",
+        ), not lookup_only, True, True, True, requires_lookup=lookup_only,
+    )
+    work = PaperExecutionWork(plan, pending, recovery_dispatches=(dispatch,))
+    runtime, _ = _runtime(
+        events, preflight=_preflight(candidate_plan=None),
+        recovery_batch=PaperRecoveryBatch(
+            work_items=(work,), outstanding_dispatch_count=1,
+            pending_dispatch_count=int(not lookup_only), requires_lookup_count=int(lookup_only),
+        ), exit_batch=PaperExitRecoveryBatch((own, other)),
+    )
+
+    class RecoveryPreflight:
+        def run_recovery_preflight(self, *, plan, now):
+            return _preflight(candidate_plan=plan)
+
+    class Execution:
+        calls = []
+
+        def recover_entry_dispatches(self, **values):
+            self.calls.append(values)
+            allowed = not lookup_only and _recovery_submission_allowed(values["gates"])
+            return _workflow_result(pending, entry_submission_attempted=allowed)
+
+    execution = Execution()
+    runtime = replace(runtime, entry_recovery_preflight=RecoveryPreflight(),
+                      exit_observations=Observations(), execution_workflow=execution)
+    report = run_worker_cycle(settings=_settings(provider=True, paper=True),
+                              factory=FakeFactory(paper=runtime), now=NOW)
+    # Exposure-bearing own exits take ownership and cannot enter submission recovery.
+    if condition == "own_dispatch":
+        assert not execution.calls
+    else:
+        assert len(execution.calls) == 1
+        assert report.submission_attempted == (condition == "stable" and not lookup_only)
+        if condition != "stable" and not lookup_only:
+            assert "OTHER_EXIT_REQUIRES_ATTENTION" in report.reason_codes

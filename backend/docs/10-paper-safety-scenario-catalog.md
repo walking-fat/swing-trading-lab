@@ -93,6 +93,8 @@ no implementation path in this milestone.
 | PS-065 | P0 | A continuous two-day interval, never-sent recovery, or database delay admits an out-of-window BUY or counts monitoring as entry coverage | Enforce each daily interval and authoritative exchange close through actual dispatch; preserve original price/checkpoint freshness, pre-fill invalidation, submit-once identity and lookup-only SENT recovery; quarantine cannot redispatch; cold starts validate and preserve original immutable assessments while new windows use current rules | `tests/test_entry_window.py`, `tests/test_entry_claim_postgres.py`, `tests/test_research_planner_wiring.py`, `tests/test_paper_execution_workflow.py`, `tests/test_postgres_runtime_integration.py`, `tests/test_execution_starvation.py` |
 | PS-066 | P1 | Cold slow-fact assembly ages an otherwise current price snapshot beyond five seconds | Read prices last; keep five-second price and total-assembly limits, broker protection and closed-session behavior | `tests/test_paper_exit_observation.py` |
 
+| PS-067 | P0 | A prepared never-SENT entry masquerades as a missing broker order, loses capacity before its first exit observation, or recovers while another position lacks verified protection | Verify complete intent/attempt/outbox/execution/exit lineage; retain reserved risk/notional/slot without inventing a broker observation; require its own fresh plan and broker checks; block recovered BUY on any other unstable exit, preserve SENT lookup and submit-once identity | `tests/test_unsent_entry_reservation.py`, `tests/test_research_planner_wiring.py`, `tests/test_worker.py` |
+
 ## Adding or changing strategy logic
 
 For every change:
