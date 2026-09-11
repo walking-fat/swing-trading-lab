@@ -94,6 +94,8 @@ no implementation path in this milestone.
 | PS-066 | P1 | Cold slow-fact assembly ages an otherwise current price snapshot beyond five seconds | Read prices last; keep five-second price and total-assembly limits, broker protection and closed-session behavior | `tests/test_paper_exit_observation.py` |
 | PS-067 | P0 | A prepared never-SENT entry masquerades as a missing broker order, loses capacity before its first exit observation, or recovers while another position lacks verified protection | Verify complete intent/attempt/outbox/execution/exit lineage; retain reserved risk/notional/slot without inventing a broker observation; require its own fresh plan and broker checks with a distinct actual collection timestamp; block recovered BUY on any other unstable exit, preserve SENT lookup and submit-once identity | `tests/test_unsent_entry_reservation.py`, `tests/test_research_planner_wiring.py`, `tests/test_worker.py` |
 
+| PS-068 | P1 | Valid Alpaca partial-fill activity history is rejected, preventing exit reconciliation and blocking later entries | Accept the documented fill and partial_fill activity types; retain exact per-execution quantities, cumulative/remaining reconciliation, identity, history and malformed-payload rejection | `tests/test_alpaca_reconciliation_reads.py::AlpacaReconciliationReadsTest::test_partial_fill_history_preserves_each_execution_without_double_counting`, `tests/test_alpaca_reconciliation_reads.py::AlpacaReconciliationReadsTest::test_partial_fill_support_still_rejects_invalid_activity_fields` |
+
 ## Adding or changing strategy logic
 
 For every change:

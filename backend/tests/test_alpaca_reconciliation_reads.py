@@ -202,7 +202,7 @@ class AlpacaReconciliationReadsTest(unittest.TestCase):
         self.assertEqual(seen[0].url.params["symbols"], "AAPL")
 
     def test_partial_fill_history_preserves_each_execution_without_double_counting(self) -> None:
-        # WFC's observed 58-share fill arrived as three partials and one final fill.
+        # PS-068: WFC's 58-share fill arrived as three partials and one final fill.
         payload = [
             fill_payload(
                 id=f"20260911174154000::fill-{index}",
