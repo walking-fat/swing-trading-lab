@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.persistence.paper_execution import (
@@ -130,6 +131,8 @@ def _assert_recovery_context_and_submission(factory, plan, now, dispatch, journa
     from swing_trading_assistant.workflows.paper_execution import PaperExecutionWorkflow
 
     at = now + timedelta(seconds=2)
+    recovered_at = at + timedelta(seconds=1)
+    quote_at = at + timedelta(seconds=2)
 
     class Provider:
         def context_for_candidate(self, *, plan, now):
@@ -170,7 +173,7 @@ def _assert_recovery_context_and_submission(factory, plan, now, dispatch, journa
             assert symbol == plan.symbol
             return AlpacaActivationSnapshot(
                 symbol, "iex", plan.entry_trigger, plan.entry_trigger + Decimal("0.01"),
-                plan.entry_trigger, at, at, ("R",), ("@",),
+                plan.entry_trigger, quote_at, quote_at, ("R",), ("@",),
             )
 
     class Sink:
@@ -205,9 +208,34 @@ def _assert_recovery_context_and_submission(factory, plan, now, dispatch, journa
         preflight = PostgresPaperPreflightAdapter(
             repository=repository, bootstrap=PaperBootstrapWorkflow(broker),
             inputs=FixedInputs(None), recovery_context=context, evidence=collector,
+            clock=lambda: recovered_at,
         )
         assert preflight.run_preflight(now=at).candidate_plan is None
+        # A different candidate already produced a checkpoint in this worker
+        # cycle. Recovery must collect at its own real time, not reuse account
+        # and position observations owned by that earlier checkpoint.
+        inputs = context.inputs_for_candidate(plan=plan, now=at)
+        assert inputs is not None
+        prior = preflight._preflight_from_inputs(
+            replace(inputs, candidate_plan=replace(
+                plan, decision_hash="b" * 64, maximum_notional=plan.maximum_notional + Decimal(1),
+            )),
+            now=at, record_cycle_evidence=False,
+        )
+        assert prior.checkpoint_id is not None
+        for invalid_at in (at - timedelta(seconds=1), at):
+            preflight._clock = lambda invalid_at=invalid_at: invalid_at
+            assert preflight.run_recovery_preflight(plan=plan, now=at).reason_codes == (
+                "ENTRY_RECOVERY_CLOCK_INVALID",
+            )
+        with connection.begin_nested() as collision_rollback:
+            with pytest.raises(IntegrityError, match="account_observation_id_key"):
+                preflight._preflight_from_inputs(inputs, now=at, record_cycle_evidence=False)
+            collision_rollback.rollback()
+        preflight._clock = lambda: recovered_at
         checked = preflight.run_recovery_preflight(plan=plan, now=at)
+        assert checked.broker_observed_at == recovered_at
+        assert checked.checkpoint_id != prior.checkpoint_id
         assert checked.candidate_plan == plan
         assert checked.safe_for_new_entry, checked
         assert checked.reconciliation_clear
@@ -215,7 +243,7 @@ def _assert_recovery_context_and_submission(factory, plan, now, dispatch, journa
         with connection.begin_nested() as unexpected_rollback:
             broker.unexpected = True
             with pytest.raises(ValueError, match="Known open-order semantic identities"):
-                preflight.run_recovery_preflight(plan=plan, now=at + timedelta(seconds=1))
+                preflight.run_recovery_preflight(plan=plan, now=at)
             unexpected_rollback.rollback()
         broker.unexpected = False
         settings = Settings(
@@ -223,7 +251,7 @@ def _assert_recovery_context_and_submission(factory, plan, now, dispatch, journa
             paper_order_submission_enabled=True,
         )
         workflow = PaperExecutionWorkflow(
-            journal=journal, quote_source=Quotes(), broker=broker, clock=lambda: at,
+            journal=journal, quote_source=Quotes(), broker=broker, clock=lambda: quote_at,
         )
         execution = request_submission(
             new_paper_execution(plan), plan, EligibilityReview(EligibilityOutcome.ELIGIBLE, (), ())

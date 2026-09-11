@@ -1601,6 +1601,7 @@ class PostgresPaperPreflightAdapter:
         evidence: PlanExecutionEvidenceCollector | None = None,
         freshness_seconds: int = 60,
         recovery_context: PaperCandidateContextSource | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         if not 1 <= freshness_seconds <= 300:
             raise ValueError("Freshness must be between 1 and 300 seconds.")
@@ -1610,6 +1611,7 @@ class PostgresPaperPreflightAdapter:
         self._evidence = evidence
         self._freshness_seconds = freshness_seconds
         self._recovery_context = recovery_context
+        self._clock = clock
 
     def run_preflight(self, *, now: datetime) -> PaperCyclePreflight:
         _require_aware(now)
@@ -1627,6 +1629,14 @@ class PostgresPaperPreflightAdapter:
         _require_aware(now)
         if self._recovery_context is None:
             return PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",))
+        # Recovery performs a separate broker collection after ordinary preflight.
+        # Its real start time must not alias that earlier checkpoint's account
+        # and position observations, which have one-to-one checkpoint ownership.
+        collected_at = self._clock()
+        _require_aware(collected_at)
+        if collected_at <= now:
+            return PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CLOCK_INVALID",))
+        now = collected_at
         inputs = self._recovery_context.inputs_for_candidate(plan=plan, now=now)
         if inputs is None or inputs.candidate_plan != plan or not inputs.complete:
             return PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",))
