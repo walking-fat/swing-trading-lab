@@ -639,7 +639,7 @@ def _parse_fill(payload: Any) -> AlpacaPaperFill:
         not _SYMBOL_PATTERN.fullmatch(symbol)
         or order_status not in _ORDER_STATUSES
         or activity_type != "FILL"
-        or fill_type != "fill"
+        or fill_type not in {"fill", "partial_fill"}
         or cumulative_quantity < quantity
     ):
         raise AlpacaPaperError("Alpaca Paper fill activity is invalid.")

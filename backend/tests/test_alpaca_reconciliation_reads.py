@@ -201,6 +201,67 @@ class AlpacaReconciliationReadsTest(unittest.TestCase):
         self.assertEqual(seen[0].url.params["after"], "2026-09-02T13:59:00+00:00")
         self.assertEqual(seen[0].url.params["symbols"], "AAPL")
 
+    def test_partial_fill_history_preserves_each_execution_without_double_counting(self) -> None:
+        # WFC's observed 58-share fill arrived as three partials and one final fill.
+        payload = [
+            fill_payload(
+                id=f"20260911174154000::fill-{index}",
+                symbol="WFC",
+                type=kind,
+                qty=quantity,
+                cum_qty=cumulative,
+                leaves_qty=leaves,
+                price="90.54",
+                order_status=status,
+                transaction_time=f"2026-09-11T17:41:{54 + index:02d}Z",
+            )
+            for index, (kind, quantity, cumulative, leaves, status) in enumerate((
+                ("partial_fill", "52", "52", "6", "partially_filled"),
+                ("partial_fill", "3", "55", "3", "partially_filled"),
+                ("partial_fill", "2", "57", "1", "partially_filled"),
+                ("fill", "1", "58", "0", "filled"),
+            ))
+        ]
+        client = AlpacaPaperClient(
+            "unused", "unused",
+            transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload)),
+        )
+        try:
+            fills = client.list_fill_activities(broker_order_id=ORDER_ID, direction="asc")
+        finally:
+            client.close()
+        self.assertEqual(
+            [fill.quantity for fill in fills], list(map(Decimal, ("52", "3", "2", "1")))
+        )
+        self.assertEqual(sum(fill.quantity for fill in fills), Decimal("58"))
+        self.assertEqual(fills[-1].cumulative_quantity, Decimal("58"))
+        self.assertEqual(fills[-1].leaves_quantity, Decimal("0"))
+        self.assertEqual(len({fill.activity_id for fill in fills}), 4)
+        self.assertTrue(all(fill.broker_order_id == ORDER_ID for fill in fills))
+
+    def test_partial_fill_support_still_rejects_invalid_activity_fields(self) -> None:
+        for override in (
+            {"type": "unexpected"},
+            {"activity_type": "DIV"},
+            {"qty": "0"},
+            {"qty": "3", "cum_qty": "2"},
+            {"leaves_qty": "-1"},
+            {"order_status": "unexpected"},
+        ):
+            with self.subTest(override=override):
+                payload = fill_payload(type="partial_fill") | override
+                client = AlpacaPaperClient(
+                    "unused", "unused",
+                    transport=httpx.MockTransport(
+                        lambda request, payload=payload: httpx.Response(200, json=[payload])
+                    ),
+                )
+                try:
+                    with self.assertRaises(AlpacaPaperError):
+                        client.list_fill_activities()
+                finally:
+                    client.close()
+
     def test_invalid_filters_fail_before_transport(self) -> None:
         calls = 0
 
