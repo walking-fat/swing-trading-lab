@@ -89,7 +89,7 @@ def test_monitor_retains_diagnostics_even_when_email_delivery_fails(tmp_path):
     )
     assert status == 1 and output["notification_action"] == "FAILED"
     assert json.loads((tmp_path / "execution-diagnostics.jsonl").read_text()) == _diagnostic()
-    assert not (tmp_path / "state.json").exists()
+    assert load_state(tmp_path / "state.json").notification_pending
 
 
 def test_retention_failure_cannot_suppress_existing_health_alert(monkeypatch, tmp_path):
@@ -123,6 +123,235 @@ def _unhealthy(*failed: str) -> dict[str, object]:
         "checks": {item: False for item in failed},
         "failed": list(failed),
     }
+
+
+def _degraded() -> dict[str, object]:
+    return {
+        "status": "degraded",
+        "checks": {"worker_running": True, "worker_heartbeat": True,
+                   "worker_execution_health": False, "api_ready": True},
+        "failed": ["worker_execution_health"],
+        "warnings": ["worker_execution_health"],
+        "worker_execution_status": "DEGRADED",
+        "worker_degradation": {
+            "symbols": ["XOM"], "observed_at": NOW.isoformat().replace("+00:00", "Z"),
+            "basis": "ADR0027_AS_OF_CYCLE",
+        },
+    }
+
+
+def test_validated_degradation_is_transition_warning_never_full_readiness():
+    warning, state = decide_alert(_degraded(), HealthAlertState(), now=NOW)
+    assert warning is not None and warning.priority == "P2"
+    assert "restored" not in warning.subject
+    assert "not fully current" in warning.body
+    assert "XOM" in warning.body and "2042-01-02T03:00:00Z" in warning.body
+    assert "not standing order permission" in warning.body
+    assert state.status == "degraded"
+    for minutes in (1, 2, 60, 120):
+        decision, state = decide_alert(_degraded(), state, now=NOW + timedelta(minutes=minutes))
+        assert decision is None and state.status == "degraded"
+        assert state.recovery_started_at is None
+    changed_symbols = _degraded()
+    changed_symbols["worker_degradation"] = {
+        "symbols": ["MSFT", "WFC"], "observed_at": NOW.isoformat(), "basis": "ADR0027_AS_OF_CYCLE",
+    }
+    assert decide_alert(changed_symbols, state, now=NOW + timedelta(minutes=121))[0] is None
+
+
+@pytest.mark.parametrize("change", [
+    {"worker_execution_status": "FULL"}, {"worker_execution_status": None},
+    {"warnings": []}, {"worker_degradation": None},
+    {"failed": ["worker_execution_health", "api_ready"]},
+    {"checks": {"worker_running": True, "worker_heartbeat": True,
+                "worker_execution_health": False, "api_ready": False}},
+    {"checks": {"worker_running": 1, "worker_heartbeat": True,
+                "worker_execution_health": False}},
+    {"worker_degradation": {"symbols": ["SECRET\nINJECTED"],
+                            "observed_at": NOW.isoformat(), "basis": "ADR0027_AS_OF_CYCLE"}},
+    {"worker_degradation": {"symbols": ["XOM"], "observed_at": "invalid",
+                            "basis": "ADR0027_AS_OF_CYCLE"}},
+    {"status": "unknown"}, {"status": []},
+])
+def test_incomplete_or_contradictory_degraded_report_never_warns(change):
+    with pytest.raises(ValueError):
+        decide_alert({**_degraded(), **change}, HealthAlertState(), now=NOW)
+
+
+def test_critical_status_wins_over_simultaneous_degradation():
+    report = {**_degraded(), "status": "unhealthy", "failed": ["worker_execution_health"]}
+    decision, state = decide_alert(report, HealthAlertState(status="degraded"), now=NOW)
+    assert decision.priority == "P1" and state.status == "unhealthy"
+    assert state.noncritical_started_at is None and state.recovery_started_at is None
+
+
+def test_critical_downgrade_has_separate_gap_aware_noncritical_clock_and_history(tmp_path):
+    _, state = decide_alert(_unhealthy("api_ready"), HealthAlertState(), now=NOW)
+    path = tmp_path / "state.json"
+    for minute in range(1, 6):
+        report = _degraded() if minute % 2 else _healthy()
+        decision, state = decide_alert(report, state, now=NOW + timedelta(minutes=minute))
+        assert decision is None and state.status == "unhealthy"
+        assert state.critical_failed == ("api_ready",)
+        save_state(path, state)
+        state = load_state(path)
+    # Current FULL evidence cannot hide recently degraded history. Noncritical
+    # history is long enough to downgrade, but not to announce full recovery.
+    decision, state = decide_alert(_healthy(), state, now=NOW + timedelta(minutes=6))
+    assert state.status == "degraded" and decision.priority == "P2"
+    assert "critical condition cleared" in decision.subject and "restored" not in decision.subject
+    assert state.critical_failed == ("api_ready",)
+    assert state.last_failure_email_at == NOW.isoformat().replace("+00:00", "Z")
+    assert state.recovery_started_at == (
+        NOW + timedelta(minutes=6)
+    ).isoformat().replace("+00:00", "Z")
+    assert state.noncritical_started_at is None
+    for minute in range(7, 11):
+        decision, state = decide_alert(_healthy(), state, now=NOW + timedelta(minutes=minute))
+        assert decision is None and state.status == "degraded"
+    decision, state = decide_alert(_healthy(), state, now=NOW + timedelta(minutes=11))
+    assert state.status == "healthy" and "restored" in decision.subject
+    assert "api_ready" in decision.body
+
+
+@pytest.mark.parametrize("seconds", [0, -1, 121, 600])
+def test_noncritical_window_resets_on_duplicate_backward_and_gap(seconds):
+    _, state = decide_alert(_unhealthy("api_ready"), HealthAlertState(), now=NOW)
+    _, state = decide_alert(_degraded(), state, now=NOW + timedelta(minutes=1))
+    moment = NOW + timedelta(minutes=1, seconds=seconds)
+    decision, state = decide_alert(_degraded(), state, now=moment)
+    assert decision is None and state.status == "unhealthy"
+    assert state.noncritical_started_at == moment.isoformat().replace("+00:00", "Z")
+    assert state.recovery_started_at is None
+
+
+def test_degraded_interrupts_full_recovery_without_resetting_noncritical_evidence():
+    _, state = decide_alert(_unhealthy("api_ready"), HealthAlertState(), now=NOW)
+    for minute in range(1, 6):
+        _, state = decide_alert(_healthy(), state, now=NOW + timedelta(minutes=minute))
+    decision, state = decide_alert(_degraded(), state, now=NOW + timedelta(minutes=6))
+    assert state.status == "degraded" and "still degraded" in decision.subject
+    assert state.recovery_started_at is None
+    for minute in range(7, 12):
+        decision, state = decide_alert(_healthy(), state, now=NOW + timedelta(minutes=minute))
+        assert decision is None and state.status == "degraded"
+    decision, state = decide_alert(_healthy(), state, now=NOW + timedelta(minutes=12))
+    assert state.status == "healthy" and "restored" in decision.subject
+
+
+def test_warning_run_exits_zero_keeps_strict_check_false_and_deduplicates(tmp_path):
+    env = tmp_path / ".env.notification"
+    _env(env)
+    delivered = []
+    kwargs = dict(env_file=env, state_file=tmp_path / "state.json",
+                  event_file=tmp_path / "events.jsonl", collect=_degraded,
+                  deliver=lambda config, decision: delivered.append(decision))
+    for minute in (0, 1, 60):
+        output, code = run(**kwargs, now=NOW + timedelta(minutes=minute))
+        assert code == 0 and output["incident_status"] == "degraded"
+        assert output["health"]["checks"]["worker_execution_health"] is False
+    assert len(delivered) == 1 and delivered[0].priority == "P2"
+    event = json.loads((tmp_path / "events.jsonl").read_text())
+    assert event["health_status"] == "degraded"
+    assert event["worker_degradation"]["symbols"] == ["XOM"]
+
+
+def test_critical_incident_exit_code_stays_failed_during_pending_downgrade(tmp_path):
+    env = tmp_path / ".env.notification"
+    _env(env)
+    kwargs = dict(env_file=env, state_file=tmp_path / "state.json",
+                  event_file=tmp_path / "events.jsonl", deliver=lambda config, decision: None)
+    run(**kwargs, collect=lambda: _unhealthy("api_ready"), now=NOW)
+    for minute in range(1, 6):
+        output, code = run(**kwargs, collect=_degraded, now=NOW + timedelta(minutes=minute))
+        assert code == 1 and output["downgrade_pending"]
+        assert output["incident_status"] == "unhealthy"
+    output, code = run(**kwargs, collect=_degraded, now=NOW + timedelta(minutes=6))
+    assert code == 0 and output["incident_status"] == "degraded"
+    assert output["notification_action"] == "P2_EMAIL_SENT"
+
+
+@pytest.mark.parametrize("malformed", [{"status": "unknown", "checks": {}, "failed": []},
+                                      {**_healthy(), "checks": {"worker_running": 1}}, None])
+def test_malformed_cycle_breaks_recovery_and_is_p1(tmp_path, malformed):
+    env = tmp_path / ".env.notification"
+    _env(env)
+    kwargs = dict(env_file=env, state_file=tmp_path / "state.json",
+                  event_file=tmp_path / "events.jsonl", deliver=lambda config, decision: None)
+    run(**kwargs, collect=lambda: _unhealthy("api_ready"), now=NOW)
+    for minute in range(1, 6):
+        run(**kwargs, collect=_healthy, now=NOW + timedelta(minutes=minute))
+    output, code = run(**kwargs, collect=lambda: malformed, now=NOW + timedelta(minutes=6))
+    assert code == 1 and output["notification_action"] == "P1_EMAIL_SENT"
+    state = load_state(tmp_path / "state.json")
+    assert state.recovery_started_at is None and state.noncritical_started_at is None
+
+
+@pytest.mark.parametrize("update", [
+    {"noncritical_started_at": NOW.isoformat(), "status": "degraded"},
+    {"noncritical_started_at": (NOW + timedelta(seconds=1)).isoformat()},
+    {"noncritical_started_at": "invalid"}, {"notification_pending": 1},
+    {"critical_failed": ["invalid\ninjected"]}, {"status": []},
+])
+def test_new_state_invalid_fields_fail_closed(tmp_path, update):
+    path = tmp_path / "state.json"
+    state = {"status": "unhealthy", "failed": ["api_ready"], "updated_at": NOW.isoformat()}
+    path.write_text(json.dumps({**state, **update}))
+    with pytest.raises(ValueError):
+        load_state(path)
+
+
+def test_smtp_failed_warning_retries_and_cannot_bypass_full_recovery(tmp_path):
+    env = tmp_path / ".env.notification"
+    _env(env)
+    kwargs = dict(env_file=env, state_file=tmp_path / "state.json",
+                  event_file=tmp_path / "events.jsonl")
+
+    def fail(*args):
+        raise OSError("SMTP unavailable")
+
+    output, code = run(**kwargs, collect=_degraded, now=NOW, deliver=fail)
+    assert code == 1 and output["notification_action"] == "FAILED"
+    stored = load_state(tmp_path / "state.json")
+    assert stored.status == "degraded" and stored.notification_pending
+    _, pending = decide_alert(_healthy(), stored, now=NOW + timedelta(minutes=1))
+    assert pending.status == "degraded" and pending.recovery_started_at is not None
+    retry, _ = decide_alert(_degraded(), stored, now=NOW + timedelta(minutes=1))
+    assert retry.priority == "P2"
+    output, code = run(**kwargs, collect=_degraded, now=NOW + timedelta(minutes=1),
+                       deliver=lambda config, decision: None)
+    assert code == 0 and output["notification_action"] == "P2_EMAIL_SENT"
+    assert not load_state(tmp_path / "state.json").notification_pending
+
+
+@pytest.mark.parametrize("last_report", [_healthy, _degraded])
+def test_smtp_failed_recovery_or_downgrade_preserves_critical_state_and_retries(
+    tmp_path, last_report,
+):
+    env = tmp_path / ".env.notification"
+    _env(env)
+    kwargs = dict(env_file=env, state_file=tmp_path / "state.json",
+                  event_file=tmp_path / "events.jsonl")
+    run(**kwargs, collect=lambda: _unhealthy("api_ready"), now=NOW,
+        deliver=lambda config, decision: None)
+    for minute in range(1, 6):
+        run(**kwargs, collect=last_report, now=NOW + timedelta(minutes=minute))
+
+    def fail(*args):
+        raise OSError("SMTP unavailable")
+
+    output, code = run(**kwargs, collect=last_report, now=NOW + timedelta(minutes=6), deliver=fail)
+    assert code == 1 and output["notification_action"] == "FAILED"
+    stored = load_state(tmp_path / "state.json")
+    assert stored.status == "unhealthy" and stored.failed == ("api_ready",)
+    assert stored.noncritical_started_at == (
+        NOW + timedelta(minutes=1)
+    ).isoformat().replace("+00:00", "Z")
+    delivered = []
+    output, code = run(**kwargs, collect=last_report, now=NOW + timedelta(minutes=7),
+                       deliver=lambda config, decision: delivered.append(decision))
+    assert code == 0 and output["notification_action"] == "P2_EMAIL_SENT"
+    assert ("restored" in delivered[0].subject) is (last_report is _healthy)
 
 
 def test_observation_timestamp_is_taken_after_collection(monkeypatch, tmp_path):
@@ -343,7 +572,7 @@ def test_run_persists_sanitized_state_and_append_only_delivery_event(
     assert len(delivered) == 1
 
 
-def test_delivery_failure_does_not_advance_state(tmp_path: Path) -> None:
+def test_delivery_failure_preserves_incident_without_acknowledging_email(tmp_path: Path) -> None:
     env_file = tmp_path / ".env.notification"
     state_file = tmp_path / "state" / "health.json"
     event_file = tmp_path / "state" / "events.jsonl"
@@ -363,7 +592,13 @@ def test_delivery_failure_does_not_advance_state(tmp_path: Path) -> None:
     assert status == 1
     assert output["notification_action"] == "FAILED"
     assert output["reason"] == "health_alert_runtime:OSError"
-    assert not state_file.exists()
+    stored = load_state(state_file)
+    assert stored.status == "unhealthy" and stored.notification_pending
+    assert stored.last_failure_email_at is None
+    retry, _ = decide_alert(_unhealthy("postgres_running"), stored, now=NOW)
+    assert retry is not None and retry.priority == "P1"
+    _, pending = decide_alert(_healthy(), stored, now=NOW + timedelta(minutes=1))
+    assert pending.status == "unhealthy" and pending.recovery_started_at is not None
     assert not event_file.exists()
 
 
@@ -421,7 +656,9 @@ def test_changed_failure_resets_recovery_even_when_email_delivery_fails(tmp_path
     assert status == 1 and output["notification_action"] == "FAILED"
     reset = load_state(state_file)
     assert reset.recovery_started_at is None
-    assert reset.failed == before.failed
+    assert reset.failed == ("worker_running",)
+    assert reset.notification_pending
+    assert reset.noncritical_started_at is None
     assert reset.last_failure_email_at == before.last_failure_email_at
     retry, _ = decide_alert(_unhealthy("worker_running"), reset, now=NOW + timedelta(minutes=6))
     assert retry is not None and retry.priority == "P1"

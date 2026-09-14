@@ -210,8 +210,14 @@ all worker cycles in an overlapping two-minute history, not just the latest
 sample; a failed 30-second cycle between minute polls must prevent recovery.
 Observation timestamps are taken after collection. `worker_heartbeat`
 reports current process output; separate `worker_execution_health` retains the
-strict execution/data checks and still makes overall health unhealthy. A running
-worker with degraded execution/data gets an explicit P1 subject, not a recovery.
+strict full-readiness result. ADR0029 adds only a validated bounded-protection
+`degraded` category: the boolean remains false, affected symbols/as-of are explicit,
+and the monitor sends a transition-deduplicated P2 warning, never full recovery.
+Any actual failed gate or missing/malformed proof remains P1. Downgrading an
+existing critical incident requires five gap-aware noncritical minutes; full
+recovery independently requires five fully current minutes. SMTP failures retain
+retryable incident state. Explicit warning exits zero; pending critical incidents
+and notification failures exit nonzero. Diagnostics never grant this classification.
 It deliberately runs outside Compose so PostgreSQL or the
 notifier can fail without suppressing the alert. Its sanitized root-only state
 and append-only event journal are:
@@ -226,6 +232,12 @@ paused and any in-flight oneshot completed, then restore the timer. Preserve sta
 events and SMTP configuration; do not restart trading/UI containers or reset state
 to simulate recovery. `.host-monitor-revision` tracks these scripts separately
 from the application image's `.release-revision`.
+Install the ADR0029 host consumer before the new worker proof producer. Its alert
+state adds a degradation status and separate noncritical/retry fields. Keep the
+old scripts and a state backup, but never restore an old recovery clock after a
+new failure: rollback to a two-state reader requires conservatively translating
+any degraded/unresolved incident to unhealthy with recovery cleared, or retaining
+the compatible new consumer. Trading journals and notification events are not reset.
 For a worker-only overlay, `.worker-revision` records that role's exact source
 revision; other roles may remain on the common base. Acceptance must exercise
 the deployed `python -m` entrypoint, not just imported functions. During a scoped

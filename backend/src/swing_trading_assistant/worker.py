@@ -318,6 +318,17 @@ class PaperExitClosedSessionFacts:
 
 
 @dataclass(frozen=True, slots=True)
+class ProtectedExitAssessmentReport:
+    """Validated ADR0027 facts as of an observation, never standing permission."""
+
+    observed_at: str
+    valid_until: str
+    symbols: tuple[str, ...]
+    schema_version: int = 1
+    status: str = "ACCEPTED"
+
+
+@dataclass(frozen=True, slots=True)
 class PaperExitSupervisorResult:
     recovered_exits: int = 0
     stable: bool = True
@@ -330,6 +341,7 @@ class PaperExitSupervisorResult:
     clean_entry_placeholder_hashes: tuple[str, ...] = ()
     entry_valid_until: datetime | None = None
     degraded_symbols: tuple[str, ...] = ()
+    protected_exit_assessment: ProtectedExitAssessmentReport | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -406,6 +418,7 @@ class WorkerCycleReport:
     exit_application_statuses: tuple[str, ...] = ()
     exit_broker_calls: int = 0
     degraded_exit_symbols: tuple[str, ...] = ()
+    protected_exit_assessment: ProtectedExitAssessmentReport | None = None
 
 
 class PlanOnlyRunner(Protocol):
@@ -1085,6 +1098,7 @@ def _run_exit_supervision(
     stable_plans: set[str] = set()
     clean_placeholders: set[str] = set()
     degraded_symbols: list[str] = []
+    degraded_observed_at: list[datetime] = []
     entry_deadlines: list[datetime] = []
     gates = PaperExitApplicationGates(
         provider_connectivity_enabled=settings.provider_connectivity_enabled,
@@ -1126,6 +1140,7 @@ def _run_exit_supervision(
                 statuses.append("DEGRADED")
                 stable_plans.add(work.plan.decision_hash)
                 degraded_symbols.append(work.plan.symbol)
+                degraded_observed_at.append(facts.observation.observed_at)
                 entry_deadlines.append(deadline)
                 codes.append("PROTECTED_EXIT_TRADE_STALE")
             continue
@@ -1235,11 +1250,23 @@ def _run_exit_supervision(
             if not applied.discrepancy_codes:
                 codes.append("EXISTING_EXIT_REQUIRES_ATTENTION")
 
+    assessment = None
+    if (
+        all_stable and degraded_observed_at
+        and max(degraded_observed_at) < min(entry_deadlines)
+        and set(codes) == {"PROTECTED_EXIT_TRADE_STALE"}
+    ):
+        assessment = ProtectedExitAssessmentReport(
+            observed_at=max(degraded_observed_at).astimezone(UTC).isoformat(),
+            valid_until=min(entry_deadlines).astimezone(UTC).isoformat(),
+            symbols=tuple(degraded_symbols),
+        )
     return PaperExitSupervisorResult(
         recovered_exits=len(batch.work_items),
         stable=all_stable,
         entry_valid_until=min(entry_deadlines) if entry_deadlines else None,
         degraded_symbols=tuple(degraded_symbols),
+        protected_exit_assessment=assessment,
         unstable_plan_decision_hashes=tuple(
             work.plan.decision_hash for work in batch.work_items
             if work.plan.decision_hash not in stable_plans
@@ -1511,6 +1538,7 @@ def _with_exit_result(
         exit_application_statuses=result.application_statuses,
         exit_broker_calls=result.broker_calls,
         degraded_exit_symbols=result.degraded_symbols,
+        protected_exit_assessment=result.protected_exit_assessment,
         reason_codes=tuple(dict.fromkeys((*report.reason_codes, *result.reason_codes))),
     )
 
@@ -1640,6 +1668,8 @@ def run_worker_loop(
         while max_cycles is None or completed < max_cycles:
             with diagnostics.cycle(emit) as context:
                 report = run_worker_cycle(settings=settings, factory=factory, now=clock())
+                if report.mode == WorkerMode.PAPER and report.protected_exit_assessment is not None:
+                    report = _completed_protected_assessment(report, clock())
                 payload = {**asdict(report), "cycle_id": context.cycle_id,
                            "revision": context.revision}
                 emit(json.dumps(payload, sort_keys=True))
@@ -1650,6 +1680,29 @@ def run_worker_loop(
         close = getattr(factory, "close", None)
         if callable(close):
             close()
+
+
+def _completed_protected_assessment(
+    report: WorkerCycleReport, completed_at: datetime,
+) -> WorkerCycleReport:
+    """Refresh only report as-of time; never extend an evidence deadline.
+
+    This runs after the execution cycle. An expired or backward completion clock
+    cannot present an accepted exception as current in the emitted wire report.
+    Existing reasons/statuses remain unchanged so absent proof stays fail-closed.
+    """
+    assessment = report.protected_exit_assessment
+    if assessment is None:
+        return report
+    valid_clock = completed_at.tzinfo is not None and completed_at.utcoffset() is not None
+    if not valid_clock or not (
+        datetime.fromisoformat(assessment.observed_at)
+        <= completed_at < datetime.fromisoformat(assessment.valid_until)
+    ):
+        return replace(report, protected_exit_assessment=None)
+    return replace(report, protected_exit_assessment=replace(
+        assessment, observed_at=completed_at.astimezone(UTC).isoformat(),
+    ))
 
 
 def main() -> None:

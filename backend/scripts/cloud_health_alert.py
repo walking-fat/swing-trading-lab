@@ -24,7 +24,11 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-from scripts.cloud_healthcheck import collect_health, sanitize_execution_diagnostic
+from scripts.cloud_healthcheck import (
+    collect_health,
+    sanitize_execution_diagnostic,
+    validate_degraded_health_report,
+)
 
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
 DEFAULT_ENV_FILE = Path("/opt/swing-trading-assistant/.env.notification")
@@ -54,6 +58,9 @@ class HealthAlertState:
     last_failure_email_at: str | None = None
     updated_at: str | None = None
     recovery_started_at: str | None = None
+    noncritical_started_at: str | None = None
+    critical_failed: tuple[str, ...] = ()
+    notification_pending: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,62 +91,18 @@ def decide_alert(
     *,
     now: datetime,
 ) -> tuple[AlertDecision | None, HealthAlertState]:
-    """Alert failures immediately; announce recovery only after sustained checks."""
+    """Keep incident severity separate from a completed cycle's capability."""
     observed_at = _utc_text(now)
-    status = report.get("status")
-    if status not in {"healthy", "unhealthy"}:
-        raise ValueError("Health report status is invalid.")
+    status = _validated_status(report)
     failed = _failed_checks(report)
-    if status == "healthy" and failed:
-        raise ValueError("Healthy report cannot contain failed checks.")
-    if status == "unhealthy" and not failed:
-        raise ValueError("Unhealthy report must identify at least one failed check.")
-
-    if status == "healthy":
-        current = HealthAlertState(status="healthy", updated_at=observed_at)
-        if previous.status != "unhealthy":
-            return None, current
-        started = _optional_timestamp(previous.recovery_started_at)
-        last_checked = _optional_timestamp(previous.updated_at)
-        if (
-            started is None
-            or last_checked is None
-            or not started <= last_checked < now.astimezone(UTC)
-            or now.astimezone(UTC) - last_checked > RECOVERY_MAX_CHECK_GAP
-        ):
-            started = now.astimezone(UTC)
-        if now.astimezone(UTC) - started < RECOVERY_INTERVAL:
-            # Retain the incident and its notification clock through brief good
-            # samples. A following failure must not start a new alert cycle.
-            return None, HealthAlertState(
-                status="unhealthy",
-                failed=previous.failed,
-                last_failure_email_at=previous.last_failure_email_at,
-                updated_at=observed_at,
-                recovery_started_at=_utc_text(started),
-            )
-        return (
-            AlertDecision(
-                priority="P2",
-                subject=f"{EMAIL_SUBJECT_PREFIX} P2 operational health restored",
-                body=(
-                    "Swing Trading Assistant operational health has recovered after "
-                    "at least five minutes of consecutive successful checks.\n\n"
-                    f"Observed at: {observed_at}\n"
-                    f"Healthy checks since: {_utc_text(started)}\n"
-                    f"Previously failed checks: {', '.join(previous.failed)}\n\n"
-                    "Paper execution remains governed by reconciliation and circuit-breaker "
-                    "gates. No real-account action was authorized."
-                ),
-            ),
-            current,
-        )
+    if status != "unhealthy":
+        return _noncritical_alert(report, previous, status=status, now=now)
 
     last_sent = _optional_timestamp(previous.last_failure_email_at)
     changed = previous.status != "unhealthy" or failed != previous.failed
     repeat_due = last_sent is None or now.astimezone(UTC) - last_sent >= REPEAT_INTERVAL
     decision = None
-    if changed or repeat_due:
+    if changed or repeat_due or previous.notification_pending:
         execution_only = (
             failed == ("worker_execution_health",)
             and isinstance(report.get("checks"), Mapping)
@@ -171,8 +134,146 @@ def decide_alert(
             observed_at if decision is not None else previous.last_failure_email_at
         ),
         updated_at=observed_at,
+        critical_failed=failed,
     )
     return decision, current
+
+
+def _validated_status(report: Mapping[str, Any]) -> str:
+    status = report.get("status")
+    if not isinstance(status, str) or status not in {"healthy", "degraded", "unhealthy"}:
+        raise ValueError("Health report status is invalid.")
+    failed = _failed_checks(report)
+    checks = report.get("checks")
+    if not isinstance(checks, Mapping) or any(type(value) is not bool for value in checks.values()):
+        raise ValueError("Health report checks are invalid.")
+    if status == "healthy" and (failed or any(not value for value in checks.values())):
+        raise ValueError("Healthy report cannot contain failed checks.")
+    if status == "healthy" and (
+        report.get("worker_execution_status", "FULL") != "FULL"
+        or report.get("warnings", []) != []
+    ):
+        raise ValueError("Healthy report contradicts its execution classification.")
+    if status == "unhealthy" and not failed:
+        raise ValueError("Unhealthy report must identify at least one failed check.")
+    if status == "degraded" and not validate_degraded_health_report(report):
+        raise ValueError("Degraded report lacks validated bounded protection evidence.")
+    return str(status)
+
+
+def _continued_since(previous: HealthAlertState, start: str | None, now: datetime) -> str:
+    started = _optional_timestamp(start)
+    last_checked = _optional_timestamp(previous.updated_at)
+    moment = now.astimezone(UTC)
+    if (
+        started is None or last_checked is None
+        or not started <= last_checked < moment
+        or moment - last_checked > RECOVERY_MAX_CHECK_GAP
+    ):
+        started = moment
+    return _utc_text(started)
+
+
+def _noncritical_progress(
+    previous: HealthAlertState, *, status: str, now: datetime,
+) -> HealthAlertState:
+    return replace(
+        previous,
+        updated_at=_utc_text(now),
+        recovery_started_at=(
+            _continued_since(previous, previous.recovery_started_at, now)
+            if status == "healthy" else None
+        ),
+        noncritical_started_at=(
+            _continued_since(previous, previous.noncritical_started_at, now)
+            if previous.status == "unhealthy" else None
+        ),
+    )
+
+
+def _window_complete(start: str | None, now: datetime) -> bool:
+    parsed = _optional_timestamp(start)
+    return parsed is not None and now.astimezone(UTC) - parsed >= RECOVERY_INTERVAL
+
+
+def _degraded_decision(
+    report: Mapping[str, Any], *, now: datetime, cleared: bool = False,
+    critical_failed: tuple[str, ...] = (),
+) -> AlertDecision:
+    degradation = report.get("worker_degradation")
+    detail = ""
+    # The report validator establishes the bounded symbol/as-of contract. Never
+    # infer acceptance from raw diagnostics or repeat arbitrary provider text.
+    if validate_degraded_health_report(report) and isinstance(degradation, Mapping):
+        detail = (
+            f"Affected symbols: {', '.join(degradation['symbols'])}.\n"
+            f"Assessment as of: {degradation['observed_at']}.\n"
+        )
+    transition = (
+        "The critical condition cleared after at least five minutes of consecutive "
+        "noncritical checks; execution is still degraded, not fully recovered.\n"
+        f"Previously critical checks: {', '.join(critical_failed)}.\n"
+        if cleared else
+        "Swing Trading Assistant execution is DEGRADED, not fully current.\n"
+    )
+    return AlertDecision(
+        priority="P2",
+        subject=(
+            f"{EMAIL_SUBJECT_PREFIX} P2 critical condition cleared; execution still degraded"
+            if cleared else f"{EMAIL_SUBJECT_PREFIX} P2 bounded Paper execution degradation"
+        ),
+        body=(
+            f"{transition}\nObserved at: {_utc_text(now)}\n{detail}"
+            "Recent completed-cycle evidence includes only validated bounded ADR0027 "
+            "protected-position degradation, with no remaining critical failure in the "
+            "required observation window. This is not full execution readiness.\n\n"
+            "Fresh quotes do not establish fresh trades. Price-trigger evaluation may be "
+            "temporarily unavailable for affected protected holdings. These are as-of "
+            "observations, not standing order permission: all execution deadlines, broker "
+            "protection, reconciliation and safety gates are rechecked before action. "
+            "Real-account execution remains manual only."
+        ),
+    )
+
+
+def _noncritical_alert(
+    report: Mapping[str, Any], previous: HealthAlertState, *, status: str, now: datetime,
+) -> tuple[AlertDecision | None, HealthAlertState]:
+    if previous.status not in {"unhealthy", "degraded"}:
+        current = HealthAlertState(status=status, updated_at=_utc_text(now))
+        return (_degraded_decision(report, now=now) if status == "degraded" else None), current
+
+    pending = _noncritical_progress(previous, status=status, now=now)
+    if _window_complete(pending.recovery_started_at, now):
+        return AlertDecision(
+            priority="P2",
+            subject=f"{EMAIL_SUBJECT_PREFIX} P2 operational health restored",
+            body=(
+                "Swing Trading Assistant operational health has recovered after "
+                "at least five minutes of consecutive fully current successful checks.\n\n"
+                f"Observed at: {_utc_text(now)}\n"
+                f"Healthy checks since: {pending.recovery_started_at}\n"
+                "Previously failed checks: "
+                f"{', '.join(previous.critical_failed or previous.failed)}"
+                "\n\nPaper execution remains governed by reconciliation and circuit-breaker "
+                "gates. No real-account action was authorized."
+            ),
+        ), HealthAlertState(status="healthy", updated_at=_utc_text(now))
+
+    if previous.status == "unhealthy":
+        if not _window_complete(pending.noncritical_started_at, now):
+            return None, pending
+        critical_failed = previous.critical_failed or previous.failed
+        return _degraded_decision(
+            report, now=now, cleared=True, critical_failed=critical_failed,
+        ), replace(
+            pending, status="degraded", failed=(), critical_failed=critical_failed,
+            noncritical_started_at=None, notification_pending=False,
+        )
+
+    if previous.notification_pending and status == "degraded":
+        return _degraded_decision(report, now=now), replace(pending, notification_pending=False)
+    return None, pending
 
 
 def _worker_health_summary(report: Mapping[str, Any]) -> str:
@@ -307,25 +408,45 @@ def load_state(path: Path) -> HealthAlertState:
     last_failure_email_at = value.get("last_failure_email_at")
     updated_at = value.get("updated_at")
     recovery_started_at = value.get("recovery_started_at")
-    if status not in {"unknown", "healthy", "unhealthy"}:
+    noncritical_started_at = value.get("noncritical_started_at")
+    critical_failed = value.get("critical_failed", [])
+    notification_pending = value.get("notification_pending", False)
+    if not isinstance(status, str) or status not in {"unknown", "healthy", "degraded", "unhealthy"}:
         raise ValueError("Stored health-alert status is invalid.")
+    if type(notification_pending) is not bool or (
+        notification_pending and status not in {"unhealthy", "degraded"}
+    ):
+        raise ValueError("Stored notification retry state is invalid.")
     if not isinstance(failed, list):
         raise ValueError("Stored health-alert failures are invalid.")
     normalized = _failed_checks({"failed": failed})
-    for timestamp in (last_failure_email_at, updated_at, recovery_started_at):
+    normalized_critical = _failed_checks({"failed": critical_failed})
+    if (status == "unhealthy" and not normalized) or (
+        status in {"unknown", "healthy"} and (normalized or normalized_critical)
+    ):
+        raise ValueError("Stored health-alert incident is inconsistent.")
+    for timestamp in (
+        last_failure_email_at, updated_at, recovery_started_at, noncritical_started_at,
+    ):
         if timestamp is not None and not isinstance(timestamp, str):
             raise ValueError("Stored health-alert timestamp is invalid.")
         _optional_timestamp(timestamp)
     recovery_start = _optional_timestamp(recovery_started_at)
     last_checked = _optional_timestamp(updated_at)
     if recovery_start is not None and (
-        status != "unhealthy"
+        status not in {"unhealthy", "degraded"}
         or last_checked is None
         or recovery_start > last_checked
     ):
         raise ValueError("Stored recovery window is invalid.")
+    noncritical_start = _optional_timestamp(noncritical_started_at)
+    if noncritical_start is not None and (
+        status != "unhealthy" or last_checked is None or noncritical_start > last_checked
+    ):
+        raise ValueError("Stored noncritical window is invalid.")
     return HealthAlertState(
-        status, normalized, last_failure_email_at, updated_at, recovery_started_at
+        status, normalized, last_failure_email_at, updated_at, recovery_started_at,
+        noncritical_started_at, normalized_critical, notification_pending,
     )
 
 
@@ -364,6 +485,8 @@ def append_event(
         "action": action,
         "occurred_at": _utc_text(now),
     }
+    if validate_degraded_health_report(report):
+        record["worker_degradation"] = report["worker_degradation"]
     descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
     try:
         os.write(
@@ -440,11 +563,18 @@ def run(
 ) -> tuple[dict[str, Any], int]:
     try:
         report = collect()
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         report = _runtime_failure(error)
     # Timestamp the completed observation, not the start of a potentially slow
     # collection. Recovery gap checks must track when worker history was read.
     observed_at = (now or datetime.now(UTC)).astimezone(UTC)
+    try:
+        if not isinstance(report, Mapping):
+            raise ValueError("Health report must be an object.")
+        _validated_status(report)
+    except ValueError as error:
+        # A malformed sample must break recovery, not bridge two good samples.
+        report = _runtime_failure(error)
     try:
         retained = retain_execution_diagnostics(
             state_file.parent / "execution-diagnostics.jsonl",
@@ -464,17 +594,31 @@ def run(
     try:
         previous = load_state(state_file)
         decision, current = decide_alert(report, previous, now=observed_at)
-        if report["status"] == "unhealthy" and previous.recovery_started_at is not None:
-            # An observed failure ends recovery even if SMTP/config delivery
-            # fails. Retain the last notified signature/clock so P1 can retry.
-            save_state(state_file, replace(
-                previous, recovery_started_at=None, updated_at=_utc_text(observed_at)
-            ))
         action = "NONE"
         if decision is not None:
-            config = read_email_config(env_file)
-            deliver(config, decision)
-            action = f"{decision.priority}_EMAIL_SENT"
+            try:
+                config = read_email_config(env_file)
+                deliver(config, decision)
+                action = f"{decision.priority}_EMAIL_SENT"
+            except (OSError, ValueError, smtplib.SMTPException):
+                if report["status"] == "unhealthy":
+                    # Preserve the observed incident even if its first email
+                    # failed. Retain the last successful notification clock,
+                    # but retry immediately rather than waiting an hour.
+                    retry = replace(
+                        current, last_failure_email_at=previous.last_failure_email_at,
+                        notification_pending=True,
+                    )
+                elif previous.status in {"unhealthy", "degraded"}:
+                    # Do not acknowledge recovery/downgrade before delivery.
+                    # Still retain clock resets caused by gaps/degradation.
+                    retry = _noncritical_progress(
+                        previous, status=str(report["status"]), now=observed_at,
+                    )
+                else:
+                    retry = replace(current, notification_pending=True)
+                save_state(state_file, retry)
+                raise
         if decision is not None:
             append_event(event_file, report=report, action=action, now=observed_at)
         save_state(state_file, current)
@@ -482,12 +626,13 @@ def run(
             "health": report,
             "incident_status": current.status,
             "recovery_pending": current.recovery_started_at is not None,
+            "downgrade_pending": current.noncritical_started_at is not None,
             "notification_action": action,
             "state_fingerprint": hashlib.sha256(
                 json.dumps(asdict(current), sort_keys=True).encode()
             ).hexdigest(),
         }
-        return output, 0 if current.status == "healthy" else 1
+        return output, 0 if current.status in {"healthy", "degraded"} else 1
     except (OSError, ValueError, json.JSONDecodeError, smtplib.SMTPException) as error:
         output = {
             "health": report,

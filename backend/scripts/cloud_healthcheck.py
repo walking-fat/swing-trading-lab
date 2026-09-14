@@ -10,7 +10,7 @@ import sys
 import time
 import uuid
 from collections.abc import Mapping
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
@@ -258,7 +258,122 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
     if role != "worker":
         return True
     allowed_reasons = HEALTHY_WORKER_STATUS_REASONS.get(str(report.get("status")))
-    return allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
+    return bool(
+        allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
+        and report.get("degraded_exit_symbols", []) == []
+        and report.get("protected_exit_assessment") is None
+        and isinstance(report.get("exit_application_statuses", []), list)
+        and all(value == "APPLIED" for value in report.get("exit_application_statuses", []))
+        and _exit_report_shape_valid(report)
+    )
+
+
+def _exit_report_shape_valid(report: Mapping[str, Any]) -> bool:
+    fields = {"exit_states", "exit_application_statuses", "recovered_exits"}
+    if not fields.intersection(report):
+        return True  # Pre-contract healthy worker; no degradation can be inferred.
+    states = report.get("exit_states")
+    statuses = report.get("exit_application_statuses")
+    return bool(
+        isinstance(states, list) and isinstance(statuses, list)
+        and type(report.get("recovered_exits")) is int
+        and 0 <= len(states) == len(statuses) == report["recovered_exits"] <= 24
+        and all(state in ("INITIAL_PROTECTION", "RUNNER", "CLOSED", "AWAITING_ENTRY_TERMINAL")
+                for state in states)
+    )
+
+
+def _utc_timestamp(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        result = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return result if result.tzinfo is not None and result.utcoffset() == timedelta(0) else None
+
+
+def _safe_symbols(value: object) -> bool:
+    return bool(
+        isinstance(value, list) and 0 < len(value) <= 24
+        and all(isinstance(symbol, str) and _SYMBOL.fullmatch(symbol)
+                and symbol != "UNKNOWN" for symbol in value)
+        and len(set(value)) == len(value)
+    )
+
+
+def _worker_degradation(report: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Validate producer proof, never infer protection from a diagnostic warning.
+
+    This describes a completed cycle only. Its deadline is not renewed by host
+    polls, and nothing here grants current order or price-trigger authority.
+    """
+    proof = report.get("protected_exit_assessment")
+    if not _worker_heartbeat_current(report) or not isinstance(proof, dict):
+        return None
+    if (
+        set(proof) != {"schema_version", "status", "observed_at", "valid_until", "symbols"}
+        or type(proof["schema_version"]) is not int or proof["schema_version"] != 1
+        or proof["status"] != "ACCEPTED" or not _safe_symbols(proof["symbols"])
+        or report.get("degraded_exit_symbols") != proof["symbols"]
+    ):
+        return None
+    observed = _utc_timestamp(proof["observed_at"])
+    deadline = _utc_timestamp(proof["valid_until"])
+    if observed is None or deadline is None or not timedelta(0) < deadline - observed <= timedelta(
+        seconds=60
+    ):
+        return None
+    statuses = report.get("exit_application_statuses")
+    states = report.get("exit_states")
+    if (
+        not isinstance(statuses, list) or not isinstance(states, list)
+        or type(report.get("recovered_exits")) is not int
+        or not 0 < len(statuses) == len(states) == report["recovered_exits"] <= 24
+        or any(value not in ("APPLIED", "DEGRADED") for value in statuses)
+        or statuses.count("DEGRADED") != len(proof["symbols"])
+        or any(state not in ("INITIAL_PROTECTION", "RUNNER", "CLOSED") for state in states)
+        or any(state != "INITIAL_PROTECTION" for state, status in zip(states, statuses, strict=True)
+               if status == "DEGRADED")
+    ):
+        return None
+    reasons = report["reason_codes"]
+    if reasons.count("PROTECTED_EXIT_TRADE_STALE") != 1 or len(set(reasons)) != len(reasons):
+        return None
+    # Removing the ONE validated limitation must leave a previously healthy
+    # terminal outcome. Any additional failed gate keeps the whole cycle critical.
+    normal = dict(report)
+    normal.update(
+        reason_codes=[reason for reason in reasons if reason != "PROTECTED_EXIT_TRADE_STALE"],
+        degraded_exit_symbols=[], protected_exit_assessment=None,
+        exit_application_statuses=["APPLIED"] * len(statuses),
+    )
+    if not _runtime_report_healthy("worker", normal):
+        return None
+    return {"symbols": sorted(proof["symbols"]), "observed_at": proof["observed_at"],
+            "basis": "ADR0027_AS_OF_CYCLE"}
+
+
+def validate_degraded_health_report(report: Mapping[str, Any]) -> bool:
+    """One narrow host-to-alert warning contract; malformed/legacy is not warning."""
+    checks = report.get("checks")
+    limitation = report.get("worker_degradation")
+    return bool(
+        report.get("status") == "degraded"
+        and report.get("worker_execution_status") == "DEGRADED"
+        and report.get("failed") == ["worker_execution_health"]
+        and report.get("warnings") == ["worker_execution_health"]
+        and isinstance(checks, dict)
+        and checks.get("worker_running") is True and checks.get("worker_heartbeat") is True
+        and checks.get("worker_execution_health") is False
+        and all(type(value) is bool and (value or name == "worker_execution_health")
+                for name, value in checks.items())
+        and isinstance(limitation, dict)
+        and set(limitation) == {"symbols", "observed_at", "basis"}
+        and limitation.get("basis") == "ADR0027_AS_OF_CYCLE"
+        and _safe_symbols(limitation.get("symbols"))
+        and _utc_timestamp(limitation.get("observed_at")) is not None
+    )
 
 
 def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:
@@ -326,9 +441,11 @@ def _recent_backup(*, maximum_age_seconds: float = 26 * 60 * 60) -> bool:
     )
 
 
-def collect_health() -> dict[str, Any]:
+def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     checks: dict[str, bool] = {}
     diagnostics: list[dict[str, Any]] = []
+    execution_status = "FAILED"
+    degradation: dict[str, Any] | None = None
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -359,6 +476,27 @@ def collect_health() -> dict[str, Any]:
                 checks["worker_heartbeat"]
                 and all(_runtime_report_healthy(role, value) for value in reports)
             )
+            if checks["worker_execution_health"]:
+                execution_status = "FULL"
+            elif checks["worker_heartbeat"]:
+                limitations = [_worker_degradation(value) for value in reports]
+                completed_at = now or datetime.now(UTC)
+                limitations = [value if value is not None and timedelta(0) <= (
+                    completed_at - datetime.fromisoformat(
+                        value["observed_at"].replace("Z", "+00:00")
+                    )
+                ) <= timedelta(minutes=2) else None for value in limitations]
+                if all(_runtime_report_healthy(role, value) or limitation is not None
+                       for value, limitation in zip(reports, limitations, strict=True)):
+                    accepted = [value for value in limitations if value is not None]
+                    if accepted:
+                        execution_status = "DEGRADED"
+                        degradation = {
+                            "symbols": sorted({symbol for value in accepted
+                                               for symbol in value["symbols"]}),
+                            "observed_at": max(value["observed_at"] for value in accepted),
+                            "basis": "ADR0027_AS_OF_CYCLE",
+                        }
             continue
         report = _latest_report(
             CONTAINERS[role],
@@ -373,10 +511,14 @@ def collect_health() -> dict[str, Any]:
         checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
 
     failed = sorted(name for name, passed in checks.items() if not passed)
+    warning = execution_status == "DEGRADED" and failed == ["worker_execution_health"]
     return {
-        "status": "healthy" if not failed else "unhealthy",
+        "status": "degraded" if warning else "healthy" if not failed else "unhealthy",
         "checks": checks,
         "failed": failed,
+        "worker_execution_status": execution_status,
+        "worker_degradation": degradation,
+        "warnings": ["worker_execution_health"] if warning else [],
         "execution_diagnostics": diagnostics,
     }
 
@@ -391,7 +533,7 @@ def main() -> int:
             "failed": [f"healthcheck_runtime:{type(error).__name__}"],
         }
     print(json.dumps(report, sort_keys=True))
-    return 0 if report["status"] == "healthy" else 1
+    return 0 if report["status"] == "healthy" or validate_degraded_health_report(report) else 1
 
 
 if __name__ == "__main__":

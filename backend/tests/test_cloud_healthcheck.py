@@ -1,3 +1,5 @@
+from datetime import UTC, datetime
+
 import pytest
 
 from scripts import cloud_healthcheck
@@ -16,6 +18,136 @@ def _diagnostic(**updates):
         "symbol": "XOM", "stage": "market_validation", "reason": "QUOTE_STALE",
         "elapsed_ms": 123.5, **updates,
     }
+
+
+def _accepted_degradation():
+    return {
+        "mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+        "reason_codes": ["NO_PENDING_PLAN", "PROTECTED_EXIT_TRADE_STALE"],
+        "recovered_exits": 2, "exit_states": ["INITIAL_PROTECTION", "RUNNER"],
+        "exit_application_statuses": ["DEGRADED", "APPLIED"],
+        "degraded_exit_symbols": ["XOM"],
+        "protected_exit_assessment": {
+            "schema_version": 1, "status": "ACCEPTED", "symbols": ["XOM"],
+            "observed_at": "2042-01-02T03:00:00Z", "valid_until": "2042-01-02T03:00:03Z",
+        },
+    }
+
+
+def test_only_typed_accepted_protection_is_warning_not_full_readiness():
+    report = _accepted_degradation()
+    assert not _runtime_report_healthy("worker", report)
+    assert cloud_healthcheck._worker_degradation(report) == {
+        "symbols": ["XOM"], "observed_at": "2042-01-02T03:00:00Z",
+        "basis": "ADR0027_AS_OF_CYCLE",
+    }
+
+
+@pytest.mark.parametrize("updates", [
+    {"protected_exit_assessment": None}, {"protected_exit_assessment": {}},
+    {"degraded_exit_symbols": ["WFC"]}, {"degraded_exit_symbols": []},
+    {"exit_states": ["RUNNER", "RUNNER"]},
+    {"exit_application_statuses": ["DEGRADED", "BLOCKED"]},
+    {"exit_application_statuses": ["DEGRADED", "QUARANTINED"]},
+    {"exit_application_statuses": ["DEGRADED"]}, {"recovered_exits": True},
+    {"status": "FAILED_CLOSED"},
+    {"reason_codes": ["PROTECTED_EXIT_TRADE_STALE", "EXIT_FACTS_UNAVAILABLE"]},
+    {"reason_codes": ["NO_PENDING_PLAN", "PROTECTED_EXIT_TRADE_STALE", "UNKNOWN"]},
+    {"reason_codes": ["NO_PENDING_PLAN", "PROTECTED_EXIT_TRADE_STALE",
+                      "PROTECTED_EXIT_TRADE_STALE"]},
+])
+def test_missing_inconsistent_or_concurrent_failure_cannot_be_warning(updates):
+    assert cloud_healthcheck._worker_degradation({**_accepted_degradation(), **updates}) is None
+
+
+@pytest.mark.parametrize("updates", [
+    {"schema_version": True}, {"schema_version": 2}, {"status": "UNKNOWN"},
+    {"symbols": ["XOM", "XOM"]}, {"symbols": ["SECRET\nTEXT"]},
+    {"symbols": ["UNKNOWN"]}, {"symbols": []}, {"extra": True},
+    {"observed_at": "2042-01-02T03:00:00"}, {"observed_at": None},
+    {"valid_until": "2042-01-02T03:00:00Z"},
+    {"valid_until": "2042-01-02T02:59:59Z"},
+    {"valid_until": "2042-01-02T03:01:01Z"},
+])
+def test_malformed_expired_or_unbounded_proof_is_critical(updates):
+    report = _accepted_degradation()
+    report["protected_exit_assessment"].update(updates)
+    assert cloud_healthcheck._worker_degradation(report) is None
+
+
+def _collect_worker_reports(monkeypatch, reports, *, failed_gate=False):
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: (
+        not failed_gate or role != "worker"
+    ))
+    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: {})
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", lambda name, **kwargs: reports)
+    original = _runtime_report_healthy
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        original(role, value) if role == "worker" else True
+    ))
+    return cloud_healthcheck.collect_health(now=datetime(2042, 1, 2, 3, tzinfo=UTC))
+
+
+def test_mixed_full_degraded_overlap_never_fully_healthy(monkeypatch):
+    full = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+            "reason_codes": ["NO_PENDING_PLAN"]}
+    report = _collect_worker_reports(monkeypatch, [full, _accepted_degradation(), full])
+    assert report["status"] == "degraded"
+    assert report["checks"]["worker_execution_health"] is False
+    assert report["worker_execution_status"] == "DEGRADED"
+    assert cloud_healthcheck.validate_degraded_health_report(report)
+
+
+@pytest.mark.parametrize("failure", ["cycle", "gate", "unknown"])
+def test_critical_always_wins_over_simultaneous_accepted_degradation(monkeypatch, failure):
+    reports = [_accepted_degradation()]
+    if failure == "cycle":
+        reports.insert(0, {"mode": "PAPER", "status": "FAILED_CLOSED",
+                           "submission_attempted": False, "reason_codes": ["UNKNOWN"]})
+    elif failure == "unknown":
+        reports.insert(0, {"malformed": True})
+    report = _collect_worker_reports(monkeypatch, reports, failed_gate=failure == "gate")
+    assert report["status"] == "unhealthy"
+    assert not cloud_healthcheck.validate_degraded_health_report(report)
+
+
+def test_warning_exit_code_is_success_without_changing_full_readiness(monkeypatch, capsys):
+    report = _collect_worker_reports(monkeypatch, [_accepted_degradation()])
+    monkeypatch.setattr(cloud_healthcheck, "collect_health", lambda: report)
+    assert cloud_healthcheck.main() == 0
+    assert '"worker_execution_health": false' in capsys.readouterr().out
+    report["worker_degradation"] = None
+    assert cloud_healthcheck.main() == 1
+
+
+@pytest.mark.parametrize("updates", [
+    {"degraded_exit_symbols": False}, {"degraded_exit_symbols": ""},
+    {"degraded_exit_symbols": {}}, {"exit_states": []}, {"recovered_exits": True},
+    {"exit_application_statuses": ["BLOCKED"]},
+    {"exit_states": ["QUARANTINED"], "exit_application_statuses": ["APPLIED"],
+     "recovered_exits": 1},
+])
+def test_optional_full_report_fields_cannot_hide_malformed_exit_state(updates):
+    full = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+            "reason_codes": ["NO_PENDING_PLAN"]}
+    assert not _runtime_report_healthy("worker", {**full, **updates})
+
+
+@pytest.mark.parametrize("observed,deadline", [
+    ("2042-01-02T03:00:01Z", "2042-01-02T03:00:04Z"),
+    ("2042-01-02T02:57:59Z", "2042-01-02T02:58:03Z"),
+])
+def test_future_or_replayed_old_proof_cannot_make_host_warning(monkeypatch, observed, deadline):
+    cycle = _accepted_degradation()
+    cycle["protected_exit_assessment"].update(observed_at=observed, valid_until=deadline)
+    report = _collect_worker_reports(monkeypatch, [cycle])
+    assert report["status"] == "unhealthy"
+    assert report["worker_execution_status"] == "FAILED"
 
 
 def test_diagnostic_wire_tokens_match_application():

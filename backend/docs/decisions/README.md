@@ -31,3 +31,7 @@ creates a superseding ADR.
 | [0023](0023-concise-daily-paper-brief.md) | Concise daily Paper brief over complete private evidence | Accepted |
 | [0024](0024-alpha-vantage-earnings-calendar.md) | Alpha Vantage earnings calendar boundary | Accepted |
 | [0025](0025-starvation-safe-paper-learning.md) | Starvation-safe autonomous Paper learning and versioned replay queues | Accepted |
+| [0026](0026-signal-research-and-paper-experiments.md) | Independent signal research and owner-authorized Paper experiments | Accepted |
+| [0027](0027-protected-position-stale-trade.md) | Bounded stale-trade admission for protected Paper holdings | Accepted |
+| [0028](0028-execution-diagnostics.md) | Bounded non-authoritative execution diagnostics | Accepted |
+| [0029](0029-bounded-health-classification.md) | Accepted degradation versus critical host/execution failure | Accepted; rollout pending |
