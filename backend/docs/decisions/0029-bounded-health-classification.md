@@ -1,6 +1,6 @@
 # ADR 0029: Distinguish accepted protection degradation from critical failure
 
-- Status: Accepted; local regression and two sequential source reviews passed, rollout pending
+- Status: Accepted and deployed; local regression, two sequential source reviews and guarded rollout passed
 - Date: 2026-09-14
 - Authority: Owner-authorized task07 decision; task03 implements, task08 coordinates maintenance
 

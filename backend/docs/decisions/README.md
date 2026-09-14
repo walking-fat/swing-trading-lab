@@ -34,4 +34,4 @@ creates a superseding ADR.
 | [0026](0026-signal-research-and-paper-experiments.md) | Independent signal research and owner-authorized Paper experiments | Accepted |
 | [0027](0027-protected-position-stale-trade.md) | Bounded stale-trade admission for protected Paper holdings | Accepted |
 | [0028](0028-execution-diagnostics.md) | Bounded non-authoritative execution diagnostics | Accepted |
-| [0029](0029-bounded-health-classification.md) | Accepted degradation versus critical host/execution failure | Accepted; rollout pending |
+| [0029](0029-bounded-health-classification.md) | Accepted degradation versus critical host/execution failure | Accepted |
