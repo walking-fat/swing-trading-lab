@@ -19,6 +19,7 @@ from swing_trading_assistant.brokers import (
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution import PaperExitPhase, new_paper_exit
 from swing_trading_assistant.paper_exit_observation import (
+    PaperExitSlowFactsCache,
     PostgresEmergencyExitStateSource,
     PostgresPaperExitObservationSource,
     _complete_order_fill_history,
@@ -387,6 +388,7 @@ def _source(
     emergency: Emergency | None = None,
     *,
     clock: Callable[[], datetime] = lambda: NOW,
+    slow_cache: PaperExitSlowFactsCache | None = None,
 ) -> PostgresPaperExitObservationSource:
     return PostgresPaperExitObservationSource(
         object(),  # type: ignore[arg-type]
@@ -396,6 +398,7 @@ def _source(
         events,  # type: ignore[arg-type]
         emergency_state=emergency or Emergency(),
         clock=clock,
+        slow_cache=slow_cache,
     )
 
 
@@ -1328,3 +1331,107 @@ def test_ps_069_collector_preserves_stale_trade_without_fabricating_freshness(fa
         assert facts.observation.confirmed_protective_quantity == 4
         assert facts.observation.confirmed_stop == Decimal('94')
         assert exit.last_observed_at == NOW
+
+
+def test_shared_slow_cache_keeps_each_holdings_facts_without_caching_market() -> None:
+    cache = PaperExitSlowFactsCache()
+    received_at = NOW
+    sources = []
+    for symbol in ("AAPL", "MSFT", "XOM"):
+        plan = replace(_plan(), symbol=symbol)
+        broker = Broker(plan)
+        broker.orders = tuple(replace(row, symbol=symbol) for row in broker.orders)
+        broker.fills = tuple(replace(row, symbol=symbol) for row in broker.fills)
+        broker.positions = tuple(replace(row, symbol=symbol) for row in broker.positions)
+        market = Market()
+        market.snapshot = replace(market.snapshot, symbol=symbol)
+        events = Events()
+        source = _source(
+            broker, market, events, clock=lambda: received_at, slow_cache=cache,
+        )
+        sources.append((plan, broker, market, events, source))
+    for received_at in (NOW, NOW + timedelta(seconds=30)):
+        for plan, _broker, market, _events, source in sources:
+            market.snapshot = replace(
+                market.snapshot, quote_at=received_at, trade_at=received_at,
+            )
+            facts = source.facts_for_exit(plan=plan, exit=new_paper_exit(plan), now=received_at)
+            assert facts is not None
+            assert facts.observation.last_trade_at == received_at
+    for plan, broker, market, events, source in sources:
+        cached_facts = source.facts_for_exit(
+            plan=plan, exit=new_paper_exit(plan), now=received_at,
+        )
+        cold_broker, cold_market, cold_events = Broker(plan), Market(), Events()
+        cold_broker.orders, cold_broker.fills, cold_broker.positions = (
+            broker.orders, broker.fills, broker.positions,
+        )
+        cold_market.snapshot = market.snapshot
+        cold_source = _source(cold_broker, cold_market, cold_events, clock=lambda: received_at)
+        assert cached_facts == cold_source.facts_for_exit(
+            plan=plan, exit=new_paper_exit(plan), now=received_at,
+        )
+        assert broker.calendar_calls == 1
+        assert events.daily_calls == events.profile_calls == events.event_calls == 1
+        assert market.calls == broker.order_calls == broker.fill_calls == broker.position_calls == 3
+    received_at += timedelta(seconds=30)
+    plan, broker, market, events, source = sources[0]
+    assert source.facts_for_exit(plan=plan, exit=new_paper_exit(plan), now=received_at) is None
+    assert market.calls == 4  # Original market timestamps cannot be refreshed by the cache.
+
+
+def test_slow_cache_keeps_original_expiry_and_exact_keys() -> None:
+    cache = PaperExitSlowFactsCache()
+    key = observation_module._SlowFactsKey("AAPL", NOW.date(), NOW.date(), NOW.date())
+    value = observation_module._SlowFacts(
+        (), None, None, False, NOW, NOW + timedelta(seconds=30),
+    )
+    cache.replace(key, value)
+    for different in (
+        replace(key, symbol="MSFT"),
+        replace(key, calendar_start=NOW.date() - timedelta(days=1)),
+        replace(key, calendar_end=NOW.date() + timedelta(days=1)),
+        replace(key, entry_session=None),
+    ):
+        assert cache.current(different, NOW) is None
+    assert cache.current(key, NOW - timedelta(microseconds=1)) is None
+    assert cache.current(key, NOW + timedelta(seconds=29)) is value
+    assert value.refreshed_at == NOW
+    assert value.expires_at == NOW + timedelta(seconds=30)
+    assert cache.current(key, value.expires_at) is None
+
+
+def test_slow_cache_capacity_evicts_least_recently_used_without_cross_key_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(PaperExitSlowFactsCache, "MAX_ENTRIES", 2)
+    cache = PaperExitSlowFactsCache()
+    keys = [observation_module._SlowFactsKey(s, NOW.date(), NOW.date(), None)
+            for s in ("AAPL", "MSFT", "XOM")]
+    value = observation_module._SlowFacts(
+        (), None, None, False, NOW, NOW + timedelta(seconds=30),
+    )
+    cache.replace(keys[0], value)
+    cache.replace(keys[1], value)
+    assert cache.current(keys[0], NOW) is value
+    cache.replace(keys[2], value)
+    assert cache.current(keys[1], NOW) is None
+    assert cache.current(keys[0], NOW) is value
+    assert cache.current(keys[2], NOW) is value
+
+
+@pytest.mark.parametrize("results", ((), ({"t": "invalid"},)))
+def test_expired_slow_cache_cannot_mask_missing_or_malformed_refresh(
+    results: tuple[dict[str, object], ...],
+) -> None:
+    plan = _plan()
+    received_at = NOW
+    broker, market, events = Broker(plan), Market(), Events()
+    source = _source(broker, market, events, clock=lambda: received_at)
+    exit = new_paper_exit(plan)
+    assert source.facts_for_exit(plan=plan, exit=exit, now=received_at) is not None
+    received_at += timedelta(minutes=5)
+    market.snapshot = replace(market.snapshot, quote_at=received_at, trade_at=received_at)
+    events.daily_results = results
+    assert source.facts_for_exit(plan=plan, exit=exit, now=received_at) is None
+    assert broker.calendar_calls == 2

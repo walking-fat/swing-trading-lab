@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import OrderedDict, defaultdict
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
@@ -541,24 +541,31 @@ class _SlowFacts:
 
 
 class PaperExitSlowFactsCache:
-    """Bounded process-local evidence cache independent of provider lifetimes."""
+    """Retain independently expiring slow facts across a bounded set of holdings."""
+
+    MAX_ENTRIES = 128
 
     def __init__(self) -> None:
         self._lock = Lock()
-        self._value: tuple[_SlowFactsKey, _SlowFacts] | None = None
+        self._values: OrderedDict[_SlowFactsKey, _SlowFacts] = OrderedDict()
 
     def current(self, key: _SlowFactsKey, now: datetime) -> _SlowFacts | None:
         with self._lock:
-            if self._value is None:
+            cached = self._values.get(key)
+            if cached is None or now < cached.refreshed_at:
                 return None
-            cached_key, cached = self._value
-            if cached_key == key and cached.refreshed_at <= now < cached.expires_at:
-                return cached
-            return None
+            if now >= cached.expires_at:
+                del self._values[key]
+                return None
+            self._values.move_to_end(key)
+            return cached
 
     def replace(self, key: _SlowFactsKey, value: _SlowFacts) -> None:
         with self._lock:
-            self._value = (key, value)
+            self._values[key] = value
+            self._values.move_to_end(key)
+            while len(self._values) > self.MAX_ENTRIES:
+                self._values.popitem(last=False)
 
 
 class _BrokerFacts:
