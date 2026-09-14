@@ -15,6 +15,8 @@ from typing import Any
 
 import httpx
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
+
 
 class MassiveError(RuntimeError):
     pass
@@ -142,13 +144,17 @@ class MassiveClient:
         try:
             payload = response.json()
         except (ValueError, UnicodeError):
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError("Massive daily-bars response is invalid.") from None
         if not isinstance(payload, dict):
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError("Massive daily-bars response is invalid.")
         if payload.get("status") not in {"OK", "DELAYED"}:
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError("Massive daily-bars response status is invalid.")
         results = payload.get("results", [])
         if not isinstance(results, list) or not all(isinstance(item, dict) for item in results):
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError("Massive results must be an array of objects.")
         return MassiveDailyBarsResponse(
             symbol=normalized,
@@ -206,6 +212,7 @@ class MassiveClient:
             ):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError("Massive minute-bars response is incomplete or invalid.") from None
         bars = tuple(_minute_bar(item) for item in raw_results)
         if bars != tuple(sorted(bars, key=lambda item: item.started_at)) or len(
@@ -282,6 +289,7 @@ class MassiveClient:
             ):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError(
                 "Massive full-market-snapshot response is incomplete or invalid."
             ) from None
@@ -306,6 +314,7 @@ class MassiveClient:
                 currency=str(result["currency_name"]).strip().upper(),
             )
         except (KeyError, TypeError, ValueError):
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError("Massive ticker-profile response is invalid.") from None
         if (
             profile.symbol != normalized
@@ -346,6 +355,7 @@ class MassiveClient:
             ):
                 raise ValueError
         except (KeyError, TypeError, ValueError):
+            diagnostics.event("INVALID_RESPONSE", provider="massive")
             raise MassiveError("Massive ticker-profile response is invalid.") from None
         return MassiveTickerReferenceResponse(
             symbol=normalized,
@@ -365,15 +375,19 @@ class MassiveClient:
         """Retry only idempotent provider reads with a strict attempt/delay bound."""
         for attempt in range(1, self._max_attempts + 1):
             try:
-                if timeout is None:
-                    response = self._client.get(path, params=params)
-                else:
-                    response = self._client.get(path, params=params, timeout=timeout)
+                with diagnostics.request("massive"):
+                    if timeout is None:
+                        response = self._client.get(path, params=params)
+                    else:
+                        response = self._client.get(path, params=params, timeout=timeout)
             except httpx.RequestError:
                 if attempt == self._max_attempts:
                     raise MassiveError(f"Massive {operation} request failed.") from None
                 self._sleep(self._retry_delay(None, attempt))
                 continue
+            if response.is_error:
+                diagnostics.event(
+                    "HTTP_ERROR", http_status=response.status_code, provider="massive")
             if response.status_code not in self._RETRYABLE_STATUS_CODES:
                 return response
             if attempt == self._max_attempts:

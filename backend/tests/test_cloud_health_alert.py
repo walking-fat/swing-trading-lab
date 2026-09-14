@@ -6,6 +6,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from test_cloud_healthcheck import _diagnostic
 
 from scripts.cloud_health_alert import (
     EMAIL_SUBJECT_PREFIX,
@@ -19,6 +20,97 @@ from scripts.cloud_health_alert import (
 from swing_trading_assistant.notifier import EMAIL_SUBJECT_PREFIX as NOTIFIER_PREFIX
 
 NOW = datetime(2042, 1, 2, 3, tzinfo=UTC)
+
+
+def test_diagnostic_retention_survives_replacement_deduplicates_and_bounds(tmp_path):
+    from scripts.cloud_health_alert import retain_execution_diagnostics
+
+    path = tmp_path / "host" / "execution-diagnostics.jsonl"
+    old = _diagnostic(observed_at=(NOW - timedelta(days=31)).isoformat())
+    future = _diagnostic(observed_at=(NOW + timedelta(days=1)).isoformat())
+    current = _diagnostic(error="SECRET")
+    later = _diagnostic(observed_at=(NOW + timedelta(seconds=1)).isoformat())
+    saved = retain_execution_diagnostics(path, [old, current, current, future], now=NOW)
+    assert saved == [_diagnostic()]
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.parent.stat().st_mode & 0o777 == 0o700
+    assert "SECRET" not in path.read_text()
+    assert retain_execution_diagnostics(path, [], now=NOW + timedelta(seconds=1)) == saved
+    cap = path.stat().st_size + 1
+    retained = retain_execution_diagnostics(
+        path, [later], now=NOW + timedelta(seconds=1), maximum_bytes=cap,
+    )
+    assert retained == [_diagnostic(observed_at="2042-01-02T03:00:01Z")]
+    assert path.stat().st_size <= cap
+    assert retain_execution_diagnostics(path, [], now=NOW + timedelta(days=32)) == []
+    assert path.read_text() == ""
+
+
+def test_retention_reads_only_bounded_tail_and_discards_corrupt_records(tmp_path):
+    from scripts.cloud_health_alert import retain_execution_diagnostics
+
+    path = tmp_path / "execution-diagnostics.jsonl"
+    line = json.dumps(_diagnostic()) + "\n"
+    path.write_text("SECRET" * 1000 + "\n{broken\n" + line)
+    cap = len(line.encode()) + 20
+    assert retain_execution_diagnostics(path, [], now=NOW, maximum_bytes=cap) == [_diagnostic()]
+    assert path.stat().st_size <= cap
+    assert "SECRET" not in path.read_text()
+
+
+def test_diagnostic_email_uses_only_recent_sanitized_failure_evidence():
+    report = _unhealthy("worker_execution_health")
+    report["execution_diagnostics"] = [
+        _diagnostic(observed_at=(NOW - timedelta(minutes=3)).isoformat(), symbol="OLD"),
+        _diagnostic(reason="UNTRUSTED_SECRET"), _diagnostic(error="SECRET", quote_age_ms=9000),
+        _diagnostic(reason="CYCLE_COMPLETE"),
+    ]
+    decision, state = decide_alert(report, HealthAlertState(), now=NOW)
+    assert "XOM market_validation/QUOTE_STALE (123.5 ms)" in decision.body
+    assert "OLD" not in decision.body and "SECRET" not in decision.body
+    assert "CYCLE_COMPLETE" not in decision.body
+    # Cause changes never create a new alert cadence or imply heartbeat success.
+    report["execution_diagnostics"] = [_diagnostic(reason="TRADE_STALE")]
+    assert decide_alert(report, state, now=NOW + timedelta(seconds=30))[0] is None
+
+
+def test_monitor_retains_diagnostics_even_when_email_delivery_fails(tmp_path):
+    env = tmp_path / ".env.notification"
+    _env(env)
+    report = _unhealthy("worker_execution_health")
+    report["execution_diagnostics"] = [_diagnostic(headers="SECRET")]
+
+    def fail(*args):
+        raise OSError("SECRET")
+
+    output, status = run(
+        env_file=env, state_file=tmp_path / "state.json", event_file=tmp_path / "events.jsonl",
+        now=NOW, collect=lambda: report, deliver=fail,
+    )
+    assert status == 1 and output["notification_action"] == "FAILED"
+    assert json.loads((tmp_path / "execution-diagnostics.jsonl").read_text()) == _diagnostic()
+    assert not (tmp_path / "state.json").exists()
+
+
+def test_retention_failure_cannot_suppress_existing_health_alert(monkeypatch, tmp_path):
+    from scripts import cloud_health_alert
+
+    def fail(*args, **kwargs):
+        raise OSError("SECRET")
+
+    monkeypatch.setattr(cloud_health_alert, "retain_execution_diagnostics", fail)
+    env = tmp_path / ".env.notification"
+    _env(env)
+    delivered = []
+    output, status = run(
+        env_file=env, state_file=tmp_path / "state.json", event_file=tmp_path / "events.jsonl",
+        now=NOW, collect=lambda: _unhealthy("worker_execution_health"),
+        deliver=lambda config, decision: delivered.append(decision),
+    )
+    assert status == 1 and len(delivered) == 1
+    assert output["health"]["failed"] == ["worker_execution_health"]
+    assert output["health"]["diagnostic_retention"] == "FAILED"
+    assert "SECRET" not in str(output)
 
 
 def _healthy() -> dict[str, object]:

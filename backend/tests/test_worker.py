@@ -1106,8 +1106,9 @@ def test_module_entrypoint_uses_canonical_closed_fact_identity(
     # sleeps, or open-ended worker loop are permitted by the harness.
     with pytest.warns(RuntimeWarning, match="found in sys.modules"):
         runpy.run_module("swing_trading_assistant.worker", run_name="__main__", alter_sys=True)
-    assert len(emitted) == 1
-    report = json.loads(emitted[0])
+    reports = [json.loads(line) for line in emitted if "event_type" not in json.loads(line)]
+    assert len(reports) == 1
+    report = reports[0]
     assert report["status"] == "IDLE"
     assert report["exit_application_statuses"] == ["APPLIED"]
     assert not report["submission_attempted"]
@@ -1650,8 +1651,9 @@ def test_loop_emits_only_sanitized_failure_codes() -> None:
         max_cycles=1,
     )
 
-    assert "do-not-emit" not in emitted[0]
-    assert json.loads(emitted[0])["reason_codes"] == ["WORKER_CYCLE_FAILED"]
+    assert "do-not-emit" not in "".join(emitted)
+    reports = [json.loads(line) for line in emitted if "event_type" not in json.loads(line)]
+    assert reports[0]["reason_codes"] == ["WORKER_CYCLE_FAILED"]
 
 
 def test_loop_closes_long_lived_factory_only_after_final_cycle() -> None:
@@ -1675,7 +1677,7 @@ def test_loop_closes_long_lived_factory_only_after_final_cycle() -> None:
         max_cycles=2,
     )
 
-    assert len(emitted) == 2
+    assert len([line for line in emitted if "event_type" not in json.loads(line)]) == 2
     assert factory.closed == 1
 
 

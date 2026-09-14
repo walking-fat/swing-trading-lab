@@ -8,6 +8,88 @@ from scripts.cloud_healthcheck import (
 )
 
 
+def _diagnostic(**updates):
+    return {
+        "event_type": "execution_diagnostic", "schema_version": 1,
+        "observed_at": "2042-01-02T03:00:00Z",
+        "cycle_id": "c6d8aaf4-43f0-45c5-a2ef-eec3ae034a22", "revision": "abcdef1",
+        "symbol": "XOM", "stage": "market_validation", "reason": "QUOTE_STALE",
+        "elapsed_ms": 123.5, **updates,
+    }
+
+
+def test_diagnostic_wire_tokens_match_application():
+    from swing_trading_assistant import execution_diagnostics
+
+    assert cloud_healthcheck.DIAGNOSTIC_STAGES == execution_diagnostics.STAGES
+    assert cloud_healthcheck.DIAGNOSTIC_REASONS == execution_diagnostics.REASONS
+    assert cloud_healthcheck.DIAGNOSTIC_NUMBERS == execution_diagnostics.METRICS
+
+
+def test_real_worker_diagnostic_emitter_reaches_host_parser(monkeypatch):
+    from swing_trading_assistant import execution_diagnostics
+
+    lines = []
+    with execution_diagnostics.cycle(lines.append), execution_diagnostics.collection("XOM"):
+        execution_diagnostics.stage("market_snapshot")
+        execution_diagnostics.event("READ_TIMEOUT", elapsed_ms=1000)
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "\n".join(lines))
+    diagnostics = []
+    assert cloud_healthcheck._recent_reports("worker", diagnostics=diagnostics) == ()
+    assert [record["reason"] for record in diagnostics] == ["READ_TIMEOUT", "CYCLE_COMPLETE"]
+    assert diagnostics[0]["symbol"] == "XOM"
+    assert diagnostics[0]["cycle_id"] == diagnostics[1]["cycle_id"]
+
+
+def test_diagnostics_and_started_events_never_count_as_completed_heartbeat(monkeypatch):
+    import json
+
+    diagnostic = _diagnostic()
+    started = {key: diagnostic[key] for key in (
+        "schema_version", "observed_at", "cycle_id", "revision",
+    )}
+    started["event_type"] = "worker_cycle_started"
+    actual = {"mode": "PAPER", "status": "FAILED_CLOSED", "reason_codes": [],
+              "submission_attempted": False}
+    events = [started, diagnostic]
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "\n".join(
+        json.dumps(item) for item in events
+    ))
+    diagnostics = []
+    assert cloud_healthcheck._recent_reports("worker", diagnostics=diagnostics) == ()
+    assert diagnostics == [diagnostic]
+    assert cloud_healthcheck._latest_report("worker") is None
+    events.extend([actual, {**diagnostic, **actual}, {"unexpected": True}])
+    assert cloud_healthcheck._recent_reports("worker") == (
+        actual, {**diagnostic, **actual}, {"unexpected": True},
+    )
+
+
+@pytest.mark.parametrize("updates", [
+    {"schema_version": True}, {"schema_version": 2}, {"cycle_id": "invalid"},
+    {"revision": "secret\nvalue"}, {"observed_at": "2042-01-02T03:00:00"},
+    {"observed_at": "2042-01-02T03:00:00+01:00"}, {"symbol": "Authorization: secret"},
+    {"stage": "external_stage"}, {"stage": []}, {"reason": {"secret": "text"}},
+    {"elapsed_ms": float("nan")}, {"elapsed_ms": float("inf")},
+    {"elapsed_ms": True}, {"elapsed_ms": 10**400}, {"event_type": []},
+])
+def test_invalid_diagnostics_are_not_silently_accepted(updates):
+    assert cloud_healthcheck.sanitize_execution_diagnostic(_diagnostic(**updates)) is None
+
+
+def test_diagnostics_retain_only_safe_finite_allowlisted_fields():
+    source = _diagnostic(
+        provider="alpaca_market_data", quote_age_ms=9000, trade_age_ms=float("nan"),
+        last_full_age_ms=True, spread_bps=10**400, http_status=403,
+        error="SECRET", headers={"Authorization": "SECRET"}, raw_payload="SECRET",
+    )
+    result = cloud_healthcheck.sanitize_execution_diagnostic(source)
+    assert result == _diagnostic(provider="alpaca_market_data", quote_age_ms=9000, http_status=403)
+    assert "provider" not in cloud_healthcheck.sanitize_execution_diagnostic(
+        _diagnostic(provider="untrusted text")
+    )
+
+
 @pytest.mark.parametrize("status,reason", (
     ("BLOCKED", "EXIT_FACTS_UNAVAILABLE"),
     ("BLOCKED", "EXISTING_EXIT_QUARANTINED"),

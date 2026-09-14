@@ -13,6 +13,8 @@ from typing import Any
 
 import httpx
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
+
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,14}$")
 
 
@@ -215,8 +217,10 @@ class AlpacaMarketDataClient:
             page_hashes.append(_payload_hash(payload))
             raw_trades = payload.get("trades")
             if not isinstance(raw_trades, dict):
+                diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
                 raise AlpacaMarketDataError("Alpaca historical trades response is invalid.")
             if any(symbol not in normalized for symbol in raw_trades):
+                diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
                 raise AlpacaMarketDataError("Alpaca historical trades response is invalid.")
             for symbol, values in raw_trades.items():
                 if not isinstance(values, list):
@@ -341,8 +345,10 @@ class AlpacaMarketDataClient:
             page_hashes.append(_payload_hash(payload))
             raw_quotes = payload.get("quotes")
             if not isinstance(raw_quotes, dict):
+                diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
                 raise AlpacaMarketDataError("Alpaca historical quotes response is invalid.")
             if any(symbol not in normalized for symbol in raw_quotes):
+                diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
                 raise AlpacaMarketDataError("Alpaca historical quotes response is invalid.")
             for symbol, values in raw_quotes.items():
                 if not isinstance(values, list):
@@ -437,22 +443,28 @@ class AlpacaMarketDataClient:
 
     def _request_payload(self, path: str, *, params: dict[str, str]) -> dict[str, Any]:
         try:
-            response = self._client.get(path, params=params)
+            with diagnostics.request("alpaca_market_data"):
+                response = self._client.get(path, params=params)
         except httpx.HTTPError:
             raise AlpacaMarketDataError("Alpaca market-data request failed.") from None
         if response.is_error:
+            diagnostics.event(
+                "HTTP_ERROR", http_status=response.status_code, provider="alpaca_market_data")
             raise AlpacaMarketDataError(
                 f"Alpaca market-data request failed with HTTP {response.status_code}."
             )
         try:
             payload = response.json()
         except (ValueError, UnicodeError):
+            diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
             raise AlpacaMarketDataError("Alpaca market-data response is invalid.") from None
         if not isinstance(payload, dict):
+            diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
             raise AlpacaMarketDataError("Alpaca market-data response is invalid.")
         return dict(payload)
 
 
+@diagnostics.parsed_response
 def _parse_snapshot(payload: dict[str, Any], *, symbol: str, feed: str) -> AlpacaActivationSnapshot:
     response_symbol = payload.get("symbol")
     if response_symbol is not None and response_symbol != symbol:

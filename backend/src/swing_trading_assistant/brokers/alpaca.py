@@ -18,6 +18,8 @@ from uuid import UUID
 
 import httpx
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
+
 
 class AlpacaPaperError(RuntimeError):
     """A redacted Alpaca Paper request or response failure."""
@@ -457,12 +459,15 @@ class AlpacaPaperClient:
         order_not_found: bool = False,
     ) -> Any:
         try:
-            response = self._client.request(method, path, params=params)
+            with diagnostics.request("alpaca_paper"):
+                response = self._client.request(method, path, params=params)
         except httpx.HTTPError:
             raise AlpacaPaperError(f"Alpaca Paper {action} request failed.") from None
         if order_not_found and response.status_code == 404:
             raise AlpacaPaperOrderNotFound(f"Alpaca Paper {action} found no matching order.")
         if response.is_error:
+            diagnostics.event(
+                "HTTP_ERROR", http_status=response.status_code, provider="alpaca_paper")
             raise AlpacaPaperError(
                 f"Alpaca Paper {action} failed with HTTP {response.status_code}."
             )
@@ -520,6 +525,7 @@ def _submission_payload(order: PaperOrderRequest) -> tuple[dict[str, object], st
     return payload, client_order_id
 
 
+@diagnostics.parsed_response
 def _parse_order(payload: Any) -> AlpacaPaperOrder:
     if not isinstance(payload, dict):
         raise AlpacaPaperError("Alpaca Paper order response is invalid.")
@@ -559,6 +565,7 @@ def _parse_order(payload: Any) -> AlpacaPaperOrder:
     )
 
 
+@diagnostics.parsed_response
 def _parse_account(payload: Any) -> AlpacaPaperAccount:
     if not isinstance(payload, dict):
         raise AlpacaPaperError("Alpaca Paper account response is invalid.")
@@ -587,6 +594,7 @@ def _parse_account(payload: Any) -> AlpacaPaperAccount:
     )
 
 
+@diagnostics.parsed_response
 def _parse_position(payload: Any) -> AlpacaPaperPosition:
     if not isinstance(payload, dict):
         raise AlpacaPaperError("Alpaca Paper position response is invalid.")
@@ -617,6 +625,7 @@ def _parse_position(payload: Any) -> AlpacaPaperPosition:
     )
 
 
+@diagnostics.parsed_response
 def _parse_fill(payload: Any) -> AlpacaPaperFill:
     if not isinstance(payload, dict):
         raise AlpacaPaperError("Alpaca Paper fill activity is invalid.")
@@ -657,6 +666,7 @@ def _parse_fill(payload: Any) -> AlpacaPaperFill:
     )
 
 
+@diagnostics.parsed_response
 def _response_json(response: httpx.Response, action: str) -> Any:
     try:
         return response.json()

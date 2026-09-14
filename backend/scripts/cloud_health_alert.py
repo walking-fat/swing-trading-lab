@@ -24,7 +24,7 @@ from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
-from scripts.cloud_healthcheck import collect_health
+from scripts.cloud_healthcheck import collect_health, sanitize_execution_diagnostic
 
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
 DEFAULT_ENV_FILE = Path("/opt/swing-trading-assistant/.env.notification")
@@ -33,6 +33,8 @@ DEFAULT_EVENT_FILE = Path("/var/lib/swing-trading-assistant/health-alert-events.
 REPEAT_INTERVAL = timedelta(hours=1)
 RECOVERY_INTERVAL = timedelta(minutes=5)
 RECOVERY_MAX_CHECK_GAP = timedelta(minutes=2)
+DIAGNOSTIC_RETENTION = timedelta(days=30)
+DIAGNOSTIC_MAX_BYTES = 10 * 1024 * 1024
 SAFE_CHECK = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
 REQUIRED_EMAIL_VALUES = (
     "NOTIFICATION_EMAIL_ENABLED",
@@ -156,6 +158,7 @@ def decide_alert(
                 f"Observed at: {observed_at}\n"
                 f"Failed checks: {', '.join(failed)}\n\n"
                 f"{_worker_health_summary(report)}"
+                f"{_diagnostic_summary(report, now=now)}"
                 "Safe default: new Paper entries remain blocked whenever required "
                 "health, reconciliation, authority, or broker evidence is unavailable. "
                 "Real-account execution remains manual only."
@@ -188,6 +191,100 @@ def _worker_health_summary(report: Mapping[str, Any]) -> str:
         f"Paper execution/data checks: {execution}.\n"
         "A current heartbeat does not establish execution readiness or broker protection.\n\n"
     )
+
+
+def _diagnostic_summary(report: Mapping[str, Any], *, now: datetime) -> str:
+    records = report.get("execution_diagnostics", [])
+    if not isinstance(records, list):
+        return ""
+    causes: list[str] = []
+    for raw in reversed(records):
+        record = sanitize_execution_diagnostic(raw)
+        if record is None:
+            continue
+        if record["reason"] in {"COLLECTION_COMPLETE", "CYCLE_COMPLETE", "DEGRADATION_ACCEPTED"}:
+            continue
+        at = _optional_timestamp(record["observed_at"])
+        if at is None or not timedelta(0) <= now.astimezone(UTC) - at <= timedelta(minutes=2):
+            continue
+        # Stage/reason pass exact enumerations. The remaining fields are bounded
+        # symbols/numbers; arbitrary external error text never enters this body.
+        cause = (f"{record['symbol']} {record['stage']}/{record['reason']} "
+                 f"({record['elapsed_ms']:g} ms)")
+        if "provider" in record:
+            cause += f", provider={record['provider']}"
+        for key in (
+            "http_status", "quote_age_ms", "trade_age_ms", "last_full_age_ms", "spread_bps",
+        ):
+            if key in record:
+                cause += f", {key}={record[key]:g}"
+        if cause not in causes:
+            causes.append(cause)
+        if len(causes) == 3:
+            break
+    return ("Recent diagnostic observations: " + "; ".join(causes) + ".\n\n") if causes else ""
+
+
+def retain_execution_diagnostics(
+    path: Path, records: object, *, now: datetime, maximum_bytes: int = DIAGNOSTIC_MAX_BYTES,
+) -> list[dict[str, Any]]:
+    """Keep sanitized observations across replacement; rotate only this diagnostic file.
+
+    The application audit and alert-delivery journals are never pruned here.
+    Docker overlap duplicates are removed by canonical record identity.
+    """
+    if maximum_bytes < 1:
+        raise ValueError("Diagnostic storage cap must be positive.")
+    candidates: list[object] = []
+    if path.exists():
+        with path.open("rb") as source:
+            size = source.seek(0, os.SEEK_END)
+            source.seek(max(0, size - maximum_bytes))
+            if size > maximum_bytes:
+                source.readline()  # Ignore a possibly partial leading record.
+            for line in source:
+                try:
+                    candidates.append(json.loads(line))
+                except (ValueError, UnicodeDecodeError):
+                    continue
+    if isinstance(records, list):
+        candidates.extend(records)
+    unique: dict[str, dict[str, Any]] = {}
+    for raw in candidates:
+        record = sanitize_execution_diagnostic(raw)
+        if record is None:
+            continue
+        at = _optional_timestamp(record["observed_at"])
+        if at is None or not now.astimezone(UTC) - DIAGNOSTIC_RETENTION <= at <= now:
+            continue
+        encoded = json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+        unique[encoded] = record
+    kept: list[tuple[str, dict[str, Any]]] = []
+    total = 0
+    for encoded, record in sorted(
+        unique.items(), key=lambda item: (item[1]["observed_at"], item[0]), reverse=True,
+    ):
+        length = len(encoded.encode())
+        if total + length > maximum_bytes:
+            continue
+        kept.append((encoded, record))
+        total += length
+    kept.reverse()
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    descriptor, name = tempfile.mkstemp(prefix=".execution-diagnostics.", dir=path.parent)
+    temporary = Path(name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w") as target:
+            target.writelines(encoded for encoded, _ in kept)
+            target.flush()
+            os.fsync(target.fileno())
+        temporary.replace(path)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+    return [record for _, record in kept]
 
 
 def _optional_timestamp(value: str | None) -> datetime | None:
@@ -348,6 +445,22 @@ def run(
     # Timestamp the completed observation, not the start of a potentially slow
     # collection. Recovery gap checks must track when worker history was read.
     observed_at = (now or datetime.now(UTC)).astimezone(UTC)
+    try:
+        retained = retain_execution_diagnostics(
+            state_file.parent / "execution-diagnostics.jsonl",
+            report.get("execution_diagnostics", []), now=observed_at,
+        )
+        # Only the bounded recent tail accompanies health output/email. Older
+        # incident observations remain on the host without implying current health.
+        report = {**report, "execution_diagnostics": [
+            item for item in retained
+            if observed_at - datetime.fromisoformat(item["observed_at"].replace("Z", "+00:00"))
+            <= timedelta(minutes=2)
+        ][-128:]}
+    except (OSError, ValueError):
+        # A retention failure must not suppress the existing P1 delivery path or
+        # change health thresholds. It remains explicit in the monitor output.
+        report = {**report, "diagnostic_retention": "FAILED"}
     try:
         previous = load_state(state_file)
         decision, current = decide_alert(report, previous, now=observed_at)

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import math
+import re
 import subprocess
 import sys
 import time
+import uuid
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
@@ -71,6 +75,93 @@ HEALTHY_WORKER_STATUS_REASONS = {
 }
 
 BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
+
+# This host parser intentionally has no application-package dependency. These
+# tokens are a versioned wire contract, not strings copied from provider errors.
+DIAGNOSTIC_STAGES = frozenset({
+    "cycle", "identity", "emergency", "orders", "fills", "positions", "clock",
+    "closed_session", "calendar", "broker_validation", "slow_facts", "history",
+    "events", "market_snapshot", "market_validation", "assembly", "exit_validation",
+    "degraded_exit", "account", "order_lookup", "other_read",
+})
+DIAGNOSTIC_REASONS = frozenset({
+    "HTTP_ERROR", "CONNECT_TIMEOUT", "READ_TIMEOUT", "WRITE_TIMEOUT", "POOL_TIMEOUT",
+    "TRANSPORT_ERROR", "INVALID_RESPONSE", "PROVIDER_ERROR", "VALIDATION_FAILED",
+    "FACTS_UNAVAILABLE", "SLOW_OPERATION", "COLLECTION_COMPLETE", "CYCLE_COMPLETE",
+    "IDENTITY_INVALID", "EMERGENCY_UNAVAILABLE", "FILL_HISTORY_INVALID",
+    "ORDER_LIMIT_REACHED", "CLOCK_INVALID", "CLOSED_SESSION_INVALID",
+    "BROKER_FACTS_INVALID", "CALENDAR_INVALID", "SLOW_FACTS_UNAVAILABLE",
+    "MARKET_INVALID", "ASSEMBLY_EXPIRED", "HOLDING_DAY_UNAVAILABLE",
+    "EXIT_FACTS_INVALID", "DEGRADATION_REJECTED", "DEGRADATION_ACCEPTED",
+    "QUOTE_STALE", "TRADE_STALE", "LAST_FULL_STALE", "SPREAD_TOO_WIDE",
+    "DEGRADATION_STATE_INVALID", "DEGRADATION_BOUNDARY_INVALID", "DEGRADATION_TIME_INVALID",
+    "DEGRADATION_OBSERVATION_INVALID", "DEGRADATION_EXPIRED", "DEGRADATION_BROKER_INVALID",
+})
+DIAGNOSTIC_NUMBERS = frozenset({
+    "http_status", "quote_age_ms", "trade_age_ms", "last_full_age_ms", "spread_bps", "limit_ms",
+    "collection_ms", "cycle_age_ms", "assembly_limit_ms", "dropped_records",
+})
+DIAGNOSTIC_PROVIDERS = frozenset({
+    "alpaca_paper", "alpaca_market_data", "massive", "alphavantage", "local",
+})
+_REVISION = re.compile(r"(?:[0-9a-f]{7,64}|unknown)\Z")
+_SYMBOL = re.compile(r"(?:[A-Z][A-Z0-9.-]{0,14}|UNKNOWN)\Z")
+
+
+def _diagnostic_envelope(value: Mapping[str, Any]) -> bool:
+    if (
+        not isinstance(value.get("event_type"), str)
+        or value["event_type"] not in {"execution_diagnostic", "worker_cycle_started"}
+        or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+        # Never allow an event marker to hide an actual (possibly failed) cycle.
+        or any(key in value for key in ("mode", "status", "reason_codes", "submission_attempted"))
+    ):
+        return False
+    try:
+        observed = datetime.fromisoformat(str(value["observed_at"]).replace("Z", "+00:00"))
+        cycle = uuid.UUID(str(value["cycle_id"]))
+    except (KeyError, ValueError):
+        return False
+    return bool(
+        observed.tzinfo is not None and observed.utcoffset() == UTC.utcoffset(observed)
+        and cycle.int != 0 and str(cycle) == value["cycle_id"]
+        and isinstance(value.get("revision"), str) and _REVISION.fullmatch(value["revision"])
+    )
+
+
+def sanitize_execution_diagnostic(value: object) -> dict[str, Any] | None:
+    if not isinstance(value, dict) or not _diagnostic_envelope(value):
+        return None
+    if (
+        value["event_type"] != "execution_diagnostic"
+        or not isinstance(value.get("stage"), str) or value["stage"] not in DIAGNOSTIC_STAGES
+        or not isinstance(value.get("reason"), str) or value["reason"] not in DIAGNOSTIC_REASONS
+        or not isinstance(value.get("symbol"), str) or not _SYMBOL.fullmatch(value["symbol"])
+    ):
+        return None
+    elapsed = value.get("elapsed_ms")
+    if (
+        not isinstance(elapsed, (int, float)) or isinstance(elapsed, bool)
+        or not 0 <= elapsed <= 1e12 or not math.isfinite(elapsed)
+    ):
+        return None
+    result = {key: value[key] for key in (
+        "event_type", "schema_version", "cycle_id", "revision", "symbol", "stage", "reason",
+        "elapsed_ms",
+    )}
+    result["observed_at"] = datetime.fromisoformat(value["observed_at"].replace("Z", "+00:00"))\
+        .astimezone(UTC).isoformat().replace("+00:00", "Z")
+    for key in DIAGNOSTIC_NUMBERS:
+        number = value.get(key)
+        if (
+            isinstance(number, (int, float)) and not isinstance(number, bool)
+            and abs(number) <= 1e12 and math.isfinite(number)
+        ):
+            result[key] = number
+    provider = value.get("provider")
+    if isinstance(provider, str) and provider in DIAGNOSTIC_PROVIDERS:
+        result["provider"] = provider
+    return result
 
 
 def _run(*args: str) -> str:
@@ -174,7 +265,9 @@ def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:
     return reports[-1] if reports else None
 
 
-def _recent_reports(name: str, *, since: str = "2m") -> tuple[dict[str, Any], ...]:
+def _recent_reports(
+    name: str, *, since: str = "2m", diagnostics: list[dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], ...]:
     """Keep all cycles in the overlap window, not just the most recent sample."""
     raw = _run("docker", "logs", "--since", since, name)
     reports: list[dict[str, Any]] = []
@@ -184,6 +277,13 @@ def _recent_reports(name: str, *, since: str = "2m") -> tuple[dict[str, Any], ..
         except json.JSONDecodeError:
             continue
         if isinstance(value, dict):
+            diagnostic = sanitize_execution_diagnostic(value)
+            if diagnostic is not None:
+                if diagnostics is not None:
+                    diagnostics.append(diagnostic)
+                continue
+            if value.get("event_type") == "worker_cycle_started" and _diagnostic_envelope(value):
+                continue
             reports.append(value)
     return tuple(reports)
 
@@ -227,6 +327,7 @@ def _recent_backup(*, maximum_age_seconds: float = 26 * 60 * 60) -> bool:
 
 def collect_health() -> dict[str, Any]:
     checks: dict[str, bool] = {}
+    diagnostics: list[dict[str, Any]] = []
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -247,7 +348,7 @@ def collect_health() -> dict[str, Any]:
         if role == "worker":
             # Polls may be up to two minutes apart during recovery. Overlapping
             # history must include failed 30-second cycles between host polls.
-            reports = _recent_reports(CONTAINERS[role], since="2m")
+            reports = _recent_reports(CONTAINERS[role], since="2m", diagnostics=diagnostics)
             checks["worker_heartbeat"] = (
                 checks["worker_running"]
                 and bool(reports)
@@ -275,6 +376,7 @@ def collect_health() -> dict[str, Any]:
         "status": "healthy" if not failed else "unhealthy",
         "checks": checks,
         "failed": failed,
+        "execution_diagnostics": diagnostics,
     }
 
 

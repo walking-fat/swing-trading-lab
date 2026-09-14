@@ -17,6 +17,7 @@ from enum import StrEnum
 from typing import Protocol
 from uuid import UUID
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
 from swing_trading_assistant.brokers import AlpacaPaperAccount, client_order_id_for
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution import (
@@ -1266,14 +1267,27 @@ def _clean_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
 def _degraded_exit_assessment(
     work: PaperExitRecoveryWork, facts: PaperExitDegradedFacts, now: datetime,
 ) -> tuple[datetime | None, tuple[str, ...]]:
+    with diagnostics.collection(work.plan.symbol):
+        diagnostics.stage("degraded_exit")
+        result = _degraded_exit_assessment_impl(work, facts, now)
+        diagnostics.degraded_metrics(facts, work.exit.last_observed_at)
+        diagnostics.event("DEGRADATION_REJECTED" if result[1] else "DEGRADATION_ACCEPTED")
+    return result
+
+
+def _degraded_exit_assessment_impl(
+    work: PaperExitRecoveryWork, facts: PaperExitDegradedFacts, now: datetime,
+) -> tuple[datetime | None, tuple[str, ...]]:
     """PS-069: bounded Paper-only exception; no stale-price exit authority."""
     o, snapshot, exit, plan = facts.observation, facts.broker_snapshot, work.exit, work.plan
     invalid = (None, ("PROTECTED_EXIT_DEGRADATION_INVALID",))
     # Preserve every ordinary observation invariant except the two explicit
     # stale-market flags. Future/invalid trades are rejected separately below.
     if set(_observation_codes(exit, plan, o)) != {"MARKET_SNAPSHOT_STALE", "LAST_TRADE_STALE"}:
+        diagnostics.event("DEGRADATION_OBSERVATION_INVALID")
         return invalid
     if exit.last_observed_at is None or not o.entry_fills:
+        diagnostics.event("DEGRADATION_STATE_INVALID")
         return invalid
     actual, risk, target = _entry_metrics(plan, o.entry_fills)
     quantity = sum(fill.quantity for fill in o.entry_fills)
@@ -1299,6 +1313,7 @@ def _degraded_exit_assessment(
         or o.first_reduction_filled_quantity or o.first_reduction_client_order_id is not None
         or o.runner_stop_client_order_id is not None or o.full_exit_client_order_id is not None
     ):
+        diagnostics.event("DEGRADATION_STATE_INVALID")
         return invalid
     # This branch does not enter the exit application, so independently repeat
     # the concrete broker proof rather than trusting observation summary flags.
@@ -1309,6 +1324,7 @@ def _degraded_exit_assessment(
     )
     snapshot_codes = _initial_protection_recovery_codes(plan, work.transition, snapshot)
     if snapshot_codes:
+        diagnostics.event("DEGRADATION_BROKER_INVALID")
         return None, tuple(snapshot_codes)
     entry = snapshot.entry_order
     if (
@@ -1331,10 +1347,12 @@ def _degraded_exit_assessment(
         or (work.previous_exit.last_observed_at is not None
             and work.previous_exit.last_observed_at > exit.last_observed_at)
     ):
+        diagnostics.event("DEGRADATION_BROKER_INVALID")
         return invalid
     timestamps = (facts.quote_at, facts.facts_started_at, facts.events_valid_until,
                   facts.session_close_at, exit.last_observed_at)
     if any(t.tzinfo is None or t.utcoffset() is None for t in timestamps):
+        diagnostics.event("DEGRADATION_TIME_INVALID")
         return invalid
     if (
         not now <= facts.facts_started_at <= o.observed_at
@@ -1347,6 +1365,7 @@ def _degraded_exit_assessment(
         or not plan.initial_stop < o.last_trade < target
         or (facts.ask - facts.bid) / ((facts.ask + facts.bid) / 2) > Decimal("0.0025")
     ):
+        diagnostics.event("DEGRADATION_BOUNDARY_INVALID")
         return invalid
     # Day ten's mandatory exit starts at15:45 NY, even if the exchange closes later.
     from zoneinfo import ZoneInfo
@@ -1361,8 +1380,10 @@ def _degraded_exit_assessment(
         time_boundary if o.holding_day == 10 else facts.session_close_at,
     )
     if deadline <= o.observed_at:
+        diagnostics.event("DEGRADATION_EXPIRED")
         return None, ("PROTECTED_EXIT_DEGRADATION_EXPIRED",)
     return deadline, ()
+
 
 
 def _closed_exit_assessment_codes(
@@ -1617,8 +1638,11 @@ def run_worker_loop(
     completed = 0
     try:
         while max_cycles is None or completed < max_cycles:
-            report = run_worker_cycle(settings=settings, factory=factory, now=clock())
-            emit(json.dumps(asdict(report), sort_keys=True))
+            with diagnostics.cycle(emit) as context:
+                report = run_worker_cycle(settings=settings, factory=factory, now=clock())
+                payload = {**asdict(report), "cycle_id": context.cycle_id,
+                           "revision": context.revision}
+                emit(json.dumps(payload, sort_keys=True))
             completed += 1
             if max_cycles is None or completed < max_cycles:
                 sleep(poll_seconds)

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
 from swing_trading_assistant.brokers import (
     AlpacaOrderStatusClass,
     AlpacaPaperClient,
@@ -194,21 +195,27 @@ class PostgresPaperExitObservationSource:
         self._slow_cache = slow_cache or PaperExitSlowFactsCache()
         self._clock = clock or _utc_now
 
+    @diagnostics.observed_collection
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
     ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | None:
+        diagnostics.stage("identity")
         if not _local_identity_valid(plan, exit, now):
+            diagnostics.reject("IDENTITY_INVALID")
             return None
         started_at = monotonic()
         facts_started_at = self._clock()
         try:
+            diagnostics.stage("emergency")
             emergency = self._emergency.emergency_exit_required(plan=plan, now=now)
             if emergency is None:
+                diagnostics.reject("EMERGENCY_UNAVAILABLE")
                 return None
             after = max(
                 plan.valid_from.astimezone(UTC) - _ORDER_LOOKBACK_PADDING,
                 now - timedelta(days=45),
             )
+            diagnostics.stage("orders")
             orders = self._broker.list_orders(
                 status="all",
                 limit=_ORDER_LIMIT,
@@ -216,8 +223,10 @@ class PostgresPaperExitObservationSource:
                 after=after,
                 symbols=(plan.symbol,),
             )
+            diagnostics.stage("fills")
             fill_order_ids = _current_plan_fill_order_ids(plan, exit, orders)
             if fill_order_ids is None:
+                diagnostics.reject("FILL_HISTORY_INVALID")
                 return None
             fills = _complete_order_fill_history(
                 self._broker,
@@ -225,17 +234,24 @@ class PostgresPaperExitObservationSource:
                 broker_order_ids=fill_order_ids,
             )
             if fills is None:
+                diagnostics.reject("FILL_HISTORY_INVALID")
                 return None
+            diagnostics.stage("positions")
             positions = self._broker.list_positions()
             if len(orders) >= _ORDER_LIMIT:
+                diagnostics.reject("ORDER_LIMIT_REACHED")
                 return None
+            diagnostics.stage("clock")
             clock = self._broker.clock()
             if not isinstance(clock.get("is_open"), bool):
+                diagnostics.reject("CLOCK_INVALID")
                 return None
             if clock["is_open"] is False:
+                diagnostics.stage("closed_session")
                 if not isinstance(clock.get("timestamp"), str) or not isinstance(
                     clock.get("next_open"), str
                 ):
+                    diagnostics.reject("CLOSED_SESSION_INVALID")
                     return None
                 received_at = self._clock()
                 clock_at = datetime.fromisoformat(clock["timestamp"].replace("Z", "+00:00"))
@@ -246,7 +262,11 @@ class PostgresPaperExitObservationSource:
                     or not timedelta(0) <= received_at - clock_at <= _MARKET_MAX_AGE
                     or not received_at < next_open <= received_at + timedelta(days=10)
                 ):
+                    diagnostics.reject("CLOSED_SESSION_INVALID",
+                        cycle_age_ms=diagnostics.age_ms(received_at, now),
+                        assembly_limit_ms=5000)
                     return None
+                diagnostics.stage("calendar")
                 sessions = normalize_market_calendar(
                     self._broker.calendar(
                         received_at.astimezone(_NEW_YORK).date(),
@@ -258,8 +278,10 @@ class PostgresPaperExitObservationSource:
                     or not any(session.open_at == next_open for session in sessions)
                     or any(received_at < session.open_at < next_open for session in sessions)
                 ):
+                    diagnostics.reject("CALENDAR_INVALID")
                     return None
                 completed_at = self._clock()
+                diagnostics.stage("assembly")
                 if (
                     not _aware(completed_at)
                     or not timedelta(0) <= completed_at - received_at <= _MARKET_MAX_AGE
@@ -268,9 +290,15 @@ class PostgresPaperExitObservationSource:
                     or completed_at >= next_open
                     or monotonic() - started_at > _SNAPSHOT_ASSEMBLY_MAX_SECONDS
                 ):
+                    diagnostics.reject("ASSEMBLY_EXPIRED",
+                        cycle_age_ms=diagnostics.age_ms(completed_at, now),
+                        collection_ms=diagnostics.age_ms(completed_at, facts_started_at),
+                        assembly_limit_ms=5000)
                     return None
+                diagnostics.stage("broker_validation")
                 broker_facts = _broker_facts(plan, exit, orders, fills, positions, completed_at)
                 if broker_facts is None:
+                    diagnostics.reject("BROKER_FACTS_INVALID")
                     return None
                 return PaperExitClosedSessionFacts(
                     setup_key=plan.setup_key,
@@ -296,13 +324,16 @@ class PostgresPaperExitObservationSource:
                     confirmed_stop=broker_facts.confirmed_stop,
                     emergency_exit_required=emergency,
                 )
+            diagnostics.stage("broker_validation")
             broker_received_at = self._clock()
             if not _aware(broker_received_at) or broker_received_at < now:
+                diagnostics.reject("BROKER_FACTS_INVALID")
                 return None
             broker_facts = _broker_facts(
                 plan, exit, orders, fills, positions, broker_received_at
             )
             if broker_facts is None:
+                diagnostics.reject("BROKER_FACTS_INVALID")
                 return None
             calendar_start = _calendar_start(
                 plan, broker_facts.entry_fills, broker_received_at
@@ -311,7 +342,9 @@ class PostgresPaperExitObservationSource:
                 days=_EVENT_LOOKAHEAD_DAYS
             )
             if not 0 <= (calendar_end - calendar_start).days <= _MAX_CALENDAR_DAYS:
+                diagnostics.reject("BROKER_FACTS_INVALID")
                 return None
+            diagnostics.stage("slow_facts")
             slow = self._slow_facts(
                 symbol=plan.symbol,
                 calendar_start=calendar_start,
@@ -320,13 +353,18 @@ class PostgresPaperExitObservationSource:
                 now=broker_received_at,
             )
             if slow is None:
+                diagnostics.reject("SLOW_FACTS_UNAVAILABLE")
                 return None
             # Read prices last: a cold calendar/history/event refresh must not
             # consume the market snapshot's five-second freshness budget.
+            diagnostics.stage("market_snapshot")
             market = self._market_data.activation_snapshot(plan.symbol)
             received_at = self._clock()
             if not _aware(received_at):
+                diagnostics.reject("MARKET_INVALID")
                 return None
+            diagnostics.stage("market_validation")
+            diagnostics.market_ages(market, received_at, exit.last_observed_at)
             clock_elapsed = received_at - broker_received_at
             if (
                 not timedelta(0)
@@ -338,16 +376,33 @@ class PostgresPaperExitObservationSource:
                 != received_at.astimezone(_NEW_YORK).date()
                 + timedelta(days=_EVENT_LOOKAHEAD_DAYS)
             ):
+                diagnostics.reject("MARKET_INVALID",
+                    collection_ms=diagnostics.age_ms(received_at, facts_started_at),
+                    cycle_age_ms=diagnostics.age_ms(received_at, now),
+                    assembly_limit_ms=5000)
                 return None
             regular_session_open = _regular_session_open(slow.sessions, received_at)
             holding_day = _holding_day(slow.sessions, broker_facts.entry_fills, received_at)
             if holding_day is None:
+                diagnostics.reject("MARKET_INVALID")
                 return None
-        except (ArithmeticError, BarIngestionError, KeyError, RuntimeError, TypeError, ValueError):
+        except (
+            ArithmeticError, BarIngestionError, KeyError, RuntimeError, TypeError, ValueError,
+        ) as error:
+            diagnostics.reject(
+                "INVALID_RESPONSE"
+                if isinstance(error, (ValueError, TypeError, KeyError, ArithmeticError))
+                else "PROVIDER_ERROR"
+            )
             return None
+        diagnostics.stage("assembly")
         if monotonic() - started_at > _SNAPSHOT_ASSEMBLY_MAX_SECONDS:
+            diagnostics.reject("ASSEMBLY_EXPIRED",
+                collection_ms=diagnostics.age_ms(received_at, facts_started_at),
+                assembly_limit_ms=5000)
             return None
 
+        diagnostics.stage("exit_validation")
         observation = ExitObservation(
             setup_key=plan.setup_key,
             plan_decision_hash=plan.decision_hash,
@@ -398,10 +453,12 @@ class PostgresPaperExitObservationSource:
         try:
             if not observation.market_snapshot_current:
                 if exit.phase is not PaperExitPhase.INITIAL_PROTECTION:
+                    diagnostics.reject("EXIT_FACTS_INVALID")
                     return None
                 close_at = next((session.close_at for session in slow.sessions
                                  if session.open_at <= received_at < session.close_at), None)
                 if close_at is None:
+                    diagnostics.reject("EXIT_FACTS_INVALID")
                     return None
                 return PaperExitDegradedFacts(
                     observation, snapshot, market.quote_at, market.bid, market.ask,
@@ -409,7 +466,9 @@ class PostgresPaperExitObservationSource:
                 )
             return PaperExitCycleFacts(observation, snapshot)
         except ValueError:
+            diagnostics.reject("EXIT_FACTS_INVALID")
             return None
+
 
     def _slow_facts(
         self,
@@ -429,9 +488,11 @@ class PostgresPaperExitObservationSource:
         cached = self._slow_cache.current(key, now)
         if cached is not None:
             return cached
+        diagnostics.stage("calendar")
         sessions = normalize_market_calendar(self._broker.calendar(calendar_start, calendar_end))
         if not sessions:
             return None
+        diagnostics.stage("history")
         highest_close, highest_close_at = _highest_complete_close(
             self._market_history,
             symbol,
@@ -439,6 +500,7 @@ class PostgresPaperExitObservationSource:
             entry_fills,
             now,
         )
+        diagnostics.stage("events")
         mandatory_event_exit = mandatory_event_exit_from_providers(
             self._market_history,
             self._earnings,

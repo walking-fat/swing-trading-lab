@@ -11,6 +11,8 @@ from threading import Lock
 
 import httpx
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
+
 
 class AlphaVantageError(RuntimeError):
     """Raised when the earnings calendar cannot be verified completely."""
@@ -95,23 +97,27 @@ class AlphaVantageEarningsClient:
 
     def _fetch_calendar(self) -> tuple[AlphaVantageEarningsEvent, ...]:
         try:
-            response = self._client.get(
-                "/query",
-                params={
-                    "function": "EARNINGS_CALENDAR",
-                    "horizon": "3month",
-                    "apikey": self._api_key,
-                },
-            )
+            with diagnostics.request("alphavantage"):
+                response = self._client.get(
+                    "/query",
+                    params={
+                        "function": "EARNINGS_CALENDAR",
+                        "horizon": "3month",
+                        "apikey": self._api_key,
+                    },
+                )
         except httpx.RequestError:
             raise AlphaVantageError("Alpha Vantage earnings request failed.") from None
         if response.is_error:
+            diagnostics.event(
+                "HTTP_ERROR", http_status=response.status_code, provider="alphavantage")
             raise AlphaVantageError(
                 f"Alpha Vantage earnings request failed with HTTP {response.status_code}."
             )
         return _parse_calendar(response.text)
 
 
+@diagnostics.parsed_response
 def _parse_calendar(payload: str) -> tuple[AlphaVantageEarningsEvent, ...]:
     stripped = payload.lstrip()
     if not stripped or stripped.startswith("{") or stripped.startswith("["):
