@@ -32,7 +32,7 @@ class AlpacaMarketDataTest(unittest.TestCase):
             )
 
         client = AlpacaMarketDataClient(
-            "unused", "unused", feed="iex", transport=httpx.MockTransport(handler)
+            "unused", "unused", feed="sip", transport=httpx.MockTransport(handler)
         )
         try:
             snapshot = client.activation_snapshot("aapl")
@@ -43,12 +43,12 @@ class AlpacaMarketDataTest(unittest.TestCase):
         self.assertEqual(snapshot.bid, Decimal("201.1"))
         self.assertEqual(snapshot.ask, Decimal("201.12"))
         self.assertEqual(snapshot.last_trade, Decimal("201.11"))
-        self.assertEqual(snapshot.feed, "iex")
+        self.assertEqual(snapshot.feed, "sip")
         self.assertEqual(len(seen), 1)
         self.assertEqual(seen[0].method, "GET")
         self.assertEqual(seen[0].url.host, "data.alpaca.markets")
         self.assertEqual(seen[0].url.path, "/v2/stocks/AAPL/snapshot")
-        self.assertEqual(seen[0].url.params["feed"], "iex")
+        self.assertEqual(seen[0].url.params["feed"], "sip")
 
     def test_rejects_unofficial_host_delayed_feed_and_invalid_symbol(self) -> None:
         with self.assertRaisesRegex(ValueError, "official"):

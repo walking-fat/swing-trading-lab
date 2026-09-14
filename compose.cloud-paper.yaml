@@ -8,6 +8,7 @@ services:
 
   worker:
     environment:
+      ALPACA_MARKET_DATA_FEED: sip
       ALPACA_TRADING_BASE_URL: https://paper-api.alpaca.markets
       APP_ENV: paper
       LIVE_EXECUTION_ENABLED: "false"

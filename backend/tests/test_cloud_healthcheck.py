@@ -278,12 +278,15 @@ def test_governor_has_paper_activation_but_no_broker_authority() -> None:
 
 def test_worker_requires_exact_paper_only_authority() -> None:
     expected = {
+        "ALPACA_MARKET_DATA_FEED": "sip",
         "APP_ENV": "paper",
         "PROVIDER_CONNECTIVITY_ENABLED": "true",
         "PAPER_ORDER_SUBMISSION_ENABLED": "true",
         "LIVE_EXECUTION_ENABLED": "false",
     }
     assert _gates_match("worker", expected)
+    assert not _gates_match("worker", {**expected, "ALPACA_MARKET_DATA_FEED": "iex"})
+    assert not _gates_match("worker", {**expected, "ALPACA_MARKET_DATA_FEED": "delayed_sip"})
     assert not _gates_match("worker", {**expected, "LIVE_EXECUTION_ENABLED": "true"})
 
 

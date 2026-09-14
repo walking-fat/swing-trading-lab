@@ -48,6 +48,7 @@ EXPECTED_GATES = {
         "LIVE_EXECUTION_ENABLED": "false",
     },
     "worker": {
+        "ALPACA_MARKET_DATA_FEED": "sip",
         "APP_ENV": "paper",
         "PROVIDER_CONNECTIVITY_ENABLED": "true",
         "PAPER_ORDER_SUBMISSION_ENABLED": "true",
