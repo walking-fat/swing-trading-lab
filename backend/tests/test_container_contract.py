@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,7 +47,13 @@ def test_long_running_container_logs_are_bounded() -> None:
     assert "x-default-logging: &default-logging" in compose
     assert 'max-size: "10m"' in compose
     assert 'max-file: "3"' in compose
-    assert compose.count("logging: *default-logging") == 7
+    for service in (
+        "postgres", "api", "worker", "planner", "advisor", "governor", "notifier",
+        "integration-postgres",
+    ):
+        section = re.search(rf"^  {service}:\n(.*?)(?=^  \S|^\S|\Z)", compose, re.M | re.S)
+        assert section is not None
+        assert "logging: *default-logging" in section.group(1), service
 
 
 def test_governor_is_restartable_and_has_no_external_authority() -> None:

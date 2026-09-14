@@ -34,7 +34,7 @@ test-host:
 	cd backend && PYTHONPATH=src python -m pytest -q -p no:cacheprovider
 
 test-integration:
-	docker compose run --rm integration-test
+	docker compose run --rm --build integration-test
 
 lint:
 	docker compose run --rm lint

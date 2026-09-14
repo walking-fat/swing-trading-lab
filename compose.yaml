@@ -237,14 +237,33 @@ services:
       dockerfile: backend/Dockerfile
       target: dev
     environment:
-      DATABASE_URL: postgresql+psycopg://swing:swing@postgres:5432/swing
-      RUN_POSTGRES_INTEGRATION: "1"
-    command:
-      ["python", "-m", "pytest", "-p", "no:cacheprovider", "tests/test_postgres_runtime_integration.py"]
+      INTEGRATION_ADMIN_DATABASE_URL: postgresql+psycopg://swing:integration-only@integration-postgres:5432/postgres
+    command: ["python", "scripts/run_postgres_checks.py"]
     depends_on:
-      migrate:
-        condition: service_completed_successfully
+      integration-postgres:
+        condition: service_healthy
+    networks: [integration-tests]
     profiles: ["tools"]
+
+  integration-postgres:
+    image: postgres:16-bookworm
+    environment:
+      POSTGRES_USER: swing
+      POSTGRES_PASSWORD: integration-only
+      POSTGRES_DB: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U swing -d postgres"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+    tmpfs: [/var/lib/postgresql/data]
+    networks: [integration-tests]
+    logging: *default-logging
+    profiles: ["tools"]
+
+networks:
+  integration-tests:
+    internal: true
 
 volumes:
   postgres-data:

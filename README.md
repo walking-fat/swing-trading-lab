@@ -29,6 +29,12 @@ npm --prefix frontend ci
 npm --prefix frontend run dev
 ```
 
+`make test-integration` rebuilds the test image and runs the full backend suite,
+including both PostgreSQL integration groups, on an isolated internal network.
+Each run creates and removes its own disposable database; ordinary development
+data is untouched. The test-only PostgreSQL service uses temporary storage. Stop
+it when finished with `docker compose stop integration-postgres`.
+
 The UI command starts only the database and read API. It does not start the
 Paper worker or migrate an existing database. For a new empty database, run
 `docker compose run --rm migrate` explicitly before starting the UI. The UI runs at `http://127.0.0.1:5173`, with a local proxy to the
