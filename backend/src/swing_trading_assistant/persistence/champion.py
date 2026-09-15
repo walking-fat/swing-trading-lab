@@ -134,16 +134,18 @@ class PostgresChampionRepository:
     def has_processed_signal_session(
         self, *, signal_session: date, symbols: tuple[str, ...]
     ) -> bool:
-        """Return whether every configured symbol has a durable evaluation."""
+        """Require attributable, unquarantined output, not merely existing rows."""
         expected = {symbol.strip().upper() for symbol in symbols}
         if not expected or any(not symbol for symbol in expected):
             raise ValueError("At least one non-empty symbol is required.")
         with self._factory() as session:
-            processed = set(
-                session.execute(
+            rows = session.execute(
                     text(
                         """
-                        SELECT instrument.symbol
+                        SELECT instrument.symbol, instrument.id AS instrument_id,
+                               evaluation.input_hash, evaluation.decision_hash,
+                               evaluation.decision_snapshot, evaluation.status,
+                               evaluation.created_at, strategy.parameter_hash, strategy.code_hash
                         FROM strategy_evaluations AS evaluation
                         JOIN instruments AS instrument
                           ON instrument.id = evaluation.instrument_id
@@ -152,16 +154,21 @@ class PostgresChampionRepository:
                         WHERE evaluation.signal_session = :signal_session
                           AND strategy.strategy_id = :strategy_id
                           AND strategy.version = :strategy_version
+                          AND instrument.symbol = ANY(:symbols)
                         """
                     ),
                     {
                         "signal_session": signal_session,
                         "strategy_id": self._release.strategy_id,
                         "strategy_version": self._release.version,
+                        "symbols": list(expected),
                     },
-                ).scalars()
-            )
-        return expected.issubset(processed)
+                ).mappings().all()
+            if {row["symbol"] for row in rows} != expected or len(rows) != len(expected):
+                return False
+            return all(_usable_planner_evaluation(
+                session, row=dict(row), signal_session=signal_session, release=self._release,
+            ) for row in rows)
 
     def has_processed_discovery(self, *, signal_session: date, discovery_version: str) -> bool:
         if not discovery_version.strip():
@@ -1942,6 +1949,72 @@ def _verify_promoted_release(
         or row["parameters"] != expected
     ):
         raise ValueError("Promoted Paper strategy authority does not match its release.")
+
+
+def _usable_planner_evaluation(
+    session: Session, *, row: dict[str, Any], signal_session: date, release: StrategyRelease,
+) -> bool:
+    from swing_trading_assistant.ingestion import BarIngestionError, normalize_massive_daily_bars
+    from swing_trading_assistant.strategy.shadow_planning_replay import FrozenDailyBarsSource
+    from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
+
+    snapshot = row["decision_snapshot"]
+    hashes = snapshot.get("bar_content_hashes") if isinstance(snapshot, dict) else None
+    if (
+        row["parameter_hash"] != release.parameter_hash or row["code_hash"] != release.code_hash
+        or row["status"] not in {"ACCEPTED", "REJECTED", "CAPACITY_SKIPPED"}
+        or not isinstance(snapshot, dict) or snapshot.get("schema_version") != "1.0"
+        or snapshot.get("status") != row["status"]
+        or snapshot.get("strategy_id") != release.strategy_id
+        or snapshot.get("strategy_version") != release.version
+        or snapshot.get("parameter_hash") != release.parameter_hash
+        or snapshot.get("code_hash") != release.code_hash
+        or snapshot.get("effective_regime") not in {item.value for item in Regime}
+        or not isinstance(hashes, list) or len(hashes) != 252
+        or any(not isinstance(value, str) or len(value) != 64
+               or any(char not in "0123456789abcdef" for char in value) for value in hashes)
+        or _hash_json(snapshot) != row["decision_hash"]
+        or _hash_json({
+            "bar_content_hashes": hashes, "effective_regime": snapshot.get("effective_regime"),
+            "strategy_id": release.strategy_id, "strategy_version": release.version,
+        }) != row["input_hash"]
+    ):
+        return False
+    calendar = tuple(reversed(tuple(
+        MarketSession(**dict(item)) for item in session.execute(text("""
+            SELECT session_date, open_at, close_at, source, calendar_version
+            FROM market_sessions WHERE session_date <= :signal
+            ORDER BY session_date DESC LIMIT 252
+        """), {"signal": signal_session}).mappings()
+    )))
+    if len(calendar) != 252 or calendar[-1].session_date != signal_session:
+        return False
+    evaluation_key = f"{release.strategy_id}:{release.version}:{row['symbol']}:{signal_session}"
+    quarantined = session.execute(text("""
+        SELECT EXISTS (
+          SELECT 1 FROM audit_events
+          WHERE (action='EVALUATION_INPUT_CONFLICT_QUARANTINED'
+                 AND event_data->>'evaluation_key'=:evaluation_key)
+             OR (action='DAILY_BAR_CONFLICT_QUARANTINED' AND entity_id=:instrument_id
+                 AND event_data->>'symbol'=:symbol AND event_data->>'session'=ANY(:sessions))
+        )
+    """), {
+        "evaluation_key": evaluation_key, "instrument_id": row["instrument_id"],
+        "symbol": row["symbol"], "sessions": [item.session_date.isoformat() for item in calendar],
+    }).scalar_one()
+    if quarantined:
+        return False
+    try:
+        response = FrozenDailyBarsSource(
+            session=session, as_of=row["created_at"],
+            expected_hashes={row["symbol"]: tuple(hashes)},
+        ).daily_bars_response(row["symbol"], calendar[0].session_date, signal_session)
+        normalized = normalize_massive_daily_bars(
+            response, expected_sessions=calendar, ingested_at=row["created_at"],
+        )
+        return [item.raw_content_hash for item in normalized] == hashes
+    except (ShadowEvidenceError, BarIngestionError, KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def _evaluation_snapshot(

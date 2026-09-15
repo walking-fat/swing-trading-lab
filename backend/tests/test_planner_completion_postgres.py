@@ -1,0 +1,163 @@
+"""Existing evaluation rows do not by themselves prove planner recovery."""
+
+import json
+import os
+from dataclasses import replace
+from datetime import UTC, date, datetime, timedelta
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import Session, sessionmaker
+
+from swing_trading_assistant.ingestion import MarketSession, normalize_massive_daily_bars
+from swing_trading_assistant.persistence.champion import PostgresChampionRepository, _append_audit
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.strategy.champion_v1 import Evaluation, Regime
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires migrated isolated PostgreSQL integration database",
+)
+
+
+@pytest.fixture
+def completed_output():  # type: ignore[no-untyped-def]
+    engine = create_engine(os.environ["DATABASE_URL"])
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        factory = sessionmaker(bind=connection, class_=Session,
+                               join_transaction_mode="create_savepoint")
+        repository = PostgresChampionRepository(factory)
+        first = date(2055, 1, 1)
+        sessions = tuple(
+            MarketSession(
+                session_date=first + timedelta(days=index),
+                open_at=datetime(2055, 1, 1, 14, 30, tzinfo=UTC) + timedelta(days=index),
+                close_at=datetime(2055, 1, 1, 21, tzinfo=UTC) + timedelta(days=index),
+            ) for index in range(252)
+        )
+        observed = sessions[-1].close_at + timedelta(hours=1)
+        raw = tuple({
+            "t": int(item.close_at.timestamp() * 1000),
+            "o": 99, "h": 101, "l": 98, "c": 100, "v": 1_000_000,
+        } for item in sessions)
+        response = MassiveDailyBarsResponse(
+            "PCOMP", "OK", raw, {"status": "OK", "results": list(raw)},
+        )
+        bars = normalize_massive_daily_bars(response, expected_sessions=sessions,
+                                            ingested_at=observed)
+        values = dict(
+            symbol="PCOMP", sessions=sessions, bars=bars, provider_response=response,
+            evaluation=Evaluation(None, ("NO_SETUP",), {}), regime=Regime.GREEN,
+            evaluation_status="REJECTED", plan=None, recorded_at=observed,
+        )
+        result = repository.persist_outcome(**values)
+        assert result.created_evaluation and not result.quarantined
+        try:
+            yield repository, factory, connection, result.evaluation_id, values
+        finally:
+            transaction.rollback()
+    engine.dispose()
+
+
+def _assert_complete(repository, values, expected):  # type: ignore[no-untyped-def]
+    assert repository.has_processed_signal_session(
+        signal_session=values["sessions"][-1].session_date, symbols=("PCOMP",),
+    ) is expected
+
+
+def test_intact_output_reconstructs_after_repository_restart_and_requires_every_member(
+    completed_output,
+):  # type: ignore[no-untyped-def]
+    repository, factory, _, _, values = completed_output
+    _assert_complete(repository, values, True)
+    _assert_complete(PostgresChampionRepository(factory), values, True)
+    assert not repository.has_processed_signal_session(
+        signal_session=values["sessions"][-1].session_date, symbols=("PCOMP", "MISSING"),
+    )
+    _assert_complete(PostgresChampionRepository(
+        factory, release=replace(repository.release, code_hash="f" * 64),
+    ), values, False)
+
+
+@pytest.mark.parametrize("column", ["decision_hash", "input_hash"])
+def test_corrupt_evaluation_lineage_never_counts_as_completion(
+    completed_output, column,
+):  # type: ignore[no-untyped-def]
+    repository, factory, connection, evaluation_id, values = completed_output
+    connection.execute(text(f"UPDATE strategy_evaluations SET {column}=:bad WHERE id=:id"),
+                       {"bad": "e" * 64, "id": evaluation_id})
+    _assert_complete(repository, values, False)
+    _assert_complete(PostgresChampionRepository(factory), values, False)
+
+
+@pytest.mark.parametrize("change", ["code_hash", "parameter_hash", "status", "bar_count"])
+def test_malformed_or_wrong_release_snapshot_is_not_completed(
+    completed_output, change,
+):  # type: ignore[no-untyped-def]
+    repository, _, connection, evaluation_id, values = completed_output
+    snapshot = connection.execute(text(
+        "SELECT decision_snapshot FROM strategy_evaluations WHERE id=:id"
+    ), {"id": evaluation_id}).scalar_one()
+    if change == "bar_count":
+        snapshot["bar_content_hashes"] = snapshot["bar_content_hashes"][:-1]
+    else:
+        snapshot[change] = "UNKNOWN" if change == "status" else "0" * 64
+    connection.execute(text("""
+        UPDATE strategy_evaluations SET decision_snapshot=CAST(:snapshot AS jsonb) WHERE id=:id
+    """), {"snapshot": json.dumps(snapshot), "id": evaluation_id})
+    _assert_complete(repository, values, False)
+
+
+def test_real_evaluation_conflict_keeps_old_output_but_blocks_recovery(completed_output):
+    repository, factory, _, _, values = completed_output
+    conflict = repository.persist_outcome(**{
+        **values, "evaluation": Evaluation(None, ("CHANGED_INPUT",), {}),
+        "recorded_at": values["recorded_at"] + timedelta(minutes=1),
+    })
+    assert conflict.quarantined
+    _assert_complete(repository, values, False)
+    _assert_complete(PostgresChampionRepository(factory), values, False)
+
+
+@pytest.mark.parametrize("inside_window", [True, False])
+def test_daily_bar_quarantine_is_scoped_to_used_history(completed_output, inside_window):
+    repository, factory, connection, evaluation_id, values = completed_output
+    instrument_id = connection.execute(text(
+        "SELECT instrument_id FROM strategy_evaluations WHERE id=:id"
+    ), {"id": evaluation_id}).scalar_one()
+    day = values["sessions"][0].session_date
+    if not inside_window:
+        day -= timedelta(days=1)
+    with factory.begin() as session:
+        _append_audit(
+            session, action="DAILY_BAR_CONFLICT_QUARANTINED", entity_type="instrument",
+            entity_id=instrument_id, idempotency_key=f"completion-test:{uuid4()}",
+            data={"symbol": "PCOMP", "session": day.isoformat()},
+            occurred_at=values["recorded_at"],
+        )
+    _assert_complete(repository, values, not inside_window)
+
+
+@pytest.mark.parametrize("change", ["missing_raw", "raw_tamper", "invalid_quality", "incomplete"])
+def test_missing_or_invalid_bar_evidence_never_counts_as_completed(completed_output, change):
+    repository, _, connection, evaluation_id, values = completed_output
+    instrument_id = connection.execute(text(
+        "SELECT instrument_id FROM strategy_evaluations WHERE id=:id"
+    ), {"id": evaluation_id}).scalar_one()
+    if change in {"missing_raw", "raw_tamper"}:
+        payload = {} if change == "missing_raw" else {"request": {"symbol": "WRONG"}}
+        connection.execute(text("""
+            UPDATE raw_provider_payloads SET payload=CAST(:payload AS jsonb)
+            WHERE id IN (SELECT raw_payload_id FROM daily_bars WHERE instrument_id=:instrument)
+        """), {"payload": json.dumps(payload), "instrument": instrument_id})
+    else:
+        assignment = (
+            "quality_status='QUARANTINED'" if change == "invalid_quality" else "is_complete=false"
+        )
+        connection.execute(text(f"""
+            UPDATE daily_bars SET {assignment}
+            WHERE instrument_id=:instrument AND session_date=:day
+        """), {"instrument": instrument_id, "day": values["sessions"][0].session_date})
+    _assert_complete(repository, values, False)

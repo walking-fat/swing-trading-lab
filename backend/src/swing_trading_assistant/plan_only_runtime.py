@@ -479,7 +479,9 @@ class ChampionPlanOnlyRunner:
                     discovery_version=DISCOVERY_VERSION,
                     assessment_version=ASSESSMENT_VERSION,
                 )
-            if self._cadence.already_processed(signal_session, release=release):
+            if not unresolved_failure and self._cadence.already_processed(
+                signal_session, release=release,
+            ):
                 coverage_complete = self._cadence.coverage_complete(release=release)
                 repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
                     outcome="SUCCESS", updated_at=now,
@@ -499,7 +501,7 @@ class ChampionPlanOnlyRunner:
                     signal_session=signal_session,
                     symbols=self._inputs.symbols,
                 )
-                if core_processed:
+                if core_processed and not unresolved_failure:
                     repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
                         outcome="SUCCESS", updated_at=now,
                         retry_after=now + _SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
@@ -619,7 +621,7 @@ class ChampionPlanOnlyRunner:
             unprocessed_symbols = tuple(
                 symbol
                 for symbol in target_symbols
-                if not repository.has_processed_signal_session(
+                if unresolved_failure or not repository.has_processed_signal_session(
                     signal_session=signal_session,
                     symbols=(symbol,),
                 )
@@ -821,6 +823,8 @@ def _validate_champion_summary(
         raise RuntimeError("PLAN_ONLY workflow exceeded the Paper research plan limit.")
     if summary.signal_session != signal_session:
         raise RuntimeError("PLAN_ONLY workflow returned the wrong signal session.")
+    if summary.quarantined > 0:
+        raise RuntimeError("PLAN_ONLY workflow quarantined required output.")
     if (
         summary.evaluated != expected_evaluations
         or summary.accepted < 0

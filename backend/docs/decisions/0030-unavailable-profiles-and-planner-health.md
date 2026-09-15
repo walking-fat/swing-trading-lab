@@ -52,3 +52,10 @@ retained runtime with readiness compatible with 0031, not database downgrade or
 blind restoration of a runtime requiring 0030. The current handoff and verification
 index hold deployment status and regression results; no forced order, new feed,
 subscription, freshness tolerance or live-account authority is authorized.
+
+Post-migration fallback is worker-only protective management with an audited durable
+new-entry hold, verified broker protection and no unresolved working entry orders.
+Planning, governance, API, advice and notification roles remain stopped; independent
+host monitoring remains critical. Unknown schema or failed broker proof requires
+reconciliation, not a declaration of recovery. Never downgrade evidence or silently
+clear the hold to restore green status.

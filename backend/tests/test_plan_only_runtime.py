@@ -836,6 +836,49 @@ def test_plan_only_rejects_a_workflow_reporting_submission() -> None:
     assert alpaca[0].closed is True
 
 
+@pytest.mark.parametrize("discovery", [False, True])
+def test_quarantined_output_stays_failed_through_old_rows_and_restart(discovery: bool) -> None:
+    class QuarantinedWorkflow(FakeWorkflow):
+        def run(self, **values: object) -> ChampionRunSummary:
+            return replace(super().run(**values), quarantined=1)
+
+    repository = FakeRepository()
+    workflow = QuarantinedWorkflow()
+    factory, _, _, _, _ = _factory(repository=repository, workflow=workflow)
+    settings = replace(_settings(), universe_discovery_enabled=discovery)
+    first = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+    assert first.status == "FAILED_CLOSED"
+    assert repository.runtime_state.outcome == "FAILURE"
+    # Mere pre-existing rows must not turn the failed retry into completion.
+    repository.durable_processed = True
+    deferred = run_worker_cycle(settings=settings, factory=factory,
+                                now=NOW + timedelta(minutes=1))
+    assert deferred.status == "FAILED_CLOSED"
+    restarted, _, _, _, _ = _factory(repository=repository, workflow=workflow)
+    retried = run_worker_cycle(settings=settings, factory=restarted,
+                              now=NOW + timedelta(minutes=15))
+    assert retried.status == "FAILED_CLOSED" and workflow.run_count == 2
+    assert repository.runtime_state.outcome == "FAILURE"
+
+
+def test_prior_local_success_cannot_clear_a_later_failed_retry_without_work() -> None:
+    repository = FakeRepository()
+    workflow = FakeWorkflow()
+    factory, _, _, _, _ = _factory(repository=repository, workflow=workflow)
+    first = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    assert first.status == "PLAN_ONLY_COMPLETE"
+    failed_at = NOW + timedelta(hours=1)
+    repository.runtime_state = PlanOnlyRuntimeState(
+        "FAILURE", failed_at, failed_at + timedelta(minutes=15),
+    )
+    repository.durable_processed = True
+    workflow.fail = True
+    retried = run_worker_cycle(settings=_settings(), factory=factory,
+                              now=failed_at + timedelta(minutes=15))
+    assert retried.status == "FAILED_CLOSED" and workflow.run_count == 2
+    assert repository.runtime_state.outcome == "FAILURE"
+
+
 def test_invalid_inputs_construct_no_provider_clients() -> None:
     factory, massive, alpaca, arms, _ = _factory(env={})
 
