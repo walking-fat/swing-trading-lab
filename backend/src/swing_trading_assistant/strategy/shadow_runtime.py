@@ -26,6 +26,7 @@ from swing_trading_assistant.execution.paper import (
     PaperExecutionGates,
 )
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.paper_universe_coverage import research_release_complete
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.planning import PaperTradePlan, PortfolioSnapshot
 from swing_trading_assistant.portfolio_policy import (
@@ -601,7 +602,8 @@ class PostgresShadowSourceEvaluationReader:
                         """
                         SELECT target_size, core_count, dynamic_count,
                                decision_hash, selection_snapshot,
-                               paper_authority, live_authority, complete
+                               paper_authority, live_authority, complete,
+                               operational_usable, policy_version
                         FROM paper_universe_releases
                         WHERE signal_session=:signal_session
                           AND decision_hash=:decision_hash
@@ -660,7 +662,7 @@ class PostgresShadowSourceEvaluationReader:
             or authority["core_count"] + authority["dynamic_count"] != 100
             or authority["paper_authority"] is not True
             or authority["live_authority"] is not False
-            or authority["complete"] is not True
+            or not research_release_complete(authority)
             or snapshot.get("signal_session") != signal_session.isoformat()
             or snapshot.get("base_universe_version") is None
             or set(members) != set(symbols)

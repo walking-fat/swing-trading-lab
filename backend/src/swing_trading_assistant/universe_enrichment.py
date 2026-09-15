@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime
 from decimal import ROUND_HALF_UP, Decimal
 from statistics import median
@@ -15,6 +15,7 @@ from swing_trading_assistant.ingestion import (
 )
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
+    MassiveTickerProfileUnavailableEvidence,
     MassiveTickerReferenceResponse,
 )
 
@@ -46,6 +47,41 @@ class UniverseNominationAssessment:
     status: str
     reason_codes: tuple[str, ...]
     executable: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class UniverseNominationProfileUnavailable:
+    """Terminal processing disposition with unknown, not admitted eligibility."""
+
+    nomination_id: UUID
+    symbol: str
+    signal_session: date
+    evidence: MassiveTickerProfileUnavailableEvidence
+    assessment_version: str = field(default=ASSESSMENT_VERSION, init=False)
+    disposition_policy_version: str = field(default="profile-unavailable-v1", init=False)
+    status: str = field(default="PROFILE_UNAVAILABLE", init=False)
+    reason_codes: tuple[str, ...] = field(default=("PROFILE_UNAVAILABLE",), init=False)
+    eligible: bool = field(default=False, init=False)
+    executable: bool = field(default=False, init=False)
+    evidence_complete: bool = field(default=False, init=False)
+    processing_complete: bool = field(default=True, init=False)
+
+    def __post_init__(self) -> None:
+        if self.symbol != self.evidence.symbol or self.signal_session != self.evidence.as_of:
+            raise ValueError("Universe unavailable-profile source identity is inconsistent.")
+
+
+def unavailable_nomination_profile(
+    work: UniverseEnrichmentWorkItem,
+    *,
+    evidence: MassiveTickerProfileUnavailableEvidence,
+) -> UniverseNominationProfileUnavailable:
+    return UniverseNominationProfileUnavailable(
+        nomination_id=work.nomination_id,
+        symbol=work.symbol,
+        signal_session=work.signal_session,
+        evidence=evidence,
+    )
 
 
 def assess_nomination_profile_and_history(

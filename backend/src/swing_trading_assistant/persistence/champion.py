@@ -21,6 +21,7 @@ from swing_trading_assistant.paper_universe import (
     build_paper_research_universe,
     paper_research_universe_snapshot,
 )
+from swing_trading_assistant.plan_only_state import PlanOnlyRuntimeState
 from swing_trading_assistant.planning.champion import PaperTradePlan, plan_snapshot
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
@@ -42,6 +43,7 @@ from swing_trading_assistant.universe_discovery import UniverseDiscoverySummary
 from swing_trading_assistant.universe_enrichment import (
     UniverseEnrichmentWorkItem,
     UniverseNominationAssessment,
+    UniverseNominationProfileUnavailable,
 )
 
 # Backward-compatible names for persisted baseline fixtures and diagnostics.
@@ -84,6 +86,39 @@ class PostgresChampionRepository:
     @property
     def release(self) -> StrategyRelease:
         return self._release
+
+    def _planner_release_key(self) -> str:
+        return _hash_json({
+            "strategy_id": self._release.strategy_id, "version": self._release.version,
+            "parameter_hash": self._release.parameter_hash, "code_hash": self._release.code_hash,
+        })
+
+    def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None:
+        with self._factory() as session:
+            row = session.execute(text("""
+                SELECT outcome, updated_at, retry_after, signal_session,
+                       nomination_coverage_complete
+                FROM planner_runtime_state WHERE release_key = :key
+            """), {"key": self._planner_release_key()}).mappings().one_or_none()
+            return None if row is None else PlanOnlyRuntimeState(**row)
+
+    def persist_plan_only_runtime_state(self, *, state: PlanOnlyRuntimeState) -> None:
+        with self._factory.begin() as session:
+            updated = session.execute(text("""
+                INSERT INTO planner_runtime_state
+                  (release_key, outcome, updated_at, retry_after, signal_session,
+                   nomination_coverage_complete)
+                VALUES (:key, :outcome, :updated_at, :retry_after, :signal_session,
+                        :nomination_coverage_complete)
+                ON CONFLICT (release_key) DO UPDATE SET
+                  outcome = EXCLUDED.outcome, updated_at = EXCLUDED.updated_at,
+                  retry_after = EXCLUDED.retry_after, signal_session = EXCLUDED.signal_session,
+                  nomination_coverage_complete = EXCLUDED.nomination_coverage_complete
+                WHERE planner_runtime_state.updated_at <= EXCLUDED.updated_at
+                RETURNING release_key
+            """), {"key": self._planner_release_key(), **asdict(state)}).scalar_one_or_none()
+            if updated is None:
+                raise ValueError("Planner task state cannot move backward in time.")
 
     def persist_activation_calendar(
         self, *, sessions: tuple[MarketSession, MarketSession], recorded_at: datetime,
@@ -322,6 +357,70 @@ class PostgresChampionRepository:
             )
         return True
 
+    def persist_universe_unavailability(
+        self, *, disposition: UniverseNominationProfileUnavailable, recorded_at: datetime,
+    ) -> bool:
+        """Commit an attributable unavailable result, never a fabricated assessment."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        evidence = disposition.evidence
+        identity = _id(
+            f"universe-unavailable:{disposition.assessment_version}:{disposition.nomination_id}"
+        )
+        expected = {
+            "nomination_id": disposition.nomination_id,
+            "assessment_version": disposition.assessment_version,
+            "disposition_policy_version": disposition.disposition_policy_version,
+            "symbol": disposition.symbol, "signal_session": disposition.signal_session,
+            "provider": evidence.provider, "endpoint": evidence.endpoint,
+            "http_status": evidence.http_status, "status": disposition.status,
+            "processing_complete": True, "evidence_complete": False,
+            "eligible": False, "executable": False, "observed_at": evidence.observed_at,
+        }
+        with self._factory.begin() as session:
+            nomination = session.execute(text("""
+                SELECT n.symbol, d.signal_session FROM universe_nominations n
+                JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
+                WHERE n.id = :id FOR UPDATE OF n
+            """), {"id": disposition.nomination_id}).one_or_none()
+            if nomination is None or tuple(nomination) != (
+                disposition.symbol, disposition.signal_session,
+            ):
+                raise ValueError("Unavailable nomination identity conflicted.")
+            if session.execute(text("""
+                SELECT 1 FROM universe_nomination_assessments
+                WHERE nomination_id = :id AND assessment_version = :version
+            """), {"id": disposition.nomination_id,
+                    "version": disposition.assessment_version}).scalar_one_or_none():
+                raise ValueError("An assessed nomination cannot be overwritten as unavailable.")
+            existing = session.execute(text("""
+                SELECT * FROM universe_nomination_unavailability
+                WHERE nomination_id = :id AND assessment_version = :version
+            """), {"id": disposition.nomination_id,
+                    "version": disposition.assessment_version}).mappings().one_or_none()
+            if existing is not None:
+                return existing["id"] == identity and all(
+                    existing[key] == value for key, value in expected.items()
+                )
+            session.execute(text("""
+                INSERT INTO universe_nomination_unavailability
+                  (id, nomination_id, assessment_version, disposition_policy_version,
+                   symbol, signal_session, provider, endpoint, http_status, status,
+                   processing_complete, evidence_complete, eligible, executable,
+                   observed_at, created_at)
+                VALUES (:id, :nomination_id, :assessment_version, :disposition_policy_version,
+                        :symbol, :signal_session, :provider, :endpoint, :http_status, :status,
+                        true, false, false, false, :observed_at, :created_at)
+            """), {"id": identity, **expected, "created_at": recorded_at.astimezone(UTC)})
+            _append_audit(
+                session, action="UNIVERSE_PROFILE_UNAVAILABLE",
+                entity_type="universe_nomination_unavailability", entity_id=identity,
+                idempotency_key=f"universe-unavailable:{identity}",
+                data={**expected, "nomination_id": str(disposition.nomination_id)},
+                occurred_at=recorded_at.astimezone(UTC),
+            )
+        return True
+
     def pending_universe_enrichments(
         self,
         *,
@@ -346,10 +445,14 @@ class PostgresChampionRepository:
                     LEFT JOIN universe_nomination_assessments AS assessment
                       ON assessment.nomination_id = nomination.id
                      AND assessment.assessment_version = :assessment_version
+                    LEFT JOIN universe_nomination_unavailability AS unavailable
+                      ON unavailable.nomination_id = nomination.id
+                     AND unavailable.assessment_version = :assessment_version
                     WHERE run.signal_session = :signal_session
                       AND run.discovery_version = :discovery_version
                       AND run.complete = true
                       AND assessment.id IS NULL
+                      AND unavailable.id IS NULL
                     ORDER BY nomination.liquidity_rank, nomination.symbol
                     LIMIT :limit
                     """
@@ -390,10 +493,14 @@ class PostgresChampionRepository:
                         LEFT JOIN universe_nomination_assessments AS assessment
                           ON assessment.nomination_id = nomination.id
                          AND assessment.assessment_version = :assessment_version
+                        LEFT JOIN universe_nomination_unavailability AS unavailable
+                          ON unavailable.nomination_id = nomination.id
+                         AND unavailable.assessment_version = :assessment_version
                         WHERE run.signal_session = :signal_session
                           AND run.discovery_version = :discovery_version
                           AND run.complete = true
                           AND assessment.id IS NULL
+                          AND unavailable.id IS NULL
                         """
                     ),
                     {
@@ -419,6 +526,39 @@ class PostgresChampionRepository:
         if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
             raise ValueError("recorded_at must be timezone-aware.")
         with self._factory.begin() as session:
+            parameters = {
+                "signal_session": signal_session, "discovery_version": discovery_version,
+                "assessment_version": assessment_version,
+            }
+            coverage = session.execute(text("""
+                SELECT count(*) AS nominated,
+                       count(*) FILTER (WHERE a.id IS NULL AND u.id IS NULL) AS pending
+                FROM universe_nominations n
+                JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
+                LEFT JOIN universe_nomination_assessments a ON a.nomination_id = n.id
+                  AND a.assessment_version = :assessment_version
+                LEFT JOIN universe_nomination_unavailability u ON u.nomination_id = n.id
+                  AND u.assessment_version = :assessment_version
+                WHERE d.signal_session = :signal_session
+                  AND d.discovery_version = :discovery_version AND d.complete = true
+            """), parameters).mappings().one()
+            if coverage["pending"]:
+                raise ValueError("Paper universe processing still has pending nominations.")
+            unavailable_rows = session.execute(text("""
+                SELECT u.nomination_id, u.symbol, u.status AS reason, u.http_status,
+                       u.observed_at, u.assessment_version, u.provider, u.endpoint
+                FROM universe_nomination_unavailability u
+                JOIN universe_nominations n ON n.id = u.nomination_id
+                JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
+                WHERE d.signal_session = :signal_session
+                  AND d.discovery_version = :discovery_version
+                  AND d.complete = true AND u.assessment_version = :assessment_version
+                ORDER BY n.liquidity_rank, n.symbol
+            """), parameters).mappings().all()
+            unavailable = tuple({
+                **dict(row), "nomination_id": str(row["nomination_id"]),
+                "observed_at": row["observed_at"].isoformat(),
+            } for row in unavailable_rows)
             rows = (
                 session.execute(
                     text(
@@ -467,17 +607,31 @@ class PostgresChampionRepository:
                 core_symbols=core_symbols,
                 core_buckets=core_buckets,
                 dynamic_candidates=candidates,
+                unavailable_nominations=unavailable,
+                nomination_count=coverage["nominated"],
             )
             snapshot = paper_research_universe_snapshot(
                 signal_session=signal_session,
                 base_universe_version=base_universe_version,
                 core_symbols=core_symbols,
                 selected=universe.dynamic_candidates,
+                unavailable_nominations=unavailable,
+                nomination_count=coverage["nominated"],
+                qualified_dynamic_count=len(candidates),
             )
             release_id = _id(
                 f"paper-universe:{universe.policy_version}:{signal_session.isoformat()}"
             )
             now = recorded_at.astimezone(UTC)
+            previous = session.execute(text("""
+                SELECT decision_hash FROM paper_universe_releases
+                WHERE signal_session = :signal_session AND policy_version <> :policy_version
+            """), {"signal_session": signal_session,
+                    "policy_version": universe.policy_version}).scalars().all()
+            if previous:
+                raise ValueError(
+                    "Published universe cannot be replaced by another coverage policy."
+                )
             inserted = session.execute(
                 text(
                     """
@@ -485,11 +639,12 @@ class PostgresChampionRepository:
                       (id, policy_version, signal_session, base_universe_version,
                        target_size, core_count, dynamic_count, decision_hash,
                        selection_snapshot, paper_authority, live_authority,
-                       complete, created_at)
+                       complete, operational_usable, created_at)
                     VALUES
                       (:id, :policy_version, :signal_session, :base_universe_version,
                        :target_size, :core_count, :dynamic_count, :decision_hash,
-                       CAST(:selection_snapshot AS jsonb), true, false, true, :created_at)
+                       CAST(:selection_snapshot AS jsonb), true, false, :complete,
+                       true, :created_at)
                     ON CONFLICT (policy_version, signal_session) DO NOTHING
                     RETURNING id
                     """
@@ -504,6 +659,7 @@ class PostgresChampionRepository:
                     "dynamic_count": universe.dynamic_count,
                     "decision_hash": universe.decision_hash,
                     "selection_snapshot": _json(snapshot),
+                    "complete": universe.nomination_coverage_complete,
                     "created_at": now,
                 },
             ).scalar_one_or_none()
@@ -513,7 +669,7 @@ class PostgresChampionRepository:
                         """
                         SELECT id, base_universe_version, target_size, core_count,
                                dynamic_count, decision_hash, selection_snapshot,
-                               paper_authority, live_authority, complete
+                               paper_authority, live_authority, complete, operational_usable
                         FROM paper_universe_releases
                         WHERE policy_version = :policy_version
                           AND signal_session = :signal_session
@@ -537,7 +693,8 @@ class PostgresChampionRepository:
                 or stored["selection_snapshot"] != snapshot
                 or stored["paper_authority"] is not True
                 or stored["live_authority"] is not False
-                or stored["complete"] is not True
+                or stored["complete"] is not universe.nomination_coverage_complete
+                or stored["operational_usable"] is not True
             ):
                 raise ValueError("Paper research universe authority conflicted.")
             if inserted is not None:
@@ -616,6 +773,7 @@ class PostgresChampionRepository:
                     JOIN universe_discovery_runs AS run
                       ON run.id = nomination.discovery_run_id
                     WHERE nomination.id = :nomination_id
+                    FOR UPDATE OF nomination
                     """
                     ),
                     {"nomination_id": assessment.nomination_id},
@@ -628,6 +786,15 @@ class PostgresChampionRepository:
                 assessment.signal_session,
             ):
                 raise ValueError("Universe assessment nomination identity is inconsistent.")
+
+            if session.execute(text("""
+                SELECT 1 FROM universe_nomination_unavailability
+                WHERE nomination_id = :id AND assessment_version = :version
+            """), {"id": assessment.nomination_id,
+                    "version": assessment.assessment_version}).scalar_one_or_none():
+                raise ValueError(
+                    "Unavailable nomination evidence cannot be replaced by assessment."
+                )
 
             for payload_id, endpoint, content_hash, envelope in (
                 (

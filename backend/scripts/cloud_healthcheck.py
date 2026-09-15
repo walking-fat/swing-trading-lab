@@ -255,8 +255,25 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
         isinstance(code, str) for code in reason_codes
     ):
         return False
-    if role != "worker":
-        return True
+    if role == "planner":
+        task = report.get("planner_task_status")
+        coverage = report.get("planner_nomination_coverage_complete")
+        if task is None and coverage is None:
+            # Legacy retry IDLE does not distinguish a failed task from progress.
+            return bool(
+                (report.get("status") == "PLAN_ONLY_COMPLETE" and reason_codes == [])
+                or (report.get("status") == "IDLE"
+                    and reason_codes == ["SIGNAL_SESSION_ALREADY_PROCESSED"])
+            )
+        return bool(
+            coverage is True
+            and ((task == "COMPLETE" and (
+                (report.get("status") == "PLAN_ONLY_COMPLETE" and reason_codes == [])
+                or (report.get("status") == "IDLE"
+                    and reason_codes == ["SIGNAL_SESSION_ALREADY_PROCESSED"])))
+                 or (task == "PROGRESS" and report.get("status") == "IDLE"
+                     and reason_codes in ([], ["PLAN_ONLY_RETRY_DEFERRED"])))
+        )
     allowed_reasons = HEALTHY_WORKER_STATUS_REASONS.get(str(report.get("status")))
     return bool(
         allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
@@ -354,20 +371,49 @@ def _worker_degradation(report: Mapping[str, Any]) -> dict[str, Any] | None:
             "basis": "ADR0027_AS_OF_CYCLE"}
 
 
+def _planner_coverage_degraded(report: Mapping[str, Any] | None) -> bool:
+    if report is None:
+        return False
+    return bool(
+        report.get("mode") == "PLAN_ONLY"
+        and report.get("submission_attempted") is False
+        and report.get("planner_task_status") == "COMPLETE"
+        and report.get("planner_nomination_coverage_complete") is False
+        and ((report.get("status") == "PLAN_ONLY_COMPLETE"
+              and report.get("reason_codes") == ["PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE"])
+             or (report.get("status") == "IDLE" and report.get("reason_codes") == [
+                 "SIGNAL_SESSION_ALREADY_PROCESSED", "PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",
+             ]))
+    )
+
+
 def validate_degraded_health_report(report: Mapping[str, Any]) -> bool:
-    """One narrow host-to-alert warning contract; malformed/legacy is not warning."""
+    """Only explicitly validated execution or completed-planner coverage warnings."""
     checks = report.get("checks")
     limitation = report.get("worker_degradation")
+    if not isinstance(checks, dict) or any(type(value) is not bool for value in checks.values()):
+        return False
+    failed = sorted(name for name, passed in checks.items() if not passed)
+    if (report.get("status") != "degraded" or not failed
+            or report.get("failed") != failed or report.get("warnings") != failed
+            or not set(failed).issubset({"worker_execution_health", "planner_coverage"})):
+        return False
+    if ((report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS")
+            != ("planner_coverage" in failed)):
+        return False
+    if "planner_coverage" in failed and not (
+        checks.get("planner_running") is True and checks.get("planner_heartbeat") is True
+        and report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS"
+    ):
+        return False
+    if "worker_execution_health" not in failed:
+        return bool(report.get("worker_execution_status") == "FULL"
+                    and checks.get("worker_execution_health") is True
+                    and checks.get("worker_running") is True
+                    and checks.get("worker_heartbeat") is True and limitation is None)
     return bool(
-        report.get("status") == "degraded"
-        and report.get("worker_execution_status") == "DEGRADED"
-        and report.get("failed") == ["worker_execution_health"]
-        and report.get("warnings") == ["worker_execution_health"]
-        and isinstance(checks, dict)
+        report.get("worker_execution_status") == "DEGRADED"
         and checks.get("worker_running") is True and checks.get("worker_heartbeat") is True
-        and checks.get("worker_execution_health") is False
-        and all(type(value) is bool and (value or name == "worker_execution_health")
-                for name, value in checks.items())
         and isinstance(limitation, dict)
         and set(limitation) == {"symbols", "observed_at", "basis"}
         and limitation.get("basis") == "ADR0027_AS_OF_CYCLE"
@@ -446,6 +492,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     diagnostics: list[dict[str, Any]] = []
     execution_status = "FAILED"
     degradation: dict[str, Any] | None = None
+    planner_coverage_status = "UNKNOWN"
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -509,16 +556,31 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
             ),
         )
         checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
+        if role == "planner":
+            if _planner_coverage_degraded(report):
+                checks["planner_heartbeat"] = checks["planner_running"]
+                checks["planner_coverage"] = False
+                planner_coverage_status = "UNAVAILABLE_NOMINATIONS"
+            elif checks["planner_heartbeat"]:
+                planner_coverage_status = "COMPLETE" if (
+                    report is not None and report.get("planner_task_status") == "COMPLETE"
+                ) else "PROGRESS_OR_LEGACY"
 
     failed = sorted(name for name, passed in checks.items() if not passed)
-    warning = execution_status == "DEGRADED" and failed == ["worker_execution_health"]
+    warning_checks = []
+    if execution_status == "DEGRADED":
+        warning_checks.append("worker_execution_health")
+    if planner_coverage_status == "UNAVAILABLE_NOMINATIONS":
+        warning_checks.append("planner_coverage")
+    warning = bool(failed) and failed == sorted(warning_checks)
     return {
         "status": "degraded" if warning else "healthy" if not failed else "unhealthy",
         "checks": checks,
         "failed": failed,
         "worker_execution_status": execution_status,
         "worker_degradation": degradation,
-        "warnings": ["worker_execution_health"] if warning else [],
+        "warnings": sorted(warning_checks) if warning else [],
+        "planner_coverage_status": planner_coverage_status,
         "execution_diagnostics": diagnostics,
     }
 

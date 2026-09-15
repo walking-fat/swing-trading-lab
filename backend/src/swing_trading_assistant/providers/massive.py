@@ -6,7 +6,7 @@ import hashlib
 import json
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from email.utils import parsedate_to_datetime
@@ -20,6 +20,36 @@ from swing_trading_assistant import execution_diagnostics as diagnostics
 
 class MassiveError(RuntimeError):
     pass
+
+
+@dataclass(frozen=True, slots=True)
+class MassiveTickerProfileUnavailableEvidence:
+    """Minimal failed-read facts, never a successful profile or eligibility finding."""
+
+    symbol: str
+    as_of: date
+    observed_at: datetime
+    provider: str = field(default="massive", init=False)
+    endpoint: str = field(default="/v3/reference/tickers/{ticker}", init=False)
+    operation: str = field(default="ticker-profile", init=False)
+    http_status: int = field(default=404, init=False)
+
+    def __post_init__(self) -> None:
+        if (
+            not _valid_reference_symbol(self.symbol)
+            or type(self.as_of) is not date
+            or self.observed_at.tzinfo is None
+            or self.observed_at.utcoffset() is None
+        ):
+            raise ValueError("Ticker-profile unavailability identity is invalid.")
+
+
+class MassiveTickerProfileUnavailable(MassiveError):
+    """A confirmed 404 from the validated symbol/as-of reference request only."""
+
+    def __init__(self, evidence: MassiveTickerProfileUnavailableEvidence) -> None:
+        super().__init__("Massive ticker-profile request failed with HTTP 404.")
+        self.evidence = evidence
 
 
 class MassiveTickerType(StrEnum):
@@ -332,15 +362,32 @@ class MassiveClient:
     ) -> MassiveTickerReferenceResponse:
         """Read attributable reference data without deciding universe eligibility."""
         normalized = symbol.strip().upper()
-        if not normalized or len(normalized) > 15 or not all(
-            character.isalnum() or character in {".", "-"} for character in normalized
-        ):
-            raise ValueError("symbol is invalid.")
+        if not _valid_reference_symbol(normalized) or type(as_of) is not date:
+            raise ValueError("Ticker-profile symbol or as-of date is invalid.")
+        path = f"/v3/reference/tickers/{normalized}"
         response = self._get(
-            f"/v3/reference/tickers/{normalized}",
+            path,
             params={"date": as_of.isoformat()},
             operation="ticker-profile",
         )
+        if response.status_code == 404:
+            request = response.request
+            if (
+                request.method != "GET"
+                or request.url.scheme != "https"
+                or request.url.host != "api.massive.com"
+                or request.url.port not in {None, 443}
+                or request.url.path != path
+                or list(request.url.params.multi_items()) != [("date", as_of.isoformat())]
+            ):
+                raise MassiveError("Massive ticker-profile error identity is invalid.")
+            raise MassiveTickerProfileUnavailable(
+                MassiveTickerProfileUnavailableEvidence(
+                    symbol=normalized,
+                    as_of=as_of,
+                    observed_at=_aware_utc(self._now(), "observed_at"),
+                )
+            )
         if response.is_error:
             raise MassiveError(
                 f"Massive ticker-profile request failed with HTTP {response.status_code}."
@@ -410,6 +457,16 @@ class MassiveClient:
             except (TypeError, ValueError, OverflowError):
                 return fallback
         return min(max(seconds, 0.0), self._retry_delay_cap_seconds)
+
+
+def _valid_reference_symbol(symbol: str) -> bool:
+    return (
+        1 <= len(symbol) <= 15
+        and symbol.isascii()
+        and symbol == symbol.upper()
+        and symbol[0].isalnum()
+        and all(character.isalnum() or character in {".", "-"} for character in symbol)
+    )
 
 
 def _aware_utc(value: datetime, name: str) -> datetime:

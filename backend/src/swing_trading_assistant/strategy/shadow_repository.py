@@ -623,6 +623,15 @@ class PostgresShadowChallengerRepository:
                           FROM paper_universe_releases
                           WHERE complete = true AND paper_authority = true
                             AND live_authority = false
+                            AND (policy_version = 'paper-research-dynamic-100-v1'
+                              OR (policy_version = 'paper-research-dynamic-100-v2'
+                                  AND operational_usable = true
+                                  AND selection_snapshot->'nomination_coverage_complete'
+                                      = 'true'::jsonb
+                                  AND selection_snapshot->'selection_processing_complete'
+                                      = 'true'::jsonb
+                                  AND selection_snapshot->'unavailable_nominations'
+                                      = '[]'::jsonb))
                           ORDER BY signal_session DESC, created_at DESC, id DESC
                           LIMIT 1
                         ), latest_checkpoint AS (

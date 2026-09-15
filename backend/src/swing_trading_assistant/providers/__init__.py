@@ -23,6 +23,8 @@ from swing_trading_assistant.providers.massive import (
     MassiveMinuteBar,
     MassiveMinuteBarsResponse,
     MassiveTickerProfile,
+    MassiveTickerProfileUnavailable,
+    MassiveTickerProfileUnavailableEvidence,
     MassiveTickerReferenceResponse,
     MassiveTickerType,
 )
@@ -46,6 +48,8 @@ __all__ = [
     "MassiveMinuteBar",
     "MassiveMinuteBarsResponse",
     "MassiveTickerProfile",
+    "MassiveTickerProfileUnavailable",
+    "MassiveTickerProfileUnavailableEvidence",
     "MassiveTickerReferenceResponse",
     "MassiveTickerType",
 ]

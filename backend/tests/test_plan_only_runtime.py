@@ -17,6 +17,7 @@ from swing_trading_assistant.plan_only_runtime import (
     _calendar_windows,
     parse_plan_only_inputs,
 )
+from swing_trading_assistant.plan_only_state import PlanOnlyRuntimeState
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
@@ -197,6 +198,13 @@ class FakeRepository:
         self.processed_symbols = processed_symbols
         self.processed_checks: list[tuple[date, tuple[str, ...]]] = []
         self.calendar_records: list[dict[str, object]] = []
+        self.runtime_state: PlanOnlyRuntimeState | None = None
+
+    def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None:
+        return self.runtime_state
+
+    def persist_plan_only_runtime_state(self, *, state: PlanOnlyRuntimeState) -> None:
+        self.runtime_state = state
 
     def persist_activation_calendar(self, **values: object) -> None:
         self.calendar_records.append(values)
@@ -256,6 +264,9 @@ def _factory(
     alpaca_clients: list[FakeAlpacaCalendar] = []
     alpaca_arms: list[bool] = []
     selected_workflow = workflow or FakeWorkflow()
+    selected_repository = repository or FakeRepository(
+        durable_processed=durable_processed, processed_symbols=processed_symbols,
+    )
 
     def build_massive(api_key: str, base_url: str) -> FakeMassive:
         client = FakeMassive()
@@ -278,10 +289,7 @@ def _factory(
         env=VALID_ENV if env is None else env,
         massive_builder=build_massive,
         alpaca_builder=build_alpaca,
-        repository_builder=lambda settings, *, release: repository or FakeRepository(
-            durable_processed=durable_processed,
-            processed_symbols=processed_symbols,
-        ),
+        repository_builder=lambda settings, *, release: selected_repository,
         workflow_builder=lambda source, repository, *, release: selected_workflow,
         authority_builder=lambda settings: _BaselineAuthority(),
         cadence=cadence,
@@ -539,11 +547,28 @@ def test_plan_only_failure_is_sanitized_and_closes_both_clients() -> None:
     assert alpaca[0].closed is True
 
 
-def test_shadow_close_runs_even_when_champion_population_is_already_complete() -> None:
+@pytest.mark.parametrize("size, coverage_complete, expected_shadow_calls", [
+    (2, True, 0), (99, True, 0), (100, True, 1), (100, False, 0),
+])
+def test_shadow_research_population_requirement_does_not_block_usable_planning(
+    size: int, coverage_complete: bool, expected_shadow_calls: int,
+) -> None:
+    symbols = ("AAPL", "MSFT") + tuple(f"S{index}" for index in range(size - 2))
+
+    class PopulationRepository(FakeRepository):
+        def resolve_paper_research_universe(self, **values: object):
+            core_count = min(size, 54)
+            return replace(
+                super().resolve_paper_research_universe(**values),
+                symbols=symbols, core_count=core_count, dynamic_count=size - core_count,
+                buckets=tuple((symbol, "core" if index < core_count else "dynamic_candidate")
+                              for index, symbol in enumerate(symbols)),
+                unavailable_nominations=() if coverage_complete else ({"symbol": "MISSING"},),
+            )
+
     shadow = FakeShadowCloseCoordinator()
     factory, _, _, _, workflow = _factory(
-        processed_symbols=frozenset({"AAPL", "MSFT"}),
-        shadow=shadow,
+        repository=PopulationRepository(durable_processed=True), shadow=shadow,
     )
 
     report = run_worker_cycle(
@@ -553,9 +578,28 @@ def test_shadow_close_runs_even_when_champion_population_is_already_complete() -
     )
 
     assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.planner_task_status == "COMPLETE"
+    assert report.planner_nomination_coverage_complete is coverage_complete
+    assert report.reason_codes == (() if coverage_complete else (
+        "PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",
+    ))
     assert workflow.run_count == 0
-    assert len(shadow.calls) == 1
-    assert shadow.calls[0]["symbols"] == ("AAPL", "MSFT")
+    assert len(shadow.calls) == expected_shadow_calls
+    if expected_shadow_calls:
+        assert shadow.calls[0]["symbols"] == symbols
+
+
+def test_new_smaller_complete_population_finishes_without_research_failure() -> None:
+    shadow = FakeShadowCloseCoordinator()
+    repository = FakeRepository()
+    factory, _, _, _, workflow = _factory(repository=repository, shadow=shadow)
+    report = run_worker_cycle(
+        settings=replace(_settings(), universe_discovery_enabled=True), factory=factory, now=NOW,
+    )
+    assert report.status == "PLAN_ONLY_COMPLETE" and report.plan_only_evaluated == 2
+    assert report.planner_nomination_coverage_complete is True and report.reason_codes == ()
+    assert workflow.run_count == 1 and shadow.calls == []
+    assert repository.runtime_state.outcome == "SUCCESS"
 
 
 def test_successful_signal_session_is_idle_without_refetching_until_probe() -> None:
@@ -645,12 +689,140 @@ def test_failed_cycle_retry_is_deferred_until_bounded_interval() -> None:
     )
 
     assert first.status == WorkerCycleStatus.FAILED_CLOSED
-    assert deferred.status == WorkerCycleStatus.IDLE
-    assert deferred.reason_codes == ("PLAN_ONLY_RETRY_DEFERRED",)
+    assert deferred.status == WorkerCycleStatus.FAILED_CLOSED
+    assert deferred.reason_codes == ("PLAN_ONLY_UNRESOLVED_FAILURE",)
     assert deferred.submission_attempted is False
     assert retried.status == WorkerCycleStatus.FAILED_CLOSED
     assert workflow.run_count == 2
     assert len(massive) == len(alpaca) == 2
+
+
+def test_failure_survives_restart_and_only_completed_retry_clears_it() -> None:
+    repository = FakeRepository()
+    first_factory, *_ = _factory(repository=repository, workflow=FakeWorkflow(fail=True))
+    first = run_worker_cycle(settings=_settings(), factory=first_factory, now=NOW)
+    assert first.status == "FAILED_CLOSED"
+    second_factory, massive, alpaca, _, _ = _factory(repository=repository)
+    deferred = run_worker_cycle(
+        settings=_settings(), factory=second_factory, now=NOW + timedelta(seconds=30),
+    )
+    assert deferred.status == "FAILED_CLOSED" and deferred.planner_task_status == "FAILED"
+    assert massive == [] and alpaca == []
+    completed = run_worker_cycle(
+        settings=_settings(), factory=second_factory, now=NOW + timedelta(minutes=15),
+    )
+    assert completed.status == "PLAN_ONLY_COMPLETE" and completed.planner_task_status == "COMPLETE"
+    assert repository.runtime_state.outcome == "SUCCESS"
+    repository.durable_processed = True
+    third_factory, *_ = _factory(repository=repository)
+    idle = run_worker_cycle(
+        settings=_settings(), factory=third_factory, now=NOW + timedelta(minutes=16),
+    )
+    assert idle.status == "IDLE" and idle.planner_task_status == "COMPLETE"
+
+
+def test_restart_revalidates_completed_output_and_retains_degraded_coverage() -> None:
+    class DegradedRepository(FakeRepository):
+        def resolve_paper_research_universe(self, **values: object):
+            return replace(super().resolve_paper_research_universe(**values),
+                           unavailable_nominations=({"symbol": "MISSING"},))
+
+    repository = DegradedRepository(durable_processed=True)
+    repository.runtime_state = PlanOnlyRuntimeState(
+        outcome="SUCCESS", updated_at=NOW, retry_after=NOW + timedelta(hours=4),
+        signal_session=NOW.date(), nomination_coverage_complete=False,
+    )
+    factory, massive, alpaca, *_ = _factory(repository=repository)
+    report = run_worker_cycle(
+        settings=replace(_settings(), universe_discovery_enabled=True), factory=factory,
+        now=NOW + timedelta(seconds=30),
+    )
+    assert report.status == "PLAN_ONLY_COMPLETE" and report.planner_task_status == "COMPLETE"
+    assert report.planner_nomination_coverage_complete is False
+    assert report.reason_codes == (
+        "PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",
+    )
+    assert len(massive) == 1 and len(alpaca) == 1
+    idle = run_worker_cycle(
+        settings=replace(_settings(), universe_discovery_enabled=True), factory=factory,
+        now=NOW + timedelta(seconds=60),
+    )
+    assert idle.status == "IDLE" and idle.planner_nomination_coverage_complete is False
+    assert len(massive) == 1 and len(alpaca) == 1
+
+
+def test_failed_task_progress_cannot_claim_recovery() -> None:
+    class PendingRepository(FakeRepository):
+        def count_pending_universe_enrichments(self, **values: object) -> int:
+            return 1
+
+    repository = PendingRepository()
+    repository.runtime_state = PlanOnlyRuntimeState(
+        outcome="FAILURE", updated_at=NOW, retry_after=NOW + timedelta(minutes=15),
+    )
+    factory, *_ = _factory(repository=repository)
+    report = run_worker_cycle(
+        settings=replace(_settings(), universe_discovery_enabled=True), factory=factory,
+        now=NOW + timedelta(minutes=15),
+    )
+    assert report.status == "FAILED_CLOSED" and report.discovery_pending == 1
+    assert repository.runtime_state.outcome == "FAILURE"
+    restarted, massive, alpaca, *_ = _factory(repository=repository)
+    deferred = run_worker_cycle(
+        settings=replace(_settings(), universe_discovery_enabled=True), factory=restarted,
+        now=NOW + timedelta(minutes=15, seconds=30),
+    )
+    assert deferred.status == "FAILED_CLOSED" and massive == [] and alpaca == []
+
+
+def test_failure_reservation_write_failure_prevents_provider_work() -> None:
+    class BrokenStateRepository(FakeRepository):
+        def persist_plan_only_runtime_state(self, *, state: PlanOnlyRuntimeState) -> None:
+            raise RuntimeError("state write unavailable")
+
+    factory, massive, alpaca, *_ = _factory(repository=BrokenStateRepository())
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    assert report.status == "FAILED_CLOSED" and massive == [] and alpaca == []
+
+
+def test_backward_clock_cannot_advertise_cached_success() -> None:
+    repository = FakeRepository()
+    repository.runtime_state = PlanOnlyRuntimeState(
+        outcome="SUCCESS", updated_at=NOW, retry_after=NOW + timedelta(hours=4),
+        signal_session=NOW.date(),
+    )
+    factory, massive, alpaca, *_ = _factory(repository=repository)
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW - timedelta(seconds=1))
+    assert report.status == "FAILED_CLOSED" and massive == [] and alpaca == []
+
+
+def test_failed_state_read_cannot_restore_old_cached_success() -> None:
+    class FlakyRepository(FakeRepository):
+        unavailable = False
+
+        def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None:
+            if self.unavailable:
+                raise RuntimeError("state read unavailable")
+            return super().get_plan_only_runtime_state()
+
+    repository = FlakyRepository()
+    factory, _, _, _, workflow = _factory(repository=repository)
+    completed = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    assert completed.status == "PLAN_ONLY_COMPLETE"
+    repository.unavailable = True
+    failed = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(seconds=30),
+    )
+    assert failed.status == "FAILED_CLOSED"
+    repository.unavailable = False
+    deferred = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(seconds=60),
+    )
+    assert deferred.status == "FAILED_CLOSED" and workflow.run_count == 1
+    retried = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=16),
+    )
+    assert retried.status == "PLAN_ONLY_COMPLETE" and workflow.run_count == 2
 
 
 def test_plan_only_rejects_a_workflow_reporting_submission() -> None:

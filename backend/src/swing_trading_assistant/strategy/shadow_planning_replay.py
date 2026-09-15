@@ -12,6 +12,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from swing_trading_assistant.ingestion import MarketSession
+from swing_trading_assistant.paper_universe_coverage import research_release_complete
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.portfolio_policy import PortfolioSelectionSeed
 from swing_trading_assistant.providers.massive import MassiveDailyBarsResponse
@@ -190,7 +191,7 @@ def _authoritative_population(
             text("""
         SELECT policy_version, signal_session, base_universe_version, target_size,
                core_count, dynamic_count, decision_hash, selection_snapshot,
-               paper_authority, live_authority, complete, created_at
+               paper_authority, live_authority, complete, operational_usable, created_at
         FROM paper_universe_releases
         WHERE signal_session=:signal_session AND decision_hash=:decision_hash
     """),
@@ -237,7 +238,7 @@ def _authoritative_population(
         or release["decision_hash"] != run.universe_release_hash
         or release["paper_authority"] is not True
         or release["live_authority"] is not False
-        or release["complete"] is not True
+        or not research_release_complete(release)
         or release["created_at"] > cutoff
     ):
         raise ShadowEvidenceError("Authoritative Paper universe release does not reproduce.")

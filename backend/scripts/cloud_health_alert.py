@@ -200,6 +200,35 @@ def _degraded_decision(
     report: Mapping[str, Any], *, now: datetime, cleared: bool = False,
     critical_failed: tuple[str, ...] = (),
 ) -> AlertDecision:
+    planner_warning = report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS"
+    if planner_warning and validate_degraded_health_report(report):
+        execution_warning = report.get("worker_execution_status") == "DEGRADED"
+        transition = (
+            "The critical condition cleared after at least five minutes of consecutive "
+            "noncritical checks. " if cleared else ""
+        )
+        return AlertDecision(
+            priority="P2",
+            subject=(f"{EMAIL_SUBJECT_PREFIX} P2 planner resumed; research coverage degraded"
+                     if cleared else
+                     f"{EMAIL_SUBJECT_PREFIX} P2 planner research coverage degraded"),
+            body=(
+                f"{transition}Planner output is usable, but nomination coverage is incomplete.\n\n"
+                f"Observed at: {_utc_text(now)}\n"
+                "Some nomination profiles were explicitly unavailable. Those nominations "
+                "were not admitted; completed selected-member planning does not establish "
+                "fully observed discovery or research/promotion qualification.\n"
+                + ("Paper execution also remains under validated bounded protected-position "
+                   "degradation; full execution readiness is not established.\n"
+                   if execution_warning else
+                   "Worker execution health passed the current host checks; this warning "
+                   "concerns research coverage, not an execution-readiness authorization.\n")
+                + (f"Previously critical checks: {', '.join(critical_failed)}.\n"
+                   if cleared else "")
+                + "All execution safeguards remain unchanged. "
+                "Real-account execution remains manual only."
+            ),
+        )
     degradation = report.get("worker_degradation")
     detail = ""
     # The report validator establishes the bounded symbol/as-of contract. Never

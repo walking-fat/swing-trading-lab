@@ -7,9 +7,11 @@ import json
 import re
 from dataclasses import dataclass
 from datetime import date
+from typing import Any
 from uuid import UUID
 
 PAPER_RESEARCH_UNIVERSE_POLICY = "paper-research-dynamic-100-v1"
+PAPER_UNAVAILABLE_COVERAGE_POLICY = "paper-research-dynamic-100-v2"
 PAPER_RESEARCH_UNIVERSE_SIZE = 100
 DYNAMIC_BUCKET = "dynamic_candidate"
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}\Z")
@@ -34,6 +36,11 @@ class PaperResearchUniverse:
     dynamic_count: int
     decision_hash: str
     dynamic_candidates: tuple[EligibleDynamicCandidate, ...]
+    unavailable_nominations: tuple[dict[str, Any], ...] = ()
+
+    @property
+    def nomination_coverage_complete(self) -> bool:
+        return not self.unavailable_nominations
 
 
 def build_paper_research_universe(
@@ -43,6 +50,8 @@ def build_paper_research_universe(
     core_symbols: tuple[str, ...],
     core_buckets: tuple[tuple[str, str], ...],
     dynamic_candidates: tuple[EligibleDynamicCandidate, ...],
+    unavailable_nominations: tuple[dict[str, Any], ...] = (),
+    nomination_count: int | None = None,
 ) -> PaperResearchUniverse:
     """Keep every reviewed anchor and fill the remaining 100 slots by liquidity."""
     normalized_core = tuple(symbol.strip().upper() for symbol in core_symbols)
@@ -66,6 +75,8 @@ def build_paper_research_universe(
     selected: list[EligibleDynamicCandidate] = []
     identities: set[tuple[UUID, UUID]] = set()
     for candidate in ordered_dynamic:
+        if len(normalized_core) + len(selected) >= PAPER_RESEARCH_UNIVERSE_SIZE:
+            break
         if (
             _SYMBOL.fullmatch(candidate.symbol) is None
             or candidate.symbol != candidate.symbol.strip().upper()
@@ -81,6 +92,9 @@ def build_paper_research_universe(
             break
 
     symbols = (*normalized_core, *(candidate.symbol for candidate in selected))
+    unavailable_symbols = {item["symbol"] for item in unavailable_nominations}
+    if unavailable_symbols.intersection(symbols):
+        raise ValueError("Unavailable evidence cannot admit a universe member.")
     buckets = (
         *((symbol, bucket_map[symbol]) for symbol in normalized_core),
         *((candidate.symbol, DYNAMIC_BUCKET) for candidate in selected),
@@ -90,12 +104,16 @@ def build_paper_research_universe(
         base_universe_version=base_universe_version,
         core_symbols=normalized_core,
         selected=tuple(selected),
+        unavailable_nominations=unavailable_nominations,
+        nomination_count=nomination_count,
+        qualified_dynamic_count=len(dynamic_candidates),
     )
     decision_hash = hashlib.sha256(
         json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     return PaperResearchUniverse(
-        policy_version=PAPER_RESEARCH_UNIVERSE_POLICY,
+        policy_version=(PAPER_UNAVAILABLE_COVERAGE_POLICY if unavailable_nominations
+                        else PAPER_RESEARCH_UNIVERSE_POLICY),
         signal_session=signal_session,
         base_universe_version=base_universe_version,
         symbols=tuple(symbols),
@@ -104,6 +122,7 @@ def build_paper_research_universe(
         dynamic_count=len(selected),
         decision_hash=decision_hash,
         dynamic_candidates=tuple(selected),
+        unavailable_nominations=unavailable_nominations,
     )
 
 
@@ -113,10 +132,14 @@ def paper_research_universe_snapshot(
     base_universe_version: str,
     core_symbols: tuple[str, ...],
     selected: tuple[EligibleDynamicCandidate, ...],
+    unavailable_nominations: tuple[dict[str, Any], ...] = (),
+    nomination_count: int | None = None,
+    qualified_dynamic_count: int | None = None,
 ) -> dict[str, object]:
     return {
         "schema_version": "1.0",
-        "policy_version": PAPER_RESEARCH_UNIVERSE_POLICY,
+        "policy_version": (PAPER_UNAVAILABLE_COVERAGE_POLICY if unavailable_nominations
+                           else PAPER_RESEARCH_UNIVERSE_POLICY),
         "signal_session": signal_session.isoformat(),
         "base_universe_version": base_universe_version,
         "target_size": PAPER_RESEARCH_UNIVERSE_SIZE,
@@ -132,4 +155,16 @@ def paper_research_universe_snapshot(
         ],
         "paper_authority": True,
         "live_authority": False,
+        **({
+            "selection_processing_complete": True,
+            "nomination_coverage_complete": False,
+            "unavailable_nominations": list(unavailable_nominations),
+            "unavailable_count": len(unavailable_nominations),
+            "nomination_count": nomination_count,
+            "qualified_dynamic_count": qualified_dynamic_count,
+            "pending_count": 0,
+            "selected_count": len(core_symbols) + len(selected),
+            "target_gap": PAPER_RESEARCH_UNIVERSE_SIZE - len(core_symbols) - len(selected),
+            "disposition_policy_version": "profile-unavailable-v1",
+        } if unavailable_nominations else {}),
     }

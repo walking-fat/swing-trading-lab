@@ -172,7 +172,10 @@ def test_exact_paired_manifest_includes_legitimate_rejections() -> None:
     )
 
 
-def test_authoritative_replay_rejects_tampered_release_snapshot() -> None:
+@pytest.mark.parametrize("unavailable_coverage", [False, True])
+def test_authoritative_replay_rejects_tampered_or_unavailable_release_snapshot(
+    unavailable_coverage: bool,
+) -> None:
     program, runs, _ = _manifest()
     symbols = [f"S{index:03d}" for index in range(100)]
     snapshot = {
@@ -201,6 +204,20 @@ def test_authoritative_replay_rejects_tampered_release_snapshot() -> None:
         "complete": True,
         "created_at": program.frozen_at,
     }
+    if unavailable_coverage:
+        snapshot.update({
+            "policy_version": "paper-research-dynamic-100-v2",
+            "selection_processing_complete": True, "nomination_coverage_complete": False,
+            "unavailable_nominations": [{
+                "nomination_id": "91acbc47-6268-4749-8233-7e2e5b73f565", "symbol": "MISSING",
+                "reason": "PROFILE_UNAVAILABLE", "http_status": 404,
+            }],
+        })
+        decision_hash = evidence_hash(snapshot)
+        release.update({
+            "policy_version": snapshot["policy_version"], "selection_snapshot": snapshot,
+            "decision_hash": decision_hash, "complete": False, "operational_usable": True,
+        })
     mapped = Mock()
     mapped.one_or_none.return_value = release
     result = Mock()

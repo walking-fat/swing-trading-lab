@@ -15,6 +15,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.paper_universe_coverage import (
+    operational_release_usable,
+    research_release_complete,
+)
 from swing_trading_assistant.persistence.champion import _hash_json
 from swing_trading_assistant.strategy.shadow_planning_replay import FrozenDailyBarsSource
 from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
@@ -136,7 +140,7 @@ def _members(release: Mapping[str, Any]) -> tuple[str, ...]:
     dynamic = [item["symbol"] for item in snapshot["dynamic_members"]]
     members = (*core, *dynamic)
     if (
-        release["complete"] is not True
+        not operational_release_usable(release)
         or release["paper_authority"] is not True or release["live_authority"] is not False
         or snapshot.get("paper_authority") is not True
         or snapshot.get("live_authority") is not False
@@ -147,7 +151,8 @@ def _members(release: Mapping[str, Any]) -> tuple[str, ...]:
         or snapshot["base_universe_version"] != release["base_universe_version"]
         or release["core_count"] != len(core) or release["dynamic_count"] != len(dynamic)
         or snapshot["target_size"] != 100 or release["target_size"] != 100
-        or len(members) != 100 or len(set(members)) != 100
+        or not 1 <= len(core) <= len(members) <= 100
+        or len(set(members)) != len(members)
     ):
         raise OpportunityError("Universe release is incomplete or inconsistent.")
     return tuple(sorted(members))
@@ -157,7 +162,7 @@ def _validate_evaluations(
     release: Mapping[str, Any], authority: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
     now: datetime,
 ) -> None:
-    if len(rows) != 100 or tuple(row["symbol"] for row in rows) != _members(release):
+    if tuple(row["symbol"] for row in rows) != _members(release):
         raise OpportunityError("Latest active-strategy population is incomplete.")
     dynamic = {item["symbol"] for item in release["selection_snapshot"]["dynamic_members"]}
     version = f"{release['policy_version']}:{release['decision_hash'][:12]}"
@@ -222,7 +227,7 @@ class PostgresOpportunityRepository:
         if release_row is None:
             return None
         release = dict(release_row)
-        _members(release)
+        members = _members(release)
         authority_row = session.execute(text("""
             SELECT strategy.*, activation.action, activation.paper_authority,
                    activation.live_authority FROM paper_strategy_activation_events activation
@@ -309,11 +314,13 @@ class PostgresOpportunityRepository:
                 "suitability are not verified; this is not a real-money BUY instruction.",
             ))
         return OpportunitySnapshot(
-            generated_at=now, status="AVAILABLE", reasons=(),
+            generated_at=now, status="AVAILABLE",
+            reasons=(() if research_release_complete(release)
+                     else ("NOMINATION_COVERAGE_INCOMPLETE",)),
             signal_session=release["signal_session"], universe_release_id=release["id"],
             universe_release_hash=release["decision_hash"], strategy_id=authority["strategy_id"],
             strategy_version=authority["version"], parameter_hash=authority["parameter_hash"],
-            evaluated_symbols=100, items=tuple(items),
+            evaluated_symbols=len(members), items=tuple(items),
         )
 
     @staticmethod

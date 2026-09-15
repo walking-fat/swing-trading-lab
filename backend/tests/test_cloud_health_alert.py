@@ -140,6 +140,73 @@ def _degraded() -> dict[str, object]:
     }
 
 
+def _planner_degraded():
+    return {
+        "status": "degraded", "failed": ["planner_coverage"], "warnings": ["planner_coverage"],
+        "checks": {"planner_running": True, "planner_heartbeat": True, "planner_coverage": False,
+                   "worker_running": True, "worker_heartbeat": True,
+                   "worker_execution_health": True},
+        "worker_execution_status": "FULL", "worker_degradation": None,
+        "planner_coverage_status": "UNAVAILABLE_NOMINATIONS",
+    }
+
+
+def test_planner_usable_completion_warns_without_claiming_full_coverage():
+    decision, state = decide_alert(_planner_degraded(), HealthAlertState(), now=NOW)
+    assert decision.priority == "P2" and state.status == "degraded"
+    assert "research coverage degraded" in decision.subject
+    assert "not admitted" in decision.body and "fully observed discovery" in decision.body
+    assert "execution is DEGRADED" not in decision.body
+    assert decide_alert(_planner_degraded(), state, now=NOW + timedelta(minutes=1))[0] is None
+
+
+def test_planner_backoff_never_recovers_and_degraded_completion_downgrades_after_window(tmp_path):
+    _, state = decide_alert(_unhealthy("planner_heartbeat"), HealthAlertState(), now=NOW)
+    path = tmp_path / "health.json"
+    for minute in range(1, 5):
+        decision, state = decide_alert(
+            _unhealthy("planner_heartbeat"), state, now=NOW + timedelta(minutes=minute),
+        )
+        assert decision is None and state.status == "unhealthy"
+        assert state.recovery_started_at is None and state.noncritical_started_at is None
+        save_state(path, state)
+        state = load_state(path)
+    for minute in range(5, 10):
+        decision, state = decide_alert(
+            _planner_degraded(), state, now=NOW + timedelta(minutes=minute),
+        )
+        assert decision is None and state.status == "unhealthy"
+    decision, state = decide_alert(_planner_degraded(), state, now=NOW + timedelta(minutes=10))
+    assert state.status == "degraded" and decision.priority == "P2"
+    assert "planner resumed" in decision.subject and "restored" not in decision.subject
+    assert "planner_heartbeat" in decision.body
+
+
+def test_planner_warning_cannot_override_unrelated_critical_failure():
+    report = _planner_degraded()
+    report["checks"]["api_ready"] = False
+    report.update(status="unhealthy", failed=["api_ready", "planner_coverage"], warnings=[])
+    decision, state = decide_alert(report, HealthAlertState(), now=NOW)
+    assert decision.priority == "P1" and state.status == "unhealthy"
+
+
+def test_simultaneous_planner_and_execution_warning_keeps_both_limitations():
+    report = _planner_degraded()
+    report["checks"]["worker_execution_health"] = False
+    report.update(
+        worker_execution_status="DEGRADED", worker_degradation=_degraded()["worker_degradation"],
+        failed=["planner_coverage", "worker_execution_health"],
+        warnings=["planner_coverage", "worker_execution_health"],
+    )
+    decision, state = decide_alert(report, HealthAlertState(), now=NOW)
+    assert decision.priority == "P2" and state.status == "degraded"
+    assert "nomination coverage is incomplete" in decision.body
+    assert "full execution readiness is not established" in decision.body
+    report["worker_degradation"] = None
+    with pytest.raises(ValueError):
+        decide_alert(report, HealthAlertState(), now=NOW)
+
+
 def test_validated_degradation_is_transition_warning_never_full_readiness():
     warning, state = decide_alert(_degraded(), HealthAlertState(), now=NOW)
     assert warning is not None and warning.priority == "P2"

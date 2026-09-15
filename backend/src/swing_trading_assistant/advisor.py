@@ -29,6 +29,10 @@ from swing_trading_assistant.paper_performance import (
     PaperPerformanceFill,
     calculate_closed_paper_trade,
 )
+from swing_trading_assistant.paper_universe_coverage import (
+    operational_release_usable,
+    release_coverage_facts,
+)
 from swing_trading_assistant.recommendations import (
     RECOMMENDATION_RANKING_RULE,
     RECOMMENDATION_SCHEMA_VERSION,
@@ -208,6 +212,11 @@ path can supply bootstrap promotion evidence.
 It is not EXECUTION_STARVATION. Execution starvation is NOT_ASSESSABLE without
 complete per-session execution-health evidence and must not be described as a
 conservative-strategy finding. Real-account execution remains MANUAL_ONLY.
+Discovery coverage is separate from the selected-member evaluation population.
+If candidate_population.discovery_coverage.nomination_coverage_complete is false,
+report degraded nomination coverage explicitly; unavailable profiles are unknown,
+not rejected strategy signals, and this session supplies no full-coverage
+promotion or signal-starvation credit even when selected members have usable plans.
 
 Evidence scopes are explicit: never compare a current_signal_session detail count
 with a lifetime_snapshot total or describe that difference as missing data. Treat
@@ -370,10 +379,12 @@ class PostgresAdvisorRepository:
                         """
                     SELECT target_size, core_count, dynamic_count,
                            selection_snapshot, paper_authority, live_authority,
-                           complete
+                           complete, operational_usable, policy_version
                     FROM paper_universe_releases
                     WHERE signal_session = :signal_session
-                      AND policy_version = 'paper-research-dynamic-100-v1'
+                      AND policy_version IN ('paper-research-dynamic-100-v1',
+                                             'paper-research-dynamic-100-v2')
+                    ORDER BY created_at DESC, id DESC LIMIT 1
                     """
                     ),
                     dict(latest),
@@ -382,7 +393,7 @@ class PostgresAdvisorRepository:
                 .one_or_none()
             )
             expected_symbols = _verified_release_symbols(release)
-            if expected_symbols is None:
+            if expected_symbols is None or release is None:
                 return None
             exists = session.execute(
                 text(
@@ -830,6 +841,7 @@ class PostgresAdvisorRepository:
             "paper_activity": activity,
             "candidate_population": {
                 "complete_count": len(candidates),
+                "discovery_coverage": release_coverage_facts(release),
                 "content_hash": _hash_json(candidates),
                 "status_counts": dict(sorted(candidate_status_counts.items())),
                 "accepted_symbols": [str(candidate["symbol"]) for candidate in accepted_candidates],
@@ -1961,7 +1973,7 @@ def _verified_release_symbols(
     if release is None or (
         release.get("paper_authority") is not True
         or release.get("live_authority") is not False
-        or release.get("complete") is not True
+        or not operational_release_usable(release)
     ):
         return None
     target_size = release.get("target_size")
@@ -1972,10 +1984,10 @@ def _verified_release_symbols(
         type(target_size) is not int
         or type(core_count) is not int
         or type(dynamic_count) is not int
-        or target_size <= 0
-        or core_count < 0
+        or not 1 <= target_size <= 100
+        or core_count <= 0
         or dynamic_count < 0
-        or core_count + dynamic_count != target_size
+        or core_count + dynamic_count > target_size
         or not isinstance(snapshot, dict)
     ):
         return None
@@ -1996,8 +2008,8 @@ def _verified_release_symbols(
         [cast(str, symbol) for symbol in core] + [cast(str, member["symbol"]) for member in dynamic]
     )
     if (
-        len(symbols) != target_size
-        or len(set(symbols)) != target_size
+        len(symbols) != core_count + dynamic_count
+        or len(set(symbols)) != len(symbols)
         or any(not symbol or symbol != symbol.strip().upper() for symbol in symbols)
     ):
         return None

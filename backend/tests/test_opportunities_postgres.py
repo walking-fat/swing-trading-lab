@@ -16,6 +16,7 @@ from test_champion_workflow import _candidate_response, _raw, _sessions
 from swing_trading_assistant.ingestion.daily_bars import normalize_massive_daily_bars
 from swing_trading_assistant.opportunities import OpportunityError, PostgresOpportunityRepository
 from swing_trading_assistant.paper_universe import (
+    EligibleDynamicCandidate,
     build_paper_research_universe,
     paper_research_universe_snapshot,
 )
@@ -37,7 +38,11 @@ pytestmark = pytest.mark.skipif(
 
 
 @pytest.mark.parametrize("signal_status", ["ACCEPTED", "CAPACITY_SKIPPED"])
-def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(signal_status):
+@pytest.mark.parametrize("unavailable_coverage", [False, True])
+@pytest.mark.parametrize("member_count", [74, 100])
+def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(
+    signal_status, unavailable_coverage, member_count,
+):
     engine = create_engine(os.environ["DATABASE_URL"])
     with engine.connect() as connection, connection.begin() as outer:
         connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))
@@ -49,27 +54,47 @@ def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(sig
         ) for day in _sessions())
         history = days[:252]
         now = history[-1].close_at + timedelta(minutes=30)
-        symbols = ("OXYZ", *(f"OR{i:03}" for i in range(99)))
+        symbols = ("OXYZ", *(f"OR{i:03}" for i in range(member_count - 1)))
+        core = symbols[:54]
+        dynamic = tuple(EligibleDynamicCandidate(
+            nomination_id=uuid.uuid4(), assessment_id=uuid.uuid4(), symbol=symbol,
+            liquidity_rank=index,
+        ) for index, symbol in enumerate(symbols[54:], start=1))
         universe = build_paper_research_universe(
             signal_session=history[-1].session_date, base_universe_version="opportunities-test",
-            core_symbols=symbols, core_buckets=tuple((symbol, "core_test") for symbol in symbols),
-            dynamic_candidates=(),
+            core_symbols=core, core_buckets=tuple((symbol, "core_test") for symbol in core),
+            dynamic_candidates=dynamic,
         )
         selection = paper_research_universe_snapshot(
             signal_session=universe.signal_session,
             base_universe_version=universe.base_universe_version,
-            core_symbols=symbols, selected=(),
+            core_symbols=core, selected=dynamic,
         )
+        if unavailable_coverage:
+            selection.update({
+                "policy_version": "paper-research-dynamic-100-v2",
+                "selection_processing_complete": True, "nomination_coverage_complete": False,
+                "unavailable_nominations": [{
+                    "nomination_id": str(uuid.uuid4()), "symbol": "MISSING",
+                    "reason": "PROFILE_UNAVAILABLE", "http_status": 404,
+                    "observed_at": now.isoformat(), "provider": "massive",
+                    "endpoint": "/v3/reference/tickers/MISSING",
+                    "assessment_version": "profile-history-v1",
+                }],
+            })
+            universe = replace(universe, policy_version=selection["policy_version"],
+                               decision_hash=_hash_json(selection))
         connection.execute(text("""
             INSERT INTO paper_universe_releases
             (id,policy_version,signal_session,base_universe_version,target_size,core_count,
              dynamic_count,decision_hash,selection_snapshot,paper_authority,live_authority,
              complete,created_at) VALUES
-            (:id,:policy,:signal,:base,100,100,0,:hash,CAST(:snapshot AS jsonb),
-             true,false,true,:now)
+            (:id,:policy,:signal,:base,100,54,:dynamic_count,:hash,CAST(:snapshot AS jsonb),
+             true,false,:complete,:now)
         """), {"id": uuid.uuid4(), "policy": universe.policy_version,
                 "signal": universe.signal_session, "base": universe.base_universe_version,
-                "hash": universe.decision_hash, "snapshot": _json(selection), "now": now})
+                "hash": universe.decision_hash, "snapshot": _json(selection), "now": now,
+                "complete": not unavailable_coverage, "dynamic_count": len(dynamic)})
         response = _candidate_response("OXYZ", history)
         bars = normalize_massive_daily_bars(response, expected_sessions=history, ingested_at=now)
         evaluation = evaluate([bar.bar for bar in bars], Regime.GREEN)
@@ -88,7 +113,7 @@ def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(sig
             plan=None, recorded_at=now,
         )
         strategy = _id(f"strategy:{BASELINE_RELEASE.strategy_id}:{BASELINE_RELEASE.version}")
-        # The remaining 99 exact universe members have explicit rejected evaluations.
+        # Every remaining frozen member has an explicit rejected evaluation.
         # No provider, repository, recommendation or broker SQL is mocked.
         for symbol in symbols[1:]:
             instrument = uuid.uuid4()
@@ -97,7 +122,9 @@ def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(sig
                                     "VALUES (:id,:symbol,'us_equity','NASDAQ',:now)"),
                                {"id": instrument, "symbol": symbol, "now": now})
             rejected = Evaluation(None, ("NO_SETUP",), {
-                "universe": features["universe"], "symbol": symbol,
+                "universe": {**features["universe"],
+                             "bucket": "core_test" if symbol in core else "dynamic_candidate"},
+                "symbol": symbol,
             })
             snapshot = _evaluation_snapshot(rejected, bars, Regime.GREEN, "REJECTED")
             connection.execute(text("""
@@ -125,9 +152,12 @@ def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(sig
             assert funnel.filled_symbols == 0
             assert funnel.last_execution_observed_at is None
             assert result is not None and result.status == "AVAILABLE"
-            assert result.evaluated_symbols == 100 and len(result.items) == 1
+            assert result.evaluated_symbols == member_count and len(result.items) == 1
             item = result.items[0]
             assert item.symbol == "OXYZ" and item.evaluation_id == stored.evaluation_id
+            assert result.reasons == (
+                ("NOMINATION_COVERAGE_INCOMPLETE",) if unavailable_coverage else ()
+            )
             assert item.signal_status == signal_status and item.entry_status == "UPCOMING"
             assert item.real_account_action == "NOT_ASSESSED" and not item.execution_authority
             assert item.entry_windows and not item.latest_price_verified
@@ -167,12 +197,13 @@ def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(sig
                 (id,policy_version,signal_session,base_universe_version,target_size,core_count,
                  dynamic_count,decision_hash,selection_snapshot,paper_authority,live_authority,
                  complete,created_at) VALUES
-                (:id,:policy,:signal,:base,100,100,0,:hash,CAST(:snapshot AS jsonb),
-                 true,false,true,:now)
+                (:id,:policy,:signal,:base,100,54,:dynamic_count,:hash,CAST(:snapshot AS jsonb),
+                 true,false,:complete,:now)
             """), {"id": uuid.uuid4(), "policy": universe.policy_version,
                     "signal": days[252].session_date, "base": universe.base_universe_version,
                     "hash": _hash_json(next_selection), "snapshot": _json(next_selection),
-                    "now": now})
+                    "now": now, "complete": not unavailable_coverage,
+                    "dynamic_count": len(dynamic)})
             with pytest.raises(OpportunityError):
                 repository._latest(session, days[252].close_at + timedelta(minutes=30))
         outer.rollback()

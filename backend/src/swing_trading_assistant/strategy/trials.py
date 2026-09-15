@@ -19,8 +19,11 @@ from sqlalchemy.orm import Session, sessionmaker
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.paper_universe import (
-    PAPER_RESEARCH_UNIVERSE_POLICY,
     PAPER_RESEARCH_UNIVERSE_SIZE,
+)
+from swing_trading_assistant.paper_universe_coverage import (
+    SUPPORTED_UNIVERSE_POLICIES,
+    research_release_complete,
 )
 from swing_trading_assistant.strategy.backtest import (
     EVALUATOR_VERSION as REPLAY_EVALUATOR_VERSION,
@@ -1088,7 +1091,7 @@ def _load_replay_bars(
                 SELECT id, policy_version, signal_session,
                        base_universe_version, target_size, core_count,
                        dynamic_count, decision_hash, selection_snapshot,
-                       paper_authority, live_authority, complete
+                       paper_authority, live_authority, complete, operational_usable
                 FROM paper_universe_releases
                 WHERE complete = true
                   AND paper_authority = true
@@ -1110,13 +1113,13 @@ def _load_replay_bars(
     release_snapshot = release["selection_snapshot"]
     if (
         not isinstance(release_session, date)
-        or release["policy_version"] != PAPER_RESEARCH_UNIVERSE_POLICY
+        or release["policy_version"] not in SUPPORTED_UNIVERSE_POLICIES
         or release["target_size"] != PAPER_RESEARCH_UNIVERSE_SIZE
         or release["core_count"] != REVIEWED_CORE_UNIVERSE_SIZE
         or release["dynamic_count"] != PAPER_RESEARCH_UNIVERSE_SIZE - REVIEWED_CORE_UNIVERSE_SIZE
         or release["paper_authority"] is not True
         or release["live_authority"] is not False
-        or release["complete"] is not True
+        or not research_release_complete(release)
         or not isinstance(release_snapshot, dict)
         or _hash_json(release_snapshot)
         != _digest(release["decision_hash"], "Paper universe decision hash")
@@ -1126,7 +1129,7 @@ def _load_replay_bars(
     dynamic_members_raw = release_snapshot.get("dynamic_members")
     if (
         release_snapshot.get("schema_version") != "1.0"
-        or release_snapshot.get("policy_version") != PAPER_RESEARCH_UNIVERSE_POLICY
+        or release_snapshot.get("policy_version") != release["policy_version"]
         or release_snapshot.get("signal_session") != release_session.isoformat()
         or release_snapshot.get("base_universe_version") != release["base_universe_version"]
         or release_snapshot.get("target_size") != PAPER_RESEARCH_UNIVERSE_SIZE
@@ -1198,7 +1201,7 @@ def _load_replay_bars(
     )
     if len(evaluation_rows) != PAPER_RESEARCH_UNIVERSE_SIZE:
         raise RuntimeError("Paper universe evaluation evidence is incomplete.")
-    expected_universe_version = f"{PAPER_RESEARCH_UNIVERSE_POLICY}:{release['decision_hash'][:12]}"
+    expected_universe_version = f"{release['policy_version']}:{release['decision_hash'][:12]}"
     symbol_buckets: dict[str, str] = {}
     evaluation_evidence: list[dict[str, object]] = []
     evaluation_bar_hashes: dict[str, tuple[str, ...]] = {}

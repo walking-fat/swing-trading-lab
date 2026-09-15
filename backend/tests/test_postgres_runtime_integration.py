@@ -38,6 +38,7 @@ from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJour
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
+    MassiveTickerProfileUnavailableEvidence,
     MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.recommendations import (
@@ -1646,6 +1647,42 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority() 
         assert isinstance(assessment, dict)
         assert assessment["signal_starvation"]["status"] == "STARVED"  # type: ignore[index]
         assert assessment["execution_starvation"]["status"] == "NOT_ASSESSABLE"  # type: ignore[index]
+        # A newer usable selection cannot inherit the old release's full-discovery
+        # credit. The same 100 evaluated members do not fill an unavailable nomination.
+        coverage_savepoint = connection.begin_nested()
+        degraded_snapshot = {
+            **member_snapshot,
+            "policy_version": "paper-research-dynamic-100-v2",
+            "selection_processing_complete": True,
+            "nomination_coverage_complete": False,
+            "unavailable_nominations": [{
+                "nomination_id": str(uuid.uuid4()), "symbol": "MISSING",
+                "reason": "PROFILE_UNAVAILABLE", "http_status": 404,
+                "observed_at": recorded_at.isoformat(), "provider": "massive",
+                "endpoint": "/v3/reference/tickers/MISSING",
+                "assessment_version": "profile-history-v1",
+            }],
+        }
+        connection.execute(text("""
+            INSERT INTO paper_universe_releases
+              (id, policy_version, signal_session, base_universe_version,
+               target_size, core_count, dynamic_count, decision_hash,
+               selection_snapshot, paper_authority, live_authority, complete,
+               operational_usable, created_at)
+            VALUES
+              (:id, 'paper-research-dynamic-100-v2', :signal_session,
+               'starvation-test-v1', 100, 50, 50, :decision_hash,
+               CAST(:snapshot AS jsonb), true, false, false, true, :created_at)
+        """), {
+            "id": uuid.uuid4(), "signal_session": signal_sessions[-1],
+            "decision_hash": hashlib.sha256(json.dumps(degraded_snapshot).encode()).hexdigest(),
+            "snapshot": json.dumps(degraded_snapshot),
+            "created_at": recorded_at + timedelta(seconds=1),
+        })
+        assert repository.next_input(prompt_version="starvation-test-v2") is None
+        coverage_savepoint.rollback()
+        # Removing only the test savepoint restores the original immutable evidence.
+        assert repository.next_input(prompt_version="starvation-test-v2") is not None
     finally:
         outer.rollback()
         connection.close()
@@ -2579,6 +2616,51 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable()
         ).one()
         assert row == (True, "ELIGIBLE_FOR_MANIFEST_REVIEW", True, False)
 
+        release_arguments = {
+            "signal_session": signal_session,
+            "discovery_version": DISCOVERY_VERSION,
+            "assessment_version": ASSESSMENT_VERSION,
+            "base_universe_version": "core-test-v1",
+            "core_symbols": ("AAPL",),
+            "core_buckets": (("AAPL", "core_technology"),),
+            "recorded_at": recorded_at,
+        }
+        with pytest.raises(ValueError, match="pending"):
+            repository.resolve_paper_research_universe(**release_arguments)
+        from swing_trading_assistant.universe_enrichment import unavailable_nomination_profile
+        remaining = repository.pending_universe_enrichments(
+            signal_session=signal_session, discovery_version=DISCOVERY_VERSION,
+            assessment_version=ASSESSMENT_VERSION, limit=100,
+        )
+        for missing in remaining:
+            disposition = unavailable_nomination_profile(
+                missing, evidence=MassiveTickerProfileUnavailableEvidence(
+                    missing.symbol, signal_session, recorded_at,
+                ),
+            )
+            assert repository.persist_universe_unavailability(
+                disposition=disposition, recorded_at=recorded_at,
+            )
+            assert repository.persist_universe_unavailability(
+                disposition=disposition, recorded_at=recorded_at + timedelta(minutes=1),
+            )
+        restarted = PostgresChampionRepository(factory)
+        assert restarted.count_pending_universe_enrichments(
+            signal_session=signal_session, discovery_version=DISCOVERY_VERSION,
+            assessment_version=ASSESSMENT_VERSION,
+        ) == 0
+        assert connection.execute(text("""
+            SELECT count(*) FROM universe_nomination_unavailability
+            WHERE signal_session = :day AND processing_complete = true
+              AND evidence_complete = false AND eligible = false AND executable = false
+        """), {"day": signal_session}).scalar_one() == 99
+        assert connection.execute(text("""
+            SELECT count(*) FROM universe_nomination_assessments a
+            JOIN universe_nominations n ON n.id = a.nomination_id
+            JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
+            WHERE d.signal_session = :day
+        """), {"day": signal_session}).scalar_one() == 1
+
         paper_universe = repository.resolve_paper_research_universe(
             signal_session=signal_session,
             discovery_version=DISCOVERY_VERSION,
@@ -2612,7 +2694,35 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable()
             ),
             {"signal_session": signal_session},
         ).one()
-        assert release_row == (100, 1, 1, True, False, True)
+        assert release_row == (100, 1, 1, True, False, False)
+        assert paper_universe.nomination_coverage_complete is False
+        assert len(paper_universe.unavailable_nominations) == 99
+        assert not set(paper_universe.symbols).intersection(item.symbol for item in remaining)
+
+        conflict = unavailable_nomination_profile(work, evidence=
+            MassiveTickerProfileUnavailableEvidence(work.symbol, signal_session, recorded_at))
+        with pytest.raises(ValueError, match="assessed"):
+            repository.persist_universe_unavailability(
+                disposition=conflict, recorded_at=recorded_at,
+            )
+
+        next_day = signal_session + timedelta(days=1)
+        next_rows = tuple({**item, "updated": item["updated"] + 86_400_000_000_000}
+                          for item in discovery_rows)
+        next_response = MassiveFullMarketSnapshotResponse(
+            "OK", next_rows, {"status": "OK", "count": len(next_rows), "tickers": list(next_rows)},
+        )
+        next_summary = nominate_from_full_market_snapshot(
+            next_response, signal_session=next_day, core_symbols=(),
+        )
+        assert repository.persist_discovery(
+            summary=next_summary, provider_response=next_response,
+            recorded_at=recorded_at + timedelta(days=1),
+        )
+        assert repository.count_pending_universe_enrichments(
+            signal_session=next_day, discovery_version=DISCOVERY_VERSION,
+            assessment_version=ASSESSMENT_VERSION,
+        ) == 100
 
         with pytest.raises(DBAPIError):
             connection.execute(

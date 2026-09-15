@@ -210,6 +210,15 @@ class PostgresHypothesisRepository:
                         SELECT recent.session_date, recent.recency_ordinal,
                                release.id IS NOT NULL
                                  AND release.complete = true
+                                 AND (release.policy_version =
+                                      'paper-research-dynamic-100-v1'
+                                      OR (release.operational_usable = true
+                                          AND release.selection_snapshot->
+                                            'nomination_coverage_complete' = 'true'::jsonb
+                                          AND release.selection_snapshot->
+                                            'selection_processing_complete' = 'true'::jsonb
+                                          AND release.selection_snapshot->
+                                            'unavailable_nominations' = '[]'::jsonb))
                                  AND release.paper_authority = true
                                  AND release.live_authority = false
                                  AND release.target_size = 100
@@ -225,10 +234,13 @@ class PostgresHypothesisRepository:
                                coverage.quarantined_evaluations,
                                coverage.published_plans
                         FROM recent_sessions recent
-                        LEFT JOIN paper_universe_releases release
-                          ON release.signal_session = recent.session_date
-                         AND release.policy_version =
-                             'paper-research-dynamic-100-v1'
+                        LEFT JOIN LATERAL (
+                          SELECT * FROM paper_universe_releases
+                          WHERE signal_session = recent.session_date
+                            AND policy_version IN ('paper-research-dynamic-100-v1',
+                                                   'paper-research-dynamic-100-v2')
+                          ORDER BY created_at DESC, id DESC LIMIT 1
+                        ) release ON true
                         LEFT JOIN LATERAL (
                           WITH members AS (
                             SELECT jsonb_array_elements_text(

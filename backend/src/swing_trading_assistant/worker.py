@@ -88,12 +88,20 @@ class PlanOnlyCycleResult:
     submission_attempted: bool = False
     already_processed: bool = False
     retry_deferred: bool = False
+    unresolved_failure: bool = False
+    nomination_coverage_complete: bool = True
     discovery_source_count: int = 0
     discovery_nominated: int = 0
     discovery_assessed: int = 0
     discovery_pending: int = 0
 
     def __post_init__(self) -> None:
+        if (type(self.unresolved_failure) is not bool
+                or type(self.nomination_coverage_complete) is not bool):
+            raise ValueError("Plan-only task health flags must be boolean.")
+        if self.unresolved_failure and (self.already_processed
+                                       or not self.nomination_coverage_complete):
+            raise ValueError("Unresolved failure cannot report usable completion.")
         if self.evaluated < 0 or self.published < 0 or self.published > self.evaluated:
             raise ValueError("Plan-only cycle counts are invalid.")
         if (
@@ -419,6 +427,8 @@ class WorkerCycleReport:
     exit_broker_calls: int = 0
     degraded_exit_symbols: tuple[str, ...] = ()
     protected_exit_assessment: ProtectedExitAssessmentReport | None = None
+    planner_task_status: str | None = None
+    planner_nomination_coverage_complete: bool | None = None
 
 
 class PlanOnlyRunner(Protocol):
@@ -660,22 +670,26 @@ def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> W
             WorkerCycleStatus.FAILED_CLOSED,
             ("PLAN_ONLY_SUBMISSION_VIOLATION",),
         )
-    if result.already_processed:
-        return _report(
-            mode,
-            WorkerCycleStatus.IDLE,
-            ("SIGNAL_SESSION_ALREADY_PROCESSED",),
-        )
-    if result.retry_deferred:
-        return _report(
-            mode,
-            WorkerCycleStatus.IDLE,
-            ("PLAN_ONLY_RETRY_DEFERRED",),
-        )
+    status = WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    reasons: tuple[str, ...] = ()
+    task_status = "COMPLETE"
+    if result.unresolved_failure:
+        status = WorkerCycleStatus.FAILED_CLOSED
+        reasons = ("PLAN_ONLY_UNRESOLVED_FAILURE",)
+        task_status = "FAILED"
+    elif result.already_processed:
+        status = WorkerCycleStatus.IDLE
+        reasons = ("SIGNAL_SESSION_ALREADY_PROCESSED",)
+    elif result.retry_deferred or result.discovery_pending:
+        status = WorkerCycleStatus.IDLE
+        reasons = ("PLAN_ONLY_RETRY_DEFERRED",) if result.retry_deferred else ()
+        task_status = "PROGRESS"
+    if not result.nomination_coverage_complete:
+        reasons += ("PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",)
     return WorkerCycleReport(
         mode=mode.value,
-        status=WorkerCycleStatus.PLAN_ONLY_COMPLETE.value,
-        reason_codes=(),
+        status=status.value,
+        reason_codes=reasons,
         recovered_intents=0,
         claimed_new_intent=False,
         submission_attempted=False,
@@ -686,6 +700,8 @@ def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> W
         discovery_nominated=result.discovery_nominated,
         discovery_assessed=result.discovery_assessed,
         discovery_pending=result.discovery_pending,
+        planner_task_status=task_status,
+        planner_nomination_coverage_complete=result.nomination_coverage_complete,
     )
 
 

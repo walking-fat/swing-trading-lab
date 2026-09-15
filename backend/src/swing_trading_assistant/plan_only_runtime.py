@@ -22,15 +22,17 @@ from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
 from swing_trading_assistant.paper_universe import (
-    PAPER_RESEARCH_UNIVERSE_POLICY,
+    PAPER_RESEARCH_UNIVERSE_SIZE,
     PaperResearchUniverse,
 )
 from swing_trading_assistant.persistence import PostgresChampionRepository
+from swing_trading_assistant.plan_only_state import PlanOnlyRuntimeState
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.providers import (
     MassiveClient,
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
+    MassiveTickerProfileUnavailable,
     MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
@@ -45,7 +47,9 @@ from swing_trading_assistant.universe_enrichment import (
     ENRICHMENT_BATCH_SIZE,
     UniverseEnrichmentWorkItem,
     UniverseNominationAssessment,
+    UniverseNominationProfileUnavailable,
     assess_nomination_profile_and_history,
+    unavailable_nomination_profile,
 )
 from swing_trading_assistant.worker import (
     PaperWorkerRuntime,
@@ -81,7 +85,7 @@ class ChampionPlanOnlyInputs:
 
 
 class ProcessLocalPlanOnlyCadence:
-    """Bound provider work when no durable processed-session read API exists."""
+    """Bound provider work while retaining the durable task-failure latch."""
 
     def __init__(
         self,
@@ -98,6 +102,37 @@ class ProcessLocalPlanOnlyCadence:
         self._last_outcome: str | None = None
         self._successful_signal_session: date | None = None
         self._release: StrategyRelease | None = None
+        self._nomination_coverage_complete = True
+        self._last_failure_at: datetime | None = None
+
+    def restore(self, state: PlanOnlyRuntimeState | None, *, release: StrategyRelease) -> None:
+        if state is None:
+            return
+        with self._lock:
+            # A persisted success is not a fresh retry after a crash/write failure.
+            # Cold processes verify durable output before using the idle shortcut.
+            if state.outcome == "SUCCESS" and (
+                self._release != release or self._last_outcome != "SUCCESS"
+            ):
+                return
+            if (self._release == release and self._last_failure_at is not None
+                    and state.updated_at <= self._last_failure_at and state.outcome != "FAILURE"):
+                return
+            self._release = release
+            self._not_before = state.retry_after
+            self._last_outcome = state.outcome
+            self._successful_signal_session = (
+                state.signal_session if state.outcome == "SUCCESS" else None
+            )
+            self._nomination_coverage_complete = state.nomination_coverage_complete
+
+    def coverage_complete(self, *, release: StrategyRelease) -> bool:
+        with self._lock:
+            return self._release != release or self._nomination_coverage_complete
+
+    def has_unresolved_failure(self, *, release: StrategyRelease) -> bool:
+        with self._lock:
+            return self._release == release and self._last_outcome == "FAILURE"
 
     def deferred(self, now: datetime, *, release: StrategyRelease) -> PlanOnlyCycleResult | None:
         with self._lock:
@@ -106,10 +141,17 @@ class ProcessLocalPlanOnlyCadence:
                 self._not_before = None
                 self._last_outcome = None
                 self._successful_signal_session = None
+                self._nomination_coverage_complete = True
+                self._last_failure_at = None
             if self._not_before is not None and now < self._not_before:
                 if self._last_outcome == "SUCCESS":
-                    return PlanOnlyCycleResult(already_processed=True)
-                return PlanOnlyCycleResult(retry_deferred=True)
+                    return PlanOnlyCycleResult(
+                        already_processed=True,
+                        nomination_coverage_complete=self._nomination_coverage_complete,
+                    )
+                return PlanOnlyCycleResult(
+                    retry_deferred=True, unresolved_failure=self._last_outcome == "FAILURE",
+                )
             # Reserve the retry window before releasing the lock. This keeps two
             # accidental concurrent cycles from starting the same provider work.
             self._last_outcome = "FAILURE"
@@ -122,6 +164,7 @@ class ProcessLocalPlanOnlyCadence:
 
     def record_success(
         self, signal_session: date, now: datetime, *, release: StrategyRelease,
+        nomination_coverage_complete: bool = True,
     ) -> None:
         with self._lock:
             if self._release != release:
@@ -129,12 +172,16 @@ class ProcessLocalPlanOnlyCadence:
             self._successful_signal_session = signal_session
             self._last_outcome = "SUCCESS"
             self._not_before = now + self._success_probe_interval
+            self._nomination_coverage_complete = nomination_coverage_complete
+            self._last_failure_at = None
 
     def record_failure(self, now: datetime, *, release: StrategyRelease) -> None:
         with self._lock:
             if self._release != release:
                 return
             self._last_outcome = "FAILURE"
+            self._last_failure_at = now
+            self._successful_signal_session = None
             self._not_before = now + self._failure_retry_interval
 
     def record_progress(self, now: datetime, *, release: StrategyRelease) -> None:
@@ -142,7 +189,8 @@ class ProcessLocalPlanOnlyCadence:
         with self._lock:
             if self._release != release:
                 return
-            self._last_outcome = "PROGRESS"
+            if self._last_outcome != "FAILURE":
+                self._last_outcome = "PROGRESS"
             self._not_before = now + _PROGRESS_INTERVAL
 
 
@@ -200,6 +248,10 @@ class ChampionRepositoryBuilder(Protocol):
 
 
 class PlanOnlyRepository(ChampionRepository, Protocol):
+    def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None: ...
+
+    def persist_plan_only_runtime_state(self, *, state: PlanOnlyRuntimeState) -> None: ...
+
     def persist_activation_calendar(
         self, *, sessions: tuple[MarketSession, MarketSession], recorded_at: datetime,
     ) -> None: ...
@@ -239,6 +291,10 @@ class PlanOnlyRepository(ChampionRepository, Protocol):
         bars_response: MassiveDailyBarsResponse,
         history_sessions: tuple[MarketSession, ...],
         recorded_at: datetime,
+    ) -> bool: ...
+
+    def persist_universe_unavailability(
+        self, *, disposition: UniverseNominationProfileUnavailable, recorded_at: datetime,
     ) -> bool: ...
 
     def resolve_paper_research_universe(
@@ -369,9 +425,27 @@ class ChampionPlanOnlyRunner:
         # Resolve authority before cadence shortcuts. A FROZEN event must stop
         # planning immediately even when the signal session was already processed.
         release = self._authority.active_release()
+        repository = self._repository_builder(self._settings, release=release)
+        try:
+            durable_state = repository.get_plan_only_runtime_state()
+        except Exception:
+            self._cadence.record_failure(now, release=release)
+            raise
+        if durable_state is not None and now < durable_state.updated_at:
+            return PlanOnlyCycleResult(retry_deferred=True, unresolved_failure=True)
+        self._cadence.restore(durable_state, release=release)
+        unresolved_failure = self._cadence.has_unresolved_failure(release=release)
         deferred = self._cadence.deferred(now, release=release)
         if deferred is not None:
             return deferred
+        # Reserve before provider I/O: a crash must not erase an unresolved task.
+        try:
+            repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
+                outcome="FAILURE", updated_at=now, retry_after=now + _FAILURE_RETRY_INTERVAL,
+            ))
+        except Exception:
+            self._cadence.record_failure(now, release=release)
+            raise
         assert self._settings.massive_api_key
         assert self._settings.alpaca_paper_api_key
         assert self._settings.alpaca_paper_api_secret
@@ -387,7 +461,6 @@ class ChampionPlanOnlyRunner:
             )
             history, activation = _calendar_windows(alpaca, now)
             signal_session = history[-1].session_date
-            repository = self._repository_builder(self._settings, release=release)
             # Daily-bar persistence stores history only. Publish the two actual
             # provider activation sessions before every durable/cached completion
             # exit, so a cold retry can repair previously missing calendar evidence.
@@ -407,8 +480,19 @@ class ChampionPlanOnlyRunner:
                     assessment_version=ASSESSMENT_VERSION,
                 )
             if self._cadence.already_processed(signal_session, release=release):
-                self._cadence.record_success(signal_session, now, release=release)
-                return PlanOnlyCycleResult(already_processed=True)
+                coverage_complete = self._cadence.coverage_complete(release=release)
+                repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
+                    outcome="SUCCESS", updated_at=now,
+                    retry_after=now + _SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
+                    nomination_coverage_complete=coverage_complete,
+                ))
+                self._cadence.record_success(
+                    signal_session, now, release=release,
+                    nomination_coverage_complete=coverage_complete,
+                )
+                return PlanOnlyCycleResult(
+                    already_processed=True, nomination_coverage_complete=coverage_complete,
+                )
 
             if not self._settings.universe_discovery_enabled:
                 core_processed = repository.has_processed_signal_session(
@@ -416,6 +500,10 @@ class ChampionPlanOnlyRunner:
                     symbols=self._inputs.symbols,
                 )
                 if core_processed:
+                    repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
+                        outcome="SUCCESS", updated_at=now,
+                        retry_after=now + _SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
+                    ))
                     self._cadence.record_success(signal_session, now, release=release)
                     return PlanOnlyCycleResult(already_processed=True)
             massive = self._massive_builder(
@@ -450,9 +538,17 @@ class ChampionPlanOnlyRunner:
             )
             discovery_assessed = 0
             for work in work_items:
-                profile_response = massive.ticker_reference_response(
-                    work.symbol, as_of=signal_session
-                )
+                try:
+                    profile_response = massive.ticker_reference_response(
+                        work.symbol, as_of=signal_session
+                    )
+                except MassiveTickerProfileUnavailable as error:
+                    disposition = unavailable_nomination_profile(work, evidence=error.evidence)
+                    if not repository.persist_universe_unavailability(
+                        disposition=disposition, recorded_at=now,
+                    ):
+                        raise RuntimeError("Universe unavailable evidence conflicted.") from None
+                    continue
                 bars_response = massive.daily_bars_response(
                     work.symbol,
                     history[0].session_date,
@@ -484,8 +580,15 @@ class ChampionPlanOnlyRunner:
                 else 0
             )
             if enrichment_pending:
-                self._cadence.record_progress(now, release=release)
+                unresolved = unresolved_failure
+                progress_state = PlanOnlyRuntimeState(
+                    outcome="FAILURE" if unresolved else "PROGRESS", updated_at=now,
+                    retry_after=now + _PROGRESS_INTERVAL,
+                )
+                repository.persist_plan_only_runtime_state(state=progress_state)
+                self._cadence.restore(progress_state, release=release)
                 return PlanOnlyCycleResult(
+                    unresolved_failure=unresolved,
                     submission_attempted=False,
                     discovery_source_count=discovery_source_count,
                     discovery_nominated=discovery_nominated,
@@ -506,7 +609,7 @@ class ChampionPlanOnlyRunner:
                 )
                 target_symbols = universe.symbols
                 target_buckets = dict(universe.buckets)
-                universe_version = f"{PAPER_RESEARCH_UNIVERSE_POLICY}:{universe.decision_hash[:12]}"
+                universe_version = f"{universe.policy_version}:{universe.decision_hash[:12]}"
                 universe_release_hash = universe.decision_hash
             else:
                 target_symbols = self._inputs.symbols
@@ -551,7 +654,14 @@ class ChampionPlanOnlyRunner:
                 )
             else:
                 source = _MemoizedDailyBarsSource(massive)
-            if self._shadow_coordinator is not None:
+            # Research replay requires a full population. A smaller independently
+            # complete operational selection is usable, not a planner failure.
+            if self._shadow_coordinator is not None and len(target_symbols) == (
+                PAPER_RESEARCH_UNIVERSE_SIZE
+            ) and (
+                not self._settings.universe_discovery_enabled
+                or universe.nomination_coverage_complete
+            ):
                 if universe_release_hash is None:
                     raise RuntimeError(
                         "Shadow planning requires the complete dynamic universe release."
@@ -569,8 +679,20 @@ class ChampionPlanOnlyRunner:
                 )
                 if getattr(shadow, "status", None) == "FAILED_CLOSED":
                     raise RuntimeError("Shadow close planning failed closed.")
-            self._cadence.record_success(signal_session, now, release=release)
+            coverage_complete = (
+                universe.nomination_coverage_complete
+                if self._settings.universe_discovery_enabled else True
+            )
+            repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
+                outcome="SUCCESS", updated_at=now, retry_after=now + _SUCCESS_PROBE_INTERVAL,
+                signal_session=signal_session, nomination_coverage_complete=coverage_complete,
+            ))
+            self._cadence.record_success(
+                signal_session, now, release=release,
+                nomination_coverage_complete=coverage_complete,
+            )
             return PlanOnlyCycleResult(
+                nomination_coverage_complete=coverage_complete,
                 evaluated=evaluated,
                 published=published,
                 submission_attempted=False,
@@ -581,6 +703,9 @@ class ChampionPlanOnlyRunner:
             )
         except Exception:
             self._cadence.record_failure(now, release=release)
+            repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
+                outcome="FAILURE", updated_at=now, retry_after=now + _FAILURE_RETRY_INTERVAL,
+            ))
             raise
         finally:
             try:

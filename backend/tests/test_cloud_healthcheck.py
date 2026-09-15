@@ -34,6 +34,81 @@ def _accepted_degradation():
     }
 
 
+def _planner_report(*, coverage=True, task="COMPLETE", status="PLAN_ONLY_COMPLETE", reasons=None):
+    return {
+        "mode": "PLAN_ONLY", "status": status, "submission_attempted": False,
+        "reason_codes": ([] if coverage else ["PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE"])
+        if reasons is None else reasons,
+        "planner_task_status": task, "planner_nomination_coverage_complete": coverage,
+    }
+
+
+def test_planner_failed_backoff_is_not_healthy_or_coverage_warning():
+    failed = _planner_report(
+        task="FAILED", status="FAILED_CLOSED", reasons=["PLAN_ONLY_UNRESOLVED_FAILURE"],
+    )
+    assert not _runtime_report_healthy("planner", failed)
+    assert not cloud_healthcheck._planner_coverage_degraded(failed)
+    assert not _runtime_report_healthy("planner", {
+        "mode": "PLAN_ONLY", "status": "IDLE", "submission_attempted": False,
+        "reason_codes": ["PLAN_ONLY_RETRY_DEFERRED"],
+    })
+
+
+@pytest.mark.parametrize("changes", [
+    {"planner_task_status": "FAILED"}, {"status": "FAILED_CLOSED"},
+    {"planner_task_status": "PROGRESS"}, {"submission_attempted": True},
+    {"reason_codes": ["WORKER_CYCLE_FAILED"]}, {"planner_nomination_coverage_complete": 0},
+])
+def test_planner_coverage_warning_requires_explicit_usable_completion(changes):
+    report = {**_planner_report(coverage=False), **changes}
+    assert not cloud_healthcheck._planner_coverage_degraded(report)
+    assert not _runtime_report_healthy("planner", report)
+
+
+def test_planner_degraded_completion_is_distinct_from_full_and_failure(monkeypatch):
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: (
+        _planner_report(coverage=False) if "planner" in name else {}
+    ))
+    full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+                   "reason_codes": ["NO_PENDING_PLAN"]}
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", lambda name, **kwargs: [full_worker])
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        _runtime_report_healthy(role, value) if role in {"worker", "planner"} else True
+    ))
+    report = cloud_healthcheck.collect_health()
+    assert report["status"] == "degraded"
+    assert report["failed"] == ["planner_coverage"]
+    assert report["checks"]["planner_heartbeat"] is True
+    assert report["worker_execution_status"] == "FULL"
+    assert cloud_healthcheck.validate_degraded_health_report(report)
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: False)
+    critical = cloud_healthcheck.collect_health()
+    assert critical["status"] == "unhealthy"
+    assert not cloud_healthcheck.validate_degraded_health_report(critical)
+
+
+def test_planner_completed_idle_and_progress_are_not_unresolved_failure():
+    assert _runtime_report_healthy("planner", _planner_report())
+    assert _runtime_report_healthy("planner", _planner_report(
+        status="IDLE", reasons=["SIGNAL_SESSION_ALREADY_PROCESSED"],
+    ))
+    assert _runtime_report_healthy("planner", _planner_report(
+        task="PROGRESS", status="IDLE", reasons=["PLAN_ONLY_RETRY_DEFERRED"],
+    ))
+    assert cloud_healthcheck._planner_coverage_degraded(_planner_report(
+        coverage=False, status="IDLE", reasons=[
+            "SIGNAL_SESSION_ALREADY_PROCESSED", "PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",
+        ],
+    ))
+
+
 def test_only_typed_accepted_protection_is_warning_not_full_readiness():
     report = _accepted_degradation()
     assert not _runtime_report_healthy("worker", report)

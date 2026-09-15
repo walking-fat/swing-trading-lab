@@ -35,3 +35,4 @@ creates a superseding ADR.
 | [0027](0027-protected-position-stale-trade.md) | Bounded stale-trade admission for protected Paper holdings | Accepted |
 | [0028](0028-execution-diagnostics.md) | Bounded non-authoritative execution diagnostics | Accepted |
 | [0029](0029-bounded-health-classification.md) | Accepted degradation versus critical host/execution failure | Accepted |
+| [0030](0030-unavailable-profiles-and-planner-health.md) | Unavailable nomination evidence and durable planner task health | Accepted |
