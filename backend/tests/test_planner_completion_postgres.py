@@ -117,6 +117,10 @@ def test_real_evaluation_conflict_keeps_old_output_but_blocks_recovery(completed
         "recorded_at": values["recorded_at"] + timedelta(minutes=1),
     })
     assert conflict.quarantined
+    clean_retry = repository.persist_outcome(**{
+        **values, "recorded_at": values["recorded_at"] + timedelta(minutes=2),
+    })
+    assert not clean_retry.quarantined
     _assert_complete(repository, values, False)
     _assert_complete(PostgresChampionRepository(factory), values, False)
 

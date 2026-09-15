@@ -656,6 +656,12 @@ class ChampionPlanOnlyRunner:
                 )
             else:
                 source = _MemoizedDailyBarsSource(massive)
+            # An idempotent workflow may report a clean retry while historical
+            # quarantine or missing evidence still makes its durable output unusable.
+            if not repository.has_processed_signal_session(
+                signal_session=signal_session, symbols=target_symbols,
+            ):
+                raise RuntimeError("Planner durable output is incomplete or quarantined.")
             # Research replay requires a full population. A smaller independently
             # complete operational selection is usable, not a planner failure.
             if self._shadow_coordinator is not None and len(target_symbols) == (

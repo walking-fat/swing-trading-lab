@@ -149,11 +149,13 @@ class FakeWorkflow:
         *,
         submission_attempted: bool = False,
         fail: bool = False,
+        repository: FakeRepository | None = None,
     ) -> None:
         self.submission_attempted = submission_attempted
         self.fail = fail
         self.values: dict[str, object] = {}
         self.run_count = 0
+        self.repository = repository
 
     def run(self, **values: object) -> ChampionRunSummary:
         self.run_count += 1
@@ -164,6 +166,10 @@ class FakeWorkflow:
         activation = values["activation_sessions"]
         assert isinstance(history, tuple) and len(history) == 252
         assert isinstance(activation, tuple) and len(activation) == 2
+        if self.repository is not None and not self.submission_attempted:
+            self.repository.completed_sessions[history[-1].session_date] = frozenset(
+                values["symbols"]
+            )
         return ChampionRunSummary(
             signal_session=history[-1].session_date,
             effective_regime=Regime.GREEN,
@@ -199,6 +205,7 @@ class FakeRepository:
         self.processed_checks: list[tuple[date, tuple[str, ...]]] = []
         self.calendar_records: list[dict[str, object]] = []
         self.runtime_state: PlanOnlyRuntimeState | None = None
+        self.completed_sessions: dict[date, frozenset[str]] = {}
 
     def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None:
         return self.runtime_state
@@ -213,6 +220,8 @@ class FakeRepository:
         self, *, signal_session: date, symbols: tuple[str, ...]
     ) -> bool:
         self.processed_checks.append((signal_session, symbols))
+        if set(symbols).issubset(self.completed_sessions.get(signal_session, frozenset())):
+            return True
         if self.processed_symbols is not None:
             return set(symbols).issubset(self.processed_symbols)
         return self.durable_processed
@@ -267,6 +276,7 @@ def _factory(
     selected_repository = repository or FakeRepository(
         durable_processed=durable_processed, processed_symbols=processed_symbols,
     )
+    selected_workflow.repository = selected_repository
 
     def build_massive(api_key: str, base_url: str) -> FakeMassive:
         client = FakeMassive()
@@ -519,7 +529,9 @@ def test_enabled_discovery_assesses_one_bounded_non_executable_batch() -> None:
         massive_builder=build_massive,
         alpaca_builder=lambda *args, **kwargs: FakeAlpacaCalendar(),
         repository_builder=lambda settings, *, release: repository,
-        workflow_builder=lambda source, built_repository, *, release: FakeWorkflow(),
+        workflow_builder=lambda source, built_repository, *, release: FakeWorkflow(
+            repository=built_repository,
+        ),
         authority_builder=lambda settings: _BaselineAuthority(),
     )
 
@@ -877,6 +889,51 @@ def test_prior_local_success_cannot_clear_a_later_failed_retry_without_work() ->
                               now=failed_at + timedelta(minutes=15))
     assert retried.status == "FAILED_CLOSED" and workflow.run_count == 2
     assert repository.runtime_state.outcome == "FAILURE"
+
+
+@pytest.mark.parametrize("discovery", [False, True])
+def test_clean_retry_summary_cannot_clear_durable_unusable_output(discovery: bool) -> None:
+    symbols = ("AAPL", "MSFT") + (tuple(f"S{index}" for index in range(98)) if discovery else ())
+
+    class QuarantinedRepository(FakeRepository):
+        def has_processed_signal_session(
+            self, *, signal_session: date, symbols: tuple[str, ...],
+        ) -> bool:
+            super().has_processed_signal_session(signal_session=signal_session, symbols=symbols)
+            return False
+
+        def resolve_paper_research_universe(self, **values: object):
+            return replace(
+                super().resolve_paper_research_universe(**values), symbols=symbols,
+                buckets=tuple((symbol, "core") for symbol in symbols),
+            )
+
+    class CleanPopulationWorkflow(FakeWorkflow):
+        def run(self, **values: object) -> ChampionRunSummary:
+            return replace(super().run(**values), evaluated=len(symbols), rejected=len(symbols) - 1)
+
+    repository = QuarantinedRepository()
+    workflow = CleanPopulationWorkflow()
+    shadow = FakeShadowCloseCoordinator()
+    settings = replace(_settings(), universe_discovery_enabled=discovery)
+    factory, _, _, _, _ = _factory(repository=repository, workflow=workflow, shadow=shadow)
+    first = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+    assert first.status == "FAILED_CLOSED" and workflow.run_count == 1
+    assert repository.runtime_state.outcome == "FAILURE"
+    assert repository.completed_sessions  # The fake retry really wrote apparent output.
+    assert repository.processed_checks[-1][1] == symbols
+    assert shadow.calls == []
+
+    restarted, massive, alpaca, _, _ = _factory(
+        repository=repository, workflow=workflow, shadow=shadow,
+    )
+    deferred = run_worker_cycle(settings=settings, factory=restarted,
+                                now=NOW + timedelta(minutes=1))
+    assert deferred.status == "FAILED_CLOSED" and massive == [] and alpaca == []
+    retried = run_worker_cycle(settings=settings, factory=restarted,
+                              now=NOW + timedelta(minutes=15))
+    assert retried.status == "FAILED_CLOSED" and workflow.run_count == 2
+    assert repository.runtime_state.outcome == "FAILURE" and shadow.calls == []
 
 
 def test_invalid_inputs_construct_no_provider_clients() -> None:
