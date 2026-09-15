@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -459,7 +459,10 @@ class ChampionPlanOnlyRunner:
                 self._settings.alpaca_trading_base_url,
                 order_submission_enabled=False,
             )
-            history, activation = _calendar_windows(alpaca, now)
+            history, activation = _calendar_windows(
+                alpaca, now,
+                persist_coverage=getattr(repository, "persist_calendar_coverage", None),
+            )
             signal_session = history[-1].session_date
             # Daily-bar persistence stores history only. Publish the two actual
             # provider activation sessions before every durable/cached completion
@@ -793,7 +796,8 @@ class DefaultWorkerRuntimeFactory:
 
 
 def _calendar_windows(
-    source: ReadOnlyCalendarSource, now: datetime
+    source: ReadOnlyCalendarSource, now: datetime,
+    *, persist_coverage: Callable[..., None] | None = None,
 ) -> tuple[tuple[MarketSession, ...], tuple[MarketSession, MarketSession]]:
     calendar = normalize_market_calendar(
         source.calendar(
@@ -810,6 +814,9 @@ def _calendar_windows(
     )
     if len(future) < 2:
         raise RuntimeError("Provider calendar lacks two activation sessions.")
+    if persist_coverage is not None:
+        persist_coverage(sessions=calendar, requested_start=(now - _CALENDAR_LOOKBACK).date(),
+                         requested_end=(now + _CALENDAR_LOOKAHEAD).date(), recorded_at=now)
     return completed[-_HISTORY_SESSION_COUNT:], (future[0], future[1])
 
 

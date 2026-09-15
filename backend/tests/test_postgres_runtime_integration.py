@@ -20,6 +20,7 @@ from swing_trading_assistant.advisor import (
     PostgresAdvisorRepository,
     _build_strategy_trial_evidence,
     _scoped_shadow_outcome_summary,
+    _weekly_fallback_report,
 )
 from swing_trading_assistant.brokers import AlpacaPaperFill, PaperOrderSide
 from swing_trading_assistant.execution_starvation import (
@@ -3673,6 +3674,20 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
                 parsed_owner_snapshot,
                 now=checkpoint_at,
             )
+        assert source.facts["learning_activity"]["paid_call_count"] is None
+        saved = _weekly_fallback_report(source, "COUNT_UNAVAILABLE")
+        assert repository.persist(source=source, report=saved, reasoning_effort="medium",
+                                  prompt_version="cutover-before", created_at=created_at)
+        assert repository.next_input(
+            model="different-model", prompt_version="cutover-after"
+        ) is None
+        assert not repository.persist(
+            source=source, report=replace(saved, model="different-model"),
+            reasoning_effort="low", prompt_version="cutover-after", created_at=created_at,
+        )
+        row = repository.latest()
+        assert row is not None
+        assert row["report"]["learning_activity"] == source.facts["learning_activity"]
     finally:
         outer.rollback()
         connection.close()

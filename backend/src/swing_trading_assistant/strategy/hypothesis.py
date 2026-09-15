@@ -19,6 +19,7 @@ from swing_trading_assistant.strategy.champion_v1 import (
     PARAMETER_SCHEMA_VERSION,
     TrendPullbackParameters,
 )
+from swing_trading_assistant.token_budget import DurableInputBudget, InputBudgetError
 
 HYPOTHESIS_PROMPT_VERSION = "bounded-trend-pullback-hypothesis-v2"
 HYPOTHESIS_FAMILY = "trend_pullback_v1"
@@ -222,6 +223,8 @@ class OpenAIHypothesisClient:
         reasoning_effort: str,
         max_output_tokens: int,
         base_url: str,
+        input_budget: DurableInputBudget | None = None,
+        max_input_tokens: int = 16000,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         if base_url.rstrip("/") != "https://api.openai.com/v1":
@@ -229,6 +232,8 @@ class OpenAIHypothesisClient:
         self._model = model
         self._reasoning_effort = reasoning_effort
         self._max_output_tokens = max_output_tokens
+        self._input_budget = input_budget
+        self._max_input_tokens = max_input_tokens
         self._client = httpx.Client(
             base_url="https://api.openai.com/v1",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -270,7 +275,14 @@ class OpenAIHypothesisClient:
             "tools": [],
             "tool_choice": "none",
             "store": False,
+            "truncation": "disabled",
         }
+        if self._input_budget is None:
+            raise InputBudgetError("COUNT_UNAVAILABLE")
+        self._input_budget.require(
+            logical_key=f"hypothesis:{source.source_report_id}:{source.base_parameter_hash}",
+            payload=payload, limit=self._max_input_tokens, client=self._client,
+        )
         response = self._client.post("/responses", json=payload)
         response.raise_for_status()
         body = response.json()

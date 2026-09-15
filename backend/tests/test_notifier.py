@@ -375,12 +375,11 @@ def test_missing_owner_artifact_suppresses_model_actions_but_keeps_facts() -> No
     ):
         assert injected not in body
     assert "AAA" not in body
-    assert "Signal evidence: COLLECTING" in body
-    assert "non-promotable early diagnostic" in body
-    assert "strict 10-session SIGNAL_STARVATION" in body
-    assert "Execution starvation: NOT_ASSESSABLE" in body
+    assert "Recorded learning activity: UNKNOWN" in body
+    assert "Paid provider calls: UNKNOWN" in body
+    assert "Current eligibility / waiting reason: UNKNOWN" in body
     assert "strategy-conservatism conclusion" in body
-    assert "deterministic Paper Governor continues" in body
+    assert "Governor continues" not in body
     assert "Real-account execution remains MANUAL_ONLY" in body
     assert "Full evidence: private PostgreSQL/API" in body
     assert "Paper only" in body

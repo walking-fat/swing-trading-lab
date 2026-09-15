@@ -13,6 +13,7 @@ from pydantic import AwareDatetime, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant.ai_critique import validate_critique
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
 from swing_trading_assistant.ui_api.contracts import UiContract
 
@@ -114,6 +115,58 @@ def project_report(row: Mapping[str, Any], *, now: datetime, detail: bool) -> Re
                 paragraphs = [_paragraph(v) for v in value]
             else:
                 raise ValueError("Invalid report section")
+            if kind == "paper_activity_summary" and isinstance(raw.get("learning_activity"), dict):
+                activity = raw["learning_activity"]
+                if (activity.get("schema_version") != "learning-activity-v1"
+                        or activity.get("strategy_id") != row["strategy_id"]
+                        or activity.get("strategy_version") != row["strategy_version"]):
+                    raise ValueError("Learning activity identity mismatch")
+                counts = activity.get("weekly_counts", {})
+                if not isinstance(counts, dict):
+                    raise ValueError("Invalid learning counts")
+                labels = {
+                    "new_saved_hypotheses": "Saved hypotheses",
+                    "unique_hypotheses_replayed": "Unique hypotheses replayed",
+                    "persisted_replay_attempts": "Persisted replay attempts",
+                    "terminal_replay_attempts": "Terminal replay attempts",
+                    "new_prospective_programs": "New prospective programs",
+                    "first_completed_prospective_programs": "First completed programs",
+                }
+                paragraphs.append(_paragraph(
+                    f"Recorded learning activity as of {activity.get('as_of')}; "
+                    f"New York week from {activity.get('week_start')}. "
+                    "Source: dated report, hypothesis, trial and Shadow records."
+                ))
+                for key, label in labels.items():
+                    count = counts.get(key)
+                    shown = str(count) if type(count) is int and count >= 0 else "UNKNOWN"
+                    paragraphs.append(f"{label}: {shown}.")
+                for key, label in (("last_saved_daily_report", "Last saved daily report"),
+                                   ("last_saved_hypothesis", "Last saved hypothesis")):
+                    saved = activity.get(key)
+                    paragraphs.append(_paragraph(
+                        f"{label}: {saved.get('recorded_at')} / {saved.get('model')}"
+                        if isinstance(saved, dict) else f"{label}: none recorded through as-of."
+                    ))
+                paragraphs.append(
+                    "Eligibility / exact waiting gate: UNKNOWN (not durably recorded). "
+                    "Paid calls: UNKNOWN; saved outputs are not a call ledger. "
+                    "Completion does not endorse profitability or promotion."
+                )
+            if kind == "strategy_observations" and isinstance(raw.get("weekly_critique"), dict):
+                critique = validate_critique(raw["weekly_critique"])
+                paragraphs.extend([
+                    "Weekly strategy critique — research only; CHANGE proposes a test, "
+                    "not a strategy activation, promotion or real-account instruction.",
+                    f"{critique['verdict']}: {critique['assessment']}",
+                ])
+                for key, label in (("supporting_evidence", "Support"),
+                                   ("counterevidence", "Counterevidence"),
+                                   ("limitations", "Limitation")):
+                    paragraphs.extend(f"{label}: {item}" for item in critique[key])
+                if critique["next_experiment"] is not None:
+                    paragraphs.extend(f"Proposed test {key}: {value}"
+                                      for key, value in critique["next_experiment"].items())
             sections.append(ReportSection(kind=kind, paragraphs=tuple(paragraphs)))
     return ReportView(
         report_id=row["id"],

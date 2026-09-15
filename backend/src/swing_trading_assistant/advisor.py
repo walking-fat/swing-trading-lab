@@ -22,8 +22,15 @@ from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant.ai_critique import (
+    CRITIQUE_SCHEMA,
+    WEEKLY_INSTRUCTIONS,
+    fallback_critique,
+    validate_critique,
+)
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.learning_activity import collect_learning_activity
 from swing_trading_assistant.paper_performance import (
     PaperPerformanceError,
     PaperPerformanceFill,
@@ -42,10 +49,11 @@ from swing_trading_assistant.recommendations import (
     RecommendationContractError,
     RecommendationSnapshot,
     canonical_positions_hash,
+    paper_holding_context,
     parse_recommendation_snapshot,
 )
 
-PROMPT_VERSION = "daily-paper-evidence-v10"
+PROMPT_VERSION = "daily-paper-evidence-v11"
 REPORT_SCHEMA_VERSION = "1.1"
 MINIMUM_CLOSED_PAPER_TRADES = 30
 MAX_REJECTED_FOCUS_CANDIDATES = 6
@@ -102,6 +110,8 @@ class AdvisorReport:
     input_tokens: int
     output_tokens: int
     owner_recommendations: RecommendationSnapshot | None = None
+    weekly_critique: Mapping[str, Any] | None = None
+    input_budget: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,9 +212,11 @@ same no-fill, manual-Live, or insufficient-sample statement across sections.
 Paper strategy evolution is autonomous but deterministic: the Paper Governor may
 promote or roll back Champion/Challenger versions only after its coded evidence,
 validation, safety, and rollback gates pass. Never say owner approval is required
-for a Paper strategy promotion. When closed-trade evidence is insufficient, say
-that deterministic bootstrap exploration and replay continue; do not say all
-strategy review must wait for closed trades. SIGNAL_STARVATION is a strict absence
+for a Paper strategy promotion. Describe actual learning activity only from dated
+learning_activity records. Capability is not proof that exploration or replay ran.
+Unknown eligibility remains unknown; saved results are not a paid-call ledger.
+Insufficient closed trades do not prevent a bounded research diagnosis or proposal.
+Do not say all strategy review must wait for closed trades. SIGNAL_STARVATION is a strict absence
 of accepted/capacity-skipped signals across complete 100-symbol research sessions.
 Five consecutive complete sessions may trigger an EARLY_DIAGNOSTIC_REPLAY for a
 non-promotable Challenger replay; only the ten-session SIGNAL_STARVATION_REPLAY
@@ -262,12 +274,14 @@ class OpenAIAdvisorClient:
         max_output_tokens: int,
         base_url: str,
         transport: httpx.BaseTransport | None = None,
+        input_budget: Any = None,
     ) -> None:
         if base_url.rstrip("/") != "https://api.openai.com/v1":
             raise ValueError("OpenAIAdvisorClient only permits the official API endpoint.")
         self._model = model
         self._reasoning_effort = reasoning_effort
         self._max_output_tokens = max_output_tokens
+        self._input_budget = input_budget
         self._client = httpx.Client(
             base_url="https://api.openai.com/v1",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -285,6 +299,8 @@ class OpenAIAdvisorClient:
         *,
         transport: httpx.BaseTransport | None = None,
     ) -> OpenAIAdvisorClient:
+        from swing_trading_assistant.token_budget import DurableInputBudget
+
         if not settings.advisor_analysis_enabled:
             raise AdvisorError("Advisor analysis is disabled by configuration.")
         if not settings.openai_research_enabled or not settings.openai_api_key:
@@ -292,33 +308,61 @@ class OpenAIAdvisorClient:
         return cls(
             settings.openai_api_key,
             model=settings.openai_advisor_model,
-            reasoning_effort=settings.openai_reasoning_effort,
+            reasoning_effort=settings.effective_advisor_reasoning_effort,
             max_output_tokens=settings.openai_advisor_max_output_tokens,
             base_url=settings.openai_base_url,
             transport=transport,
+            input_budget=DurableInputBudget(build_session_factory(settings)),
         )
 
     def analyze(self, source: AdvisorInput) -> AdvisorReport:
         expected_session = source.signal_session.isoformat()
         expected_as_of = source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
+        weekly = isinstance(source.facts.get("weekly_review"), Mapping)
+        if weekly:
+            cadence = source.facts["weekly_review"].get("cadence", {})
+            if cadence.get("status") == "UNAVAILABLE":
+                return _weekly_fallback_report(source, str(cadence.get("reason", "UNAVAILABLE")))
+        schema = REPORT_SCHEMA
+        if weekly:
+            schema = {
+                **REPORT_SCHEMA,
+                "properties": {**REPORT_SCHEMA["properties"], "weekly_critique": CRITIQUE_SCHEMA},
+                "required": [*REPORT_SCHEMA["required"], "weekly_critique"],
+            }
         payload = {
             "model": self._model,
             "reasoning": {"effort": self._reasoning_effort},
-            "instructions": BOUNDARY_INSTRUCTIONS,
+            "instructions": BOUNDARY_INSTRUCTIONS + (WEEKLY_INSTRUCTIONS if weekly else ""),
             "input": json.dumps(source.facts, sort_keys=True, separators=(",", ":")),
             "text": {
                 "format": {
                     "type": "json_schema",
                     "name": "daily_paper_evidence_report",
                     "strict": True,
-                    "schema": REPORT_SCHEMA,
+                    "schema": schema,
                 }
             },
             "max_output_tokens": self._max_output_tokens,
             "tools": [],
             "tool_choice": "none",
             "store": False,
+            "truncation": "disabled",
         }
+        counted_tokens = None
+        if weekly:
+            from swing_trading_assistant.token_budget import InputBudgetError
+
+            if self._input_budget is None:
+                return _weekly_fallback_report(source, "COUNT_UNAVAILABLE")
+            try:
+                counted_tokens = self._input_budget.require(
+                    logical_key=(f"weekly-advisor:{source.signal_session}:"
+                                 f"{source.strategy_id}:{source.strategy_version}"),
+                    payload=payload, limit=10_000, client=self._client,
+                )
+            except InputBudgetError as error:
+                return _weekly_fallback_report(source, error.reason_code)
         response = self._client.post("/responses", json=payload)
         response.raise_for_status()
         body = response.json()
@@ -332,13 +376,24 @@ class OpenAIAdvisorClient:
             value = json.loads(_output_text(body))
         except (TypeError, json.JSONDecodeError) as error:
             raise AdvisorError("OpenAI advisor response was not valid JSON.") from error
-        return _validated_report(
+        report = _validated_report(
             value,
             body=body,
             facts=source.facts,
             expected_session=expected_session,
             expected_as_of=expected_as_of,
         )
+        if counted_tokens is not None:
+            from dataclasses import replace
+
+            report = replace(report, input_budget={
+                "counted_input_tokens": counted_tokens,
+                "returned_input_tokens": report.input_tokens,
+                "usage_minus_count": report.input_tokens - counted_tokens,
+                "hard_limit": 10_000,
+                "count_request_cost": "UNKNOWN",
+            })
+        return report
 
     def close(self) -> None:
         self._client.close()
@@ -402,8 +457,6 @@ class PostgresAdvisorRepository:
                     WHERE signal_session = :signal_session
                       AND strategy_id = :strategy_id
                       AND strategy_version = :strategy_version
-                      AND model = :model
-                      AND prompt_version = :prompt_version
                     """
                 ),
                 {
@@ -689,6 +742,19 @@ class PostgresAdvisorRepository:
                     .all()
                 )
 
+            learning_activity = collect_learning_activity(
+                session, as_of=totals["snapshot_at"],
+                strategy_id=str(latest["strategy_id"]),
+                strategy_version=str(latest["strategy_version"]),
+            )
+            from swing_trading_assistant.weekly_review import collect_weekly_review
+
+            weekly_review = collect_weekly_review(
+                session, signal_session=latest["signal_session"], as_of=totals["snapshot_at"],
+                strategy_id=str(latest["strategy_id"]),
+                strategy_version=str(latest["strategy_version"]),
+            )
+
         as_of = latest["as_of"]
         if not isinstance(as_of, datetime) or as_of.tzinfo is None:
             raise AdvisorError("Advisor input timestamp is invalid.")
@@ -839,6 +905,7 @@ class PostgresAdvisorRepository:
                 "real_account_execution": "MANUAL_ONLY",
             },
             "paper_activity": activity,
+            "learning_activity": learning_activity,
             "candidate_population": {
                 "complete_count": len(candidates),
                 "discovery_coverage": release_coverage_facts(release),
@@ -869,6 +936,8 @@ class PostgresAdvisorRepository:
                 "real_account_execution": "MANUAL_ONLY",
             },
         }
+        if weekly_review is not None:
+            facts["weekly_review"] = weekly_review
         source_hash = _hash_json(facts)
         return AdvisorInput(
             signal_session=signal_session,
@@ -895,12 +964,27 @@ class PostgresAdvisorRepository:
             notification_facts=notification_facts,
             strategy_trial_evidence=strategy_trial_evidence,
         )
+        for key in ("learning_activity", "weekly_review"):
+            if key in source.facts:
+                report_value[key] = source.facts[key]
         report_hash = _hash_json(report_value)
         report_id = uuid.uuid5(
             uuid.UUID("e449e412-a648-49c4-9e64-08f78f463cff"),
             report_hash,
         )
         with self._factory.begin() as session:
+            # Serialize append-only writes across model/prompt cutovers. Existing
+            # reports remain immutable; a new model is not a new report session.
+            session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:identity))"), {
+                "identity": f"advisor:{source.signal_session}:{source.strategy_id}:"
+                            f"{source.strategy_version}",
+            })
+            if session.execute(text("""
+                SELECT 1 FROM advisor_reports WHERE signal_session=:signal_session
+                  AND strategy_id=:strategy_id AND strategy_version=:strategy_version LIMIT 1
+            """), {"signal_session": source.signal_session, "strategy_id": source.strategy_id,
+                   "strategy_version": source.strategy_version}).first() is not None:
+                return False
             created_id = session.execute(
                 text(
                     """
@@ -980,7 +1064,7 @@ def run_advisor_cycle(
         created = repository.persist(
             source=source,
             report=report,
-            reasoning_effort=settings.openai_reasoning_effort,
+            reasoning_effort=settings.effective_advisor_reasoning_effort,
             prompt_version=PROMPT_VERSION,
             created_at=now,
         )
@@ -1251,10 +1335,15 @@ def _build_owner_recommendation_artifact(
             entry_trigger=None,
             maximum_entry=None,
             initial_stop=_optional_string(position.get("initial_stop")),
-            valid_from=_optional_timestamp(position.get("valid_from")),
-            expires_at=_optional_timestamp(position.get("expires_at")),
+            # Entry expiry cannot impose a sell deadline on an already held position.
+            valid_from=None,
+            expires_at=None,
             plan_id=_optional_uuid(position.get("plan_id")),
             exit_event_id=_optional_uuid(position.get("exit_event_id")),
+            holding_context=paper_holding_context(
+                position, checkpoint_verified=checkpoint_verified,
+                observed_at=checkpoint_observed_at,
+            ),
         )
         drafts.append(
             (
@@ -1407,6 +1496,7 @@ def _build_owner_recommendation_artifact(
             expires_at=item.expires_at,
             plan_id=item.plan_id,
             exit_event_id=item.exit_event_id,
+            holding_context=item.holding_context,
         )
         for index, (_, item) in enumerate(drafts, 1)
     ]
@@ -1688,6 +1778,9 @@ def _validated_report(
     expected_as_of: str,
 ) -> AdvisorReport:
     required = set(REPORT_SCHEMA["required"])
+    weekly = isinstance(facts.get("weekly_review"), Mapping)
+    if weekly:
+        required.add("weekly_critique")
     if not isinstance(value, dict) or set(value) != required:
         raise AdvisorError("Advisor report fields do not match the schema.")
     if value["schema_version"] != REPORT_SCHEMA_VERSION:
@@ -1789,6 +1882,31 @@ def _validated_report(
         input_tokens=_token_count(usage, "input_tokens"),
         output_tokens=_token_count(usage, "output_tokens"),
         owner_recommendations=_validated_owner_recommendations(facts),
+        weekly_critique=validate_critique(value["weekly_critique"]) if weekly else None,
+    )
+
+
+def _weekly_fallback_report(source: AdvisorInput, reason: str) -> AdvisorReport:
+    """Preserve dated deterministic facts without paying for unbounded input."""
+    activity = source.facts.get("paper_activity", {})
+    sufficient = bool(activity.get("sample_sufficient_for_strategy_change", False))
+    return AdvisorReport(
+        schema_version=REPORT_SCHEMA_VERSION,
+        signal_session=source.signal_session.isoformat(),
+        as_of=source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z"),
+        executive_summary=f"Deterministic weekly brief; AI unavailable: {reason}.",
+        paper_activity_summary="See the dated deterministic Paper lifecycle and weekly evidence.",
+        candidate_notes=(), strategy_observations=(), risk_observations=(),
+        data_quality_observations=(reason,), next_review_actions=(
+            "Review the input-budget diagnostic before the next naturally eligible report.",
+        ), sample_sufficient_for_strategy_change=sufficient,
+        strategy_change_rationale="No AI strategy verdict; execution gates are unchanged.",
+        response_id=f"deterministic:{source.source_set_hash}", model="deterministic-fallback",
+        input_tokens=0, output_tokens=0,
+        owner_recommendations=_validated_owner_recommendations(source.facts),
+        weekly_critique=fallback_critique(reason, source.facts),
+        input_budget={"status": reason, "hard_limit": 10_000,
+                      "generation_requests": 0, "count_request_cost": "UNKNOWN"},
     )
 
 

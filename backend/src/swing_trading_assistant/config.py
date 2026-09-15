@@ -55,8 +55,11 @@ class Settings:
     # Daily evidence prose and strategy-changing hypotheses deliberately use
     # separate identities so cost tuning can never silently weaken governance.
     openai_advisor_model: str = "gpt-5.6-terra"
-    openai_strategy_model: str = "gpt-5.6-sol"
+    openai_strategy_model: str = "gpt-6-astra"
     openai_reasoning_effort: str = "medium"
+    openai_advisor_reasoning_effort: str | None = None
+    openai_strategy_reasoning_effort: str | None = None
+    openai_strategy_max_input_tokens: int = 16000
     openai_max_output_tokens: int = 24000
     openai_advisor_max_output_tokens: int = 8000
     advisor_analysis_enabled: bool = False
@@ -111,9 +114,16 @@ class Settings:
                 "OPENAI_ADVISOR_MODEL", "gpt-5.6-terra"
             ),
             openai_strategy_model=source.get(
-                "OPENAI_STRATEGY_MODEL", "gpt-5.6-sol"
+                "OPENAI_STRATEGY_MODEL", "gpt-6-astra"
             ),
             openai_reasoning_effort=source.get("OPENAI_REASONING_EFFORT", "medium"),
+            openai_advisor_reasoning_effort=source.get("OPENAI_ADVISOR_REASONING_EFFORT"),
+            openai_strategy_reasoning_effort=source.get("OPENAI_STRATEGY_REASONING_EFFORT"),
+            openai_strategy_max_input_tokens=_as_positive_int(
+                source.get("OPENAI_STRATEGY_MAX_INPUT_TOKENS"),
+                default=16000,
+                name="OPENAI_STRATEGY_MAX_INPUT_TOKENS",
+            ),
             openai_max_output_tokens=_as_positive_int(
                 source.get("OPENAI_MAX_OUTPUT_TOKENS"),
                 default=24000,
@@ -162,6 +172,14 @@ class Settings:
         settings.validate()
         return settings
 
+    @property
+    def effective_advisor_reasoning_effort(self) -> str:
+        return self.openai_advisor_reasoning_effort or self.openai_reasoning_effort
+
+    @property
+    def effective_strategy_reasoning_effort(self) -> str:
+        return self.openai_strategy_reasoning_effort or self.openai_reasoning_effort
+
     def validate(self) -> None:
         for name, model_value in (
             ("OPENAI_ADVISOR_MODEL", self.openai_advisor_model),
@@ -171,6 +189,14 @@ class Settings:
                 raise ConfigurationError(f"{name} must not be empty.")
         if self.openai_reasoning_effort not in {"low", "medium", "high"}:
             raise ConfigurationError("OPENAI_REASONING_EFFORT must be one of: low, medium, high.")
+        for name, effort in (
+            ("OPENAI_ADVISOR_REASONING_EFFORT", self.openai_advisor_reasoning_effort),
+            ("OPENAI_STRATEGY_REASONING_EFFORT", self.openai_strategy_reasoning_effort),
+        ):
+            if effort is not None and effort not in {"low", "medium", "high"}:
+                raise ConfigurationError(f"{name} must be one of: low, medium, high.")
+        if not 0 < self.openai_strategy_max_input_tokens <= 16000:
+            raise ConfigurationError("OPENAI_STRATEGY_MAX_INPUT_TOKENS must be 1 through 16000.")
         if self.openai_base_url.rstrip("/") != "https://api.openai.com/v1":
             raise ConfigurationError("V1 OpenAI requests must use the official API endpoint.")
         if self.openai_research_enabled and not self.openai_api_key:

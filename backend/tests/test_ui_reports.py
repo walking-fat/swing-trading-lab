@@ -71,6 +71,31 @@ def test_report_hash_and_cutoff_fail_closed():
         project_report(report_row(created=NOW + timedelta(minutes=1)), now=NOW, detail=True)
 
 
+def test_learning_and_weekly_critique_reach_existing_ui_sections_without_raw_facts():
+    row = report_row()
+    row["report"]["learning_activity"] = {
+        "schema_version": "learning-activity-v1", "as_of": row["as_of"].isoformat(),
+        "strategy_id": row["strategy_id"], "strategy_version": row["strategy_version"],
+        "week_start": "2064-12-29", "weekly_counts": {"persisted_replay_attempts": 4},
+        "private": "must not leave",
+    }
+    row["report"]["weekly_critique"] = {
+        "verdict": "INCONCLUSIVE", "assessment": "Coverage incomplete; test cancellation.",
+        "supporting_evidence": ["Two classified cancellations."],
+        "counterevidence": ["Market-data gaps prevent attribution."],
+        "limitations": ["No profitability endorsement."], "next_experiment": None,
+    }
+    row["report_hash"] = _hash_json(row["report"])
+    view = project_report(row, now=NOW, detail=True)
+    content = view.model_dump_json()
+    assert len(view.sections) == 7
+    assert "Persisted replay attempts: 4" in content
+    assert "Paid calls: UNKNOWN" in content
+    assert "Weekly strategy critique" in content
+    assert "Market-data gaps prevent attribution" in content
+    assert "must not leave" not in content
+
+
 @pytest.mark.parametrize(
     "cursor",
     [

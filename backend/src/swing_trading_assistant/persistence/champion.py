@@ -6,9 +6,10 @@ import hashlib
 import json
 import uuid
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
@@ -130,6 +131,40 @@ class PostgresChampionRepository:
             raise ValueError("Two ordered canonical activation sessions are required.")
         with self._factory.begin() as session:
             _store_sessions(session, sessions, recorded_at.astimezone(UTC))
+
+    def persist_calendar_coverage(
+        self, *, sessions: tuple[MarketSession, ...], requested_start: date,
+        requested_end: date, recorded_at: datetime,
+    ) -> None:
+        """Retain one bounded current-week receipt from the existing complete calendar call."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("Calendar recorded_at must be timezone-aware")
+        today = recorded_at.astimezone(ZoneInfo("America/New_York")).date()
+        monday = today - timedelta(days=today.weekday())
+        sunday = monday + timedelta(days=6)
+        if requested_start > monday or requested_end < sunday:
+            return
+        week = tuple(item for item in sessions if monday <= item.session_date <= sunday)
+        if not week or any(item.source != "alpaca" or item.calendar_version != "alpaca-v2"
+                           for item in week):
+            raise ValueError("Calendar receipt lacks attributable weekly sessions")
+        data: dict[str, object] = {
+            "requested_start": monday.isoformat(), "requested_end": sunday.isoformat(),
+            "provider_requested_start": requested_start.isoformat(),
+            "provider_requested_end": requested_end.isoformat(),
+            "complete": True, "source": "alpaca", "calendar_version": "alpaca-v2",
+            "sessions": [{"session_date": item.session_date.isoformat(),
+                          "open_at": item.open_at.isoformat(),
+                          "close_at": item.close_at.isoformat()}
+                         for item in week],
+        }
+        digest = hashlib.sha256(_json(data).encode()).hexdigest()
+        with self._factory.begin() as session:
+            _store_sessions(session, week, recorded_at.astimezone(UTC))
+            _append_audit(session, action="MARKET_CALENDAR_RANGE_CAPTURED",
+                          entity_type="market_calendar", entity_id=_id(f"calendar:{digest}"),
+                          idempotency_key=f"market-calendar-range:{digest}", data=data,
+                          occurred_at=recorded_at.astimezone(UTC))
 
     def has_processed_signal_session(
         self, *, signal_session: date, symbols: tuple[str, ...]

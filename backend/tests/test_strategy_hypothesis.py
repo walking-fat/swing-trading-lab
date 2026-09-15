@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import uuid
+from unittest.mock import Mock
 
 import httpx
 
@@ -74,6 +75,7 @@ def _client(proposal: dict[str, object], observed: dict[str, object]) -> OpenAIH
         reasoning_effort="medium",
         max_output_tokens=4_000,
         base_url="https://api.openai.com/v1",
+        input_budget=Mock(require=Mock(return_value=500)),
         transport=httpx.MockTransport(handler),
     )
 

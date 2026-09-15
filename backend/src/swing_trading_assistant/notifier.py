@@ -707,14 +707,17 @@ def render_advisor_email(
     effective_recommendations: RecommendationSnapshot | None = None,
     signal_opportunities: OpportunitySnapshot | None = None,
 ) -> tuple[str, str]:
-    subject, body = _render_paper_advisor_email(
-        row, now=now, effective_recommendations=effective_recommendations
+    research = (
+        _format_signal_opportunities(signal_opportunities)
+        if signal_opportunities is not None else ""
     )
-    if signal_opportunities is None:
+    subject, body = _render_paper_advisor_email(
+        row, now=now, effective_recommendations=effective_recommendations,
+        character_budget=MAX_ADVISOR_EMAIL_CHARACTERS - len(research) - (2 if research else 0),
+    )
+    if not research:
         return subject, body
-    research = _format_signal_opportunities(signal_opportunities)
-    room = MAX_ADVISOR_EMAIL_CHARACTERS - len(research) - 2
-    return subject, body[:room] + "\n\n" + research
+    return subject, body + "\n\n" + research
 
 
 def _format_signal_opportunities(snapshot: OpportunitySnapshot) -> str:
@@ -732,7 +735,9 @@ def _format_signal_opportunities(snapshot: OpportunitySnapshot) -> str:
             expiry = _utc_text(item.expires_at) if item.expires_at is not None else "unverified"
             lines.append(
                 f"{item.rank}. {item.symbol} [{item.entry_status}] — conditional entry "
-                f"{item.entry_trigger}–{item.maximum_entry}; initial stop {item.initial_stop}; "
+                f"{_short_evidence_value(item.entry_trigger)}–"
+                f"{_short_evidence_value(item.maximum_entry)}; "
+                f"initial stop {_short_evidence_value(item.initial_stop)}; "
                 f"expires {expiry}."
             )
     lines.append("Full source, session windows and conditions: private API /review/opportunities.")
@@ -744,6 +749,7 @@ def _render_paper_advisor_email(
     *,
     now: datetime | None = None,
     effective_recommendations: RecommendationSnapshot | None = None,
+    character_budget: int = MAX_ADVISOR_EMAIL_CHARACTERS,
 ) -> tuple[str, str]:
     report = row["report"]
     if not isinstance(report, dict):
@@ -784,7 +790,9 @@ def _render_paper_advisor_email(
         _validated_notification_facts(row, report) if recommendations_unavailable else None
     )
     if recommendations_unavailable and notification_facts is None:
-        return _render_minimal_unavailable_card(row, signal_session=signal_session)
+        return _render_minimal_unavailable_card(
+            row, signal_session=signal_session, now=now, character_budget=character_budget,
+        )
     recommendation_lines = (
         []
         if recommendations_unavailable
@@ -847,54 +855,148 @@ def _render_paper_advisor_email(
             lines.extend(("", "RISKS / BLOCKERS", *risk_items))
         if data_items:
             lines.extend(("", "DATA ISSUES", *data_items))
-    learning_lines = _paper_learning_lines(
-        notification_facts.sample_sufficient_for_strategy_change
-        if notification_facts is not None
-        else bool(report.get("sample_sufficient_for_strategy_change", False))
-    )
-    lines.extend(
-        (
-            "",
-            "PAPER LEARNING",
-            *learning_lines,
-            "",
-            "AUTOMATED NEXT",
-            "The deterministic Paper Governor continues exploration, replay, "
-            "Champion/Challenger validation, promotion, and rollback under coded gates.",
-            "Real-account execution remains MANUAL_ONLY; no real order is authorized.",
-            "",
-            f"System: {row['strategy_id']} {row['strategy_version']} · {row['model']} · "
-            f"{row['input_tokens']} in / {row['output_tokens']} out tokens",
-            "",
-            "Full evidence: private PostgreSQL/API. Paper only; no real order authorized.",
-        )
-    )
-    body = "\n".join(lines)
+    footer = "\n".join((
+        "PAPER LEARNING", *_paper_learning_lines(row, report, now=now), "",
+        *_weekly_review_lines(report),
+        "AUTOMATED NEXT",
+        "Paper automation is subject to coded evidence and safety gates; "
+        "this brief does not verify current execution readiness.",
+        "Real-account execution remains MANUAL_ONLY; no real order is authorized.",
+        "Paper quantities are reference-only; verify real holdings and size manually.",
+        "",
+        f"System: {_bounded_text(row['strategy_id'], 80)} "
+        f"{_bounded_text(row['strategy_version'], 80)} · {_bounded_text(row['model'], 80)} · "
+        f"{row['input_tokens']} in / {row['output_tokens']} out tokens",
+        "Full evidence: private PostgreSQL/API. Paper only; no real order authorized.",
+    ))
+    # Reserve factual activity, weekly assessment and caveats; omit whole optional
+    # lines instead of cutting away the safety footer or half an instruction.
+    body = _fit_email_lines(lines, character_budget - len(footer) - 2) + "\n\n" + footer
     subject_suffix = " — recommendations unavailable" if recommendations_unavailable else ""
     return (
         f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session}{subject_suffix}",
-        body[:MAX_ADVISOR_EMAIL_CHARACTERS],
+        body,
     )
 
 
-def _paper_learning_lines(sample_sufficient: bool) -> tuple[str, ...]:
-    if sample_sufficient:
-        signal_evidence = (
-            "Closed-trade evidence: READY. Autonomous Paper validation remains "
-            "subject to deterministic promotion and rollback gates."
+def _fit_email_lines(lines: Sequence[str], budget: int) -> str:
+    marker = "More details in the private report."
+    selected: list[str] = []
+    used = 0
+    for line in lines:
+        if used + len(line) + 1 > budget - len(marker) - 1:
+            selected.append(marker)
+            break
+        selected.append(line)
+        used += len(line) + 1
+    return "\n".join(selected)
+
+
+def _short_evidence_value(value: object, limit: int = 24) -> str:
+    rendered = str(value)
+    return rendered if len(rendered) <= limit else "UNAVAILABLE"
+
+
+def _paper_learning_lines(
+    row: Mapping[str, Any], report: Mapping[str, Any], *, now: datetime | None,
+) -> tuple[str, ...]:
+    activity = report.get("learning_activity")
+    if not isinstance(activity, Mapping) or (
+        activity.get("schema_version") != "learning-activity-v1"
+        or activity.get("strategy_id") != str(row["strategy_id"])
+        or activity.get("strategy_version") != str(row["strategy_version"])
+        or not _activity_timestamp_valid(activity.get("as_of"), now=now)
+    ):
+        return (
+            "Recorded learning activity: UNKNOWN (no valid dated activity snapshot). "
+            "Legacy prose does not establish completed exploration or replay.",
+            "Paid provider calls: UNKNOWN; absence of saved results is not zero calls.",
+            "Current eligibility / waiting reason: UNKNOWN. "
+            "No strategy-conservatism conclusion is made from this brief.",
         )
+    counts = activity.get("weekly_counts")
+    counts = counts if isinstance(counts, Mapping) else {}
+
+    def count(key: str) -> str:
+        value = counts.get(key)
+        return _short_evidence_value(value, 16) if type(value) is int and value >= 0 else "UNKNOWN"
+
+    lines = [
+        f"Recorded evidence as of {_bounded_text(activity['as_of'], 32)}; "
+        f"week from {_bounded_text(activity.get('week_start'), 32)} (New York).",
+        "Saved hypotheses=" + count("new_saved_hypotheses")
+        + "; unique hypotheses replayed=" + count("unique_hypotheses_replayed")
+        + "; persisted replay attempts=" + count("persisted_replay_attempts")
+        + "; terminal replay attempts=" + count("terminal_replay_attempts") + ".",
+        "New prospective programs=" + count("new_prospective_programs")
+        + "; first completed programs=" + count("first_completed_prospective_programs") + ".",
+    ]
+    for key, label in (("last_saved_daily_report", "Last saved daily report"),
+                       ("last_saved_hypothesis", "Last saved hypothesis")):
+        saved = activity.get(key)
+        if isinstance(saved, Mapping):
+            lines.append(
+                f"{label}: {_bounded_text(saved.get('recorded_at'), 32)} · "
+                f"{_bounded_text(saved.get('model'), 30)} / "
+                f"{_bounded_text(saved.get('reasoning_effort'), 15)}."
+            )
+        else:
+            lines.append(f"{label}: none recorded in this version through as-of.")
+    lines.extend((
+        "Source: advisor_reports, strategy_hypotheses, strategy_trials, "
+        "Shadow records; counts use first-persisted time.",
+        "Paid provider calls: UNKNOWN (saved records are not a call ledger). "
+        "Completion is not a profitability or promotion endorsement.",
+        "Current eligibility / waiting reason: UNKNOWN (not durably recorded).",
+    ))
+    return tuple(lines)
+
+
+def _activity_timestamp_valid(value: object, *, now: datetime | None) -> bool:
+    try:
+        timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        return timestamp.utcoffset() is not None and (now is None or timestamp <= now)
+    except (TypeError, ValueError):
+        return False
+
+
+def _weekly_review_lines(report: Mapping[str, Any]) -> tuple[str, ...]:
+    if not isinstance(report.get("weekly_review"), Mapping) and not isinstance(
+        report.get("weekly_critique"), Mapping,
+    ):
+        return ()
+    critique = report.get("weekly_critique")
+    lines = ["WEEKLY REVIEW — RESEARCH ONLY",
+             "No strategy change or real-money trade is authorized by this assessment."]
+    facts = report.get("weekly_review")
+    if (isinstance(facts, Mapping) and facts.get("schema_version") == "weekly-review-v1"
+            and _activity_timestamp_valid(facts.get("as_of"), now=None)):
+        lines.append(
+            f"Weekly evidence as of {_bounded_text(facts.get('as_of'), 32)}; "
+            f"version {_bounded_text(facts.get('strategy_version'), 30)}. "
+            "Source: evaluation/fill/lifecycle records."
+        )
+        lines.append("Net return / week-end marking / attributable costs: UNKNOWN.")
     else:
-        signal_evidence = (
-            "Signal evidence: COLLECTING. Deterministic bootstrap exploration and "
-            "replay continue. Five complete no-signal sessions may start a "
-            "non-promotable early diagnostic; only the strict 10-session "
-            "SIGNAL_STARVATION gate can authorize bootstrap promotion evidence."
-        )
-    return (
-        signal_evidence,
-        "Execution starvation: NOT_ASSESSABLE. Complete per-session execution-health "
-        "evidence is unavailable, so no strategy-conservatism conclusion is made.",
-    )
+        lines.append("Dated weekly evidence coverage: UNKNOWN; see private report limitations.")
+    if not isinstance(critique, Mapping) or critique.get("verdict") not in {
+        "KEEP", "CHANGE", "INCONCLUSIVE",
+    }:
+        return (*lines, "INCONCLUSIVE: a valid weekly critique is unavailable.", "")
+    lines.append(f"{critique['verdict']}: {_bounded_text(critique.get('assessment'), 120)}")
+    for key, label in (("supporting_evidence", "Evidence"), ("counterevidence", "Counterevidence"),
+                       ("limitations", "Limits")):
+        values = critique.get(key)
+        if isinstance(values, list) and values:
+            lines.append(f"{label}: {_bounded_text(values[0], 65)}")
+    experiment = critique.get("next_experiment")
+    if isinstance(experiment, Mapping):
+        lines.append("Proposed test (not activated): " + "; ".join(
+            f"{label}={_bounded_text(experiment.get(key), 40)}"
+            for key, label in (("hypothesis", "hypothesis"), ("comparator", "compare"),
+                               ("measurement", "measure"), ("checkpoint", "checkpoint"))
+        ))
+    return (*lines, "")
 
 
 def _validated_notification_facts(
@@ -926,7 +1028,8 @@ def _format_notification_facts(facts: DailyNotificationFacts) -> tuple[str, ...]
 
 
 def _render_minimal_unavailable_card(
-    row: Mapping[str, Any], *, signal_session: str
+    row: Mapping[str, Any], *, signal_session: str, now: datetime | None = None,
+    character_budget: int = MAX_ADVISOR_EMAIL_CHARACTERS,
 ) -> tuple[str, str]:
     body = "\n".join(
         (
@@ -935,6 +1038,10 @@ def _render_minimal_unavailable_card(
             "RECOMMENDATIONS UNAVAILABLE",
             STALE_RECOMMENDATION_WARNING,
             "",
+            "PAPER LEARNING",
+            *_paper_learning_lines(row, row["report"], now=now),
+            "",
+            *_weekly_review_lines(row["report"]),
             f"System: {row['strategy_id']} {row['strategy_version']} · {row['model']}",
             "",
             "Full evidence: private PostgreSQL/API. Paper only; no real order authorized.",
@@ -942,7 +1049,9 @@ def _render_minimal_unavailable_card(
     )
     return (
         f"{EMAIL_SUBJECT_PREFIX} Daily brief — {signal_session} — recommendations unavailable",
-        body[:MAX_ADVISOR_EMAIL_CHARACTERS],
+        body if len(body) <= character_budget else _fit_email_lines(
+            body.splitlines(), character_budget - 100,
+        ) + "\nPaper only; no real order authorized. Full evidence: private PostgreSQL/API.",
     )
 
 
@@ -1289,6 +1398,7 @@ def _render_email_html(body: str) -> str:
         "DATA ISSUES",
         "PAPER LEARNING",
         "AUTOMATED NEXT",
+        "WEEKLY REVIEW — RESEARCH ONLY",
     }
     rendered: list[str] = []
     open_list: str | None = None
@@ -1445,18 +1555,43 @@ def _format_owner_recommendations(value: RecommendationSnapshot | None, *, limit
         stop = item.initial_stop
         valid_from = item.valid_from
         expires_at = item.expires_at
+        context = item.holding_context
+        held_reference = context is not None or action in {"HOLD", "SELL"} or (
+            item.exit_event_id is not None
+        )
         if quantity is not None:
             details.append(f"Paper ref {quantity} sh")
         if average_entry is not None:
             details.append(f"avg {average_entry}")
-        if trigger is not None and maximum is not None:
+        if trigger is not None and maximum is not None and not held_reference:
             details.append(f"entry {trigger}–{maximum}")
         if stop is not None:
             details.append(f"stop {stop}")
-        if valid_from is not None and action in {"BUY", "WATCH"}:
+        if valid_from is not None and action in {"BUY", "WATCH"} and not held_reference:
             details.append(f"valid from {_utc_text(valid_from)}")
-        if expires_at is not None and action in {"BUY", "WATCH"}:
+        if expires_at is not None and action in {"BUY", "WATCH"} and not held_reference:
             details.append(f"expires {_utc_text(expires_at)}")
+        if held_reference:
+            if context is not None:
+                details.append(f"exit lifecycle {context.exit_phase}")
+                if context.quantity_evidence_status == "VERIFIED":
+                    details.append(
+                        f"held {context.held_quantity} / available {context.available_quantity} "
+                        f"/ broker unavailable {context.broker_unavailable_quantity} sh "
+                        f"as of {_utc_text(context.observed_at)}"
+                        if context.observed_at is not None else "holding quantities UNKNOWN"
+                    )
+                else:
+                    details.append(
+                        "current held / available / broker unavailable quantities UNKNOWN"
+                    )
+            else:
+                details.append(
+                    "current holding quantities and exit lifecycle UNKNOWN (legacy report)"
+                )
+            details.append(
+                "protection / reservation reason UNKNOWN; entry expiry does not exit holdings"
+            )
         evidence = " · ".join(details)
         prefix = f"{item.rank}. {action} {symbol} [{evidence_status}; PAPER REFERENCE ONLY]"
         if evidence:

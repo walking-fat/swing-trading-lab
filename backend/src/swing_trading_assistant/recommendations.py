@@ -33,6 +33,64 @@ class _StrictModel(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
 
+class PaperHoldingContext(_StrictModel):
+    """As-of broker quantities, not an inference that unavailable shares have stops."""
+
+    exit_phase: str = Field(min_length=1, max_length=64)
+    observed_at: AwareDatetime | None
+    quantity_evidence_status: Literal["VERIFIED", "UNVERIFIED"]
+    held_quantity: str | None
+    available_quantity: str | None
+    broker_unavailable_quantity: str | None
+    protection_status: Literal["UNKNOWN"] = "UNKNOWN"
+    reservation_reason: Literal["UNKNOWN"] = "UNKNOWN"
+
+    @model_validator(mode="after")
+    def _validate_quantities(self) -> PaperHoldingContext:
+        values = (self.held_quantity, self.available_quantity, self.broker_unavailable_quantity)
+        if self.quantity_evidence_status == "UNVERIFIED":
+            if any(value is not None for value in values):
+                raise ValueError("Unverified current holding quantities must remain unknown")
+            return self
+        if self.observed_at is None or any(value is None for value in values):
+            raise ValueError("Verified holding quantities lack observation evidence")
+        try:
+            held, available, unavailable = (Decimal(str(value)) for value in values)
+            valid = (all(value.is_finite() for value in (held, available, unavailable))
+                     and held > 0 and available >= 0 and unavailable >= 0
+                     and available + unavailable == held)
+        except InvalidOperation:
+            valid = False
+        if not valid:
+            raise ValueError("Holding quantity accounting is invalid")
+        return self
+
+
+def paper_holding_context(
+    position: Mapping[str, Any], *, checkpoint_verified: bool, observed_at: datetime | None,
+) -> PaperHoldingContext:
+    """Use the joined complete checkpoint; never identify stop reservation from qty alone."""
+    held = available = unavailable = None
+    if checkpoint_verified and observed_at is not None:
+        try:
+            quantity = Decimal(str(position.get("quantity")))
+            sellable = Decimal(str(position.get("available_quantity")))
+            if quantity.is_finite() and sellable.is_finite() and quantity > 0 and (
+                Decimal(0) <= sellable <= quantity
+            ):
+                held, available = format(quantity, "f"), format(sellable, "f")
+                unavailable = format(quantity - sellable, "f")
+        except (InvalidOperation, ValueError):
+            pass
+    phase = position.get("exit_phase")
+    return PaperHoldingContext(
+        exit_phase=phase if isinstance(phase, str) and 0 < len(phase) <= 64 else "UNAVAILABLE",
+        observed_at=observed_at,
+        quantity_evidence_status="VERIFIED" if held is not None else "UNVERIFIED",
+        held_quantity=held, available_quantity=available, broker_unavailable_quantity=unavailable,
+    )
+
+
 class OwnerRecommendation(_StrictModel):
     rank: int = Field(gt=0)
     action: Literal["BUY", "WATCH", "HOLD", "SELL"]
@@ -51,9 +109,15 @@ class OwnerRecommendation(_StrictModel):
     expires_at: AwareDatetime | None
     plan_id: uuid.UUID | None
     exit_event_id: uuid.UUID | None
+    # Optional so immutable v1 artifacts written before this additive view still parse.
+    holding_context: PaperHoldingContext | None = None
 
     @model_validator(mode="after")
     def _validate_evidence(self) -> OwnerRecommendation:
+        if self.holding_context is not None and (
+            self.action == "BUY" or self.valid_from is not None or self.expires_at is not None
+        ):
+            raise ValueError("Held-position references cannot carry an entry deadline or BUY")
         if (self.evidence_status == "VERIFIED") == bool(self.evidence_reasons):
             raise ValueError("evidence status conflicts with reasons")
         if self.evidence_status == "UNVERIFIED" and self.action != "WATCH":
@@ -242,6 +306,7 @@ def fail_closed_snapshot(
                     "Recommendation evidence is stale or its Paper lifecycle changed; "
                     "take no real-account action until a fresh reconciliation."
                 ),
+                "holding_context": _unverified_holding_context(item.holding_context),
             },
             strict=True,
         )
@@ -260,6 +325,16 @@ def fail_closed_snapshot(
     )
 
 
+def _unverified_holding_context(context: PaperHoldingContext | None) -> PaperHoldingContext | None:
+    if context is None:
+        return None
+    return PaperHoldingContext(
+        exit_phase=context.exit_phase, observed_at=context.observed_at,
+        quantity_evidence_status="UNVERIFIED", held_quantity=None,
+        available_quantity=None, broker_unavailable_quantity=None,
+    )
+
+
 def _append_reason(reasons: tuple[str, ...], reason: str) -> tuple[str, ...]:
     values = tuple(dict.fromkeys((*reasons, reason)))
     return values if len(values) <= 12 else (*values[:11], reason)
@@ -274,6 +349,14 @@ def effective_recommendation_snapshot(
     """Apply current-state evidence; successful refresh may supersede old expiry."""
     observed_at = now.astimezone(UTC)
     if current_state_verified is True:
+        if observed_at >= snapshot.valid_until.astimezone(UTC):
+            # A refreshed lifecycle/position-set check does not refresh old broker
+            # available quantities or establish why those shares were unavailable.
+            return snapshot.model_copy(update={"items": tuple(
+                item.model_copy(update={"holding_context": _unverified_holding_context(
+                    item.holding_context,
+                )}) for item in snapshot.items
+            )})
         return snapshot
     if current_state_verified is False:
         return fail_closed_snapshot(snapshot, reason="CURRENT_EVIDENCE_NOT_VERIFIED")

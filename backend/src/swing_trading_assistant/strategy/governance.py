@@ -37,6 +37,7 @@ from swing_trading_assistant.strategy.signal_starvation import (
     assess_paper_strategy_starvation,
 )
 from swing_trading_assistant.strategy.trials import EVALUATOR_VERSION as TRIAL_EVALUATOR_VERSION
+from swing_trading_assistant.token_budget import DurableInputBudget, InputBudgetError
 
 GOVERNANCE_NAMESPACE = uuid.UUID("846458e3-3800-4746-96f4-695458441d70")
 BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS = 50
@@ -327,7 +328,6 @@ class PostgresHypothesisRepository:
                     WHERE NOT EXISTS (
                         SELECT 1 FROM strategy_hypotheses hypothesis
                         WHERE hypothesis.source_report_id = report.id
-                          AND hypothesis.prompt_version = :prompt_version
                       )
                       AND NOT EXISTS (
                         SELECT 1 FROM audit_events event
@@ -756,7 +756,7 @@ def run_hypothesis_cycle(
         created = repository.persist(
             source=source,
             hypothesis=hypothesis,
-            reasoning_effort=settings.openai_reasoning_effort,
+            reasoning_effort=settings.effective_strategy_reasoning_effort,
             prompt_version=HYPOTHESIS_PROMPT_VERSION,
             created_at=now,
         )
@@ -768,6 +768,8 @@ def run_hypothesis_cycle(
             input_tokens=hypothesis.input_tokens if created else 0,
             output_tokens=hypothesis.output_tokens if created else 0,
         )
+    except InputBudgetError as error:
+        return HypothesisCycleResult("FAILED_CLOSED", (error.reason_code,))
     except Exception as error:
         return HypothesisCycleResult(
             "FAILED_CLOSED",
@@ -836,14 +838,17 @@ def build_hypothesis_runtime(
 ) -> tuple[PostgresHypothesisRepository, OpenAIHypothesisClient]:
     if not settings.openai_api_key:
         raise RuntimeError("OpenAI hypothesis generation is not configured.")
+    factory = build_session_factory(settings)
     return (
-        PostgresHypothesisRepository(build_session_factory(settings)),
+        PostgresHypothesisRepository(factory),
         OpenAIHypothesisClient(
             settings.openai_api_key,
             model=settings.openai_strategy_model,
-            reasoning_effort=settings.openai_reasoning_effort,
+            reasoning_effort=settings.effective_strategy_reasoning_effort,
             max_output_tokens=settings.openai_max_output_tokens,
             base_url=settings.openai_base_url,
+            input_budget=DurableInputBudget(factory),
+            max_input_tokens=settings.openai_strategy_max_input_tokens,
         ),
     )
 

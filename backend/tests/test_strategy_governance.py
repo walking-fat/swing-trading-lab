@@ -3,7 +3,11 @@ from __future__ import annotations
 import json
 import uuid
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import UTC, datetime
+from unittest.mock import Mock
+
+import pytest
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
@@ -97,8 +101,9 @@ class _Repository:
         assert prompt_version
         return self.source
 
-    def persist(self, **_: object) -> bool:
+    def persist(self, **values: object) -> bool:
         self.persisted = True
+        self.persisted_values = values
         return self.created
 
     def record_duplicate_parameter_attempt(self, **_: object) -> None:
@@ -149,6 +154,34 @@ def test_hypothesis_cycle_waits_for_deterministic_sample_gate() -> None:
 
     assert result.status == "IDLE"
     assert result.reason_codes == ("NO_QUALIFIED_HYPOTHESIS_INPUT",)
+    assert not repository.persisted
+
+
+def test_completed_source_guard_survives_prompt_or_model_migration() -> None:
+    session = Mock()
+    session.execute.return_value.mappings.return_value.one_or_none.return_value = None
+    repository = PostgresHypothesisRepository(Mock(return_value=nullcontext(session)))
+    assert repository.next_input(prompt_version="new-prompt") is None
+    statement = str(session.execute.call_args.args[0])
+    completed_guard = statement.split("WHERE NOT EXISTS (", 1)[1].split(
+        "AND NOT EXISTS (", 1,
+    )[0]
+    assert "hypothesis.source_report_id = report.id" in completed_guard
+    assert "hypothesis.prompt_version" not in completed_guard
+    assert "hypothesis.model" not in completed_guard
+
+
+@pytest.mark.parametrize("reason", ["COUNT_UNAVAILABLE", "INPUT_BUDGET_EXCEEDED"])
+def test_hypothesis_cycle_preserves_budget_failure_reason(reason: str) -> None:
+    from swing_trading_assistant.token_budget import InputBudgetError
+
+    repository = _Repository(_source())
+    result = run_hypothesis_cycle(
+        settings=_settings(), repository=repository,
+        client=_Client(failure=InputBudgetError(reason)), now=NOW,
+    )
+    assert result.status == "FAILED_CLOSED"
+    assert result.reason_codes == (reason,)
     assert not repository.persisted
 
 
@@ -211,6 +244,48 @@ def test_hypothesis_cycle_persists_non_executable_proposal() -> None:
     assert result.hypothesis_created
     assert result.input_tokens == 10
     assert repository.persisted
+
+
+def test_hypothesis_persistence_uses_effective_strategy_effort() -> None:
+    repository = _Repository(_source())
+    settings = replace(
+        _settings(),
+        openai_reasoning_effort="high",
+        openai_advisor_reasoning_effort="medium",
+        openai_strategy_reasoning_effort="low",
+    )
+    result = run_hypothesis_cycle(
+        settings=settings, repository=repository, client=_Client(), now=NOW
+    )
+    assert result.status == "COMPLETE"
+    assert repository.persisted_values["reasoning_effort"] == "low"
+    assert settings.effective_advisor_reasoning_effort == "medium"
+
+
+def test_hypothesis_runtime_passes_isolated_model_effort_and_output_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from swing_trading_assistant.strategy import governance
+
+    observed: dict[str, object] = {}
+
+    def client(api_key: str, **kwargs: object) -> object:
+        assert api_key == "configured"
+        observed.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(governance, "OpenAIHypothesisClient", client)
+    governance.build_hypothesis_runtime(replace(
+        _settings(),
+        openai_strategy_model="gpt-6-astra",
+        openai_advisor_model="gpt-5.6-terra",
+        openai_reasoning_effort="high",
+        openai_strategy_reasoning_effort="low",
+        openai_advisor_reasoning_effort="medium",
+    ))
+    assert observed["model"] == "gpt-6-astra"
+    assert observed["reasoning_effort"] == "low"
+    assert observed["max_output_tokens"] == 24000
 
 
 def test_hypothesis_cycle_suppresses_an_already_tried_parameter_set() -> None:

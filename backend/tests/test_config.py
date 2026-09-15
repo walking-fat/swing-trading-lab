@@ -7,7 +7,7 @@ class SettingsTest(unittest.TestCase):
     def test_defaults_keep_all_external_side_effects_disabled(self) -> None:
         settings = Settings.from_env({})
         self.assertEqual(settings.openai_advisor_model, "gpt-5.6-terra")
-        self.assertEqual(settings.openai_strategy_model, "gpt-5.6-sol")
+        self.assertEqual(settings.openai_strategy_model, "gpt-6-astra")
         self.assertEqual(settings.openai_reasoning_effort, "medium")
         self.assertEqual(settings.openai_advisor_max_output_tokens, 8000)
         self.assertFalse(settings.provider_connectivity_enabled)
@@ -39,6 +39,44 @@ class SettingsTest(unittest.TestCase):
     def test_live_execution_is_rejected(self) -> None:
         with self.assertRaisesRegex(ConfigurationError, "must remain disabled"):
             Settings.from_env({"LIVE_EXECUTION_ENABLED": "true"})
+
+    def test_workflow_efforts_fall_back_to_legacy_shared_setting(self) -> None:
+        for settings in (
+            Settings.from_env({"OPENAI_REASONING_EFFORT": "high"}),
+            Settings(openai_reasoning_effort="high"),
+        ):
+            self.assertEqual(settings.effective_advisor_reasoning_effort, "high")
+            self.assertEqual(settings.effective_strategy_reasoning_effort, "high")
+
+    def test_workflow_efforts_are_isolated_and_explicit(self) -> None:
+        settings = Settings.from_env({
+            "OPENAI_REASONING_EFFORT": "high",
+            "OPENAI_ADVISOR_REASONING_EFFORT": "medium",
+            "OPENAI_STRATEGY_REASONING_EFFORT": "low",
+        })
+        self.assertEqual(settings.effective_advisor_reasoning_effort, "medium")
+        self.assertEqual(settings.effective_strategy_reasoning_effort, "low")
+        self.assertEqual(settings.openai_max_output_tokens, 24000)
+        self.assertEqual(settings.openai_advisor_max_output_tokens, 8000)
+        for name in ("OPENAI_ADVISOR_REASONING_EFFORT", "OPENAI_STRATEGY_REASONING_EFFORT"):
+            for value in ("", "xhigh", "invalid"):
+                with (
+                    self.subTest(name=name, value=value),
+                    self.assertRaisesRegex(ConfigurationError, name),
+                ):
+                    Settings.from_env({name: value})
+
+    def test_strategy_input_budget_is_positive_and_bounded(self) -> None:
+        self.assertEqual(Settings.from_env({}).openai_strategy_max_input_tokens, 16000)
+        self.assertEqual(Settings.from_env({
+            "OPENAI_STRATEGY_MAX_INPUT_TOKENS": "12000",
+        }).openai_strategy_max_input_tokens, 12000)
+        for value in ("0", "-1", "16001", "bad"):
+            with (
+                self.subTest(value=value),
+                self.assertRaisesRegex(ConfigurationError, "OPENAI_STRATEGY_MAX_INPUT_TOKENS"),
+            ):
+                Settings.from_env({"OPENAI_STRATEGY_MAX_INPUT_TOKENS": value})
 
     def test_strategy_trial_service_has_no_execution_authority(self) -> None:
         settings = Settings.from_env({"STRATEGY_TRIAL_ENABLED": "true"})
