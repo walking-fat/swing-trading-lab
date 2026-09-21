@@ -21,6 +21,8 @@ from uuid import uuid4
 
 STAGES = frozenset(
     {
+        "closed_pre_journal",
+        "closed_post_journal",
         "cycle",
         "identity",
         "emergency",
@@ -46,6 +48,31 @@ STAGES = frozenset(
 )
 REASONS = frozenset(
     {
+        "CLOSED_TIMING_MISSING",
+        "CLOSED_TIMEZONE_INVALID",
+        "CLOSED_MONOTONIC_INVALID",
+        "CLOSED_WALL_ORDER_INVALID",
+        "CLOSED_COLLECTION_WALL_EXPIRED",
+        "CLOSED_COLLECTION_MONOTONIC_EXPIRED",
+        "CLOSED_CONSUME_MONOTONIC_EXPIRED",
+        "CLOSED_COLLECTION_CLOCK_SKEW",
+        "CLOSED_CONSUME_CLOCK_SKEW",
+        "CLOSED_BROKER_CLOCK_AGE_INVALID",
+        "CLOSED_CONSUME_WALL_EXPIRED",
+        "CLOSED_CLOCK_DEADLINE_EXPIRED",
+        "CLOSED_NEXT_OPEN_REACHED",
+        "CLOSED_MONOTONIC_ORDER_INVALID",
+        "CLOSED_LOCAL_STATE_CHANGED",
+        "CLOSED_EMERGENCY_RECHECK_FAILED",
+        "CLOSED_SETUP_MISMATCH",
+        "CLOSED_PLAN_MISMATCH",
+        "CLOSED_ENTRY_MISMATCH",
+        "CLOSED_SYMBOL_MISMATCH",
+        "CLOSED_SNAPSHOT_INCOMPLETE",
+        "CLOSED_SESSION_REOPENED",
+        "CLOSED_SNAPSHOT_CLOCK_INVALID",
+        "CLOSED_NEXT_OPEN_INVALID",
+        "CLOSED_OBSERVATION_NOT_NEW",
         "HTTP_ERROR",
         "CONNECT_TIMEOUT",
         "READ_TIMEOUT",
@@ -88,6 +115,11 @@ REASONS = frozenset(
 )
 METRICS = frozenset(
     {
+        "collection_wall_ms",
+        "consume_age_ms",
+        "after_collection_ms",
+        "clock_age_ms",
+        "clock_skew_ms",
         "http_status",
         "quote_age_ms",
         "trade_age_ms",

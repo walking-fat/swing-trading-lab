@@ -338,26 +338,50 @@ class PaperExitClosedSessionFacts:
         mono_start = self.collection_started_monotonic
         mono_end = self.collection_completed_monotonic
         if start is None or mono_start is None or mono_end is None:
+            diagnostics.event("CLOSED_TIMING_MISSING")
             return False
         completed = self.broker_snapshot.observed_at
         timestamps = (now, start, completed, self.clock_observed_at, self.next_open)
         if any(value.tzinfo is None or value.utcoffset() is None for value in timestamps):
+            diagnostics.event("CLOSED_TIMEZONE_INVALID")
             return False
         if not all(math.isfinite(value) for value in (mono_start, mono_end, monotonic_now)):
+            diagnostics.event("CLOSED_MONOTONIC_INVALID")
             return False
         wall_duration = (completed - start).total_seconds()
         mono_duration = mono_end - mono_start
-        return (
-            start <= completed <= now
-            and 0 <= wall_duration < MAX_EXIT_FACT_AGE.total_seconds()
-            and 0 <= mono_duration < MAX_EXIT_FACT_AGE.total_seconds()
-            and mono_end <= monotonic_now < mono_start + MAX_EXIT_FACT_AGE.total_seconds()
-            and abs(wall_duration - mono_duration) <= 0.1
-            and abs((now - start).total_seconds() - (monotonic_now - mono_start)) <= 0.1
-            and timedelta(0) <= completed - self.clock_observed_at < MAX_EXIT_FACT_AGE
-            and now < min(start + MAX_EXIT_FACT_AGE,
-                          self.clock_observed_at + MAX_EXIT_FACT_AGE, self.next_open)
+        checks = (
+            (start <= completed <= now, "CLOSED_WALL_ORDER_INVALID"),
+            (0 <= wall_duration < MAX_EXIT_FACT_AGE.total_seconds(),
+             "CLOSED_COLLECTION_WALL_EXPIRED"),
+            (0 <= mono_duration < MAX_EXIT_FACT_AGE.total_seconds(),
+             "CLOSED_COLLECTION_MONOTONIC_EXPIRED"),
+            (mono_end <= monotonic_now, "CLOSED_MONOTONIC_ORDER_INVALID"),
+            (monotonic_now < mono_start + MAX_EXIT_FACT_AGE.total_seconds(),
+             "CLOSED_CONSUME_MONOTONIC_EXPIRED"),
+            (abs(wall_duration - mono_duration) <= 0.1, "CLOSED_COLLECTION_CLOCK_SKEW"),
+            (abs((now - start).total_seconds() - (monotonic_now - mono_start)) <= 0.1,
+             "CLOSED_CONSUME_CLOCK_SKEW"),
+            (timedelta(0) <= completed - self.clock_observed_at < MAX_EXIT_FACT_AGE,
+             "CLOSED_BROKER_CLOCK_AGE_INVALID"),
+            (now < start + MAX_EXIT_FACT_AGE, "CLOSED_CONSUME_WALL_EXPIRED"),
+            (now < self.clock_observed_at + MAX_EXIT_FACT_AGE, "CLOSED_CLOCK_DEADLINE_EXPIRED"),
+            (now < self.next_open, "CLOSED_NEXT_OPEN_REACHED"),
         )
+        for passed, reason in checks:
+            if not passed:
+                diagnostics.event(
+                    reason, collection_ms=mono_duration * 1000,
+                    collection_wall_ms=wall_duration * 1000,
+                    consume_age_ms=(monotonic_now - mono_start) * 1000,
+                    after_collection_ms=(monotonic_now - mono_end) * 1000,
+                    clock_age_ms=(now - self.clock_observed_at).total_seconds() * 1000,
+                    clock_skew_ms=((now - start).total_seconds()
+                                   - (monotonic_now - mono_start)) * 1000,
+                    limit_ms=MAX_EXIT_FACT_AGE.total_seconds() * 1000,
+                )
+                return False
+        return True
 
 
 @dataclass(frozen=True, slots=True)
@@ -1213,6 +1237,10 @@ def _run_exit_supervision(
             emergency_clear = callable(recheck) and recheck(plan=work.plan, now=clock()) is True
             closed_codes = _closed_exit_assessment_codes(work, facts, clock())
             if not unchanged or not emergency_clear:
+                with diagnostics.collection(work.plan.symbol):
+                    diagnostics.stage("closed_pre_journal")
+                    diagnostics.event("CLOSED_LOCAL_STATE_CHANGED" if not unchanged
+                                      else "CLOSED_EMERGENCY_RECHECK_FAILED")
                 closed_codes = ("CLOSED_SESSION_LOCAL_STATE_CHANGED",)
             if not closed_codes:
                 closed_codes = application.record_broker_observations(
@@ -1220,7 +1248,9 @@ def _run_exit_supervision(
                     observed_at=facts.broker_snapshot.observed_at,
                 )
                 if not closed_codes:
-                    closed_codes = _closed_exit_assessment_codes(work, facts, clock())
+                    closed_codes = _closed_exit_assessment_codes(
+                        work, facts, clock(), stage="closed_post_journal",
+                    )
             if closed_codes:
                 all_stable = False
                 statuses.append(ExitApplicationStatus.BLOCKED.value)
@@ -1487,25 +1517,39 @@ def _closed_exit_assessment_codes(
     work: PaperExitRecoveryWork,
     facts: PaperExitClosedSessionFacts,
     now: datetime,
+    *, stage: str = "closed_pre_journal",
+) -> tuple[str, ...]:
+    with diagnostics.collection(work.plan.symbol):
+        diagnostics.stage(stage)
+        return _closed_exit_assessment_codes_with_diagnostics(work, facts, now)
+
+
+def _closed_exit_assessment_codes_with_diagnostics(
+    work: PaperExitRecoveryWork,
+    facts: PaperExitClosedSessionFacts,
+    now: datetime,
 ) -> tuple[str, ...]:
     snapshot = facts.broker_snapshot
     if not facts.timing_is_current(now=now, monotonic_now=time.monotonic()):
         return ("CLOSED_SESSION_FACTS_INVALID",)
-    if (
-        facts.setup_key != work.plan.setup_key
-        or facts.plan_decision_hash != work.plan.decision_hash
-        or facts.entry_client_order_id != work.exit.entry_client_order_id
-        or snapshot.symbol != work.plan.symbol
-        or not snapshot.complete
-        or snapshot.regular_session_open
-        or not timedelta(0) <= snapshot.observed_at - facts.clock_observed_at <= MAX_EXIT_FACT_AGE
-        or facts.next_open <= snapshot.observed_at
-        or (
-            work.exit.last_observed_at is not None
-            and snapshot.observed_at <= work.exit.last_observed_at
-        )
-    ):
-        return ("CLOSED_SESSION_FACTS_INVALID",)
+    checks = (
+        (facts.setup_key == work.plan.setup_key, "CLOSED_SETUP_MISMATCH"),
+        (facts.plan_decision_hash == work.plan.decision_hash, "CLOSED_PLAN_MISMATCH"),
+        (facts.entry_client_order_id == work.exit.entry_client_order_id,
+         "CLOSED_ENTRY_MISMATCH"),
+        (snapshot.symbol == work.plan.symbol, "CLOSED_SYMBOL_MISMATCH"),
+        (snapshot.complete, "CLOSED_SNAPSHOT_INCOMPLETE"),
+        (not snapshot.regular_session_open, "CLOSED_SESSION_REOPENED"),
+        (timedelta(0) <= snapshot.observed_at - facts.clock_observed_at <= MAX_EXIT_FACT_AGE,
+         "CLOSED_SNAPSHOT_CLOCK_INVALID"),
+        (facts.next_open > snapshot.observed_at, "CLOSED_NEXT_OPEN_INVALID"),
+        (work.exit.last_observed_at is None
+         or snapshot.observed_at > work.exit.last_observed_at, "CLOSED_OBSERVATION_NOT_NEW"),
+    )
+    for passed, reason in checks:
+        if not passed:
+            diagnostics.event(reason)
+            return ("CLOSED_SESSION_FACTS_INVALID",)
     if (
         work.exit.phase not in {PaperExitPhase.INITIAL_PROTECTION, PaperExitPhase.RUNNER}
         or work.exit.discrepancy_codes

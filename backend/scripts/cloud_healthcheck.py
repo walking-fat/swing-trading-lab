@@ -80,12 +80,39 @@ BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
 # This host parser intentionally has no application-package dependency. These
 # tokens are a versioned wire contract, not strings copied from provider errors.
 DIAGNOSTIC_STAGES = frozenset({
+        "closed_pre_journal",
+        "closed_post_journal",
     "cycle", "identity", "emergency", "orders", "fills", "positions", "clock",
     "closed_session", "calendar", "broker_validation", "slow_facts", "history",
     "events", "market_snapshot", "market_validation", "assembly", "exit_validation",
     "degraded_exit", "account", "order_lookup", "other_read",
 })
 DIAGNOSTIC_REASONS = frozenset({
+        "CLOSED_TIMING_MISSING",
+        "CLOSED_TIMEZONE_INVALID",
+        "CLOSED_MONOTONIC_INVALID",
+        "CLOSED_WALL_ORDER_INVALID",
+        "CLOSED_COLLECTION_WALL_EXPIRED",
+        "CLOSED_COLLECTION_MONOTONIC_EXPIRED",
+        "CLOSED_CONSUME_MONOTONIC_EXPIRED",
+        "CLOSED_COLLECTION_CLOCK_SKEW",
+        "CLOSED_CONSUME_CLOCK_SKEW",
+        "CLOSED_BROKER_CLOCK_AGE_INVALID",
+        "CLOSED_CONSUME_WALL_EXPIRED",
+        "CLOSED_CLOCK_DEADLINE_EXPIRED",
+        "CLOSED_NEXT_OPEN_REACHED",
+        "CLOSED_MONOTONIC_ORDER_INVALID",
+        "CLOSED_LOCAL_STATE_CHANGED",
+        "CLOSED_EMERGENCY_RECHECK_FAILED",
+        "CLOSED_SETUP_MISMATCH",
+        "CLOSED_PLAN_MISMATCH",
+        "CLOSED_ENTRY_MISMATCH",
+        "CLOSED_SYMBOL_MISMATCH",
+        "CLOSED_SNAPSHOT_INCOMPLETE",
+        "CLOSED_SESSION_REOPENED",
+        "CLOSED_SNAPSHOT_CLOCK_INVALID",
+        "CLOSED_NEXT_OPEN_INVALID",
+        "CLOSED_OBSERVATION_NOT_NEW",
     "HTTP_ERROR", "CONNECT_TIMEOUT", "READ_TIMEOUT", "WRITE_TIMEOUT", "POOL_TIMEOUT",
     "TRANSPORT_ERROR", "INVALID_RESPONSE", "PROVIDER_ERROR", "VALIDATION_FAILED",
     "FACTS_UNAVAILABLE", "SLOW_OPERATION", "COLLECTION_COMPLETE", "CYCLE_COMPLETE",
@@ -99,6 +126,11 @@ DIAGNOSTIC_REASONS = frozenset({
     "DEGRADATION_OBSERVATION_INVALID", "DEGRADATION_EXPIRED", "DEGRADATION_BROKER_INVALID",
 })
 DIAGNOSTIC_NUMBERS = frozenset({
+        "collection_wall_ms",
+        "consume_age_ms",
+        "after_collection_ms",
+        "clock_age_ms",
+        "clock_skew_ms",
     "http_status", "quote_age_ms", "trade_age_ms", "last_full_age_ms", "spread_bps", "limit_ms",
     "collection_ms", "cycle_age_ms", "assembly_limit_ms", "dropped_records",
 })

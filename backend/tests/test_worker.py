@@ -1130,8 +1130,9 @@ def test_module_entrypoint_uses_canonical_closed_fact_identity(
     "wall_jump", "nonfinite", "clock_expired", "pending_mutation", "emergency_mutation",
     "journal_delay",
 ])
+@pytest.mark.parametrize("emit_fails", [False, True])
 def test_closed_proof_uses_per_holding_lifetime_and_current_local_state(
-    monkeypatch: pytest.MonkeyPatch, failure: str | None,
+    monkeypatch: pytest.MonkeyPatch, failure: str | None, emit_fails: bool,
 ) -> None:
     # Sept 15 reproducer: prior holdings took 4.638231s; this collection 364.818ms.
     events: list[str] = []
@@ -1198,14 +1199,56 @@ def test_closed_proof_uses_per_holding_lifetime_and_current_local_state(
         monkeypatch.setattr(runtime.exit_application_workflow,
                             "record_broker_observations", delayed_journal)
     monkeypatch.setattr(worker_module.time, "monotonic", lambda: current[1])
-    report = run_worker_cycle(
-        settings=_settings(provider=True, paper=True), factory=FakeFactory(paper=runtime),
-        now=NOW, clock=lambda: current[0],
-    )
+    lines = []
+
+    def emit(line: str) -> None:
+        lines.append(line)
+        if emit_fails:
+            raise OSError("logging destination unavailable")
+
+    with worker_module.diagnostics.cycle(emit):
+        report = run_worker_cycle(
+            settings=_settings(provider=True, paper=True), factory=FakeFactory(paper=runtime),
+            now=NOW, clock=lambda: current[0],
+        )
     assert not report.submission_attempted
     assert "exit-apply" not in events and "exit-recover" not in events
     expected_status = WorkerCycleStatus.IDLE if failure is None else WorkerCycleStatus.BLOCKED
     assert report.status == expected_status
+
+    expected_reason = {
+        "legacy": "CLOSED_TIMING_MISSING",
+        "slow": "CLOSED_COLLECTION_WALL_EXPIRED",
+        "expired": "CLOSED_CONSUME_MONOTONIC_EXPIRED",
+        "open": "CLOSED_NEXT_OPEN_REACHED",
+        "future": "CLOSED_MONOTONIC_ORDER_INVALID",
+        "backward": "CLOSED_WALL_ORDER_INVALID",
+        "wall_jump": "CLOSED_CONSUME_CLOCK_SKEW",
+        "nonfinite": "CLOSED_MONOTONIC_INVALID",
+        "clock_expired": "CLOSED_BROKER_CLOCK_AGE_INVALID",
+        "pending_mutation": "CLOSED_LOCAL_STATE_CHANGED",
+        "emergency_mutation": "CLOSED_EMERGENCY_RECHECK_FAILED",
+        "journal_delay": "CLOSED_CONSUME_MONOTONIC_EXPIRED",
+    }.get(failure)
+    records = [json.loads(line) for line in lines]
+    failures = [r for r in records if r.get("reason", "").startswith("CLOSED_")]
+    if expected_reason is None:
+        assert failures == []
+    else:
+        assert len(failures) == 1
+        diagnostic = failures[0]
+        assert diagnostic["reason"] == expected_reason
+        assert diagnostic["symbol"] == work.plan.symbol
+        assert diagnostic["stage"] == (
+            "closed_post_journal" if failure == "journal_delay" else "closed_pre_journal"
+        )
+        if failure == "journal_delay":
+            assert diagnostic["consume_age_ms"] == 5000
+            assert diagnostic["collection_ms"] == pytest.approx(364.818)
+            assert diagnostic["after_collection_ms"] == pytest.approx(4635.182)
+        from scripts.cloud_healthcheck import sanitize_execution_diagnostic
+
+        assert sanitize_execution_diagnostic(diagnostic) is not None
 
 
 def test_exit_supervision_accepts_facts_received_after_cycle_start() -> None:
@@ -1859,3 +1902,48 @@ def test_unsent_recovery_waits_for_other_exit_protection(condition, lookup_only)
         assert report.submission_attempted == (condition == "stable" and not lookup_only)
         if condition != "stable" and not lookup_only:
             assert "OTHER_EXIT_REQUIRES_ATTENTION" in report.reason_codes
+
+
+@pytest.mark.parametrize("failure,reason", [
+    ("plan", "CLOSED_PLAN_MISMATCH"),
+    ("entry", "CLOSED_ENTRY_MISMATCH"),
+    ("symbol", "CLOSED_SYMBOL_MISMATCH"),
+    ("incomplete", "CLOSED_SNAPSHOT_INCOMPLETE"),
+    ("session", "CLOSED_SESSION_REOPENED"),
+    ("observation", "CLOSED_OBSERVATION_NOT_NEW"),
+])
+def test_closed_identity_failure_logs_predicate_without_identifiers(monkeypatch, failure, reason):
+    work = _stable_exit_work(_plan())
+    facts = PaperExitClosedSessionFacts(
+        setup_key=work.plan.setup_key, plan_decision_hash=work.plan.decision_hash,
+        entry_client_order_id=work.exit.entry_client_order_id,
+        broker_snapshot=replace(_exit_facts(work).broker_snapshot, regular_session_open=False),
+        clock_observed_at=NOW, next_open=NOW + timedelta(hours=20),
+        entry_fills=work.exit.frozen_entry_fills,
+        confirmed_protective_quantity=work.plan.quantity,
+        confirmed_stop=work.plan.initial_stop, emergency_exit_required=False,
+        collection_started_at=NOW, collection_started_monotonic=100,
+        collection_completed_monotonic=100,
+    )
+    if failure == "plan":
+        facts = replace(facts, plan_decision_hash="private-plan-identity")
+    elif failure == "entry":
+        facts = replace(facts, entry_client_order_id="private-order-identity")
+    elif failure == "symbol":
+        facts = replace(facts, broker_snapshot=replace(facts.broker_snapshot, symbol="OTHER"))
+    elif failure == "incomplete":
+        facts = replace(facts, broker_snapshot=replace(facts.broker_snapshot, complete=False))
+    elif failure == "session":
+        facts = replace(facts, broker_snapshot=replace(facts.broker_snapshot,
+                                                     regular_session_open=True))
+    else:
+        work = replace(work, transition=PaperExitTransition(
+            replace(work.exit, last_observed_at=NOW)))
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: 100)
+    lines = []
+    with worker_module.diagnostics.cycle(lines.append):
+        result = worker_module._closed_exit_assessment_codes(work, facts, NOW)
+    assert result == ("CLOSED_SESSION_FACTS_INVALID",)
+    failures = [r for line in lines if (r := json.loads(line)).get("reason") == reason]
+    assert len(failures) == 1 and failures[0]["stage"] == "closed_pre_journal"
+    assert "private-" not in "".join(lines)
