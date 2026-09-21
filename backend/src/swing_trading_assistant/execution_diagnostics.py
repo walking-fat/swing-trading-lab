@@ -44,6 +44,13 @@ STAGES = frozenset(
         "account",
         "order_lookup",
         "other_read",
+        "cycle_exit_supervision",
+        "cycle_entry_preflight",
+        "cycle_entry_recovery",
+        "cycle_post_recovery_preflight",
+        "cycle_research_observation",
+        "cycle_entry_claim",
+        "cycle_entry_execution",
     }
 )
 REASONS = frozenset(
@@ -86,6 +93,7 @@ REASONS = frozenset(
         "SLOW_OPERATION",
         "COLLECTION_COMPLETE",
         "CYCLE_COMPLETE",
+        "PHASE_COMPLETE",
         "IDENTITY_INVALID",
         "EMERGENCY_UNAVAILABLE",
         "FILL_HISTORY_INVALID",
@@ -216,6 +224,36 @@ def stage(name: str) -> None:
     context = _current.get()
     if context is not None and name in STAGES:
         context.stage, context.stage_started = name, time.monotonic()
+
+
+@contextmanager
+def worker_phases() -> Iterator[Callable[[str], None]]:
+    """Time local phases without moving work or changing execution authority.
+
+    Child contexts preserve provider stages and rejection state. Records remain
+    buffered until cycle completion, including early returns and raised errors.
+    """
+    name: str | None = None
+    started: float | None = None
+
+    def advance(next_name: str) -> None:
+        nonlocal name, started
+        try:
+            ended = time.monotonic()
+            if name is not None and started is not None:
+                with collection("PORTFOLIO"):
+                    stage(name)
+                    event("PHASE_COMPLETE", elapsed_ms=(ended - started) * 1000,
+                          provider="local")
+            name = next_name if next_name in STAGES else None
+            started = ended
+        except Exception:
+            name, started = None, None
+
+    try:
+        yield advance
+    finally:
+        advance("")
 
 
 def reject(reason: str, **metrics: float | None) -> None:

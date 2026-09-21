@@ -80,6 +80,9 @@ BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
 # This host parser intentionally has no application-package dependency. These
 # tokens are a versioned wire contract, not strings copied from provider errors.
 DIAGNOSTIC_STAGES = frozenset({
+    "cycle_exit_supervision", "cycle_entry_preflight", "cycle_entry_recovery",
+    "cycle_post_recovery_preflight", "cycle_research_observation",
+    "cycle_entry_claim", "cycle_entry_execution",
         "closed_pre_journal",
         "closed_post_journal",
     "cycle", "identity", "emergency", "orders", "fills", "positions", "clock",
@@ -88,6 +91,7 @@ DIAGNOSTIC_STAGES = frozenset({
     "degraded_exit", "account", "order_lookup", "other_read",
 })
 DIAGNOSTIC_REASONS = frozenset({
+    "PHASE_COMPLETE",
         "CLOSED_TIMING_MISSING",
         "CLOSED_TIMEZONE_INVALID",
         "CLOSED_MONOTONIC_INVALID",

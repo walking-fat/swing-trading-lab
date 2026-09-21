@@ -702,7 +702,10 @@ def run_worker_cycle(
             order_submission_enabled=settings.paper_order_submission_enabled,
         )
         try:
-            report = _run_paper_cycle(runtime, settings, now, clock or (lambda: datetime.now(UTC)))
+            with diagnostics.worker_phases() as phase:
+                report = _run_paper_cycle(
+                    runtime, settings, now, clock or (lambda: datetime.now(UTC)), phase=phase,
+                )
             if runtime.diagnostic_reason_codes is not None:
                 report = replace(
                     report,
@@ -767,6 +770,7 @@ def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> W
 def _run_paper_cycle(
     runtime: PaperWorkerRuntime, settings: Settings, now: datetime,
     clock: Callable[[], datetime],
+    *, phase: Callable[[str], None] = lambda _name: None,
 ) -> WorkerCycleReport:
     if not runtime.safety.safe_for_recovery:
         return _report(
@@ -792,6 +796,7 @@ def _run_paper_cycle(
             ("EXIT_RECOVERY_RUNTIME_MISSING",),
         )
 
+    phase("cycle_exit_supervision")
     exit_result = _run_exit_supervision(
         recovery=runtime.exit_recovery,
         observations=runtime.exit_observations,
@@ -800,6 +805,7 @@ def _run_paper_cycle(
         now=now,
         clock=clock,
     )
+    phase("cycle_entry_preflight")
     try:
         preflight = runtime.preflight.run_preflight(now=now)
     except Exception:
@@ -814,6 +820,7 @@ def _run_paper_cycle(
     gates = _execution_gates(settings, preflight)
     approval = ExecutionApproval(ApprovalStatus.NOT_REQUIRED)
 
+    phase("cycle_entry_recovery")
     recovery = runtime.recovery.recoverable_work(now=now)
     recovered_entry_items = recovery.work_items
     for work in recovered_entry_items:
@@ -945,6 +952,7 @@ def _run_paper_cycle(
                 ),
                 exit_result,
             )
+        phase("cycle_post_recovery_preflight")
         try:
             preflight = runtime.preflight.run_preflight(now=now)
         except Exception:
@@ -962,7 +970,9 @@ def _run_paper_cycle(
             )
         gates = _execution_gates(settings, preflight)
 
+    phase("cycle_research_observation")
     _observe_shadow(runtime=runtime, preflight=preflight, now=now)
+    phase("cycle_entry_claim")
 
     if not exit_result.stable:
         return _with_exit_result(
@@ -1049,6 +1059,7 @@ def _run_paper_cycle(
             ),
             exit_result,
         )
+    phase("cycle_entry_execution")
     runtime.exit_initializer.initialize_exit(
         plan=claimed.plan,
         exit=new_paper_exit(claimed.plan),
