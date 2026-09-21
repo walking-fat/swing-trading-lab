@@ -2,7 +2,7 @@
 
 import hashlib
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from uuid import uuid4
 
 import pytest
@@ -146,9 +146,10 @@ def test_unchanged_content_preserves_earliest_known_time(factory):
         repository.complete(attempt_id=identity, payload=_payload(observed, event=event))
         with factory() as session:
             report = _read(session, version, now.date(), now, datetime.now(UTC))
-            assert report["events"][0]["first_observed_at"] == (
-                now + timedelta(minutes=offset)
-            ).isoformat()
+            assert (
+                report["events"][0]["first_observed_at"]
+                == (now + timedelta(minutes=offset)).isoformat()
+            )
 
 
 def test_unauthorized_massive_stays_disabled_on_later_session(factory):
@@ -262,3 +263,103 @@ def test_price_path_has_fixed_adjustment_basis_and_no_future_revision(factory):
             _price_path(session, symbol="PORTFOLIO", anchor=anchor, as_of=now)["status"]
             == "UNASSESSABLE"
         )
+
+
+def test_followup_reserves_mature_reports_under_daily_cadence(factory):
+    days = tuple(date(2026, 9, day) for day in (1, 2, 3, 4, 8, 9, 10, 11, 14, 15, 16, 17))
+    asof = datetime(2026, 9, 11, 22, tzinfo=UTC)
+    known = datetime(2026, 8, 31, tzinfo=UTC)
+    instrument = uuid4()
+    identifiers = [uuid4() for _ in range(7)]
+    with factory.begin() as session:
+        session.execute(
+            text(
+                "CREATE TEMP TABLE advisor_reports(id uuid,signal_session date,"
+                "strategy_id text,strategy_version text,created_at timestamptz,report jsonb) "
+                "ON COMMIT DROP"
+            )
+        )
+        session.execute(
+            text(
+                "CREATE TEMP TABLE market_sessions(session_date date,open_at timestamptz,"
+                "close_at timestamptz,ingested_at timestamptz) ON COMMIT DROP"
+            )
+        )
+        session.execute(text("CREATE TEMP TABLE instruments(id uuid,symbol text) ON COMMIT DROP"))
+        session.execute(
+            text(
+                "CREATE TEMP TABLE daily_bars(instrument_id uuid,session_date date,"
+                "provider text,adjustment_basis text,open numeric,close numeric,"
+                "high numeric,low numeric,ingested_at timestamptz,raw_content_hash text,"
+                "quality_status text,is_complete bool) "
+                "ON COMMIT DROP"
+            )
+        )
+        session.execute(
+            text(
+                "CREATE TEMP TABLE daily_bar_revisions(instrument_id uuid,"
+                "session_date date,provider text,adjustment_basis text,open numeric,close numeric,"
+                "high numeric,low numeric,observed_at timestamptz,raw_content_hash text) "
+                "ON COMMIT DROP"
+            )
+        )
+        session.execute(text("INSERT INTO instruments VALUES (:id,'XYZ')"), {"id": instrument})
+        for index, day in enumerate(days):
+            opened = datetime.combine(day, datetime.min.time(), tzinfo=UTC) + timedelta(hours=13)
+            closed = opened + timedelta(hours=7)
+            session.execute(
+                text("INSERT INTO market_sessions VALUES (:day,:open,:close,:known)"),
+                {"day": day, "open": opened, "close": closed, "known": known},
+            )
+            session.execute(
+                text(
+                    "INSERT INTO daily_bars VALUES (:id,:day,'massive',"
+                    "'split-adjusted-dividend-unadjusted',100,:close,120,90,:known,:hash,'VALID',true)"
+                ),
+                {
+                    "id": instrument,
+                    "day": day,
+                    "close": 101 + index,
+                    "known": closed,
+                    "hash": hashlib.sha256(str(day).encode()).hexdigest(),
+                },
+            )
+            if index < 7:
+                published = closed + timedelta(minutes=10)
+                session.execute(
+                    text(
+                        "INSERT INTO advisor_reports VALUES "
+                        "(:id,:day,'test','daily-maturity',:at,CAST(:report AS jsonb))"
+                    ),
+                    {
+                        "id": identifiers[index],
+                        "day": day,
+                        "at": published,
+                        "report": _json(
+                            {
+                                "event_assessment_published_at": published.isoformat(),
+                                "event_analysis": {
+                                    "assessments": [
+                                        {
+                                            "symbol": "XYZ",
+                                            "horizon_sessions": 5,
+                                            "interpretation": "Saved bounded hypothesis",
+                                        }
+                                    ]
+                                },
+                            }
+                        ),
+                    },
+                )
+        report = _read(session, "daily-maturity", asof.date(), asof, asof)
+        priors = report["prior_assessments"]
+        # Latest three daily reports are all immature. Reserve two slots for the
+        # most recent genuinely mature checkpoints, plus the latest pending one.
+        assert [item["report_id"] for item in priors] == [
+            str(identifiers[2]),
+            str(identifiers[1]),
+            str(identifiers[6]),
+        ]
+        paths = [item["assessments"][0]["subsequent_price_path"] for item in priors]
+        assert [path["status"] for path in paths] == ["COMPLETE", "COMPLETE", "INCOMPLETE"]
+        assert len(priors) == 3

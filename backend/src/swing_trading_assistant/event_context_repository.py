@@ -422,12 +422,23 @@ def collect_event_context(
             )
     reports = session.execute(
         text(
-            "SELECT id,signal_session,created_at,"
+            "WITH prior AS (SELECT id,signal_session,created_at,"
             "report->>'event_assessment_published_at' AS published_at,report->'event_analysis' "
-            "AS analysis FROM advisor_reports "
+            "AS analysis, COALESCE(CAST(report->>'event_assessment_published_at' AS timestamptz),"
+            "created_at) AS forecast_anchor FROM advisor_reports "
             "WHERE strategy_id=:strategy AND strategy_version=:version "
             "AND created_at<=:asof AND created_at>=:since AND signal_session<:day "
-            "AND report ? 'event_analysis' ORDER BY created_at DESC LIMIT 3"
+            "AND report ? 'event_analysis'), eligible AS ("
+            "SELECT prior.*, (checkpoint.expected_count=5 AND checkpoint.ends_at<=:asof) "
+            "AS matured FROM prior JOIN LATERAL ("
+            "SELECT count(*) AS expected_count,max(expected.close_at) AS ends_at FROM ("
+            "SELECT close_at FROM market_sessions WHERE open_at>prior.forecast_anchor "
+            "AND ingested_at<=:asof ORDER BY session_date LIMIT 5) expected) checkpoint ON true "
+            "WHERE prior.forecast_anchor<=:asof), ranked AS ("
+            "SELECT eligible.*,row_number() OVER (PARTITION BY matured "
+            "ORDER BY created_at DESC,id DESC) AS cohort_rank FROM eligible) "
+            "SELECT * FROM ranked WHERE (matured AND cohort_rank<=2) "
+            "OR (NOT matured AND cohort_rank<=1) ORDER BY matured DESC,created_at DESC LIMIT 3"
         ),
         {
             "strategy": strategy_id,

@@ -318,11 +318,14 @@ class OpenAIAdvisorClient:
 
     def analyze(self, source: AdvisorInput) -> AdvisorReport:
         from swing_trading_assistant.event_analysis import EVENT_ANALYSIS_SCHEMA, EVENT_INSTRUCTIONS
+        from swing_trading_assistant.event_input import compact_event_input
 
         expected_session = source.signal_session.isoformat()
         expected_as_of = source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
         weekly = isinstance(source.facts.get("weekly_review"), Mapping)
         events = isinstance(source.facts.get("event_context"), Mapping)
+        input_limit = 10_000 if weekly else 16_000
+        prompt_facts, validation_facts = compact_event_input(source.facts, weekly=weekly)
         if weekly:
             cadence = source.facts["weekly_review"].get("cadence", {})
             if cadence.get("status") == "UNAVAILABLE":
@@ -345,7 +348,7 @@ class OpenAIAdvisorClient:
             "reasoning": {"effort": self._reasoning_effort},
             "instructions": (BOUNDARY_INSTRUCTIONS + (WEEKLY_INSTRUCTIONS if weekly else "")
                              + (EVENT_INSTRUCTIONS if events else "")),
-            "input": json.dumps(source.facts, sort_keys=True, separators=(",", ":")),
+            "input": json.dumps(prompt_facts, sort_keys=True, separators=(",", ":")),
             "text": {
                 "format": {
                     "type": "json_schema",
@@ -371,7 +374,7 @@ class OpenAIAdvisorClient:
                     logical_key=(f"{'weekly' if weekly else 'daily'}-advisor:"
                                  f"{source.signal_session}:"
                                  f"{source.strategy_id}:{source.strategy_version}"),
-                    payload=payload, limit=10_000, client=self._client,
+                    payload=payload, limit=input_limit, client=self._client,
                 )
             except InputBudgetError as error:
                 return _weekly_fallback_report(source, error.reason_code)
@@ -391,7 +394,7 @@ class OpenAIAdvisorClient:
         report = _validated_report(
             value,
             body=body,
-            facts=source.facts,
+            facts=validation_facts,
             expected_session=expected_session,
             expected_as_of=expected_as_of,
         )
@@ -402,8 +405,9 @@ class OpenAIAdvisorClient:
                 "counted_input_tokens": counted_tokens,
                 "returned_input_tokens": report.input_tokens,
                 "usage_minus_count": report.input_tokens - counted_tokens,
-                "hard_limit": 10_000,
+                "hard_limit": input_limit,
                 "count_request_cost": "UNKNOWN",
+                "event_compaction": prompt_facts.get("event_context", {}).get("compaction"),
             })
         return report
 
@@ -1986,7 +1990,8 @@ def _weekly_fallback_report(source: AdvisorInput, reason: str) -> AdvisorReport:
         weekly_critique=(fallback_critique(reason, source.facts)
                         if isinstance(source.facts.get("weekly_review"), Mapping) else None),
         event_analysis=_event_analysis_or_fallback(None, source.facts.get("event_context")),
-        input_budget={"status": reason, "hard_limit": 10_000,
+        input_budget={"status": reason, "hard_limit": (
+            10_000 if isinstance(source.facts.get("weekly_review"), Mapping) else 16_000),
                       "generation_requests": 0, "count_request_cost": "UNKNOWN"},
     )
 
