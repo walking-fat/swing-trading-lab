@@ -750,8 +750,12 @@ class ChampionPlanOnlyRunner:
                     if massive is not None:
                         massive.close()
                 finally:
-                    if self._cancellation_study is not None:
-                        self._cancellation_study.close()
+                    try:
+                        if self._cancellation_study is not None:
+                            self._cancellation_study.close()
+                    finally:
+                        if self._event_context is not None:
+                            self._event_context.close()
 
     def _collect_event_context(self, signal_session: date, release: StrategyRelease) -> None:
         if self._event_context is not None and self._settings.event_context_enabled:

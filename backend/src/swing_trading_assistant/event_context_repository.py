@@ -12,6 +12,7 @@ from typing import Any, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from sqlalchemy import text
+from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,6 +44,11 @@ def _datetime(value: object) -> datetime:
 class PostgresEventContextRepository:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
+
+    def close(self) -> None:
+        bind = self._factory.kw.get("bind")
+        if isinstance(bind, Engine):
+            bind.dispose()
 
     def reserve(
         self, *, signal_session: date, strategy_id: str, strategy_version: str, now: datetime
@@ -263,6 +269,9 @@ class EventContextPlanner:
         self.repository = repository
         self.client = client
         self.clock = clock
+
+    def close(self) -> None:
+        self.repository.close()
 
     def collect(self, *, signal_session: date, strategy_id: str, strategy_version: str) -> None:
         # Optional collection cannot change publication or health. A committed
