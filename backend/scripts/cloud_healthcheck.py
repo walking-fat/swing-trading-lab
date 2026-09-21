@@ -315,6 +315,8 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
         allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
         and report.get("degraded_exit_symbols", []) == []
         and report.get("protected_exit_assessment") is None
+        and report.get("capability_assessment") is None
+        and report.get("required_exit_actions", []) == []
         and isinstance(report.get("exit_application_statuses", []), list)
         and all(value == "APPLIED" for value in report.get("exit_application_statuses", []))
         and _exit_report_shape_valid(report)
@@ -407,6 +409,90 @@ def _worker_degradation(report: Mapping[str, Any]) -> dict[str, Any] | None:
             "basis": "ADR0027_AS_OF_CYCLE"}
 
 
+def _capability_assessment(value: object, *, now: datetime) -> dict[str, Any] | None:
+    """Validate completed-cycle reporting evidence; never executable authority."""
+    if not isinstance(value, dict) or set(value) != {
+        "schema_version", "classification", "classification_as_of", "reporting_valid_until",
+        "exposure_symbols", "holdings", "reconciliation_status", "new_entry_authorized",
+    }:
+        return None
+    if (type(value["schema_version"]) is not int or value["schema_version"] != 1
+            or value["classification"] != "PROTECTED_DATA_LIMITED"
+            or value["reconciliation_status"] != "CLEAR"
+            or value["new_entry_authorized"] is not False
+            or not _safe_symbols(value["exposure_symbols"])):
+        return None
+    completed = _utc_timestamp(value["classification_as_of"])
+    deadline = _utc_timestamp(value["reporting_valid_until"])
+    if (completed is None or deadline is None or now.tzinfo is None
+            or not completed <= now < deadline
+            or not timedelta(0) < deadline - completed <= timedelta(minutes=2)):
+        return None
+    holdings = value["holdings"]
+    if not isinstance(holdings, list) or len(holdings) != len(value["exposure_symbols"]):
+        return None
+    symbols: list[str] = []
+    limited = False
+    for holding in holdings:
+        if not isinstance(holding, dict) or set(holding) != {
+            "symbol", "phase", "protection_verified_at", "protection_identity_hash",
+            "last_full_observed_at", "missing_observation_since", "unavailable_actions", "coverage",
+        }:
+            return None
+        symbol = holding["symbol"]
+        if not _safe_symbols([symbol]) or symbol in symbols:
+            return None
+        symbols.append(symbol)
+        phase = holding["phase"]
+        identity = holding["protection_identity_hash"]
+        if (phase not in ("INITIAL_PROTECTION", "RUNNER")
+                or holding["coverage"] != "VERIFIED_AT_OBSERVATION"
+                or not isinstance(identity, str)
+                or re.fullmatch(r"[0-9a-f]{64}", identity) is None):
+            return None
+        verified = _utc_timestamp(holding["protection_verified_at"])
+        full = _utc_timestamp(holding["last_full_observed_at"])
+        if (verified is None or full is None or not full <= verified <= completed
+                or completed - verified > timedelta(minutes=2)):
+            return None
+        actions = holding["unavailable_actions"]
+        expected = ["TARGET_EVALUATION" if phase == "INITIAL_PROTECTION"
+                    else "RUNNER_STOP_EVALUATION", "TRADE_THRESHOLD_HISTORY"]
+        if actions == expected:
+            if _utc_timestamp(holding["missing_observation_since"]) != full:
+                return None
+            limited = True
+        elif actions != [] or holding["missing_observation_since"] is not None or full != verified:
+            return None
+    return value if limited and set(symbols) == set(value["exposure_symbols"]) else None
+
+
+def _worker_capability(report: Mapping[str, Any], *, now: datetime) -> dict[str, Any] | None:
+    proof = _capability_assessment(report.get("capability_assessment"), now=now)
+    if proof is None or not _worker_heartbeat_current(report):
+        return None
+    reasons = report["reason_codes"]
+    statuses = report.get("exit_application_statuses")
+    states = report.get("exit_states")
+    if (report.get("status") != "BLOCKED" or report.get("submission_attempted") is not False
+            or report.get("claimed_new_intent") is not False
+            or report.get("required_exit_actions", []) != []
+            or len(reasons) != len(set(reasons)) or "PROTECTED_DATA_LIMITED" not in reasons
+            or not set(reasons) <= {"PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE"}
+            or not _exit_report_shape_valid(report)
+            or not isinstance(statuses, list) or not isinstance(states, list)
+            or len(statuses) != len(proof["holdings"])):
+        return None
+    for holding, state, status in zip(proof["holdings"], states, statuses, strict=True):
+        if state != holding["phase"] or status not in ("APPLIED", "DEGRADED", "DATA_LIMITED"):
+            return None
+        if bool(holding["unavailable_actions"]) != (status in ("DEGRADED", "DATA_LIMITED")):
+            return None
+        if status == "DEGRADED" and state != "INITIAL_PROTECTION":
+            return None
+    return proof
+
+
 def _planner_coverage_degraded(report: Mapping[str, Any] | None) -> bool:
     if report is None:
         return False
@@ -423,7 +509,9 @@ def _planner_coverage_degraded(report: Mapping[str, Any] | None) -> bool:
     )
 
 
-def validate_degraded_health_report(report: Mapping[str, Any]) -> bool:
+def validate_degraded_health_report(
+    report: Mapping[str, Any], *, now: datetime | None = None,
+) -> bool:
     """Only explicitly validated execution or completed-planner coverage warnings."""
     checks = report.get("checks")
     limitation = report.get("worker_degradation")
@@ -447,6 +535,13 @@ def validate_degraded_health_report(report: Mapping[str, Any]) -> bool:
                     and checks.get("worker_execution_health") is True
                     and checks.get("worker_running") is True
                     and checks.get("worker_heartbeat") is True and limitation is None)
+    if report.get("worker_execution_status") == "PROTECTED_DATA_LIMITED":
+        return bool(
+            checks.get("worker_running") is True and checks.get("worker_heartbeat") is True
+            and limitation is None
+            and _capability_assessment(report.get("capability_assessment"),
+                                       now=now or datetime.now(UTC)) is not None
+        )
     return bool(
         report.get("worker_execution_status") == "DEGRADED"
         and checks.get("worker_running") is True and checks.get("worker_heartbeat") is True
@@ -533,6 +628,7 @@ FAILURE_SUMMARY_REASONS = frozenset({
     "PROTECTED_EXIT_DEGRADATION_INVALID", "PROTECTED_EXIT_DEGRADATION_EXPIRED",
     "PROTECTED_EXIT_TRADE_STALE", "ENTRY_PREFLIGHT_FAILED", "MARKET_SESSION_CLOSED",
     "RECONCILIATION_NOT_CLEAR", "BOOTSTRAP_NOT_CLEAR",
+    "EXIT_REQUIRED_BLOCKED", "EXIT_REQUIRED_EVIDENCE_INVALID", "PROTECTED_DATA_LIMITED",
     "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN", "EXISTING_INTENTS_RECOVERED",
 })
 
@@ -551,7 +647,9 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
             for code in reasons[:20]
         ] if isinstance(reasons, list) else [],
         "exit_application_statuses": [
-            value if isinstance(value, str) and value in {"APPLIED", "BLOCKED", "DEGRADED"}
+            value if isinstance(value, str) and value in {
+                "APPLIED", "BLOCKED", "DEGRADED", "DATA_LIMITED",
+            }
             else "UNKNOWN" for value in statuses[:24]
         ] if isinstance(statuses, list) else [],
         "exit_report_shape_valid": _exit_report_shape_valid(report),
@@ -577,6 +675,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     worker_failures: list[dict[str, Any]] = []
     worker_failure_count = 0
     degradation: dict[str, Any] | None = None
+    capability: dict[str, Any] | None = None
+    capability_history: list[dict[str, str]] = []
     planner_coverage_status = "UNKNOWN"
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
@@ -621,7 +721,40 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
                         value["observed_at"].replace("Z", "+00:00")
                     )
                 ) <= timedelta(minutes=2) else None for value in limitations]
-                if all(_runtime_report_healthy(role, value) or limitation is not None
+                # Historical noncritical evidence is judged at its own cycle time.
+                # Its expired display lifetime must not create a new critical incident.
+                capabilities = []
+                for value in reports:
+                    raw = value.get("capability_assessment")
+                    as_of = _utc_timestamp(raw.get("classification_as_of")) if isinstance(
+                        raw, dict
+                    ) else None
+                    capabilities.append(_worker_capability(value, now=as_of) if (
+                        as_of is not None and timedelta(0) <= completed_at - as_of
+                        <= timedelta(minutes=2)
+                    ) else None)
+                noncritical_history = all(
+                    _runtime_report_healthy(role, value)
+                    or limitation is not None or proof is not None
+                    for value, limitation, proof in zip(
+                        reports, limitations, capabilities, strict=True
+                    )
+                )
+                latest_capability = _worker_capability(reports[-1], now=completed_at)
+                if noncritical_history and latest_capability is not None:
+                    execution_status = "PROTECTED_DATA_LIMITED"
+                    capability = latest_capability
+                elif (noncritical_history and any(proof is not None for proof in capabilities)
+                      and _runtime_report_healthy(role, reports[-1])):
+                    # Current FULL stands on its own report; the alert state machine
+                    # still requires five continuous healthy minutes for recovery.
+                    execution_status = "FULL"
+                    checks["worker_execution_health"] = True
+                    capability_history = [{
+                        "classification": proof["classification"],
+                        "classification_as_of": proof["classification_as_of"],
+                    } for proof in capabilities if proof is not None]
+                elif all(_runtime_report_healthy(role, value) or limitation is not None
                        for value, limitation in zip(reports, limitations, strict=True)):
                     accepted = [value for value in limitations if value is not None]
                     if accepted:
@@ -656,7 +789,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
 
     failed = sorted(name for name, passed in checks.items() if not passed)
     warning_checks = []
-    if execution_status == "DEGRADED":
+    if execution_status in {"DEGRADED", "PROTECTED_DATA_LIMITED"}:
         warning_checks.append("worker_execution_health")
     if planner_coverage_status == "UNAVAILABLE_NOMINATIONS":
         warning_checks.append("planner_coverage")
@@ -667,6 +800,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "failed": failed,
         "worker_execution_status": execution_status,
         "worker_degradation": degradation,
+        "capability_assessment": capability,
+        "worker_capability_history": capability_history,
         "warnings": sorted(warning_checks) if warning else [],
         "planner_coverage_status": planner_coverage_status,
         "execution_diagnostics": diagnostics,

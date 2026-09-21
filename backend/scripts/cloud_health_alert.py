@@ -93,7 +93,7 @@ def decide_alert(
 ) -> tuple[AlertDecision | None, HealthAlertState]:
     """Keep incident severity separate from a completed cycle's capability."""
     observed_at = _utc_text(now)
-    status = _validated_status(report)
+    status = _validated_status(report, now=now)
     failed = _failed_checks(report)
     if status != "unhealthy":
         return _noncritical_alert(report, previous, status=status, now=now)
@@ -139,7 +139,7 @@ def decide_alert(
     return decision, current
 
 
-def _validated_status(report: Mapping[str, Any]) -> str:
+def _validated_status(report: Mapping[str, Any], *, now: datetime | None = None) -> str:
     status = report.get("status")
     if not isinstance(status, str) or status not in {"healthy", "degraded", "unhealthy"}:
         raise ValueError("Health report status is invalid.")
@@ -152,11 +152,12 @@ def _validated_status(report: Mapping[str, Any]) -> str:
     if status == "healthy" and (
         report.get("worker_execution_status", "FULL") != "FULL"
         or report.get("warnings", []) != []
+        or report.get("capability_assessment") is not None
     ):
         raise ValueError("Healthy report contradicts its execution classification.")
     if status == "unhealthy" and not failed:
         raise ValueError("Unhealthy report must identify at least one failed check.")
-    if status == "degraded" and not validate_degraded_health_report(report):
+    if status == "degraded" and not validate_degraded_health_report(report, now=now):
         raise ValueError("Degraded report lacks validated bounded protection evidence.")
     return str(status)
 
@@ -200,9 +201,48 @@ def _degraded_decision(
     report: Mapping[str, Any], *, now: datetime, cleared: bool = False,
     critical_failed: tuple[str, ...] = (),
 ) -> AlertDecision:
+    if (report.get("worker_execution_status") == "PROTECTED_DATA_LIMITED"
+            and validate_degraded_health_report(report, now=now)):
+        proof = report["capability_assessment"]
+        details = []
+        for holding in proof["holdings"]:
+            actions = ", ".join(holding["unavailable_actions"]) or "none"
+            verified = datetime.fromisoformat(
+                holding["protection_verified_at"].replace("Z", "+00:00")
+            )
+            age = (now.astimezone(UTC) - verified).total_seconds()
+            details.append(
+                f"{holding['symbol']}: protection verified at {holding['protection_verified_at']} "
+                f"({age:.1f}s before this host check); unavailable actions: {actions}."
+            )
+        transition = (
+            "Critical checks cleared through five minutes of consecutive noncritical checks. "
+            f"Previously critical checks: {', '.join(critical_failed)}.\n" if cleared else ""
+        )
+        return AlertDecision(
+            priority="P2",
+            subject=f"{EMAIL_SUBJECT_PREFIX} P2 protection observed; market data limited",
+            body=(
+                transition + "Paper protection was verified in the reported cycle; "
+                "market-data-dependent actions remain unavailable.\n\n"
+                f"Host observed at: {_utc_text(now)}\n"
+                f"Cycle classified as of: {proof['classification_as_of']}\n"
+                f"Reporting evidence expires: {proof['reporting_valid_until']}\n"
+                "Reconciliation was CLEAR in that cycle.\n"
+                + "\n".join(details) + "\n"
+                + ("Planner nomination coverage is also incomplete.\n"
+                   if report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS" else "")
+                + "This is as-of protection evidence, not current execution authority. "
+                "New Paper entries remain blocked under this reporting-only classification. "
+                "Execution freshness and risk gates are unchanged. "
+                "Real-account execution remains manual only."
+            ),
+        )
     planner_warning = report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS"
-    if planner_warning and validate_degraded_health_report(report):
-        execution_warning = report.get("worker_execution_status") == "DEGRADED"
+    if planner_warning and validate_degraded_health_report(report, now=now):
+        execution_warning = report.get("worker_execution_status") in {
+            "DEGRADED", "PROTECTED_DATA_LIMITED",
+        }
         transition = (
             "The critical condition cleared after at least five minutes of consecutive "
             "noncritical checks. " if cleared else ""
@@ -233,7 +273,7 @@ def _degraded_decision(
     detail = ""
     # The report validator establishes the bounded symbol/as-of contract. Never
     # infer acceptance from raw diagnostics or repeat arbitrary provider text.
-    if validate_degraded_health_report(report) and isinstance(degradation, Mapping):
+    if validate_degraded_health_report(report, now=now) and isinstance(degradation, Mapping):
         detail = (
             f"Affected symbols: {', '.join(degradation['symbols'])}.\n"
             f"Assessment as of: {degradation['observed_at']}.\n"
@@ -514,8 +554,10 @@ def append_event(
         "action": action,
         "occurred_at": _utc_text(now),
     }
-    if validate_degraded_health_report(report):
+    if validate_degraded_health_report(report, now=now):
         record["worker_degradation"] = report["worker_degradation"]
+        if report.get("capability_assessment") is not None:
+            record["capability_assessment"] = report["capability_assessment"]
     descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
     try:
         os.write(
@@ -600,7 +642,7 @@ def run(
     try:
         if not isinstance(report, Mapping):
             raise ValueError("Health report must be an object.")
-        _validated_status(report)
+        _validated_status(report, now=observed_at)
     except ValueError as error:
         # A malformed sample must break recovery, not bridge two good samples.
         report = _runtime_failure(error)
