@@ -11,6 +11,7 @@ from swing_trading_assistant.event_context_repository import (
     PostgresEventContextRepository,
 )
 
+
 class _BrokenContext:
     def __init__(self):
         self.calls = 0
