@@ -84,6 +84,8 @@ class StudyObservationRepository(ShadowObservationRepository, Protocol):
 
     def expire_waiting_plans(self, *, now: datetime) -> int: ...
 
+    def observation_due_cursors(self, *, now: datetime) -> tuple[ShadowCycleCursor, ...]: ...
+
 
 class _CycleSources:
     """Cache exact provider scopes, never timestamps synthesized for another read."""
@@ -103,6 +105,14 @@ class _CycleSources:
         self.mark_cache: dict[tuple[str, datetime], ShadowValuationMark] = {}
         self.requested_plans: dict[UUID, str] = {}
         self.requested_marks: set[tuple[UUID, UUID, str, datetime]] = set()
+
+    def reset(self) -> None:
+        self.snapshots.clear()
+        self.evidence.clear()
+        self.context_cache.clear()
+        self.mark_cache.clear()
+        self.requested_plans.clear()
+        self.requested_marks.clear()
 
     def activation_snapshots(self, symbols: Sequence[str]) -> dict[str, AlpacaActivationSnapshot]:
         missing = tuple(symbol for symbol in symbols if symbol not in self.snapshots)
@@ -304,9 +314,18 @@ class QualifiedAndStudyObserver:
         self.intervals = intervals
         self.clock = clock
         self.last_study_status = "NOT_RUN"
+        self._sources = _CycleSources(quotes, intervals, contexts)
+        self._qualified_runner = ShadowObservationRunner(
+            repository=qualified,
+            contexts=self._sources,
+            quotes=self._sources,
+            intervals=self._sources,
+            clock=clock,
+        )
 
     def run(self, *, now: datetime, worker: ShadowWorkerEvidence) -> ShadowObservationCycleResult:
-        sources = _CycleSources(self.quotes, self.intervals, self.contexts)
+        sources = self._sources
+        sources.reset()
         # Reserve all potentially requested qualified work, not merely successful
         # responses. Existing qualified batch limits are intentionally unchanged.
         reserved = self.qualified.pending_plan_cursors(now=now)
@@ -320,13 +339,7 @@ class QualifiedAndStudyObserver:
             reservation_known = False
         symbols = set(cursor.plan.paper_plan.symbol for cursor in reserved)
         symbols.update(mark.symbol for mark in marks)
-        result = ShadowObservationRunner(
-            repository=self.qualified,
-            contexts=sources,
-            quotes=sources,
-            intervals=sources,
-            clock=self.clock,
-        ).run(now=now, worker=worker)
+        result = self._qualified_runner.run(now=now, worker=worker)
         reserved_ids = tuple(
             sorted({cursor.plan.id for cursor in reserved} | set(sources.requested_plans), key=str)
         )
@@ -348,7 +361,7 @@ class QualifiedAndStudyObserver:
                 )
                 self.study.record_gap(
                     plan_ids=tuple(
-                        cursor.plan.id for cursor in self.study.pending_plan_cursors(now=now)
+                        cursor.plan.id for cursor in self.study.observation_due_cursors(now=now)
                     ),
                     now=now,
                     reason="QUALIFIED_CAPACITY_UNKNOWN",
@@ -406,7 +419,9 @@ class QualifiedAndStudyObserver:
             missing = tuple(
                 cursor.plan.id
                 for cursor in selected
-                if view is None or cursor.plan.id not in view.observed_ids
+                if view is None
+                or cursor.plan.id not in view.observed_ids
+                and cursor.plan.id not in view.raw_plan_ids.values()
             )
             if missing:
                 self.last_study_status = "INCOMPLETE"

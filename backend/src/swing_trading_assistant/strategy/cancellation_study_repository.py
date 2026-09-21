@@ -5,10 +5,11 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, replace
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid5
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
@@ -45,6 +46,7 @@ from swing_trading_assistant.strategy.shadow_repository import (
     _paper_plan_from_value,
     _policy_evidence_from_value,
 )
+from swing_trading_assistant.strategy.shadow_runtime import CONSOLIDATED_MINUTE_SETTLEMENT_DELAY
 
 
 def _json(value: object) -> str:
@@ -379,6 +381,105 @@ class PostgresCancellationStudyRepository:
                 and plan.paper_plan.valid_from <= now <= plan.paper_plan.expires_at
             )
         )
+
+    def observation_due_cursors(self, *, now: datetime) -> tuple[ShadowCycleCursor, ...]:
+        """Exclude proved market/sampling no-ops, never an uncertain provider read.
+
+        Calendar rows are the already persisted authoritative exchange schedule.
+        Missing calendar bounds stay due (unknown), rather than proving a closure.
+        Outstanding raw evidence remains pending until its exact minute is available.
+        """
+        cursors = self.pending_plan_cursors(now=now)
+        with self._factory() as session:
+            rows = (
+                session.execute(
+                    text(
+                        "SELECT session_date,open_at,close_at FROM market_sessions "
+                        "WHERE source='alpaca' "
+                        "AND calendar_version='alpaca-v2' AND ingested_at<=:now ORDER BY open_at"
+                    ),
+                    {"now": now},
+                )
+                .mappings()
+                .all()
+            )
+            today = now.astimezone(ZoneInfo("America/New_York")).date()
+            receipt = session.execute(
+                text(
+                    "SELECT event_data FROM audit_events "
+                    "WHERE action='MARKET_CALENDAR_RANGE_CAPTURED' "
+                    "AND occurred_at<=:now AND event_data->>'requested_start'<=:day "
+                    "AND event_data->>'requested_end'>=:day "
+                    "ORDER BY occurred_at DESC,id DESC LIMIT 1"
+                ),
+                {"now": now, "day": today.isoformat()},
+            ).scalar_one_or_none()
+        current = next(
+            (
+                row
+                for row in rows
+                if row["open_at"] <= now <= row["close_at"] + timedelta(minutes=30)
+            ),
+            None,
+        )
+        known_day = next((row for row in rows if row["session_date"] == today), None)
+        bounded_closed = current is None and known_day is not None
+        if current is None and known_day is None and isinstance(receipt, dict):
+            try:
+                captured = receipt["sessions"]
+                by_date = {row["session_date"].isoformat(): row for row in rows}
+                bounded_closed = (
+                    receipt["complete"] is True
+                    and receipt["source"] == "alpaca"
+                    and receipt["calendar_version"] == "alpaca-v2"
+                    and bool(captured)
+                    and len({item["session_date"] for item in captured}) == len(captured)
+                    and all(
+                        item["session_date"] in by_date
+                        and datetime.fromisoformat(item["open_at"])
+                        == by_date[item["session_date"]]["open_at"]
+                        and datetime.fromisoformat(item["close_at"])
+                        == by_date[item["session_date"]]["close_at"]
+                        for item in captured
+                    )
+                    and today.isoformat() not in {item["session_date"] for item in captured}
+                )
+            except (KeyError, TypeError, ValueError):
+                bounded_closed = False
+        pending = {raw.plan_id: raw for raw in self.pending_settlements(now=now)}
+        result = []
+        for cursor in cursors:
+            raw = pending.get(cursor.plan.id)
+            if raw is not None:
+                # Retry settlement only after its availability delay, independent
+                # of whether the market has since closed. Missing minutes remain
+                # pending, not a gap in an already captured source observation.
+                if now >= raw.facts.evidence_cutoff_at + CONSOLIDATED_MINUTE_SETTLEMENT_DELAY:
+                    result.append(cursor)
+                continue
+            if bounded_closed:
+                continue
+            if current is not None:
+                is_position = cursor.lifecycle.state in {
+                    ShadowPlanState.OPEN,
+                    ShadowPlanState.REDUCED,
+                }
+                if now == current["close_at"]:
+                    continue
+                if (
+                    cursor.lifecycle.state in {ShadowPlanState.WAITING, ShadowPlanState.INCOMPLETE}
+                    and now >= current["close_at"]
+                ):
+                    continue
+                if is_position:
+                    cutoff = min(now.replace(second=0, microsecond=0), current["close_at"])
+                    previous = cursor.lifecycle.last_evidence_cutoff_at
+                    if cutoff <= current["open_at"] or (
+                        previous is not None and cutoff <= previous
+                    ):
+                        continue
+            result.append(cursor)
+        return tuple(result)
 
     def _capture(
         self,
@@ -914,7 +1015,7 @@ class PostgresCancellationStudyRepository:
         max_plans: int = 48,
         max_symbols: int = 24,
     ) -> tuple[ShadowCycleCursor, ...]:
-        cursors = self.pending_plan_cursors(now=now)
+        cursors = self.observation_due_cursors(now=now)
         budget_hash = _hash(
             {
                 "reserved_plan_ids": sorted(map(str, reserved_plan_ids)),
@@ -967,8 +1068,9 @@ class PostgresCancellationStudyRepository:
                     selected.extend(group)
                     symbols.add(symbol)
             selected_ids = {cursor.plan.id for cursor in selected}
+            pending_ids = {raw.plan_id for raw in self.pending_settlements(now=now)}
             for cursor in cursors:
-                if cursor.plan.id not in selected_ids:
+                if cursor.plan.id not in selected_ids and cursor.plan.id not in pending_ids:
                     session.execute(
                         text(
                             "INSERT INTO cancellation_study_gaps "

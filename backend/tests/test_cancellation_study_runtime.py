@@ -34,6 +34,9 @@ from swing_trading_assistant.strategy.shadow_challenger import (
 
 
 class StudyRepository(_Repository):
+    def observation_due_cursors(self, *, now):
+        return self.pending_plan_cursors(now=now)
+
     def __init__(self, plans):
         super().__init__(plans)
         self.gaps = []
@@ -150,15 +153,47 @@ def test_more_than_24_qualified_symbols_gives_study_zero_even_shared_symbol():
 
 def test_qualified_valuation_work_consumes_shared_plan_budget():
     qualified = _Repository(())
-    marks = tuple(
-        ShadowValuationRequest(uuid4(), uuid4(), "XYZ", NOW) for _ in range(47)
-    )
+    marks = tuple(ShadowValuationRequest(uuid4(), uuid4(), "XYZ", NOW) for _ in range(47))
     qualified.pending_valuation_requests = lambda **_: marks
     study = StudyRepository(_pair())
     observer, _ = _observer(qualified, study)
     observer.run(now=NOW, worker=_worker())
     assert study.selection_arguments[2] == 1
     assert not study.facts and study.gaps[0][2] == "CAPTURE_CAPACITY"
+
+
+def test_qualified_valuation_rotation_survives_cycles_and_source_cache_does_not():
+    qualified = _Repository((_plan(),))
+    marks = tuple(
+        ShadowValuationRequest(uuid4(), uuid4(), "XYZ", NOW - timedelta(minutes=index + 1))
+        for index in range(60)
+    )
+    qualified.pending_valuation_requests = lambda **_: marks
+
+    class MissingMarks(_Intervals):
+        def __init__(self):
+            super().__init__(None)
+            self.requested = []
+
+        def valuation_marks(self, *, requests, queried_at):
+            self.requested.extend(request.point_at for request in requests)
+            return ()
+
+    intervals = MissingMarks()
+    quotes = _Quotes(_snapshot())
+    observer = QualifiedAndStudyObserver(
+        qualified=qualified,
+        study=StudyRepository(()),
+        contexts=_TimestampContexts(event_deadline=NOW + timedelta(hours=1)),
+        quotes=quotes,
+        intervals=intervals,
+        clock=lambda: NOW + timedelta(seconds=1),
+    )
+    observer.run(now=NOW, worker=_worker())
+    assert intervals.requested == [marks[0].point_at, marks[1].point_at]
+    observer.run(now=NOW, worker=_worker())
+    assert intervals.requested[2:] == [marks[2].point_at, marks[3].point_at]
+    assert quotes.calls == 2
 
 
 def test_missing_study_context_records_gap_without_changing_qualified_health():
