@@ -45,6 +45,11 @@ from swing_trading_assistant.execution.paper_exit import (
     initial_protection_pending,
     initial_protection_quarantine,
 )
+from swing_trading_assistant.exit_capabilities import (
+    ExitCapabilityAssessment,
+    ProtectionObservation,
+    protection_observation,
+)
 from swing_trading_assistant.paper_account_policy import (
     paper_account_policy_reason_codes,
 )
@@ -299,8 +304,8 @@ class PaperExitCycleFacts:
 
 
 @dataclass(frozen=True, slots=True)
-class PaperExitDegradedFacts(PaperExitCycleFacts):
-    """Verified protection with stale trade data; never an executable exit observation."""
+class PaperExitMarketEvidenceFacts(PaperExitCycleFacts):
+    """Retain the existing quote/calendar limits for reporting-only assessment."""
 
     quote_at: datetime
     bid: Decimal
@@ -308,6 +313,29 @@ class PaperExitDegradedFacts(PaperExitCycleFacts):
     facts_started_at: datetime
     events_valid_until: datetime
     session_close_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitDegradedFacts(PaperExitMarketEvidenceFacts):
+    """Stale trade facts; never an executable exit observation."""
+
+
+@dataclass(frozen=True, slots=True)
+class PaperExitRequiredBlockedFacts:
+    """A detected obligation, never executable market or broker authority."""
+
+    setup_key: str
+    plan_decision_hash: str
+    symbol: str
+    entry_client_order_id: str
+    detected_at: datetime
+    required_action: str
+
+    def __post_init__(self) -> None:
+        _require_aware(self.detected_at)
+        if self.required_action not in {"EMERGENCY_EXIT", "EVENT_EXIT", "TIME_EXIT",
+                                        "PROTECTIVE_TRIGGER_REVIEW"}:
+            raise ValueError("Unsupported required exit obligation.")
 
 
 @dataclass(frozen=True, slots=True)
@@ -396,6 +424,14 @@ class ProtectedExitAssessmentReport:
 
 
 @dataclass(frozen=True, slots=True)
+class RequiredExitActionReport:
+    symbol: str
+    required_action: str
+    detected_at: str
+    dispatch_status: str = "EXIT_REQUIRED_BLOCKED"
+
+
+@dataclass(frozen=True, slots=True)
 class PaperExitSupervisorResult:
     recovered_exits: int = 0
     stable: bool = True
@@ -409,6 +445,8 @@ class PaperExitSupervisorResult:
     entry_valid_until: datetime | None = None
     degraded_symbols: tuple[str, ...] = ()
     protected_exit_assessment: ProtectedExitAssessmentReport | None = None
+    required_exit_actions: tuple[RequiredExitActionReport, ...] = ()
+    protection_observations: tuple[ProtectionObservation, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,6 +524,8 @@ class WorkerCycleReport:
     exit_broker_calls: int = 0
     degraded_exit_symbols: tuple[str, ...] = ()
     protected_exit_assessment: ProtectedExitAssessmentReport | None = None
+    required_exit_actions: tuple[RequiredExitActionReport, ...] = ()
+    capability_assessment: ExitCapabilityAssessment | None = None
     planner_task_status: str | None = None
     planner_nomination_coverage_complete: bool | None = None
 
@@ -523,7 +563,8 @@ class PaperExitObservationSource(Protocol):
 
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
-    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | None: ...
+    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | PaperExitRequiredBlockedFacts | None:
+        ...
 
 
 class PaperExitApplicationRunner(Protocol):
@@ -636,6 +677,13 @@ class PaperExecutionRunner(Protocol):
     ) -> PaperExecutionWorkflowResult: ...
 
 
+class ProtectionReportingVerifier(Protocol):
+    def verify(
+        self, observations: tuple[ProtectionObservation, ...], *, checkpoint_id: UUID,
+        checkpoint_hash: str, now: datetime,
+    ) -> bool: ...
+
+
 @dataclass(frozen=True, slots=True)
 class PaperWorkerRuntime:
     preflight: PaperPreflightRunner
@@ -651,6 +699,7 @@ class PaperWorkerRuntime:
     close_callback: Callable[[], None] | None = None
     diagnostic_reason_codes: Callable[[], tuple[str, ...]] | None = None
     entry_recovery_preflight: PaperEntryRecoveryPreflightRunner | None = None
+    protection_reporting_verifier: ProtectionReportingVerifier | None = None
 
     def close(self) -> None:
         if self.close_callback is not None:
@@ -975,7 +1024,7 @@ def _run_paper_cycle(
     phase("cycle_entry_claim")
 
     if not exit_result.stable:
-        return _with_exit_result(
+        report = _with_exit_result(
             _report(
                 WorkerMode.PAPER,
                 WorkerCycleStatus.BLOCKED,
@@ -983,6 +1032,9 @@ def _run_paper_cycle(
             ),
             exit_result,
         )
+        return replace(report, capability_assessment=_limited_capability_report(
+            runtime, preflight, exit_result, clock=clock,
+        ))
 
     if not runtime.safety.safe_for_new_claim:
         return _with_exit_result(
@@ -1188,6 +1240,8 @@ def _run_exit_supervision(
     degraded_symbols: list[str] = []
     degraded_observed_at: list[datetime] = []
     entry_deadlines: list[datetime] = []
+    required_exit_actions: list[RequiredExitActionReport] = []
+    protection_observations: list[ProtectionObservation] = []
     gates = PaperExitApplicationGates(
         provider_connectivity_enabled=settings.provider_connectivity_enabled,
         paper_order_submission_enabled=settings.paper_order_submission_enabled,
@@ -1211,8 +1265,40 @@ def _run_exit_supervision(
             statuses.append(ExitApplicationStatus.BLOCKED.value)
             codes.append("EXIT_FACTS_UNAVAILABLE")
             continue
+        if isinstance(facts, PaperExitRequiredBlockedFacts):
+            all_stable = False
+            statuses.append(ExitApplicationStatus.BLOCKED.value)
+            if (
+                facts.setup_key != work.plan.setup_key
+                or facts.plan_decision_hash != work.plan.decision_hash
+                or facts.symbol != work.plan.symbol
+                or facts.entry_client_order_id != work.exit.entry_client_order_id
+                or not now <= facts.detected_at <= clock()
+            ):
+                codes.append("EXIT_REQUIRED_EVIDENCE_INVALID")
+            else:
+                codes.append("EXIT_REQUIRED_BLOCKED")
+                required_exit_actions.append(RequiredExitActionReport(
+                    facts.symbol, facts.required_action, facts.detected_at.isoformat(),
+                ))
+            continue
         if isinstance(facts, PaperExitDegradedFacts):
             deadline, degraded_codes = _degraded_exit_assessment(work, facts, now)
+            reporting_proof = protection_observation(work, facts, limited=True)
+            if degraded_codes and reporting_proof is not None:
+                journal_codes = application.record_broker_observations(
+                    broker_snapshot=facts.broker_snapshot,
+                    observed_at=facts.broker_snapshot.observed_at,
+                )
+                all_stable = False
+                if journal_codes:
+                    statuses.append(ExitApplicationStatus.BLOCKED.value)
+                    codes.extend(journal_codes)
+                else:
+                    statuses.append("DATA_LIMITED")
+                    codes.append("PROTECTED_DATA_LIMITED")
+                    protection_observations.append(reporting_proof)
+                continue
             if not degraded_codes:
                 degraded_codes = application.record_broker_observations(
                     broker_snapshot=facts.broker_snapshot,
@@ -1231,6 +1317,8 @@ def _run_exit_supervision(
                 degraded_observed_at.append(facts.observation.observed_at)
                 entry_deadlines.append(deadline)
                 codes.append("PROTECTED_EXIT_TRADE_STALE")
+                if reporting_proof is not None:
+                    protection_observations.append(reporting_proof)
             continue
         if isinstance(facts, PaperExitClosedSessionFacts):
             # Recovery and emergency state can change while provider facts are collected.
@@ -1355,6 +1443,13 @@ def _run_exit_supervision(
             clean_placeholders.add(work.plan.decision_hash)
         if _exit_application_is_stable(applied):
             stable_plans.add(work.plan.decision_hash)
+            if (isinstance(facts, PaperExitMarketEvidenceFacts)
+                    and not applied.broker_calls and not transition.commands):
+                reporting_proof = protection_observation(
+                    work, facts, limited=False, expected_exit=applied.exit,
+                )
+                if reporting_proof is not None:
+                    protection_observations.append(reporting_proof)
         else:
             all_stable = False
             codes.extend(applied.discrepancy_codes)
@@ -1378,6 +1473,8 @@ def _run_exit_supervision(
         entry_valid_until=min(entry_deadlines) if entry_deadlines else None,
         degraded_symbols=tuple(degraded_symbols),
         protected_exit_assessment=assessment,
+        required_exit_actions=tuple(required_exit_actions),
+        protection_observations=tuple(protection_observations),
         unstable_plan_decision_hashes=tuple(
             work.plan.decision_hash for work in batch.work_items
             if work.plan.decision_hash not in stable_plans
@@ -1400,6 +1497,58 @@ def _clean_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
     return exit.last_broker_position_quantity in (None, 0) and replace(
         exit, last_observed_at=None, last_broker_position_quantity=None,
     ) == new_paper_exit(plan)
+
+
+def _limited_capability_report(
+    runtime: PaperWorkerRuntime, preflight: PaperCyclePreflight,
+    result: PaperExitSupervisorResult, *, clock: Callable[[], datetime],
+) -> ExitCapabilityAssessment | None:
+    """Require complete same-cycle coverage and a final known-state check."""
+    observations = result.protection_observations
+    verifier = runtime.protection_reporting_verifier
+    if (
+        verifier is None or result.stable or result.required_exit_actions
+        or not observations or len(observations) != result.recovered_exits
+        or not set(result.reason_codes) <= {"PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE"}
+        or "PROTECTED_DATA_LIMITED" not in result.reason_codes
+        or any(status not in {"APPLIED", "DEGRADED", "DATA_LIMITED"}
+               for status in result.application_statuses)
+        or not all((preflight.account_complete, preflight.account_eligible,
+                    preflight.reconciliation_complete, preflight.reconciliation_clear,
+                    preflight.bootstrap_clear, preflight.broker_policy_eligible,
+                    preflight.market_session_open))
+        or preflight.kill_switch_engaged or preflight.checkpoint_id is None
+        or preflight.checkpoint_hash is None
+        or len({item.report.symbol for item in observations}) != len(observations)
+    ):
+        return None
+    try:
+        checked_at = clock()
+        if not verifier.verify(
+            observations, checkpoint_id=preflight.checkpoint_id,
+            checkpoint_hash=preflight.checkpoint_hash, now=checked_at,
+        ):
+            return None
+        completed_at = clock()
+        _require_aware(completed_at)
+        if completed_at < checked_at or any(
+            not timedelta(0) <= completed_at - datetime.fromisoformat(
+                item.report.protection_verified_at
+            ) <= timedelta(minutes=2)
+            or completed_at >= item.monitoring_deadline for item in observations
+        ):
+            return None
+        until = min(completed_at + timedelta(minutes=2),
+                    *(item.monitoring_deadline for item in observations))
+        return ExitCapabilityAssessment(
+            classification_as_of=completed_at.astimezone(UTC).isoformat(),
+            reporting_valid_until=until.astimezone(UTC).isoformat(),
+            exposure_symbols=tuple(item.report.symbol for item in observations),
+            holdings=tuple(item.report for item in observations),
+        )
+    except Exception:
+        # Reporting failure cannot authorize a trade or hide the blocked cycle.
+        return None
 
 
 def _degraded_exit_assessment(
@@ -1662,6 +1811,7 @@ def _with_exit_result(
         exit_broker_calls=result.broker_calls,
         degraded_exit_symbols=result.degraded_symbols,
         protected_exit_assessment=result.protected_exit_assessment,
+        required_exit_actions=result.required_exit_actions,
         reason_codes=tuple(dict.fromkeys((*report.reason_codes, *result.reason_codes))),
     )
 
@@ -1795,6 +1945,8 @@ def run_worker_loop(
                 )
                 if report.mode == WorkerMode.PAPER and report.protected_exit_assessment is not None:
                     report = _completed_protected_assessment(report, clock())
+                if report.mode == WorkerMode.PAPER and report.capability_assessment is not None:
+                    report = _completed_capability_assessment(report, clock())
                 payload = {**asdict(report), "cycle_id": context.cycle_id,
                            "revision": context.revision}
                 emit(json.dumps(payload, sort_keys=True))
@@ -1827,6 +1979,24 @@ def _completed_protected_assessment(
         return replace(report, protected_exit_assessment=None)
     return replace(report, protected_exit_assessment=replace(
         assessment, observed_at=completed_at.astimezone(UTC).isoformat(),
+    ))
+
+
+def _completed_capability_assessment(
+    report: WorkerCycleReport, completed_at: datetime,
+) -> WorkerCycleReport:
+    assessment = report.capability_assessment
+    if assessment is None:
+        return report
+    if completed_at.tzinfo is None or not (
+        datetime.fromisoformat(assessment.classification_as_of)
+        <= completed_at < datetime.fromisoformat(assessment.reporting_valid_until)
+    ) or any(not timedelta(0) <= completed_at - datetime.fromisoformat(
+        item.protection_verified_at
+    ) <= timedelta(minutes=2) for item in assessment.holdings):
+        return replace(report, capability_assessment=None)
+    return replace(report, capability_assessment=replace(
+        assessment, classification_as_of=completed_at.astimezone(UTC).isoformat(),
     ))
 
 

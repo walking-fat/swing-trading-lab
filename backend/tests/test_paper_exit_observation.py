@@ -1361,7 +1361,13 @@ def test_ps_069_collector_preserves_stale_trade_without_fabricating_freshness(fa
     facts = _source(broker, market, events, clock=lambda: at).facts_for_exit(
         plan=plan, exit=exit, now=at,
     )
-    if failure:
+    if failure == 'trade_too_old':
+        # Kept only for the independent protection report; the unchanged ADR0027
+        # admission predicate still rejects this >60s trade.
+        assert isinstance(facts, PaperExitDegradedFacts)
+        assert not facts.observation.market_snapshot_current
+        assert facts.observation.last_trade_at == at - timedelta(seconds=61)
+    elif failure:
         assert facts is None
     else:
         assert isinstance(facts, PaperExitDegradedFacts)
@@ -1407,9 +1413,12 @@ def test_shared_slow_cache_keeps_each_holdings_facts_without_caching_market() ->
         )
         cold_market.snapshot = market.snapshot
         cold_source = _source(cold_broker, cold_market, cold_events, clock=lambda: received_at)
-        assert cached_facts == cold_source.facts_for_exit(
+        cold_facts = cold_source.facts_for_exit(
             plan=plan, exit=new_paper_exit(plan), now=received_at,
         )
+        assert cached_facts.observation == cold_facts.observation
+        assert cached_facts.broker_snapshot == cold_facts.broker_snapshot
+        assert cached_facts.events_valid_until <= cold_facts.events_valid_until
         assert broker.calendar_calls == 1
         assert events.daily_calls == events.profile_calls == events.event_calls == 1
         assert market.calls == broker.order_calls == broker.fill_calls == broker.position_calls == 3

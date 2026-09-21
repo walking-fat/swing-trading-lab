@@ -63,6 +63,8 @@ from swing_trading_assistant.worker import (
     PaperExitClosedSessionFacts,
     PaperExitCycleFacts,
     PaperExitDegradedFacts,
+    PaperExitMarketEvidenceFacts,
+    PaperExitRequiredBlockedFacts,
 )
 from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
 
@@ -202,13 +204,14 @@ class PostgresPaperExitObservationSource:
     @diagnostics.observed_collection
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
-    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | None:
+    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | PaperExitRequiredBlockedFacts | None:
         diagnostics.stage("identity")
         if not _local_identity_valid(plan, exit, now):
             diagnostics.reject("IDENTITY_INVALID")
             return None
         started_at = monotonic()
         facts_started_at = self._clock()
+        required: PaperExitRequiredBlockedFacts | None = None
         try:
             diagnostics.stage("emergency")
             emergency = self._emergency.emergency_exit_required(plan=plan, now=now)
@@ -350,6 +353,9 @@ class PostgresPaperExitObservationSource:
             if broker_facts is None:
                 diagnostics.reject("BROKER_FACTS_INVALID")
                 return None
+            required = _required_exit_without_market(
+                plan, exit, broker_facts, broker_received_at, emergency=emergency,
+            )
             calendar_start = _calendar_start(
                 plan, broker_facts.entry_fills, broker_received_at
             )
@@ -369,7 +375,10 @@ class PostgresPaperExitObservationSource:
             )
             if slow is None:
                 diagnostics.reject("SLOW_FACTS_UNAVAILABLE")
-                return None
+                return required
+            required = _required_exit_without_market(
+                plan, exit, broker_facts, broker_received_at, emergency=emergency, slow=slow,
+            )
             # Read prices last: a cold calendar/history/event refresh must not
             # consume the market snapshot's five-second freshness budget.
             diagnostics.stage("market_snapshot")
@@ -377,7 +386,10 @@ class PostgresPaperExitObservationSource:
             received_at = self._clock()
             if not _aware(received_at):
                 diagnostics.reject("MARKET_INVALID")
-                return None
+                return required
+            required = _required_exit_without_market(
+                plan, exit, broker_facts, received_at, emergency=emergency, slow=slow,
+            )
             diagnostics.stage("market_validation")
             diagnostics.market_ages(market, received_at, exit.last_observed_at)
             clock_elapsed = received_at - broker_received_at
@@ -385,7 +397,7 @@ class PostgresPaperExitObservationSource:
                 not timedelta(0)
                 <= clock_elapsed
                 <= timedelta(seconds=_SNAPSHOT_ASSEMBLY_MAX_SECONDS)
-                or not _quote_is_current(market, plan.symbol, received_at)
+                or not _quote_is_current(market, plan.symbol, received_at, reporting_only=True)
                 or not slow.refreshed_at <= received_at < slow.expires_at
                 or calendar_end
                 != received_at.astimezone(_NEW_YORK).date()
@@ -395,12 +407,12 @@ class PostgresPaperExitObservationSource:
                     collection_ms=diagnostics.age_ms(received_at, facts_started_at),
                     cycle_age_ms=diagnostics.age_ms(received_at, now),
                     assembly_limit_ms=5000)
-                return None
+                return required
             regular_session_open = _regular_session_open(slow.sessions, received_at)
             holding_day = _holding_day(slow.sessions, broker_facts.entry_fills, received_at)
             if holding_day is None:
                 diagnostics.reject("MARKET_INVALID")
-                return None
+                return required
         except (
             ArithmeticError, BarIngestionError, KeyError, RuntimeError, TypeError, ValueError,
         ) as error:
@@ -409,13 +421,13 @@ class PostgresPaperExitObservationSource:
                 if isinstance(error, (ValueError, TypeError, KeyError, ArithmeticError))
                 else "PROVIDER_ERROR"
             )
-            return None
+            return required
         diagnostics.stage("assembly")
         if monotonic() - started_at > _SNAPSHOT_ASSEMBLY_MAX_SECONDS:
             diagnostics.reject("ASSEMBLY_EXPIRED",
                 collection_ms=diagnostics.age_ms(received_at, facts_started_at),
                 assembly_limit_ms=5000)
-            return None
+            return required
 
         diagnostics.stage("exit_validation")
         observation = ExitObservation(
@@ -466,12 +478,14 @@ class PostgresPaperExitObservationSource:
             recent_fills=broker_facts.recent_fills,
         )
         try:
+            close_at = next((session.close_at for session in slow.sessions
+                             if session.open_at <= received_at < session.close_at), None)
             if not observation.market_snapshot_current:
-                if exit.phase is not PaperExitPhase.INITIAL_PROTECTION:
+                if required is not None:
+                    return required
+                if exit.phase not in {PaperExitPhase.INITIAL_PROTECTION, PaperExitPhase.RUNNER}:
                     diagnostics.reject("EXIT_FACTS_INVALID")
                     return None
-                close_at = next((session.close_at for session in slow.sessions
-                                 if session.open_at <= received_at < session.close_at), None)
                 if close_at is None:
                     diagnostics.reject("EXIT_FACTS_INVALID")
                     return None
@@ -479,10 +493,15 @@ class PostgresPaperExitObservationSource:
                     observation, snapshot, market.quote_at, market.bid, market.ask,
                     facts_started_at, slow.expires_at, close_at,
                 )
+            if close_at is not None:
+                return PaperExitMarketEvidenceFacts(
+                    observation, snapshot, market.quote_at, market.bid, market.ask,
+                    facts_started_at, slow.expires_at, close_at,
+                )
             return PaperExitCycleFacts(observation, snapshot)
         except ValueError:
             diagnostics.reject("EXIT_FACTS_INVALID")
-            return None
+            return required
 
 
     def _slow_facts(
@@ -604,6 +623,36 @@ class _BrokerFacts:
         self.open_protective_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_fills: tuple[AlpacaPaperFill, ...] = ()
+
+
+def _required_exit_without_market(
+    plan: PaperTradePlan, exit: PaperExit, broker: _BrokerFacts, detected_at: datetime,
+    *, emergency: bool, slow: _SlowFacts | None = None,
+) -> PaperExitRequiredBlockedFacts | None:
+    """Detect an obligation without inventing permission to dispatch it."""
+    if (not _aware(detected_at) or broker.position_quantity <= 0
+            or exit.phase is PaperExitPhase.CLOSED):
+        return None
+    action = None
+    if broker.protective_triggered:
+        action = "PROTECTIVE_TRIGGER_REVIEW"
+    elif emergency:
+        action = "EMERGENCY_EXIT"
+    elif slow is not None and slow.refreshed_at <= detected_at < slow.expires_at:
+        holding_day = _holding_day(slow.sessions, broker.entry_fills, detected_at)
+        if slow.mandatory_event_exit:
+            action = "EVENT_EXIT"
+        elif holding_day is not None and (
+            holding_day > 10 or holding_day == 10
+            and detected_at.astimezone(_NEW_YORK).time() >= time(15, 45)
+        ):
+            action = "TIME_EXIT"
+    if action is None:
+        return None
+    return PaperExitRequiredBlockedFacts(
+        plan.setup_key, plan.decision_hash, plan.symbol, exit.entry_client_order_id,
+        detected_at, action,
+    )
 
 
 def _current_plan_fill_order_ids(
@@ -1057,7 +1106,9 @@ def _market_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: dat
     )
 
 
-def _quote_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: datetime) -> bool:
+def _quote_is_current(
+    snapshot: AlpacaActivationSnapshot, symbol: str, now: datetime, *, reporting_only: bool = False,
+) -> bool:
     conditions = (*snapshot.quote_conditions, *snapshot.trade_conditions)
     return bool(
         snapshot.symbol == symbol
@@ -1071,7 +1122,8 @@ def _quote_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: date
         and all(isinstance(value, str) and bool(value) and value.isascii() for value in conditions)
         and all(_aware(value) for value in (snapshot.quote_at, snapshot.trade_at))
         and timedelta(0) <= now - snapshot.quote_at <= _MARKET_MAX_AGE
-        and timedelta(0) <= now - snapshot.trade_at <= timedelta(seconds=60)
+        and timedelta(0) <= now - snapshot.trade_at
+        and (reporting_only or now - snapshot.trade_at <= timedelta(seconds=60))
     )
 
 

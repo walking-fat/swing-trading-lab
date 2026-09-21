@@ -2254,6 +2254,10 @@ class PostgresPaperRuntimeFactory:
                 shadow_runner = ShadowObservationRunner(
                     repository=shadow_repository, contexts=shadow_contexts,
                     quotes=market_data, intervals=shadow_intervals)
+            from swing_trading_assistant.capability_reporting_repository import (
+                PostgresProtectionReportingVerifier,
+            )
+
             runtime = PaperWorkerRuntime(
                 preflight=preflight,
                 entry_recovery_preflight=preflight,
@@ -2281,6 +2285,7 @@ class PostgresPaperRuntimeFactory:
                 ),
                 safety=POSTGRES_SUPERVISOR_SAFETY,
                 diagnostic_reason_codes=pending.diagnostic_reason_codes,
+                protection_reporting_verifier=PostgresProtectionReportingVerifier(factory),
                 close_callback=lambda: _close_paper_resources(
                     factory, alpaca, market_data, massive, alpha_vantage
                 ),
