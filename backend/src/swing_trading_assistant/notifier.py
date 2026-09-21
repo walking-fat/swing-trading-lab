@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.event_analysis import event_email_text
 from swing_trading_assistant.learning_activity import cancellation_study_lines
 from swing_trading_assistant.opportunities import (
     OpportunityError,
@@ -716,9 +717,12 @@ def render_advisor_email(
         row, now=now, effective_recommendations=effective_recommendations,
         character_budget=MAX_ADVISOR_EMAIL_CHARACTERS - len(research) - (2 if research else 0),
     )
-    if not research:
-        return subject, body
-    return subject, body + "\n\n" + research
+    if research:
+        body += "\n\n" + research
+    event_text = event_email_text(row["report"], budget=1498)
+    if event_text:
+        body += "\n\n" + event_text
+    return subject, body
 
 
 def _format_signal_opportunities(snapshot: OpportunitySnapshot) -> str:

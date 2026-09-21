@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ai_critique import validate_critique
+from swing_trading_assistant.event_analysis import event_context_lines
 from swing_trading_assistant.learning_activity import cancellation_study_lines
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
 from swing_trading_assistant.ui_api.contracts import UiContract
@@ -171,6 +172,8 @@ def project_report(row: Mapping[str, Any], *, now: datetime, detail: bool) -> Re
                 if critique["next_experiment"] is not None:
                     paragraphs.extend(f"Proposed test {key}: {value}"
                                       for key, value in critique["next_experiment"].items())
+            if kind == "strategy_observations":
+                paragraphs.extend(event_context_lines(raw))
             sections.append(ReportSection(kind=kind, paragraphs=tuple(paragraphs)))
     return ReportView(
         report_id=row["id"],

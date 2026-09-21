@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0033_cancellation_study"
+ALEMBIC_HEAD = "0034_event_context"
 
 
 @dataclass(frozen=True, slots=True)

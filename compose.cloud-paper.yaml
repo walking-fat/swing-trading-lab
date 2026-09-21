@@ -20,6 +20,7 @@ services:
 
   planner:
     environment:
+      EVENT_CONTEXT_ENABLED: ${EVENT_CONTEXT_ENABLED:-false}
       CANCELLATION_STUDY_ENABLED: ${CANCELLATION_STUDY_ENABLED:-false}
       ALPACA_TRADING_BASE_URL: https://paper-api.alpaca.markets
       APP_ENV: development
@@ -36,6 +37,7 @@ services:
 
   advisor:
     environment:
+      EVENT_CONTEXT_ENABLED: ${EVENT_CONTEXT_ENABLED:-false}
       ADVISOR_ANALYSIS_ENABLED: "true"
       STRATEGY_HYPOTHESIS_ENABLED: "true"
       OPENAI_ADVISOR_MODEL: gpt-5.6-terra

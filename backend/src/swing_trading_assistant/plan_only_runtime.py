@@ -23,6 +23,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from swing_trading_assistant.brokers.alpaca import AlpacaPaperClient
 from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.event_context_repository import (
+    EventContextPlanner,
+    PostgresEventContextRepository,
+)
 from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
 from swing_trading_assistant.paper_universe import (
     PAPER_RESEARCH_UNIVERSE_SIZE,
@@ -415,6 +419,7 @@ class ChampionPlanOnlyRunner:
         cadence: ProcessLocalPlanOnlyCadence,
         shadow_coordinator: ShadowCloseCoordinator | None = None,
         cancellation_study: CancellationStudyPlanner | None = None,
+        event_context: EventContextPlanner | None = None,
     ) -> None:
         self._settings = settings
         self._inputs = inputs
@@ -426,6 +431,7 @@ class ChampionPlanOnlyRunner:
         self._cadence = cadence
         self._shadow_coordinator = shadow_coordinator
         self._cancellation_study = cancellation_study
+        self._event_context = event_context
 
     def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult:
         _require_plan_only_settings(self._settings)
@@ -508,6 +514,7 @@ class ChampionPlanOnlyRunner:
                     signal_session, now, release=release,
                     nomination_coverage_complete=coverage_complete,
                 )
+                self._collect_event_context(signal_session, release)
                 return PlanOnlyCycleResult(
                     already_processed=True, nomination_coverage_complete=coverage_complete,
                 )
@@ -523,6 +530,7 @@ class ChampionPlanOnlyRunner:
                         retry_after=now + _SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
                     ))
                     self._cadence.record_success(signal_session, now, release=release)
+                    self._collect_event_context(signal_session, release)
                     return PlanOnlyCycleResult(already_processed=True)
             massive = self._massive_builder(
                 self._settings.massive_api_key, self._settings.massive_base_url
@@ -679,6 +687,7 @@ class ChampionPlanOnlyRunner:
             ):
                 raise RuntimeError("Planner durable output is incomplete or quarantined.")
             self._enroll_study_session(signal_session, now, release)
+            self._collect_event_context(signal_session, release)
             # Research replay requires a full population. A smaller independently
             # complete operational selection is usable, not a planner failure.
             if self._shadow_coordinator is not None and len(target_symbols) == (
@@ -744,6 +753,15 @@ class ChampionPlanOnlyRunner:
                     if self._cancellation_study is not None:
                         self._cancellation_study.close()
 
+    def _collect_event_context(self, signal_session: date, release: StrategyRelease) -> None:
+        if self._event_context is not None and self._settings.event_context_enabled:
+            try:
+                self._event_context.collect(signal_session=signal_session,
+                    strategy_id=release.strategy_id, strategy_version=release.version)
+            except Exception:
+                # Optional reporting context must never trip deterministic planner health.
+                _LOGGER.error("Optional event context failed; deterministic planning unchanged.")
+
     def _capture_study_calendar(self, sessions: tuple[MarketSession, ...], now: datetime,
                                 release: StrategyRelease) -> None:
         if self._cancellation_study is not None:
@@ -805,6 +823,14 @@ class DefaultWorkerRuntimeFactory:
 
     def create_plan_only(self, settings: Settings) -> PlanOnlyRunner:
         _require_plan_only_settings(settings)
+        event_context = None
+        if settings.event_context_enabled:
+            from swing_trading_assistant.event_sources import EventSourceClient
+
+            event_context = EventContextPlanner(
+                PostgresEventContextRepository(build_session_factory(settings)),
+                EventSourceClient(settings.massive_api_key),
+            )
         return ChampionPlanOnlyRunner(
             settings=settings,
             inputs=parse_plan_only_inputs(self._env),
@@ -823,6 +849,7 @@ class DefaultWorkerRuntimeFactory:
                 CancellationStudyPlanner(build_session_factory(settings))
                 if settings.cancellation_study_enabled else None
             ),
+            event_context=event_context,
         )
 
     def create_paper(

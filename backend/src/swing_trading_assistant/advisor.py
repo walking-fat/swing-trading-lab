@@ -13,7 +13,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, Protocol, cast
 
@@ -53,7 +53,7 @@ from swing_trading_assistant.recommendations import (
     parse_recommendation_snapshot,
 )
 
-PROMPT_VERSION = "daily-paper-evidence-v11"
+PROMPT_VERSION = "daily-paper-evidence-v12"
 REPORT_SCHEMA_VERSION = "1.1"
 MINIMUM_CLOSED_PAPER_TRADES = 30
 MAX_REJECTED_FOCUS_CANDIDATES = 6
@@ -112,6 +112,7 @@ class AdvisorReport:
     owner_recommendations: RecommendationSnapshot | None = None
     weekly_critique: Mapping[str, Any] | None = None
     input_budget: Mapping[str, Any] | None = None
+    event_analysis: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -316,9 +317,12 @@ class OpenAIAdvisorClient:
         )
 
     def analyze(self, source: AdvisorInput) -> AdvisorReport:
+        from swing_trading_assistant.event_analysis import EVENT_ANALYSIS_SCHEMA, EVENT_INSTRUCTIONS
+
         expected_session = source.signal_session.isoformat()
         expected_as_of = source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
         weekly = isinstance(source.facts.get("weekly_review"), Mapping)
+        events = isinstance(source.facts.get("event_context"), Mapping)
         if weekly:
             cadence = source.facts["weekly_review"].get("cadence", {})
             if cadence.get("status") == "UNAVAILABLE":
@@ -330,10 +334,17 @@ class OpenAIAdvisorClient:
                 "properties": {**REPORT_SCHEMA["properties"], "weekly_critique": CRITIQUE_SCHEMA},
                 "required": [*REPORT_SCHEMA["required"], "weekly_critique"],
             }
+        if events:
+            schema = {
+                **schema,
+                "properties": {**schema["properties"], "event_analysis": EVENT_ANALYSIS_SCHEMA},
+                "required": [*schema["required"], "event_analysis"],
+            }
         payload = {
             "model": self._model,
             "reasoning": {"effort": self._reasoning_effort},
-            "instructions": BOUNDARY_INSTRUCTIONS + (WEEKLY_INSTRUCTIONS if weekly else ""),
+            "instructions": (BOUNDARY_INSTRUCTIONS + (WEEKLY_INSTRUCTIONS if weekly else "")
+                             + (EVENT_INSTRUCTIONS if events else "")),
             "input": json.dumps(source.facts, sort_keys=True, separators=(",", ":")),
             "text": {
                 "format": {
@@ -350,14 +361,15 @@ class OpenAIAdvisorClient:
             "truncation": "disabled",
         }
         counted_tokens = None
-        if weekly:
+        if weekly or events:
             from swing_trading_assistant.token_budget import InputBudgetError
 
             if self._input_budget is None:
                 return _weekly_fallback_report(source, "COUNT_UNAVAILABLE")
             try:
                 counted_tokens = self._input_budget.require(
-                    logical_key=(f"weekly-advisor:{source.signal_session}:"
+                    logical_key=(f"{'weekly' if weekly else 'daily'}-advisor:"
+                                 f"{source.signal_session}:"
                                  f"{source.strategy_id}:{source.strategy_version}"),
                     payload=payload, limit=10_000, client=self._client,
                 )
@@ -400,8 +412,11 @@ class OpenAIAdvisorClient:
 
 
 class PostgresAdvisorRepository:
-    def __init__(self, factory: sessionmaker[Session]) -> None:
+    def __init__(
+        self, factory: sessionmaker[Session], *, event_context_enabled: bool = False,
+    ) -> None:
         self._factory = factory
+        self._event_context_enabled = event_context_enabled
 
     def next_input(self, *, model: str, prompt_version: str) -> AdvisorInput | None:
         with self._factory() as session:
@@ -754,6 +769,36 @@ class PostgresAdvisorRepository:
                 strategy_id=str(latest["strategy_id"]),
                 strategy_version=str(latest["strategy_version"]),
             )
+            event_context = None
+            if self._event_context_enabled:
+                from swing_trading_assistant.event_context_repository import collect_event_context
+
+                try:
+                    with session.begin_nested():
+                        event_context = collect_event_context(
+                            session, signal_session=latest["signal_session"],
+                            signal_asof=latest["as_of"], context_asof=totals["snapshot_at"],
+                            strategy_id=str(latest["strategy_id"]),
+                            strategy_version=str(latest["strategy_version"]),
+                        )
+                except Exception:
+                    # Optional research cannot discard the deterministic facts.
+                    # Savepoint rollback keeps this read transaction usable.
+                    event_context = {
+                        "schema_version": "event-context-v1",
+                        "signal_asof": latest["as_of"].isoformat(),
+                        "context_asof": totals["snapshot_at"].isoformat(),
+                        "status": "UNKNOWN", "events": [], "coverage": [],
+                        "provider_requests": None,
+                        "limitations": ["EVENT_CONTEXT_UNAVAILABLE"],
+                    }
+                # Planner publishes core facts first, then collects optional
+                # context. Give that bounded capture one poll, never an indefinite
+                # gate on the core brief or a paid regeneration of an old report.
+                if (event_context.get("status") == "UNKNOWN"
+                        and timedelta(0) <= totals["snapshot_at"] - latest["as_of"]
+                        < timedelta(seconds=60)):
+                    return None
 
         as_of = latest["as_of"]
         if not isinstance(as_of, datetime) or as_of.tzinfo is None:
@@ -938,6 +983,8 @@ class PostgresAdvisorRepository:
         }
         if weekly_review is not None:
             facts["weekly_review"] = weekly_review
+        if event_context is not None:
+            facts["event_context"] = event_context
         source_hash = _hash_json(facts)
         return AdvisorInput(
             signal_session=signal_session,
@@ -964,9 +1011,18 @@ class PostgresAdvisorRepository:
             notification_facts=notification_facts,
             strategy_trial_evidence=strategy_trial_evidence,
         )
-        for key in ("learning_activity", "weekly_review"):
+        for key in ("learning_activity", "weekly_review", "event_context"):
             if key in source.facts:
                 report_value[key] = source.facts[key]
+        if "event_context" in source.facts:
+            # A forecast exists only when published, not at the older signal or
+            # collection cutoff. No later follow-up may backdate this baseline.
+            with self._factory() as timestamp_session:
+                published_at = timestamp_session.execute(
+                    text("SELECT clock_timestamp()"),
+                ).scalar_one()
+            created_at = published_at
+            report_value["event_assessment_published_at"] = published_at.isoformat()
         report_hash = _hash_json(report_value)
         report_id = uuid.uuid5(
             uuid.UUID("e449e412-a648-49c4-9e64-08f78f463cff"),
@@ -1148,7 +1204,9 @@ def latest_advisor_report(settings: Settings) -> dict[str, Any] | None:
 
 def main() -> None:
     settings = Settings.from_env()
-    repository = PostgresAdvisorRepository(build_session_factory(settings))
+    repository = PostgresAdvisorRepository(
+        build_session_factory(settings), event_context_enabled=settings.event_context_enabled,
+    )
     client = OpenAIAdvisorClient.from_settings(settings)
     if settings.strategy_hypothesis_enabled:
         from swing_trading_assistant.strategy.governance import (
@@ -1781,6 +1839,12 @@ def _validated_report(
     weekly = isinstance(facts.get("weekly_review"), Mapping)
     if weekly:
         required.add("weekly_critique")
+    event_context = facts.get("event_context")
+    if isinstance(event_context, Mapping):
+        required.add("event_analysis")
+        # Missing optional research cannot discard a valid deterministic brief.
+        if isinstance(value, dict) and "event_analysis" not in value:
+            value = {**value, "event_analysis": None}
     if not isinstance(value, dict) or set(value) != required:
         raise AdvisorError("Advisor report fields do not match the schema.")
     if value["schema_version"] != REPORT_SCHEMA_VERSION:
@@ -1883,7 +1947,22 @@ def _validated_report(
         output_tokens=_token_count(usage, "output_tokens"),
         owner_recommendations=_validated_owner_recommendations(facts),
         weekly_critique=validate_critique(value["weekly_critique"]) if weekly else None,
+        event_analysis=_event_analysis_or_fallback(value.get("event_analysis"), event_context),
     )
+
+
+def _event_analysis_or_fallback(value: object, context: object) -> Mapping[str, Any] | None:
+    if not isinstance(context, Mapping):
+        return None
+    from swing_trading_assistant.event_analysis import (
+        fallback_event_analysis,
+        validate_event_analysis,
+    )
+
+    try:
+        return validate_event_analysis(value, context)
+    except (ValueError, TypeError, KeyError):
+        return fallback_event_analysis(context, "EVENT_ANALYSIS_UNAVAILABLE")
 
 
 def _weekly_fallback_report(source: AdvisorInput, reason: str) -> AdvisorReport:
@@ -1894,7 +1973,7 @@ def _weekly_fallback_report(source: AdvisorInput, reason: str) -> AdvisorReport:
         schema_version=REPORT_SCHEMA_VERSION,
         signal_session=source.signal_session.isoformat(),
         as_of=source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z"),
-        executive_summary=f"Deterministic weekly brief; AI unavailable: {reason}.",
+        executive_summary=f"Deterministic Paper brief; AI unavailable: {reason}.",
         paper_activity_summary="See the dated deterministic Paper lifecycle and weekly evidence.",
         candidate_notes=(), strategy_observations=(), risk_observations=(),
         data_quality_observations=(reason,), next_review_actions=(
@@ -1904,7 +1983,9 @@ def _weekly_fallback_report(source: AdvisorInput, reason: str) -> AdvisorReport:
         response_id=f"deterministic:{source.source_set_hash}", model="deterministic-fallback",
         input_tokens=0, output_tokens=0,
         owner_recommendations=_validated_owner_recommendations(source.facts),
-        weekly_critique=fallback_critique(reason, source.facts),
+        weekly_critique=(fallback_critique(reason, source.facts)
+                        if isinstance(source.facts.get("weekly_review"), Mapping) else None),
+        event_analysis=_event_analysis_or_fallback(None, source.facts.get("event_context")),
         input_budget={"status": reason, "hard_limit": 10_000,
                       "generation_requests": 0, "count_request_cost": "UNKNOWN"},
     )

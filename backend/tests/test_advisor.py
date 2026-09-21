@@ -395,7 +395,7 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert "EARLY_DIAGNOSTIC_REPLAY" in instructions
     assert "non-promotable Challenger replay" in instructions
     assert "Execution starvation is NOT_ASSESSABLE" in instructions
-    assert PROMPT_VERSION == "daily-paper-evidence-v11"
+    assert PROMPT_VERSION == "daily-paper-evidence-v12"
     assert "Capability is not proof" in instructions
     assert report.response_id == "resp_advisor"
     assert report.sample_sufficient_for_strategy_change is False
