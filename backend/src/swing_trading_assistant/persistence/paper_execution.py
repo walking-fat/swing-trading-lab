@@ -3354,12 +3354,28 @@ def _known_terminal_recent_orders_from_rows(
         row_codes = _known_terminal_order_codes(row)
         codes.extend(row_codes)
         if not row_codes:
+            # Alpaca's `after` filters submission time, not the time an old
+            # GTC order filled or was observed. Verify its complete lineage
+            # before using the hash-bound timestamp to exclude an older order.
+            submitted_raw = row["raw_snapshot"].get("submitted_at")
+            try:
+                if not isinstance(submitted_raw, str):
+                    raise ValueError("Missing broker submission timestamp.")
+                submitted_at = datetime.fromisoformat(submitted_raw.replace("Z", "+00:00"))
+                _aware(submitted_at, "submitted_at")
+                if submitted_at > observed_through:
+                    raise ValueError("Future broker submission timestamp.")
+            except (TypeError, ValueError):
+                codes.append("RECENT_ORDER_SUBMISSION_TIME_INVALID")
+                continue
             verified_client_id = str(row["client_order_id"])
-            verified_ids.append(verified_client_id)
-            verified_identities.append(_known_terminal_order_identity(row))
             evidence_commitments.append(
                 (verified_client_id, _known_terminal_order_evidence_hash(row))
             )
+            if submitted_at <= observed_after:
+                continue
+            verified_ids.append(verified_client_id)
+            verified_identities.append(_known_terminal_order_identity(row))
     if len(verified_ids) != len(set(verified_ids)):
         codes.append("RECENT_ORDER_CLIENT_ID_DUPLICATE")
     ordered_ids = tuple(sorted(set(verified_ids)))

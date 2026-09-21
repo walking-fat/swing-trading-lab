@@ -27,7 +27,10 @@ from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJour
 ])
 @pytest.mark.parametrize("status", ["new", "partially_filled", "filled"])
 @pytest.mark.parametrize("lineage", ["verified", "sent", "corrupt_hash"])
-def test_sell_observation_moves_only_filled_orders_to_terminal_evidence(purpose, status, lineage):
+@pytest.mark.parametrize("old_submission", [False, True])
+def test_sell_observation_moves_only_filled_orders_to_terminal_evidence(
+    purpose, status, lineage, old_submission,
+):
     engine = create_engine(os.environ["DATABASE_URL"])
     assert engine.url.database.startswith("swing_ui_positions_")
     try:
@@ -46,7 +49,7 @@ def test_sell_observation_moves_only_filled_orders_to_terminal_evidence(purpose,
                 ), side=PaperOrderSide.SELL, order_type="stop" if is_stop else "market",
                 time_in_force="gtc" if is_stop else "day", status=status,
                 limit_price=None, stop_price=Decimal(95) if is_stop else None,
-                submitted_at=NOW.isoformat(),
+                submitted_at=(NOW - timedelta(days=10) if old_submission else NOW).isoformat(),
                 filled_at=NOW.isoformat() if status == "filled" else None, canceled_at=None,
             )
             if purpose == "ENSURE_PROTECTIVE_STOP":
@@ -149,7 +152,9 @@ def test_sell_observation_moves_only_filled_orders_to_terminal_evidence(purpose,
                     assert opened.complete, opened.discrepancy_codes
                     assert terminal.complete, terminal.discrepancy_codes
                     assert opened.client_order_ids == (() if status == "filled" else (client_id,))
-                    assert terminal.client_order_ids == ((client_id,) if status == "filled" else ())
+                    assert terminal.client_order_ids == (
+                        (client_id,) if status == "filled" and not old_submission else ()
+                    )
             outer.rollback()
     finally:
         engine.dispose()
