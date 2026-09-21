@@ -615,3 +615,56 @@ def test_advisor_in_progress_heartbeat_is_healthy() -> None:
     assert _runtime_report_healthy(
         "advisor", {"status": "RUNNING", "report_created": False}
     )
+
+
+def test_failed_cycle_summary_survives_later_healthy_cycle(monkeypatch):
+    failed = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+              "reason_codes": ["CLOSED_SESSION_FACTS_INVALID"],
+              "exit_application_statuses": ["APPLIED", "BLOCKED"],
+              "exit_states": ["INITIAL_PROTECTION", "INITIAL_PROTECTION"],
+              "recovered_exits": 2, "revision": "abcdef1",
+              "cycle_id": "c6d8aaf4-43f0-45c5-a2ef-eec3ae034a22"}
+    healthy = {**failed, "reason_codes": ["MARKET_SESSION_CLOSED"],
+               "exit_application_statuses": ["APPLIED", "APPLIED"]}
+    result = _collect_worker_reports(monkeypatch, [failed]*10 + [healthy])
+    assert result["status"] == "unhealthy"
+    assert result["worker_failure_report_count"] == 10
+    assert len(result["worker_failure_reports"]) == 8
+    summary = result["worker_failure_reports"][-1]
+    assert summary["cycle_id"] == failed["cycle_id"]
+    assert summary["reason_codes"] == ["CLOSED_SESSION_FACTS_INVALID"]
+    assert summary["exit_application_statuses"] == ["APPLIED", "BLOCKED"]
+    assert summary["exit_report_shape_valid"] is True
+    recovered = _collect_worker_reports(monkeypatch, [healthy])
+    assert recovered["status"] == "healthy"
+    assert recovered["worker_failure_reports"] == []
+    assert recovered["worker_failure_report_count"] == 0
+
+
+def test_worker_failure_summary_drops_arbitrary_fields_and_bounds_arrays():
+    import json
+
+    summary = cloud_healthcheck._worker_failure_summary({
+        "status": "private-exception", "reason_codes": ["PRIVATE_TOKEN"]*100,
+        "exit_application_statuses": [{"secret": "private"}]*100,
+        "submission_attempted": "private", "revision": "private", "cycle_id": "private",
+        "account_id": "private", "headers": "private", "exception": "private",
+    })
+    assert "private" not in json.dumps(summary).lower()
+    assert len(summary["reason_codes"]) == 20
+    assert len(summary["exit_application_statuses"]) == 24
+    assert summary["exit_report_shape_valid"] is False
+    assert summary["status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("malformed", [None, "private", {"private": "value"}, 123])
+def test_worker_failure_summary_handles_malformed_report_fields(malformed):
+    summary = cloud_healthcheck._worker_failure_summary({
+        "status": malformed, "reason_codes": malformed,
+        "exit_application_statuses": malformed, "cycle_id": malformed,
+        "revision": malformed,
+    })
+    assert summary["reason_codes"] == []
+    assert summary["exit_application_statuses"] == []
+    assert summary["status"] == "UNKNOWN"
+    assert "revision" not in summary and "cycle_id" not in summary

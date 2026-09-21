@@ -519,10 +519,58 @@ def _recent_backup(*, maximum_age_seconds: float = 26 * 60 * 60) -> bool:
     )
 
 
+
+# Persist only known execution vocabulary; never arbitrary exception/provider text.
+FAILURE_SUMMARY_REASONS = frozenset({
+    "CLOSED_SESSION_FACTS_INVALID", "CLOSED_SESSION_LOCAL_STATE_CHANGED",
+    "CLOSED_SESSION_EXIT_REQUIRES_ATTENTION", "CLOSED_SESSION_PROTECTION_MISMATCH",
+    "WORKER_CYCLE_FAILED", "EXIT_FACTS_UNAVAILABLE", "EXIT_FACTS_INCOMPLETE_OR_STALE",
+    "EXIT_BROKER_OBSERVATION_JOURNAL_FAILED", "EXISTING_EXIT_REQUIRES_ATTENTION",
+    "PROTECTED_EXIT_DEGRADATION_INVALID", "PROTECTED_EXIT_DEGRADATION_EXPIRED",
+    "PROTECTED_EXIT_TRADE_STALE", "ENTRY_PREFLIGHT_FAILED", "MARKET_SESSION_CLOSED",
+    "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN", "EXISTING_INTENTS_RECOVERED",
+})
+
+
+def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Bounded incident evidence, independent of the health classification."""
+    status = report.get("status")
+    reasons = report.get("reason_codes")
+    statuses = report.get("exit_application_statuses")
+    result: dict[str, Any] = {
+        "status": status if isinstance(status, str) and status in {
+            "IDLE", "BLOCKED", "FAILED_CLOSED", "PAPER_CYCLE_COMPLETE", "RECOVERY_COMPLETE"
+        } else "UNKNOWN",
+        "reason_codes": [
+            code if isinstance(code, str) and code in FAILURE_SUMMARY_REASONS else "UNKNOWN"
+            for code in reasons[:20]
+        ] if isinstance(reasons, list) else [],
+        "exit_application_statuses": [
+            value if isinstance(value, str) and value in {"APPLIED", "BLOCKED", "DEGRADED"}
+            else "UNKNOWN" for value in statuses[:24]
+        ] if isinstance(statuses, list) else [],
+        "exit_report_shape_valid": _exit_report_shape_valid(report),
+    }
+    if isinstance(report.get("submission_attempted"), bool):
+        result["submission_attempted"] = report["submission_attempted"]
+    revision = report.get("revision")
+    if isinstance(revision, str) and _REVISION.fullmatch(revision):
+        result["revision"] = revision
+    try:
+        cycle = uuid.UUID(str(report.get("cycle_id")))
+        if cycle.int and str(cycle) == report.get("cycle_id"):
+            result["cycle_id"] = str(cycle)
+    except ValueError:
+        pass
+    return result
+
+
 def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     checks: dict[str, bool] = {}
     diagnostics: list[dict[str, Any]] = []
     execution_status = "FAILED"
+    worker_failures: list[dict[str, Any]] = []
+    worker_failure_count = 0
     degradation: dict[str, Any] | None = None
     planner_coverage_status = "UNKNOWN"
     for role, name in CONTAINERS.items():
@@ -555,6 +603,9 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
                 checks["worker_heartbeat"]
                 and all(_runtime_report_healthy(role, value) for value in reports)
             )
+            failures = [value for value in reports if not _runtime_report_healthy(role, value)]
+            worker_failure_count = len(failures)
+            worker_failures = [_worker_failure_summary(value) for value in failures[-8:]]
             if checks["worker_execution_health"]:
                 execution_status = "FULL"
             elif checks["worker_heartbeat"]:
@@ -614,6 +665,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "warnings": sorted(warning_checks) if warning else [],
         "planner_coverage_status": planner_coverage_status,
         "execution_diagnostics": diagnostics,
+        "worker_failure_reports": worker_failures,
+        "worker_failure_report_count": worker_failure_count,
     }
 
 
