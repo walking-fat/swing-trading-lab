@@ -306,3 +306,24 @@ def test_legacy_and_reporting_transitions_remain_noncritical_unless_real_failure
         assert result["worker_execution_status"] == "DEGRADED"
         assert result["worker_degradation"]["symbols"] == ["XOM"]
         assert result["capability_assessment"] is None
+
+
+def test_current_full_is_not_mislabeled_when_noncritical_history_clears(monkeypatch):
+    report = collect(monkeypatch, [full_worker_report()])
+    previous = HealthAlertState(
+        status="unhealthy", failed=("worker_execution_health",),
+        critical_failed=("worker_execution_health",),
+        updated_at=(NOW - timedelta(seconds=60)).isoformat(),
+        noncritical_started_at=(NOW - timedelta(seconds=300)).isoformat(),
+        recovery_started_at=(NOW - timedelta(seconds=120)).isoformat(),
+    )
+    decision, state = decide_alert(report, previous, now=NOW)
+    assert decision.priority == "P2"
+    assert "FULL readiness" in decision.body
+    assert "recovery confirmation" in decision.body
+    assert "ADR0027" not in decision.body
+    assert "execution is still degraded" not in decision.body
+    assert state.status == "degraded"
+    assert datetime.fromisoformat(state.recovery_started_at.replace("Z", "+00:00")) == (
+        NOW - timedelta(seconds=120)
+    )

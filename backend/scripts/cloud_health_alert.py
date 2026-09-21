@@ -203,6 +203,23 @@ def _degraded_decision(
     report: Mapping[str, Any], *, now: datetime, cleared: bool = False,
     critical_failed: tuple[str, ...] = (),
 ) -> AlertDecision:
+    if (cleared and report.get("status") == "healthy"
+            and report.get("worker_execution_status") == "FULL"):
+        return AlertDecision(
+            priority="P2",
+            subject=(f"{EMAIL_SUBJECT_PREFIX} P2 critical condition cleared; "
+                     "recovery confirmation pending"),
+            body=(
+                "The critical condition cleared through at least five minutes of consecutive "
+                "noncritical checks. The latest completed-cycle checks report FULL readiness.\n\n"
+                f"Observed at: {_utc_text(now)}\n"
+                f"Previously critical checks: {', '.join(critical_failed)}.\n"
+                "Incident recovery confirmation is still pending five consecutive minutes "
+                "of fully healthy checks. Current cycle readiness and incident recovery "
+                "are separate observations. All execution evidence and safety gates are "
+                "rechecked before action. Real-account execution remains manual only."
+            ),
+        )
     if (report.get("worker_execution_status") == "PROTECTED_DATA_LIMITED"
             and validate_degraded_health_report(report, now=now)):
         proof = report["capability_assessment"]
