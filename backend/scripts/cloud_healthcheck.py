@@ -776,6 +776,10 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
                         "classification": proof["classification"],
                         "classification_as_of": proof["classification_as_of"],
                     } for proof in capabilities if proof is not None]
+                elif (noncritical_history and limitations[-1] is not None
+                      and any(proof is not None for proof in capabilities)):
+                    execution_status = "DEGRADED"
+                    degradation = limitations[-1]
                 elif all(_runtime_report_healthy(role, value) or limitation is not None
                        for value, limitation in zip(reports, limitations, strict=True)):
                     accepted = [value for value in limitations if value is not None]

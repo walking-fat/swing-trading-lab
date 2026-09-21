@@ -274,3 +274,35 @@ def test_required_exit_detail_is_critical_bounded_and_sanitized(monkeypatch):
     assert decision.priority == "P1"
     assert "JNJ TIME_EXIT (EXIT_REQUIRED_BLOCKED)" in decision.body
     assert "PRIVATE" not in decision.body
+
+
+@pytest.mark.parametrize("limited_last", [False, True])
+@pytest.mark.parametrize("critical_history", [False, True])
+def test_legacy_and_reporting_transitions_remain_noncritical_unless_real_failure(
+    monkeypatch,
+    limited_last,
+    critical_history,
+):
+    from test_cloud_healthcheck import _accepted_degradation
+
+    limited = worker_report()
+    legacy = _accepted_degradation()
+    reports = [legacy, limited] if limited_last else [limited, legacy]
+    if critical_history:
+        broken = dict(full_worker_report(), reason_codes=["EXIT_REQUIRED_BLOCKED"])
+        reports.insert(0, broken)
+    result = collect(monkeypatch, reports)
+    if critical_history:
+        assert result["status"] == "unhealthy"
+        assert result["capability_assessment"] is None
+        assert result["worker_degradation"] is None
+        return
+    assert result["status"] == "degraded"
+    assert health.validate_degraded_health_report(result, now=NOW)
+    if limited_last:
+        assert result["worker_execution_status"] == "PROTECTED_DATA_LIMITED"
+        assert result["worker_degradation"] is None
+    else:
+        assert result["worker_execution_status"] == "DEGRADED"
+        assert result["worker_degradation"]["symbols"] == ["XOM"]
+        assert result["capability_assessment"] is None
