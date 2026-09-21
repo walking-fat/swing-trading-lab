@@ -7,6 +7,7 @@ Alpaca client for order submission and deliberately has no Paper runtime.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 from collections.abc import Callable, Mapping
@@ -16,6 +17,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
 from typing import Any, Protocol
+
+from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.brokers.alpaca import AlpacaPaperClient
 from swing_trading_assistant.config import ConfigurationError, Settings
@@ -36,6 +39,7 @@ from swing_trading_assistant.providers import (
     MassiveTickerReferenceResponse,
 )
 from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
+from swing_trading_assistant.strategy.cancellation_study_runtime import CancellationStudyPlanner
 from swing_trading_assistant.strategy.release import StrategyRelease
 from swing_trading_assistant.universe_discovery import (
     DISCOVERY_VERSION,
@@ -70,6 +74,8 @@ _MIN_MANIFEST_CORE_UNIVERSE = 50
 _HISTORY_SESSION_COUNT = 252
 _CALENDAR_LOOKBACK = timedelta(days=500)
 _CALENDAR_LOOKAHEAD = timedelta(days=14)
+_STUDY_CALENDAR_LOOKAHEAD = timedelta(days=35)
+_LOGGER = logging.getLogger(__name__)
 _BAR_CLOSE_DELAY = timedelta(minutes=20)
 _SUCCESS_PROBE_INTERVAL = timedelta(hours=4)
 _FAILURE_RETRY_INTERVAL = timedelta(minutes=15)
@@ -408,6 +414,7 @@ class ChampionPlanOnlyRunner:
         authority: PaperStrategyAuthority,
         cadence: ProcessLocalPlanOnlyCadence,
         shadow_coordinator: ShadowCloseCoordinator | None = None,
+        cancellation_study: CancellationStudyPlanner | None = None,
     ) -> None:
         self._settings = settings
         self._inputs = inputs
@@ -418,6 +425,7 @@ class ChampionPlanOnlyRunner:
         self._authority = authority
         self._cadence = cadence
         self._shadow_coordinator = shadow_coordinator
+        self._cancellation_study = cancellation_study
 
     def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult:
         _require_plan_only_settings(self._settings)
@@ -462,12 +470,17 @@ class ChampionPlanOnlyRunner:
             history, activation = _calendar_windows(
                 alpaca, now,
                 persist_coverage=getattr(repository, "persist_calendar_coverage", None),
+                study_calendar=(
+                    None if self._cancellation_study is None else
+                    lambda sessions: self._capture_study_calendar(sessions, now, release)
+                ),
             )
             signal_session = history[-1].session_date
             # Daily-bar persistence stores history only. Publish the two actual
             # provider activation sessions before every durable/cached completion
             # exit, so a cold retry can repair previously missing calendar evidence.
             repository.persist_activation_calendar(sessions=activation, recorded_at=now)
+            self._enroll_study_session(signal_session, now, release)
             discovery_processed = (
                 not self._settings.universe_discovery_enabled
                 or repository.has_processed_discovery(
@@ -665,6 +678,7 @@ class ChampionPlanOnlyRunner:
                 signal_session=signal_session, symbols=target_symbols,
             ):
                 raise RuntimeError("Planner durable output is incomplete or quarantined.")
+            self._enroll_study_session(signal_session, now, release)
             # Research replay requires a full population. A smaller independently
             # complete operational selection is usable, not a planner failure.
             if self._shadow_coordinator is not None and len(target_symbols) == (
@@ -723,8 +737,34 @@ class ChampionPlanOnlyRunner:
                 if alpaca is not None:
                     alpaca.close()
             finally:
-                if massive is not None:
-                    massive.close()
+                try:
+                    if massive is not None:
+                        massive.close()
+                finally:
+                    if self._cancellation_study is not None:
+                        self._cancellation_study.close()
+
+    def _capture_study_calendar(self, sessions: tuple[MarketSession, ...], now: datetime,
+                                release: StrategyRelease) -> None:
+        if self._cancellation_study is not None:
+            try:
+                self._cancellation_study.calendar_received(sessions=sessions, now=now,
+                                                           release=release)
+            except (SQLAlchemyError, ValueError, RuntimeError):
+                self._cancellation_study.record_failure(stage="CALENDAR", now=now,
+                                                        signal_session=None)
+                _LOGGER.error("Cancellation study calendar freeze failed; study not enabled.")
+
+    def _enroll_study_session(self, signal_session: date, now: datetime,
+                              release: StrategyRelease) -> None:
+        if self._cancellation_study is not None:
+            try:
+                self._cancellation_study.enroll_published_session(
+                    signal_session=signal_session, now=now, release=release)
+            except (SQLAlchemyError, ValueError, RuntimeError):
+                self._cancellation_study.record_failure(stage="ENROLLMENT", now=now,
+                                                        signal_session=signal_session)
+                _LOGGER.error("Cancellation study enrollment failed; coverage is incomplete.")
 
 
 class DefaultWorkerRuntimeFactory:
@@ -779,6 +819,10 @@ class DefaultWorkerRuntimeFactory:
                 if self._shadow_coordinator_builder is None
                 else self._shadow_coordinator_builder(settings)
             ),
+            cancellation_study=(
+                CancellationStudyPlanner(build_session_factory(settings))
+                if settings.cancellation_study_enabled else None
+            ),
         )
 
     def create_paper(
@@ -798,11 +842,13 @@ class DefaultWorkerRuntimeFactory:
 def _calendar_windows(
     source: ReadOnlyCalendarSource, now: datetime,
     *, persist_coverage: Callable[..., None] | None = None,
+    study_calendar: Callable[[tuple[MarketSession, ...]], None] | None = None,
 ) -> tuple[tuple[MarketSession, ...], tuple[MarketSession, MarketSession]]:
+    lookahead = _CALENDAR_LOOKAHEAD if study_calendar is None else _STUDY_CALENDAR_LOOKAHEAD
     calendar = normalize_market_calendar(
         source.calendar(
             (now - _CALENDAR_LOOKBACK).date(),
-            (now + _CALENDAR_LOOKAHEAD).date(),
+            (now + lookahead).date(),
         )
     )
     completed = tuple(session for session in calendar if now >= session.close_at + _BAR_CLOSE_DELAY)
@@ -816,7 +862,9 @@ def _calendar_windows(
         raise RuntimeError("Provider calendar lacks two activation sessions.")
     if persist_coverage is not None:
         persist_coverage(sessions=calendar, requested_start=(now - _CALENDAR_LOOKBACK).date(),
-                         requested_end=(now + _CALENDAR_LOOKAHEAD).date(), recorded_at=now)
+                         requested_end=(now + lookahead).date(), recorded_at=now)
+    if study_calendar is not None:
+        study_calendar(calendar)
     return completed[-_HISTORY_SESSION_COUNT:], (future[0], future[1])
 
 

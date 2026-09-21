@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any
+from typing import Any, Protocol
 
 from swing_trading_assistant.execution.paper import (
     ActivationObservation,
@@ -846,7 +846,7 @@ class ShadowIntervalSettlementFacts:
 
 def capture_shadow_cycle_observation(
     *,
-    plan: ShadowPlan,
+    plan: ShadowObservationPlan,
     sequence: int,
     market_session: date,
     regular_window_started_at: datetime,
@@ -967,13 +967,40 @@ class ShadowLifecycle:
 class ShadowCycleCursor:
     """Immutable read view used only to request the next exact source interval."""
 
-    plan: ShadowPlan
+    plan: ShadowObservationPlan
     lifecycle: ShadowLifecycle
+
+
+class ShadowObservationProgram(Protocol):
+    @property
+    def program_hash(self) -> str: ...
+
+    @property
+    def frozen_at(self) -> datetime: ...
+
+
+class ShadowObservationPlan(Protocol):
+    """Read-only observation identity; not a promotion-qualified Shadow plan."""
+
+    @property
+    def id(self) -> uuid.UUID: ...
+
+    @property
+    def program(self) -> ShadowObservationProgram: ...
+
+    @property
+    def cohort(self) -> ShadowCohort: ...
+
+    @property
+    def parameter_hash(self) -> str: ...
+
+    @property
+    def paper_plan(self) -> PaperTradePlan: ...
 
 
 def apply_shadow_observation(
     *,
-    plan: ShadowPlan,
+    plan: ShadowObservationPlan,
     lifecycle: ShadowLifecycle,
     observation: ShadowCycleObservation,
     holding_session: int,
@@ -981,8 +1008,16 @@ def apply_shadow_observation(
     highest_complete_close_at: datetime | None = None,
     event_snapshot_current: bool = False,
     mandatory_event_exit_due: bool = False,
+    research_entry_plan: PaperTradePlan | None = None,
 ) -> ShadowLifecycle:
     """Apply ordered facts, reusing the exact production entry eligibility machine."""
+    if research_entry_plan is not None and (
+        isinstance(plan, ShadowPlan)
+        or research_entry_plan != replace(
+            plan.paper_plan, pullback_low=plan.paper_plan.initial_stop
+        )
+    ):
+        raise ValueError("Research override may change only the prefill cancellation floor.")
     if lifecycle.state in {
         ShadowPlanState.CANCELED,
         ShadowPlanState.CLOSED,
@@ -1026,7 +1061,7 @@ def apply_shadow_observation(
             live_execution_enabled=False,
         )
         review = check_plan_eligibility(
-            plan=plan.paper_plan,
+            plan=research_entry_plan or plan.paper_plan,
             execution=execution,
             gates=counterfactual_gates,
             approval=ExecutionApproval(status=ApprovalStatus.NOT_REQUIRED),
@@ -1228,7 +1263,7 @@ def _incomplete(
 
 
 def _apply_shadow_exit(
-    plan: ShadowPlan,
+    plan: ShadowObservationPlan,
     lifecycle: ShadowLifecycle,
     observation: ShadowCycleObservation,
     holding_session: int,

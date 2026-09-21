@@ -107,6 +107,10 @@ from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaMarketDataClient,
     AlpacaMarketDataError,
 )
+from swing_trading_assistant.strategy.cancellation_study_repository import (
+    PostgresCancellationStudyRepository,
+)
+from swing_trading_assistant.strategy.cancellation_study_runtime import QualifiedAndStudyObserver
 from swing_trading_assistant.strategy.champion_v1.identity import (
     CODE_HASH as CHAMPION_CODE_HASH,
 )
@@ -117,7 +121,7 @@ from swing_trading_assistant.strategy.champion_v1.models import (
     PARAMETER_SCHEMA_VERSION,
     TrendPullbackParameters,
 )
-from swing_trading_assistant.strategy.shadow_challenger import ShadowPlan
+from swing_trading_assistant.strategy.shadow_challenger import ShadowObservationPlan
 from swing_trading_assistant.strategy.shadow_repository import (
     PostgresShadowChallengerRepository,
 )
@@ -820,7 +824,7 @@ class ProviderShadowPlanContextSource:
         self._post_close_settlement = post_close_settlement
 
     def context_for_plan(
-        self, *, plan: ShadowPlan, now: datetime
+        self, *, plan: ShadowObservationPlan, now: datetime
     ) -> ShadowPlanCycleContext | None:
         _require_aware(now)
         symbol = plan.paper_plan.symbol.strip().upper()
@@ -932,7 +936,7 @@ class PostgresShadowObservationAdapter:
     def __init__(
         self,
         *,
-        runner: ShadowObservationRunner,
+        runner: ShadowObservationRunner | QualifiedAndStudyObserver,
         failure_sink: PostgresExecutionDiagnosticFailureSink,
     ) -> None:
         self._runner = runner
@@ -2237,6 +2241,19 @@ class PostgresPaperRuntimeFactory:
                     provider=provider_context, commitments=repository,
                 ),
             )
+            shadow_contexts = ProviderShadowPlanContextSource(
+                calendar=alpaca, profiles=massive, earnings=alpha_vantage)
+            shadow_intervals = ProviderShadowIntervalSource(alpaca=market_data, massive=massive)
+            shadow_runner: ShadowObservationRunner | QualifiedAndStudyObserver
+            if settings.cancellation_study_enabled:
+                shadow_runner = QualifiedAndStudyObserver(
+                    qualified=shadow_repository,
+                    study=PostgresCancellationStudyRepository(factory), contexts=shadow_contexts,
+                    quotes=market_data, intervals=shadow_intervals)
+            else:
+                shadow_runner = ShadowObservationRunner(
+                    repository=shadow_repository, contexts=shadow_contexts,
+                    quotes=market_data, intervals=shadow_intervals)
             runtime = PaperWorkerRuntime(
                 preflight=preflight,
                 entry_recovery_preflight=preflight,
@@ -2259,19 +2276,7 @@ class PostgresPaperRuntimeFactory:
                 ),
                 exit_initializer=exit_journal,
                 shadow_observer=PostgresShadowObservationAdapter(
-                    runner=ShadowObservationRunner(
-                        repository=shadow_repository,
-                        contexts=ProviderShadowPlanContextSource(
-                            calendar=alpaca,
-                            profiles=massive,
-                            earnings=alpha_vantage,
-                        ),
-                        quotes=market_data,
-                        intervals=ProviderShadowIntervalSource(
-                            alpaca=market_data,
-                            massive=massive,
-                        ),
-                    ),
+                    runner=shadow_runner,
                     failure_sink=diagnostic_failures,
                 ),
                 safety=POSTGRES_SUPERVISOR_SAFETY,

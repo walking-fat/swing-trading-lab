@@ -1,5 +1,6 @@
 """Read-only, dated learning records; saved evidence is not a paid-call ledger."""
 
+from collections.abc import Mapping
 from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -8,6 +9,46 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 _NY = ZoneInfo("America/New_York")
+
+
+def cancellation_study_lines(value: object) -> tuple[str, ...]:
+    """Bounded saved research facts shared by email and the existing report view."""
+    if not isinstance(value, Mapping) or value.get("schema_version") != "cancellation-activity-v1":
+        return ("Cancellation-floor research: no dated capture summary available.",)
+    failure = value.get("latest_runtime_failure")
+    failure_lines: tuple[str, ...] = ()
+    if isinstance(failure, Mapping):
+        reason = failure.get("reason")
+        shown = reason if isinstance(reason, str) and 0 < len(reason) <= 100 and all(
+            character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for character in reason
+        ) else "UNKNOWN"
+        failure_lines = (f"Last recorded study runtime failure: {shown}; "
+                         "historical global diagnostic, not current health.",)
+    if value.get("status") == "NOT_REGISTERED":
+        return ("Cancellation-floor research: no registration recorded for this strategy version; "
+                "current runtime health is not established.", *failure_lines)
+    counts = value.get("counts")
+    counts = counts if isinstance(counts, Mapping) else {}
+
+    def count(key: str) -> str:
+        number = counts.get(key)
+        return str(number) if type(number) is int and 0 <= number <= 10**12 else "UNKNOWN"
+
+    return (
+        "Cancellation-floor research — non-executing, not promotion evidence.",
+        *failure_lines,
+        "Recorded pairs: enrolled=" + count("enrolled_pairs")
+        + "; observed=" + count("observed_pairs")
+        + "; capacity-skipped plans=" + count("capacity_skipped_plans") + ".",
+        "Baseline cancellations=" + count("baseline_canceled")
+        + "; additional entry-eligible alternatives=" + count("extra_eligible_alternatives")
+        + "; alternative WAIT plans=" + count("alternative_waiting") + ".",
+        "Hypothetical fill proxies=" + count("hypothetical_filled_plans")
+        + "; unresolved outcomes=" + count("unresolved_plans")
+        + "; plans with recorded gaps=" + count("plans_with_gaps") + ".",
+        "Counts do not prove continuous coverage or current collector health. "
+        "Missing paths remain UNKNOWN; hypothetical fills are not broker executions.",
+    )
 
 
 def collect_learning_activity(
@@ -48,12 +89,104 @@ def collect_learning_activity(
             "Persisted replay attempts exclude attempts that produced no durable trial row.",
             "Recorded completion is not a profitability or promotion endorsement.",
         ],
-        "cancellation_floor_experiment": {
-            "status": "NOT_IMPLEMENTED",
-            "scope": "paired pullback-low versus initial-stop cancellation research",
-            "capture_active": False,
-        },
+        "cancellation_floor_experiment": collect_cancellation_activity(
+            session, as_of=as_of, strategy_id=strategy_id, strategy_version=strategy_version,
+        ),
     }
+
+
+def collect_cancellation_activity(
+    session: Session, *, as_of: datetime, strategy_id: str, strategy_version: str,
+) -> dict[str, Any]:
+    """Recorded study activity, not proof of continuous coverage or runtime health."""
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("as_of must be timezone-aware")
+    facts = session.execute(text(_CANCELLATION_SQL), dict(
+        as_of=as_of, strategy_id=strategy_id, strategy_version=strategy_version,
+        local_date=as_of.astimezone(_NY).date(),
+    )).scalar_one()
+    enabled = facts["study_id"] is not None
+    return {
+        "schema_version": "cancellation-activity-v1", "as_of": as_of.isoformat(),
+        "status": "STUDY_REGISTERED" if enabled else "NOT_REGISTERED",
+        "registration_recorded": enabled,
+        "capture_active": None if enabled else False,
+        "scope": "paired pullback-low versus initial-stop cancellation research",
+        "paper_authority": False, "live_authority": False,
+        "qualification": "NOT_PROMOTION_EVIDENCE", **facts,
+        "limitations": [
+            "Saved counts do not prove current runtime health or continuous coverage.",
+            "Missing price paths and recorded gaps cannot be repaired by later prices.",
+            "Entry eligibility is distinct from a hypothetical fill proxy and a broker fill.",
+            "Fifteen expected sessions are fixed; unobserved sessions are not excluded.",
+        ],
+    }
+
+
+_CANCELLATION_SQL = """
+WITH study AS (
+ SELECT id,manifest,enabled_at FROM cancellation_study_manifests
+ WHERE manifest->>'strategy_id'=:strategy_id AND manifest->>'strategy_version'=:strategy_version
+ AND recorded_at<=:as_of AND enabled_at<=:as_of
+ AND (manifest->>'frozen_at')::timestamptz<=:as_of
+ ORDER BY enabled_at DESC,id DESC LIMIT 1
+), plans AS (
+ SELECT p.* FROM cancellation_study_plans p JOIN study s ON s.id=p.study_id
+ WHERE p.recorded_at<=:as_of AND p.enrolled_at<=:as_of AND p.signal_session<=:local_date
+), raw AS (
+ SELECT r.* FROM cancellation_study_raw_cycles r JOIN plans p ON p.id=r.plan_id
+ WHERE r.recorded_at<=:as_of AND r.cutoff_at<=:as_of
+ AND (r.facts->>'received_at')::timestamptz<=:as_of
+), latest AS (
+ SELECT DISTINCT ON(e.plan_id) e.plan_id,e.lifecycle
+ FROM cancellation_study_events e JOIN plans p ON p.id=e.plan_id
+ WHERE e.recorded_at<=:as_of AND e.created_at<=:as_of
+ ORDER BY e.plan_id,e.sequence DESC
+), gaps AS (
+ SELECT g.* FROM cancellation_study_gaps g JOIN plans p ON p.id=g.plan_id
+ WHERE g.recorded_at<=:as_of AND g.observed_at<=:as_of
+), paired_raw AS (
+ SELECT p.production_plan_id,r.cutoff_at FROM raw r JOIN plans p ON p.id=r.plan_id
+ GROUP BY p.production_plan_id,r.cutoff_at HAVING count(DISTINCT p.cohort)=2
+), state AS (
+ SELECT p.*,l.lifecycle FROM plans p LEFT JOIN latest l ON l.plan_id=p.id
+)
+SELECT jsonb_build_object(
+ 'study_id',(SELECT id FROM study),
+ 'enabled_at',(SELECT enabled_at FROM study),
+ 'expected_sessions',COALESCE((SELECT manifest->'expected_sessions' FROM study),'[]'::jsonb),
+ 'latest_capture_received_at',(SELECT max((facts->>'received_at')::timestamptz) FROM raw),
+ 'latest_runtime_failure',(SELECT jsonb_build_object(
+    'scope','GLOBAL_STUDY_RUNTIME','stage',stage,'reason',reason,
+    'observed_at',observed_at,'recorded_at',recorded_at)
+   FROM cancellation_study_runtime_failures WHERE recorded_at<=:as_of AND observed_at<=:as_of
+   ORDER BY recorded_at DESC,id DESC LIMIT 1),
+ 'count_basis','persisted records known through as_of; pairs and branch plans are distinct',
+ 'counts',jsonb_build_object(
+  'enrolled_pairs',(SELECT count(*) FROM (
+    SELECT production_plan_id FROM plans GROUP BY production_plan_id
+    HAVING count(DISTINCT cohort)=2) pairs),
+  'observed_pairs',(SELECT count(DISTINCT production_plan_id) FROM paired_raw),
+  'observed_branch_plans',(SELECT count(DISTINCT plan_id) FROM raw),
+  'capacity_skipped_plans',(SELECT count(DISTINCT plan_id) FROM gaps
+                           WHERE reason LIKE '%CAPACITY%'),
+  'plans_with_gaps',(SELECT count(DISTINCT plan_id) FROM gaps),
+  'baseline_canceled',(SELECT count(*) FROM state
+                      WHERE cohort='BASE' AND lifecycle->>'state'='CANCELED'),
+  'extra_eligible_alternatives',(SELECT count(*) FROM state a JOIN state b
+    ON a.production_plan_id=b.production_plan_id AND a.cohort='CHALLENGER' AND b.cohort='BASE'
+    WHERE b.lifecycle->>'state'='CANCELED' AND a.lifecycle->>'entry_decided_at' IS NOT NULL
+    AND NOT EXISTS(SELECT 1 FROM gaps g WHERE g.plan_id IN(a.id,b.id))),
+  'alternative_waiting',(SELECT count(*) FROM state WHERE cohort='CHALLENGER'
+    AND lifecycle->>'state'='WAITING' AND NOT EXISTS(SELECT 1 FROM gaps WHERE plan_id=state.id)
+    AND EXISTS(SELECT 1 FROM raw WHERE plan_id=state.id)),
+  'hypothetical_filled_plans',(SELECT count(*) FROM state
+                             WHERE lifecycle->>'entry_at' IS NOT NULL),
+  'unresolved_plans',(SELECT count(*) FROM state
+    WHERE lifecycle IS NULL OR lifecycle->>'state' NOT IN('CLOSED','CANCELED')
+    OR EXISTS(SELECT 1 FROM gaps WHERE plan_id=state.id))
+ ))
+"""
 
 
 _ACTIVITY_SQL = """

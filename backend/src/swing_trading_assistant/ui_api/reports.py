@@ -14,6 +14,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ai_critique import validate_critique
+from swing_trading_assistant.learning_activity import cancellation_study_lines
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
 from swing_trading_assistant.ui_api.contracts import UiContract
 
@@ -153,6 +154,9 @@ def project_report(row: Mapping[str, Any], *, now: datetime, detail: bool) -> Re
                     "Paid calls: UNKNOWN; saved outputs are not a call ledger. "
                     "Completion does not endorse profitability or promotion."
                 )
+                paragraphs.extend(cancellation_study_lines(
+                    activity.get("cancellation_floor_experiment"),
+                ))
             if kind == "strategy_observations" and isinstance(raw.get("weekly_critique"), dict):
                 critique = validate_critique(raw["weekly_critique"])
                 paragraphs.extend([

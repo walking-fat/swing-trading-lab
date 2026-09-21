@@ -78,6 +78,7 @@ class Settings:
     notification_email_to: str | None = None
     notification_email_not_before: str | None = None
     universe_discovery_enabled: bool = False
+    cancellation_study_enabled: bool = False
     provider_connectivity_enabled: bool = False
     openai_research_enabled: bool = False
     paper_order_submission_enabled: bool = False
@@ -164,6 +165,7 @@ class Settings:
             notification_email_to=source.get("NOTIFICATION_EMAIL_TO") or None,
             notification_email_not_before=(source.get("NOTIFICATION_EMAIL_NOT_BEFORE") or None),
             universe_discovery_enabled=_as_bool(source.get("UNIVERSE_DISCOVERY_ENABLED")),
+            cancellation_study_enabled=_as_bool(source.get("CANCELLATION_STUDY_ENABLED")),
             provider_connectivity_enabled=_as_bool(source.get("PROVIDER_CONNECTIVITY_ENABLED")),
             openai_research_enabled=_as_bool(source.get("OPENAI_RESEARCH_ENABLED")),
             paper_order_submission_enabled=_as_bool(source.get("PAPER_ORDER_SUBMISSION_ENABLED")),

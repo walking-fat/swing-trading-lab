@@ -54,6 +54,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowIntervalSettlementFacts,
     ShadowLifecycle,
     ShadowNomination,
+    ShadowObservationPlan,
     ShadowOutcome,
     ShadowPendingSettlement,
     ShadowPlan,
@@ -210,7 +211,33 @@ class ShadowIntervalEvidence:
     evidence_hash: str
 
 
-class ShadowRepository(Protocol):
+class ShadowObservationRepository(Protocol):
+    """Read/write evidence only; deliberately excludes nomination and promotion."""
+
+    def pending_valuation_requests(
+        self, *, now: datetime
+    ) -> tuple[ShadowValuationRequest, ...]: ...
+
+    def append_valuation_mark(self, mark: ShadowValuationMark) -> bool: ...
+
+    def pending_plan_cursors(self, *, now: datetime) -> tuple[ShadowCycleCursor, ...]: ...
+
+    def append_cycle_facts(
+        self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
+    ) -> ShadowLifecycle: ...
+
+    def capture_realtime_cycle(
+        self, *, plan_id: uuid.UUID, facts: ShadowRawCycleFacts
+    ) -> ShadowPendingSettlement: ...
+
+    def pending_settlements(self, *, now: datetime) -> tuple[ShadowPendingSettlement, ...]: ...
+
+    def finalize_cycle(
+        self, *, raw_cycle_id: uuid.UUID, settlement: ShadowIntervalSettlementFacts
+    ) -> ShadowLifecycle: ...
+
+
+class ShadowRepository(ShadowObservationRepository, Protocol):
     def pending_valuation_requests(
         self, *, now: datetime
     ) -> tuple[ShadowValuationRequest, ...]: ...
@@ -282,7 +309,7 @@ class ShadowRepository(Protocol):
 
 class ShadowPlanContextSource(Protocol):
     def context_for_plan(
-        self, *, plan: ShadowPlan, now: datetime
+        self, *, plan: ShadowObservationPlan, now: datetime
     ) -> ShadowPlanCycleContext | None: ...
 
 
@@ -1124,7 +1151,7 @@ class ShadowObservationRunner:
     def __init__(
         self,
         *,
-        repository: ShadowRepository,
+        repository: ShadowObservationRepository,
         contexts: ShadowPlanContextSource,
         quotes: ShadowBatchQuoteSource,
         intervals: ShadowIntervalSource | None = None,

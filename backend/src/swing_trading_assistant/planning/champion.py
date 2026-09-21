@@ -68,6 +68,32 @@ class PaperTradePlan:
     state: str = "PUBLISHED_NO_SUBMISSION"
 
 
+def size_paper_plan_values(
+    *,
+    maximum_entry: Decimal,
+    initial_stop: Decimal,
+    regime: Regime,
+    portfolio: PortfolioSnapshot,
+) -> tuple[Decimal, Decimal, Decimal, int]:
+    """Shared fixed policy arithmetic for executable plans and research references."""
+    if regime not in {Regime.GREEN, Regime.YELLOW}:
+        raise ValueError("Sizing requires an entry-eligible regime.")
+    if portfolio.equity <= 0 or portfolio.settled_unreserved_cash < 0:
+        raise ValueError("Portfolio equity must be positive and settled cash non-negative.")
+    multiplier = Decimal("1.00") if regime is Regime.GREEN else Decimal("0.50")
+    slippage = max(Decimal("0.01"), maximum_entry * Decimal("0.0010"))
+    sizing_risk_per_share = maximum_entry - initial_stop + slippage
+    risk_budget = portfolio.equity * Decimal("0.0025") * multiplier
+    notional_cap = portfolio.equity * Decimal("0.10") * multiplier
+    theoretical = min(
+        risk_budget / sizing_risk_per_share,
+        notional_cap / maximum_entry,
+        portfolio.settled_unreserved_cash / maximum_entry,
+    )
+    quantity = int(theoretical.to_integral_value(rounding=ROUND_FLOOR))
+    return sizing_risk_per_share, risk_budget, notional_cap, quantity
+
+
 def build_paper_trade_plan(
     *,
     symbol: str,
@@ -80,19 +106,12 @@ def build_paper_trade_plan(
     """Size and publish a plan artifact; this function cannot submit an order."""
     if regime not in {Regime.GREEN, Regime.YELLOW}:
         return None
-    if portfolio.equity <= 0 or portfolio.settled_unreserved_cash < 0:
-        raise ValueError("Portfolio equity must be positive and settled cash non-negative.")
-    multiplier = Decimal("1.00") if regime is Regime.GREEN else Decimal("0.50")
-    slippage = max(Decimal("0.01"), candidate.maximum_entry * Decimal("0.0010"))
-    sizing_risk_per_share = candidate.maximum_entry - candidate.initial_stop + slippage
-    risk_budget = portfolio.equity * Decimal("0.0025") * multiplier
-    notional_cap = portfolio.equity * Decimal("0.10") * multiplier
-    theoretical = min(
-        risk_budget / sizing_risk_per_share,
-        notional_cap / candidate.maximum_entry,
-        portfolio.settled_unreserved_cash / candidate.maximum_entry,
+    sizing_risk_per_share, risk_budget, notional_cap, quantity = size_paper_plan_values(
+        maximum_entry=candidate.maximum_entry,
+        initial_stop=candidate.initial_stop,
+        regime=regime,
+        portfolio=portfolio,
     )
-    quantity = int(theoretical.to_integral_value(rounding=ROUND_FLOOR))
     if quantity < 2:
         return None
 

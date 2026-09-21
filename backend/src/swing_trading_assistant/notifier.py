@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.learning_activity import cancellation_study_lines
 from swing_trading_assistant.opportunities import (
     OpportunityError,
     OpportunitySnapshot,
@@ -949,6 +950,7 @@ def _paper_learning_lines(
         "Completion is not a profitability or promotion endorsement.",
         "Current eligibility / waiting reason: UNKNOWN (not durably recorded).",
     ))
+    lines.extend(cancellation_study_lines(activity.get("cancellation_floor_experiment")))
     return tuple(lines)
 
 
