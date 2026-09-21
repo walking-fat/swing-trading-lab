@@ -445,6 +445,45 @@ def test_closed_session_uses_fresh_broker_facts_without_market_polling(
     assert market.calls == events.daily_calls == events.profile_calls == 0
 
 
+@pytest.mark.parametrize("elapsed", [0.364818, 5.0, 20.0])
+def test_closed_collection_starts_before_first_fact_not_at_cycle_start(
+    monkeypatch: pytest.MonkeyPatch, elapsed: float,
+) -> None:
+    import swing_trading_assistant.paper_exit_observation as source_module
+
+    plan = _plan()
+    broker, market, events = Broker(plan), Market(), Events()
+    cycle = datetime(2026, 9, 2, 20, 0, tzinfo=UTC)
+    start = cycle + timedelta(seconds=4.638231)
+    completed = start + timedelta(seconds=elapsed)
+    wall = [start]
+    mono = [100.0]
+    emergency = Emergency()
+    original_emergency = emergency.emergency_exit_required
+
+    def delayed_first_fact(*, plan: PaperTradePlan, now: datetime) -> bool | None:
+        wall[0] = completed
+        mono[0] += elapsed
+        return original_emergency(plan=plan, now=now)
+
+    monkeypatch.setattr(emergency, "emergency_exit_required", delayed_first_fact)
+    monkeypatch.setattr(source_module, "monotonic", lambda: mono[0])
+    monkeypatch.setattr(broker, "clock", lambda: {
+        "is_open": False, "timestamp": completed.isoformat(),
+        "next_open": "2026-09-03T13:30:00Z",
+    })
+    facts = _source(broker, market, events, emergency, clock=lambda: wall[0]).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=cycle,
+    )
+    if elapsed < 5:
+        assert isinstance(facts, PaperExitClosedSessionFacts)
+        assert facts.collection_started_at == start
+        assert facts.collection_started_monotonic == 100.0
+    else:
+        assert facts is None
+    assert market.calls == 0
+
+
 @pytest.mark.parametrize("clock_patch", [
     {"is_open": None}, {"timestamp": None},
     {"timestamp": "2026-09-02T19:59:54Z"},

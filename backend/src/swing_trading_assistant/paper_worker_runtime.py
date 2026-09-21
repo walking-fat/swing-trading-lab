@@ -466,6 +466,8 @@ class PaperExitRecoveryRepository(Protocol):
 
     def list_recoverable_exits(self, *, limit: int = 100) -> tuple[RecoverablePaperExit, ...]: ...
 
+    def get_exit(self, decision_hash: str) -> RecoverablePaperExit | None: ...
+
 
 @dataclass(frozen=True, slots=True)
 class PaperBootstrapInputs:
@@ -1587,6 +1589,14 @@ class PostgresPaperExitRecoveryAdapter:
         return PaperExitRecoveryBatch(
             work_items=tuple(_paper_exit_recovery_work(item) for item in recovered)
         )
+
+    def current_exit_work(
+        self, *, decision_hash: str, now: datetime,
+    ) -> PaperExitRecoveryWork | None:
+        """Recheck just this holding, retaining strict hydration and terminal changes."""
+        _require_aware(now)
+        recovered = self._repository.get_exit(decision_hash)
+        return _paper_exit_recovery_work(recovered) if recovered is not None else None
 
 
 class PostgresPaperPreflightAdapter:

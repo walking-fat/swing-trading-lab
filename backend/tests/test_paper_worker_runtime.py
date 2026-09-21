@@ -227,6 +227,11 @@ class FakeRepository:
         self.events.append("list-exit-recovery")
         return self.recoverable_exits
 
+    def get_exit(self, decision_hash: str) -> RecoverablePaperExit | None:
+        self.events.append("get-exit-recovery")
+        return next((item for item in self.recoverable_exits
+                     if item.plan.decision_hash == decision_hash), None)
+
     def list_known_terminal_recent_orders(
         self,
         *,
@@ -934,6 +939,19 @@ def test_postgres_exit_recovery_adapter_preserves_verified_full_chain() -> None:
     assert work.dispatches == ()
     assert work.exit_event_version == 1
     assert work.exit.phase is PaperExitPhase.AWAITING_ENTRY_TERMINAL
+    adapter = PostgresPaperExitRecoveryAdapter(repository)
+    assert adapter.current_exit_work(decision_hash=plan.decision_hash, now=NOW) == work
+    assert repository.events[-1] == "get-exit-recovery"
+    terminal = replace(exit, phase=PaperExitPhase.CLOSED)
+    repository.recoverable_exits = (replace(
+        repository.recoverable_exits[0], exit=terminal,
+        transition=PaperExitTransition(terminal),
+    ),)
+    terminal_work = adapter.current_exit_work(decision_hash=plan.decision_hash, now=NOW)
+    assert terminal_work is not None and terminal_work.exit.phase is PaperExitPhase.CLOSED
+    assert terminal_work != work
+    repository.recoverable_exits = ()
+    assert adapter.current_exit_work(decision_hash=plan.decision_hash, now=NOW) is None
 
 
 def test_postgres_exit_recovery_adapter_rejects_snapshot_transition_drift() -> None:

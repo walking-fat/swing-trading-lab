@@ -195,6 +195,10 @@ class PostgresPaperExitObservationSource:
         self._slow_cache = slow_cache or PaperExitSlowFactsCache()
         self._clock = clock or _utc_now
 
+    def closed_emergency_clear(self, *, plan: PaperTradePlan, now: datetime) -> bool:
+        """Re-read mutable emergency state at closed-proof consumption."""
+        return self._emergency.emergency_exit_required(plan=plan, now=now) is False
+
     @diagnostics.observed_collection
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
@@ -248,6 +252,9 @@ class PostgresPaperExitObservationSource:
                 return None
             if clock["is_open"] is False:
                 diagnostics.stage("closed_session")
+                if not _aware(facts_started_at) or facts_started_at < now:
+                    diagnostics.reject("COLLECTION_CLOCK_INVALID")
+                    return None
                 if not isinstance(clock.get("timestamp"), str) or not isinstance(
                     clock.get("next_open"), str
                 ):
@@ -258,7 +265,7 @@ class PostgresPaperExitObservationSource:
                 next_open = datetime.fromisoformat(clock["next_open"].replace("Z", "+00:00"))
                 if (
                     not all(_aware(value) for value in (received_at, clock_at, next_open))
-                    or not timedelta(0) <= received_at - now <= _MARKET_MAX_AGE
+                    or not timedelta(0) <= received_at - facts_started_at < _MARKET_MAX_AGE
                     or not timedelta(0) <= received_at - clock_at <= _MARKET_MAX_AGE
                     or not received_at < next_open <= received_at + timedelta(days=10)
                 ):
@@ -281,14 +288,15 @@ class PostgresPaperExitObservationSource:
                     diagnostics.reject("CALENDAR_INVALID")
                     return None
                 completed_at = self._clock()
+                completed_monotonic = monotonic()
                 diagnostics.stage("assembly")
                 if (
                     not _aware(completed_at)
                     or not timedelta(0) <= completed_at - received_at <= _MARKET_MAX_AGE
                     or not timedelta(0) <= completed_at - clock_at <= _MARKET_MAX_AGE
-                    or not timedelta(0) <= completed_at - now <= _MARKET_MAX_AGE
+                    or not timedelta(0) <= completed_at - facts_started_at < _MARKET_MAX_AGE
                     or completed_at >= next_open
-                    or monotonic() - started_at > _SNAPSHOT_ASSEMBLY_MAX_SECONDS
+                    or not 0 <= monotonic() - started_at < _SNAPSHOT_ASSEMBLY_MAX_SECONDS
                 ):
                     diagnostics.reject("ASSEMBLY_EXPIRED",
                         cycle_age_ms=diagnostics.age_ms(completed_at, now),
@@ -300,7 +308,7 @@ class PostgresPaperExitObservationSource:
                 if broker_facts is None:
                     diagnostics.reject("BROKER_FACTS_INVALID")
                     return None
-                return PaperExitClosedSessionFacts(
+                closed_facts = PaperExitClosedSessionFacts(
                     setup_key=plan.setup_key,
                     plan_decision_hash=plan.decision_hash,
                     entry_client_order_id=exit.entry_client_order_id,
@@ -323,7 +331,14 @@ class PostgresPaperExitObservationSource:
                     confirmed_protective_quantity=broker_facts.protective_quantity,
                     confirmed_stop=broker_facts.confirmed_stop,
                     emergency_exit_required=emergency,
+                    collection_started_at=facts_started_at,
+                    collection_started_monotonic=started_at,
+                    collection_completed_monotonic=completed_monotonic,
                 )
+                if not closed_facts.timing_is_current(now=self._clock(), monotonic_now=monotonic()):
+                    diagnostics.reject("ASSEMBLY_EXPIRED")
+                    return None
+                return closed_facts
             diagnostics.stage("broker_validation")
             broker_received_at = self._clock()
             if not _aware(broker_received_at) or broker_received_at < now:

@@ -444,6 +444,9 @@ class FakeExitRecovery:
 
 
 class FakeExitObservations:
+    def closed_emergency_clear(self, *, plan: PaperTradePlan, now: datetime) -> bool:
+        return True
+
     def __init__(
         self,
         events: list[str],
@@ -1030,6 +1033,9 @@ def test_closed_session_supervision_is_broker_only_and_never_dispatches(
         confirmed_protective_quantity=work.plan.quantity,
         confirmed_stop=work.plan.initial_stop,
         emergency_exit_required=False,
+        collection_started_at=NOW,
+        collection_started_monotonic=worker_module.time.monotonic(),
+        collection_completed_monotonic=worker_module.time.monotonic(),
     )
     if failure == "missing_stop":
         facts = replace(facts, confirmed_stop=None, confirmed_protective_quantity=0)
@@ -1055,7 +1061,7 @@ def test_closed_session_supervision_is_broker_only_and_never_dispatches(
         application.observation_codes = ("ORDER_OWNERSHIP_MISMATCH",)
     report = run_worker_cycle(
         settings=_settings(provider=True, paper=True),
-        factory=FakeFactory(paper=runtime), now=NOW,
+        factory=FakeFactory(paper=runtime), now=NOW, clock=lambda: NOW,
     )
     assert not report.submission_attempted
     assert "exit-apply" not in events and "exit-recover" not in events
@@ -1082,6 +1088,9 @@ def test_module_entrypoint_uses_canonical_closed_fact_identity(
         confirmed_protective_quantity=work.plan.quantity,
         confirmed_stop=work.plan.initial_stop,
         emergency_exit_required=False,
+        collection_started_at=NOW,
+        collection_started_monotonic=worker_module.time.monotonic(),
+        collection_completed_monotonic=worker_module.time.monotonic(),
     )
     runtime, _ = _runtime(events, exit_batch=PaperExitRecoveryBatch((work,)), exit_facts=facts)
     emitted: list[str] = []
@@ -1114,6 +1123,89 @@ def test_module_entrypoint_uses_canonical_closed_fact_identity(
     assert not report["submission_attempted"]
     assert "exit-journal-observations" in events
     assert "exit-apply" not in events and "exit-recover" not in events
+
+
+@pytest.mark.parametrize("failure", [
+    None, "legacy", "slow", "expired", "open", "future", "backward",
+    "wall_jump", "nonfinite", "clock_expired", "pending_mutation", "emergency_mutation",
+    "journal_delay",
+])
+def test_closed_proof_uses_per_holding_lifetime_and_current_local_state(
+    monkeypatch: pytest.MonkeyPatch, failure: str | None,
+) -> None:
+    # Sept 15 reproducer: prior holdings took 4.638231s; this collection 364.818ms.
+    events: list[str] = []
+    work = _stable_exit_work(_plan())
+    start = NOW + timedelta(seconds=4.638231)
+    completed = NOW + timedelta(seconds=5.003049)
+    mono_start = 100.0
+    mono_completed = 100.364818
+    current = [completed, mono_completed]
+    facts = PaperExitClosedSessionFacts(
+        setup_key=work.plan.setup_key, plan_decision_hash=work.plan.decision_hash,
+        entry_client_order_id=work.exit.entry_client_order_id,
+        broker_snapshot=replace(_exit_facts(work).broker_snapshot,
+                                observed_at=completed, regular_session_open=False),
+        clock_observed_at=completed, next_open=completed + timedelta(hours=20),
+        entry_fills=work.exit.frozen_entry_fills,
+        confirmed_protective_quantity=work.plan.quantity,
+        confirmed_stop=work.plan.initial_stop, emergency_exit_required=False,
+        collection_started_at=start, collection_started_monotonic=mono_start,
+        collection_completed_monotonic=mono_completed,
+    )
+    if failure == "legacy":
+        facts = replace(facts, collection_started_at=None)
+    elif failure == "slow":
+        facts = replace(facts, collection_started_at=start - timedelta(seconds=5),
+                        collection_started_monotonic=95.0)
+    elif failure == "expired":
+        current[:] = [start + timedelta(seconds=5), 105.0]
+    elif failure == "open":
+        facts = replace(facts, next_open=completed)
+    elif failure == "future":
+        facts = replace(facts, collection_completed_monotonic=101.0)
+    elif failure == "backward":
+        current[:] = [start - timedelta(seconds=1), mono_completed]
+    elif failure == "wall_jump":
+        current[:] = [completed + timedelta(seconds=1), mono_completed]
+    elif failure == "nonfinite":
+        facts = replace(facts, collection_started_monotonic=float("nan"))
+    elif failure == "clock_expired":
+        facts = replace(facts, clock_observed_at=completed - timedelta(seconds=5))
+    runtime, _ = _runtime(events, exit_batch=PaperExitRecoveryBatch((work,)), exit_facts=facts)
+    if failure == "pending_mutation":
+        recovery = runtime.exit_recovery
+        original = recovery.recoverable_exit_work
+        count = [0]
+
+        def changed_work(*, now: datetime) -> PaperExitRecoveryBatch:
+            count[0] += 1
+            batch = original(now=now)
+            if count[0] == 1:
+                return batch
+            changed = replace(work.exit, discrepancy_codes=("CHANGED",))
+            return PaperExitRecoveryBatch((replace(
+                work, transition=PaperExitTransition(changed)),))
+
+        monkeypatch.setattr(recovery, "recoverable_exit_work", changed_work)
+    elif failure == "emergency_mutation":
+        monkeypatch.setattr(runtime.exit_observations, "closed_emergency_clear", lambda **_: False)
+    elif failure == "journal_delay":
+        def delayed_journal(**_: object) -> tuple[str, ...]:
+            current[:] = [start + timedelta(seconds=5), 105.0]
+            return ()
+
+        monkeypatch.setattr(runtime.exit_application_workflow,
+                            "record_broker_observations", delayed_journal)
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: current[1])
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True), factory=FakeFactory(paper=runtime),
+        now=NOW, clock=lambda: current[0],
+    )
+    assert not report.submission_attempted
+    assert "exit-apply" not in events and "exit-recover" not in events
+    expected_status = WorkerCycleStatus.IDLE if failure is None else WorkerCycleStatus.BLOCKED
+    assert report.status == expected_status
 
 
 def test_exit_supervision_accepts_facts_received_after_cycle_start() -> None:

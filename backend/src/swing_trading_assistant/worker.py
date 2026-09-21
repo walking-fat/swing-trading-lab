@@ -8,6 +8,7 @@ the default-disabled gates it performs no provider access or broker mutation.
 from __future__ import annotations
 
 import json
+import math
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
@@ -323,6 +324,40 @@ class PaperExitClosedSessionFacts:
     confirmed_protective_quantity: int
     confirmed_stop: Decimal | None
     emergency_exit_required: bool
+    collection_started_at: datetime | None = None
+    collection_started_monotonic: float | None = None
+    collection_completed_monotonic: float | None = None
+
+    def timing_is_current(self, *, now: datetime, monotonic_now: float) -> bool:
+        """Process-local proof: never persist/replay monotonic clock readings.
+
+        The 100ms skew allowance covers separately sampled clocks only; both
+        clocks independently enforce the original five-second lifetime.
+        """
+        start = self.collection_started_at
+        mono_start = self.collection_started_monotonic
+        mono_end = self.collection_completed_monotonic
+        if start is None or mono_start is None or mono_end is None:
+            return False
+        completed = self.broker_snapshot.observed_at
+        timestamps = (now, start, completed, self.clock_observed_at, self.next_open)
+        if any(value.tzinfo is None or value.utcoffset() is None for value in timestamps):
+            return False
+        if not all(math.isfinite(value) for value in (mono_start, mono_end, monotonic_now)):
+            return False
+        wall_duration = (completed - start).total_seconds()
+        mono_duration = mono_end - mono_start
+        return (
+            start <= completed <= now
+            and 0 <= wall_duration < MAX_EXIT_FACT_AGE.total_seconds()
+            and 0 <= mono_duration < MAX_EXIT_FACT_AGE.total_seconds()
+            and mono_end <= monotonic_now < mono_start + MAX_EXIT_FACT_AGE.total_seconds()
+            and abs(wall_duration - mono_duration) <= 0.1
+            and abs((now - start).total_seconds() - (monotonic_now - mono_start)) <= 0.1
+            and timedelta(0) <= completed - self.clock_observed_at < MAX_EXIT_FACT_AGE
+            and now < min(start + MAX_EXIT_FACT_AGE,
+                          self.clock_observed_at + MAX_EXIT_FACT_AGE, self.next_open)
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -739,6 +774,7 @@ def _run_paper_cycle(
         application=runtime.exit_application_workflow,
         settings=settings,
         now=now,
+        clock=clock,
     )
     try:
         preflight = runtime.preflight.run_preflight(now=now)
@@ -1101,6 +1137,7 @@ def _run_exit_supervision(
     application: PaperExitApplicationRunner,
     settings: Settings,
     now: datetime,
+    clock: Callable[[], datetime],
 ) -> PaperExitSupervisorResult:
     batch = recovery.recoverable_exit_work(now=now)
     if not batch.work_items:
@@ -1161,12 +1198,29 @@ def _run_exit_supervision(
                 codes.append("PROTECTED_EXIT_TRADE_STALE")
             continue
         if isinstance(facts, PaperExitClosedSessionFacts):
-            closed_codes = _closed_exit_assessment_codes(work, facts, now)
+            # Recovery and emergency state can change while provider facts are collected.
+            current_lookup = getattr(recovery, "current_exit_work", None)
+            if callable(current_lookup):
+                unchanged = current_lookup(
+                    decision_hash=work.plan.decision_hash, now=clock(),
+                ) == work
+            else:
+                current = recovery.recoverable_exit_work(now=clock())
+                matches = tuple(item for item in current.work_items
+                                if item.plan.decision_hash == work.plan.decision_hash)
+                unchanged = len(matches) == 1 and matches[0] == work
+            recheck = getattr(observations, "closed_emergency_clear", None)
+            emergency_clear = callable(recheck) and recheck(plan=work.plan, now=clock()) is True
+            closed_codes = _closed_exit_assessment_codes(work, facts, clock())
+            if not unchanged or not emergency_clear:
+                closed_codes = ("CLOSED_SESSION_LOCAL_STATE_CHANGED",)
             if not closed_codes:
                 closed_codes = application.record_broker_observations(
                     broker_snapshot=facts.broker_snapshot,
                     observed_at=facts.broker_snapshot.observed_at,
                 )
+                if not closed_codes:
+                    closed_codes = _closed_exit_assessment_codes(work, facts, clock())
             if closed_codes:
                 all_stable = False
                 statuses.append(ExitApplicationStatus.BLOCKED.value)
@@ -1435,8 +1489,7 @@ def _closed_exit_assessment_codes(
     now: datetime,
 ) -> tuple[str, ...]:
     snapshot = facts.broker_snapshot
-    timestamps = (now, snapshot.observed_at, facts.clock_observed_at, facts.next_open)
-    if any(value.tzinfo is None or value.utcoffset() is None for value in timestamps):
+    if not facts.timing_is_current(now=now, monotonic_now=time.monotonic()):
         return ("CLOSED_SESSION_FACTS_INVALID",)
     if (
         facts.setup_key != work.plan.setup_key
@@ -1445,7 +1498,6 @@ def _closed_exit_assessment_codes(
         or snapshot.symbol != work.plan.symbol
         or not snapshot.complete
         or snapshot.regular_session_open
-        or not timedelta(0) <= snapshot.observed_at - now <= MAX_EXIT_FACT_AGE
         or not timedelta(0) <= snapshot.observed_at - facts.clock_observed_at <= MAX_EXIT_FACT_AGE
         or facts.next_open <= snapshot.observed_at
         or (
@@ -1683,7 +1735,9 @@ def run_worker_loop(
     try:
         while max_cycles is None or completed < max_cycles:
             with diagnostics.cycle(emit) as context:
-                report = run_worker_cycle(settings=settings, factory=factory, now=clock())
+                report = run_worker_cycle(
+                    settings=settings, factory=factory, now=clock(), clock=clock,
+                )
                 if report.mode == WorkerMode.PAPER and report.protected_exit_assessment is not None:
                     report = _completed_protected_assessment(report, clock())
                 payload = {**asdict(report), "cycle_id": context.cycle_id,
