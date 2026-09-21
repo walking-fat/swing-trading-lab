@@ -223,6 +223,25 @@ WHERE event.trade_plan_id = :trade_plan_id
 ORDER BY event.event_version
 """
 
+# Read every member in the same recovery snapshot, without two SQL round trips
+# per historical event. Ordering matches the single-event verification queries.
+EXIT_CHAIN_COMMAND_HASHES_SQL = """
+SELECT command.exit_event_id, command.command_hash
+FROM paper_exit_commands command
+JOIN paper_exit_events event ON event.id = command.exit_event_id
+WHERE event.trade_plan_id = :trade_plan_id
+ORDER BY event.event_version, command.id
+"""
+
+EXIT_CHAIN_ACTION_HASHES_SQL = """
+SELECT command.exit_event_id, action.action_hash
+FROM paper_exit_actions action
+JOIN paper_exit_commands command ON command.id = action.exit_command_id
+JOIN paper_exit_events event ON event.id = command.exit_event_id
+WHERE event.trade_plan_id = :trade_plan_id
+ORDER BY event.event_version, command.id, action.action_sequence
+"""
+
 ATTEMPT_EVENT_TYPES = frozenset(
     {
         "SENT",
@@ -845,6 +864,18 @@ def _latest_exit_event(session: Session, plan_id: uuid.UUID) -> RowMapping | Non
 
 def _verify_exit_event_chain(session: Session, plan_id: uuid.UUID, plan: PaperTradePlan) -> None:
     rows = session.execute(text(EXIT_EVENT_CHAIN_SQL), {"trade_plan_id": plan_id}).mappings().all()
+    commands_by_event: dict[uuid.UUID, list[str]] = {}
+    actions_by_event: dict[uuid.UUID, list[str]] = {}
+    for member in session.execute(
+        text(EXIT_CHAIN_COMMAND_HASHES_SQL), {"trade_plan_id": plan_id}
+    ).mappings():
+        commands_by_event.setdefault(member["exit_event_id"], []).append(
+            str(member["command_hash"])
+        )
+    for member in session.execute(
+        text(EXIT_CHAIN_ACTION_HASHES_SQL), {"trade_plan_id": plan_id}
+    ).mappings():
+        actions_by_event.setdefault(member["exit_event_id"], []).append(str(member["action_hash"]))
     previous_hash: str | None = None
     for expected_version, row in enumerate(rows, start=1):
         exit = _hydrate_exit(row["exit_snapshot"], str(row["exit_hash"]), plan)
@@ -872,18 +903,8 @@ def _verify_exit_event_chain(session: Session, plan_id: uuid.UUID, plan: PaperTr
         )
         if transition_hash != str(row["transition_hash"]):
             raise PersistenceConflict("Stored Paper exit event chain hash does not verify.")
-        stored_commands = tuple(
-            str(item)
-            for item in session.execute(
-                text(EXIT_EVENT_COMMAND_HASHES_SQL), {"exit_event_id": row["id"]}
-            ).scalars()
-        )
-        stored_actions = tuple(
-            str(item)
-            for item in session.execute(
-                text(EXIT_EVENT_ACTION_HASHES_SQL), {"exit_event_id": row["id"]}
-            ).scalars()
-        )
+        stored_commands = tuple(commands_by_event.get(row["id"], ()))
+        stored_actions = tuple(actions_by_event.get(row["id"], ()))
         if stored_commands != tuple(command_hashes) or stored_actions != tuple(action_hashes):
             raise PersistenceConflict("Stored Paper exit event members do not verify.")
         previous_hash = str(row["exit_hash"])

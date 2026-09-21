@@ -4,6 +4,7 @@ import uuid
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
+from unittest.mock import Mock
 
 import pytest
 
@@ -41,6 +42,7 @@ from swing_trading_assistant.persistence.paper_exit import (
     _validate_exit_command,
     _validate_exit_transition,
     _validate_transition_actions,
+    _verify_exit_event_chain,
 )
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.strategy.champion_v1 import Regime
@@ -53,6 +55,56 @@ from swing_trading_assistant.workflows.paper_exit_application import (
 )
 
 NOW = datetime(2026, 9, 2, 18, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize("event_count", [1, 100])
+@pytest.mark.parametrize("corruption", [None, "missing", "extra", "reordered", "action"])
+def test_chain_members_batched_without_skipping_integrity(event_count, corruption):
+    plan = _plan()
+    snapshot = _exit_snapshot(new_paper_exit(plan))
+    exit_hash = canonical_hash(snapshot)
+    rows, commands, actions = [], [], []
+    previous = None
+    for version in range(1, event_count + 1):
+        identity = uuid.uuid4()
+        command_hashes = ["first", "second"]
+        action_hashes = ["action"]
+        rows.append({
+            "id": identity, "plan_decision_hash": plan.decision_hash,
+            "event_version": version, "phase": snapshot["phase"],
+            "previous_exit_hash": previous, "exit_hash": exit_hash,
+            "exit_snapshot": snapshot, "command_hashes": command_hashes,
+            "action_hashes": action_hashes, "discrepancy_codes": [],
+            "transition_hash": canonical_hash({
+                "previous_exit_hash": previous, "exit_hash": exit_hash,
+                "command_hashes": command_hashes, "action_hashes": action_hashes,
+                "discrepancy_codes": [],
+            }),
+        })
+        commands.extend({"exit_event_id": identity, "command_hash": value}
+                        for value in command_hashes)
+        actions.append({"exit_event_id": identity, "action_hash": "action"})
+        previous = exit_hash
+    if corruption == "missing":
+        commands.pop(0)
+    elif corruption == "extra":
+        commands.append(commands[0])
+    elif corruption == "reordered":
+        commands[0], commands[1] = commands[1], commands[0]
+    elif corruption == "action":
+        actions[0] = dict(actions[0], action_hash="different")
+    session = Mock()
+    results = [Mock(), Mock(), Mock()]
+    results[0].mappings.return_value.all.return_value = rows
+    results[1].mappings.return_value = commands
+    results[2].mappings.return_value = actions
+    session.execute.side_effect = results
+    if corruption:
+        with pytest.raises(PersistenceConflict, match="members do not verify"):
+            _verify_exit_event_chain(session, uuid.uuid4(), plan)
+    else:
+        _verify_exit_event_chain(session, uuid.uuid4(), plan)
+    assert session.execute.call_count == 3
 
 
 def _plan() -> PaperTradePlan:
