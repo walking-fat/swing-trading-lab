@@ -197,7 +197,7 @@ KNOWN_OPEN_ORDERS_SQL = KNOWN_TERMINAL_RECENT_ORDERS_SQL.replace(
     "NOT IN ('FILLED', 'PROTECTED', 'CLOSED', 'REJECTED', 'EXPIRED', "
     "'CANCELED', 'QUARANTINED'))\n"
     "    OR (intent.purpose <> 'ENTRY' AND COALESCE(intent_event.state, intent.state) "
-    "NOT IN ('CLOSED', 'REJECTED', 'EXPIRED', 'CANCELED', 'QUARANTINED'))\n"
+    "NOT IN ('FILLED', 'CLOSED', 'REJECTED', 'EXPIRED', 'CANCELED', 'QUARANTINED'))\n"
     "  )\n",
 )
 
