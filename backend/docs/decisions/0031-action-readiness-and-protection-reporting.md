@@ -1,6 +1,6 @@
 # ADR 0031: Separate execution readiness from protection observations
 
-- Status: Policy approved by task07; implementation and release acceptance pending
+- Status: Accepted; Paper worker deployed September21, 2026 after independent reviews
 - Date: 2026-09-21
 - Scope: Paper reporting and mandatory-exit detection, not expanded execution authority
 
