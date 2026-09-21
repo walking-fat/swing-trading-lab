@@ -252,3 +252,25 @@ def test_new_limitation_resets_full_recovery(monkeypatch):
     decision, state = decide_alert(collect(monkeypatch, [worker_report()]), previous, now=NOW)
     assert decision is None
     assert state.recovery_started_at is None
+
+
+def test_required_exit_detail_is_critical_bounded_and_sanitized(monkeypatch):
+    worker = worker_report()
+    worker.update(reason_codes=["EXIT_REQUIRED_BLOCKED"], capability_assessment=None)
+    action = {
+        "symbol": "JNJ",
+        "required_action": "TIME_EXIT",
+        "detected_at": NOW.isoformat(),
+        "dispatch_status": "EXIT_REQUIRED_BLOCKED",
+    }
+    worker["required_exit_actions"] = [
+        action,
+        dict(action, required_action="PRIVATE PROVIDER ERROR"),
+    ]
+    result = collect(monkeypatch, [worker])
+    assert result["status"] == "unhealthy"
+    assert result["worker_failure_reports"][0]["required_exit_actions"] == [action]
+    decision, _ = decide_alert(result, HealthAlertState(), now=NOW)
+    assert decision.priority == "P1"
+    assert "JNJ TIME_EXIT (EXIT_REQUIRED_BLOCKED)" in decision.body
+    assert "PRIVATE" not in decision.body

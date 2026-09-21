@@ -633,6 +633,22 @@ FAILURE_SUMMARY_REASONS = frozenset({
 })
 
 
+def sanitize_required_exit_action(value: object) -> dict[str, str] | None:
+    """Bounded incident detail only; this record never establishes permission."""
+    if not isinstance(value, dict) or set(value) != {
+        "symbol", "required_action", "detected_at", "dispatch_status",
+    }:
+        return None
+    if (not _safe_symbols([value["symbol"]])
+            or value["required_action"] not in (
+                "EMERGENCY_EXIT", "EVENT_EXIT", "TIME_EXIT", "PROTECTIVE_TRIGGER_REVIEW",
+            )
+            or value["dispatch_status"] != "EXIT_REQUIRED_BLOCKED"
+            or _utc_timestamp(value["detected_at"]) is None):
+        return None
+    return dict(value)
+
+
 def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     """Bounded incident evidence, independent of the health classification."""
     status = report.get("status")
@@ -654,6 +670,12 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
         ] if isinstance(statuses, list) else [],
         "exit_report_shape_valid": _exit_report_shape_valid(report),
     }
+    required = report.get("required_exit_actions")
+    if isinstance(required, list):
+        result["required_exit_actions"] = [
+            action for value in required[:24]
+            if (action := sanitize_required_exit_action(value)) is not None
+        ]
     if isinstance(report.get("submission_attempted"), bool):
         result["submission_attempted"] = report["submission_attempted"]
     revision = report.get("revision")

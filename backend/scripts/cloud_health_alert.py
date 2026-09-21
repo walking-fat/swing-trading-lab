@@ -27,6 +27,7 @@ from typing import Any
 from scripts.cloud_healthcheck import (
     collect_health,
     sanitize_execution_diagnostic,
+    sanitize_required_exit_action,
     validate_degraded_health_report,
 )
 
@@ -122,6 +123,7 @@ def decide_alert(
                 f"Failed checks: {', '.join(failed)}\n\n"
                 f"{_worker_health_summary(report)}"
                 f"{_diagnostic_summary(report, now=now)}"
+                f"{_required_exit_summary(report, now=now)}"
                 "Safe default: new Paper entries remain blocked whenever required "
                 "health, reconciliation, authority, or broker evidence is unavailable. "
                 "Real-account execution remains manual only."
@@ -361,6 +363,34 @@ def _worker_health_summary(report: Mapping[str, Any]) -> str:
         f"Paper execution/data checks: {execution}.\n"
         "A current heartbeat does not establish execution readiness or broker protection.\n\n"
     )
+
+
+def _required_exit_summary(report: Mapping[str, Any], *, now: datetime) -> str:
+    failures = report.get("worker_failure_reports")
+    if not isinstance(failures, list):
+        return ""
+    details: list[str] = []
+    for failure in failures[-8:]:
+        if not isinstance(failure, dict):
+            continue
+        actions = failure.get("required_exit_actions")
+        if not isinstance(actions, list):
+            continue
+        for value in actions[:24]:
+            action = sanitize_required_exit_action(value)
+            if action is None:
+                continue
+            at = _optional_timestamp(action["detected_at"])
+            if at is None or not timedelta(0) <= now.astimezone(UTC) - at <= timedelta(minutes=2):
+                continue
+            detail = f"{action['symbol']} {action['required_action']} ({action['dispatch_status']})"
+            if detail not in details:
+                details.append(detail)
+            if len(details) == 3:
+                break
+        if len(details) == 3:
+            break
+    return ("Required exit actions blocked: " + "; ".join(details) + ".\n\n") if details else ""
 
 
 def _diagnostic_summary(report: Mapping[str, Any], *, now: datetime) -> str:
