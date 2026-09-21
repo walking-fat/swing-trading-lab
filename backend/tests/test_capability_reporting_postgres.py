@@ -198,7 +198,7 @@ def test_checkpoint_writer_numeric_round_trip_remains_verified(monkeypatch):
             ), {"id": instrument, "symbol": proof.report.symbol, "at": NOW})
             connection.commit()
             recent_hash = canonical_hash({
-                "portfolio_id": portfolio, "broker": "ALPACA_PAPER",
+                "broker": "ALPACA_PAPER",
                 "broker_observed_at": NOW, "orders": (),
             })
             draft = persistence.PreEntryBrokerCheckpointDraft(
@@ -222,8 +222,8 @@ def test_checkpoint_writer_numeric_round_trip_remains_verified(monkeypatch):
                 portfolio_commitment_snapshot_hash=commitment.snapshot_hash,
             )
             recorded = repository.record_pre_entry_checkpoint(draft)
+            assert recorded.discrepancy_codes == (), recorded.discrepancy_codes
             assert recorded.created and recorded.status == "CLEAR"
-            assert recorded.discrepancy_codes == ()
             row = connection.execute(text(
                 "SELECT checkpoint.actual_positions, item.quantity "
                 "FROM paper_broker_checkpoints checkpoint "
