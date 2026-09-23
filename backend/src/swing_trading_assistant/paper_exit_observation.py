@@ -480,7 +480,9 @@ class PostgresPaperExitObservationSource:
             # consume the market snapshot's five-second freshness budget.
             diagnostics.stage("market_snapshot")
             exit_reader = getattr(self._market_data, "exit_snapshot", None)
-            action_specific = self._action_specific_evidence_enabled and callable(exit_reader)
+            action_specific = (
+                self._action_specific_evidence_enabled or exit.observation_evidence_version == 1
+            ) and callable(exit_reader)
             if action_specific:
                 assert callable(exit_reader)
                 market = exit_reader(plan.symbol)

@@ -424,7 +424,10 @@ def test_typed_exit_source_builds_coherent_entry_protection_market_and_calendar_
 
 
 @pytest.mark.parametrize("age", [None, 8, 24, 120])
-def test_action_specific_source_keeps_trade_unavailable_for_mandatory_exit(age) -> None:
+@pytest.mark.parametrize("existing_versioned", [False, True])
+def test_action_specific_source_keeps_trade_unavailable_for_mandatory_exit(
+    age, existing_versioned,
+) -> None:
     from swing_trading_assistant.execution.exit_evidence import ExitEvidenceAction
     from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
 
@@ -441,8 +444,9 @@ def test_action_specific_source_keeps_trade_unavailable_for_mandatory_exit(age) 
     plan = _plan()
     market = ExitMarket()
     facts = _source(Broker(plan), market, Events(), Emergency(True),
-                    action_specific_evidence_enabled=True).facts_for_exit(
-        plan=plan, exit=new_paper_exit(plan), now=NOW,
+                    action_specific_evidence_enabled=not existing_versioned).facts_for_exit(
+        plan=plan, exit=replace(new_paper_exit(plan),
+                              observation_evidence_version=int(existing_versioned)), now=NOW,
     )
     assert facts is not None
     evidence = facts.observation.action_evidence
