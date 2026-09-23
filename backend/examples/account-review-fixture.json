@@ -1,0 +1,78 @@
+{
+  "schema_version": "account-review-fixture-v1",
+  "snapshot": {
+    "snapshot_id": "10000000-0000-4000-8000-000000000001",
+    "account_id": "fixture:robinhood-demo",
+    "dataset": "FIXTURE",
+    "account_kind": "LIVE",
+    "broker": "ROBINHOOD",
+    "observed_at": "2026-09-22T15:00:00Z",
+    "completeness": "COMPLETE",
+    "holdings": [
+      {
+        "symbol": "TEST",
+        "quantity": "10",
+        "management": "LONG_TERM",
+        "total_cost": "900",
+        "market_value": "1000",
+        "tax_lots": null
+      }
+    ],
+    "pending_orders": [],
+    "cash": "5000",
+    "buying_power": "5000"
+  },
+  "mandate": {
+    "mandate_id": "synthetic-owner-mandate-v1",
+    "horizon": "SWING",
+    "risk_budget_per_trade": "50",
+    "cash_reserve": "1000",
+    "non_sale_symbols": [
+      "TEST"
+    ]
+  },
+  "recommendations": [
+    {
+      "recommendation_id": "20000000-0000-4000-8000-000000000001",
+      "signal_origin": "FIXTURE_RESEARCH",
+      "evidence_gaps": [
+        "SYNTHETIC_SIGNAL_NOT_MARKET_EVIDENCE"
+      ],
+      "invalidation_rules": [
+        "Fixture only: expired window or unverified account facts prevents action."
+      ],
+      "signal": {
+        "rank": 1,
+        "symbol": "TEST",
+        "evaluation_id": "30000000-0000-4000-8000-000000000001",
+        "source_decision_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "source_input_hash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "signal_session": "2026-09-21",
+        "strategy_id": "synthetic-trend-pullback",
+        "strategy_version": "fixture-v1",
+        "parameter_hash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "signal_status": "ACCEPTED",
+        "rationale": "Synthetic example for account review testing; not a market recommendation.",
+        "entry_trigger": "100",
+        "maximum_entry": "102",
+        "initial_stop": "95",
+        "pullback_low": "96",
+        "fixed_signal_atr14": "2",
+        "exit_guidance": "Conditional synthetic signal exit guidance only; never applies to legacy holdings.",
+        "valid_from": "2026-09-22T13:45:00Z",
+        "expires_at": "2026-09-23T19:45:00Z",
+        "entry_windows": [
+          {
+            "opens_at": "2026-09-22T13:45:00Z",
+            "closes_at": "2026-09-22T19:45:00Z"
+          },
+          {
+            "opens_at": "2026-09-23T13:45:00Z",
+            "closes_at": "2026-09-23T19:45:00Z"
+          }
+        ],
+        "entry_status": "WINDOW_OPEN_PRICE_UNCHECKED"
+      }
+    }
+  ]
+}

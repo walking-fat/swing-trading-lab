@@ -1,0 +1,11 @@
+{
+  "event_id": "40000000-0000-4000-8000-000000000001",
+  "account_id": "fixture:robinhood-demo",
+  "recommendation_id": "20000000-0000-4000-8000-000000000001",
+  "dataset": "FIXTURE",
+  "account_kind": "LIVE",
+  "occurred_at": "2026-09-22T15:01:00Z",
+  "kind": "DECISION",
+  "note": "Synthetic owner declined this example; no real account or order.",
+  "decision": "REJECTED"
+}

@@ -70,6 +70,39 @@ The current accepted release and verification baseline is maintained in the
 [release evidence index](docs/11-offline-verification-report.md). The private UI is developed separately in `../frontend/`; its design is in
 [the shared product document](../docs/12-ui-product-and-technical-design.md).
 
+## Offline account-review foundation
+
+The reusable account contracts and deterministic analysis service now have a
+fixture-only local import/review/event workflow. This is not connected Robinhood
+monitoring: no real account data, broker clients, credentials, LLM calls, or order
+submission are used. SQLite here is an isolated verification adapter, not a second
+production trading ledger. Paper-derived signals do not establish Live suitability.
+
+From `backend/`, with the existing development environment installed:
+
+```sh
+mkdir -p data
+PYTHONPATH=src python scripts/account_review.py --store data/account-review.sqlite import examples/account-review-fixture.json
+PYTHONPATH=src python scripts/account_review.py --store data/account-review.sqlite event examples/account-review-decision.json
+PYTHONPATH=src python scripts/account_review.py --store data/account-review.sqlite review fixture:robinhood-demo
+```
+
+The example deliberately uses a synthetic symbol, prices, hashes, and historical
+timestamps. Its freshness becomes stale naturally; importing it never refreshes
+source time. Output includes as-of holdings weights (not total portfolio weights),
+known/missing account facts, legacy/strategy ownership, conditional signal windows,
+mandate gaps, and persisted owner decisions. FILL and OUTCOME events link by
+account/recommendation/execution identity; rejected and unexecuted research remains
+visible. Fill cash flow is not reported as profit without verified lot accounting.
+Every current output remains non-executable, with no proposed executable quantity.
+
+`AccountSnapshot`, `ResearchRecord`, `ReviewEvent`, `analyze_portfolio`, and
+`assess_recommendation` can be reused by the existing application. Only the current
+SQLite adapter/CLI restrict ingestion to explicitly marked `FIXTURE` records and
+`fixture:` account IDs. Production persistence/API/UI wiring, read-only broker
+ingestion, verified valuation/sizing and lot-matched return accounting remain
+integration gaps; this release does not claim those capabilities.
+
 ## Secret-handling rule
 
 Never commit API keys, brokerage credentials, session tokens, account numbers,
