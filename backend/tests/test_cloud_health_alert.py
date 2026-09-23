@@ -74,6 +74,41 @@ def test_diagnostic_email_uses_only_recent_sanitized_failure_evidence():
     assert decide_alert(report, state, now=NOW + timedelta(seconds=30))[0] is None
 
 
+def test_phase_completions_do_not_hide_failure_or_disappear_from_retention(tmp_path):
+    from scripts.cloud_health_alert import retain_execution_diagnostics
+
+    records = [_diagnostic(reason="QUOTE_STALE")]
+    records.extend(
+        _diagnostic(reason="PHASE_COMPLETE", stage=stage, symbol="PORTFOLIO", provider="local")
+        for stage in ("cycle_entry_recovery", "cycle_research_observation", "cycle_entry_claim")
+    )
+    report = _unhealthy("worker_execution_health")
+    report["execution_diagnostics"] = records
+    decision, _ = decide_alert(report, HealthAlertState(), now=NOW)
+    assert decision is not None
+    assert "XOM market_validation/QUOTE_STALE" in decision.body
+    assert "PHASE_COMPLETE" not in decision.body
+    retained = retain_execution_diagnostics(tmp_path / "diagnostics.jsonl", records, now=NOW)
+    assert sorted(retained, key=lambda item: item["stage"]) == sorted(
+        records, key=lambda item: item["stage"],
+    )
+
+
+def test_success_only_diagnostics_do_not_invent_failure_cause():
+    report = _unhealthy("worker_execution_health")
+    report["execution_diagnostics"] = [
+        _diagnostic(reason=reason)
+        for reason in (
+            "PHASE_COMPLETE", "COLLECTION_COMPLETE", "CYCLE_COMPLETE", "DEGRADATION_ACCEPTED",
+        )
+    ]
+    decision, _ = decide_alert(report, HealthAlertState(), now=NOW)
+    assert decision is not None
+    assert "Recent diagnostic observations" not in decision.body
+    assert "PHASE_COMPLETE" not in decision.body
+    assert "worker_execution_health" in decision.body
+
+
 def test_monitor_retains_diagnostics_even_when_email_delivery_fails(tmp_path):
     env = tmp_path / ".env.notification"
     _env(env)

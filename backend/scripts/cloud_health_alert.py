@@ -419,7 +419,9 @@ def _diagnostic_summary(report: Mapping[str, Any], *, now: datetime) -> str:
         record = sanitize_execution_diagnostic(raw)
         if record is None:
             continue
-        if record["reason"] in {"COLLECTION_COMPLETE", "CYCLE_COMPLETE", "DEGRADATION_ACCEPTED"}:
+        if record["reason"] in {
+            "COLLECTION_COMPLETE", "CYCLE_COMPLETE", "DEGRADATION_ACCEPTED", "PHASE_COMPLETE",
+        }:
             continue
         at = _optional_timestamp(record["observed_at"])
         if at is None or not timedelta(0) <= now.astimezone(UTC) - at <= timedelta(minutes=2):
