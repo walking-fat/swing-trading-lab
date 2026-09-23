@@ -199,7 +199,9 @@ def test_restored_failed_reduction_does_not_become_runner_and_retries_once():
     )
     assert confirmed.exit.phase is PaperExitPhase.INITIAL_PROTECTION
     assert confirmed.exit.first_reduction_quantity is None
-    assert confirmed.exit.restored_actions == (("FIRST_REDUCTION", "original", "restore"),)
+    assert confirmed.exit.restored_actions == (
+        ("FIRST_REDUCTION", "original", "restore", "original"),
+    )
     obs = evidence_observation(ExitEvidenceAction.TRADE_TARGET, 0, last_trade=Decimal("120"))
     obs = replace(
         obs,
@@ -220,7 +222,7 @@ def test_restored_failed_reduction_does_not_become_runner_and_retries_once():
         confirmed.exit,
         restored_actions=(
             *confirmed.exit.restored_actions,
-            ("FIRST_REDUCTION", "original", "restore2"),
+            ("FIRST_REDUCTION", "original", "restore2", "retry1"),
         ),
     )
     result = apply_exit_observation(exhausted, plan, obs)
@@ -238,6 +240,34 @@ def test_missing_events_not_bypassed_by_fresh_quote():
     )
     assert not result.commands
     assert "EVENT_SNAPSHOT_STALE" in result.discrepancy_codes
+
+
+def test_mandatory_partial_restoration_keeps_obligation_visible():
+    plan = _plan()
+    previous = replace(
+        _frozen_exit(plan),
+        phase=PaperExitPhase.PROTECTION_RESTORE_PENDING,
+        pending_runner_stop=Decimal("90"),
+        pending_command_id="restore",
+        last_broker_position_quantity=4,
+        restore_context=PriorProtection(
+            "failed-exit", Decimal("90"), 5, "old-stop", "broker-stop", "TIME_EXIT", "failed-exit"
+        ),
+    )
+    obs = evidence_observation(
+        ExitEvidenceAction.BROKER_RECONCILIATION, None, runner_stop_id="restore"
+    )
+    obs = replace(
+        obs,
+        broker_position_quantity=4,
+        aggregate_open_sell_quantity=4,
+        confirmed_protective_quantity=4,
+    )
+    result = apply_exit_observation(previous, plan, obs)
+    assert result.exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
+    assert result.exit.restore_context == previous.restore_context
+    assert result.discrepancy_codes == ("MANDATORY_PARTIAL_REVIEW_REQUIRED",)
+    assert not result.commands
 
 
 def test_partial_reduction_review_blocks_target_but_not_mandatory_exit():

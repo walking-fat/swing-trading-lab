@@ -1021,6 +1021,7 @@ def _broker_facts(
 
     reduction_id = _first_reduction_id(plan, exit)
     full_id = exit.pending_command_id if exit.phase is PaperExitPhase.FULL_EXIT_PENDING else None
+    historical_market = _restored_market_ids(exit)
     runner_id = (
         exit.pending_command_id if exit.phase in {
             PaperExitPhase.RUNNER_STOP_PENDING, PaperExitPhase.PROTECTION_RESTORE_PENDING,
@@ -1084,10 +1085,10 @@ def _broker_facts(
             continue
         if order.side is not PaperOrderSide.SELL or not _valid_sell_order(order):
             return None
-        if order.order_type == PaperOrderType.MARKET.value and order.client_order_id in {
-            reduction_id,
-            full_id,
-        }:
+        if order.order_type == PaperOrderType.MARKET.value and (
+            order.client_order_id in {reduction_id, full_id}
+            or order.client_order_id in historical_market
+        ):
             if (
                 order.time_in_force != PaperTimeInForce.DAY.value
                 or order.limit_price is not None
@@ -1102,15 +1103,24 @@ def _broker_facts(
             if validated is None:
                 return None
             filled = sum(quantity for _, quantity in validated)
+            historical_kind = historical_market.get(order.client_order_id)
+            if historical_kind is not None and (
+                order.status not in {"rejected", "canceled", "expired"}
+                or (historical_kind == PaperExitCommandKind.FIRST_REDUCTION.value
+                    and filled > exit.first_reduction_filled_quantity)
+            ):
+                return None
             sell_filled += filled
             terminal = _terminal(order)
             if order.client_order_id == reduction_id:
                 facts.first_reduction_client_id = reduction_id
                 facts.first_reduction_filled = filled
                 facts.first_reduction_terminal = terminal
-            else:
+            elif order.client_order_id == full_id:
                 facts.full_exit_client_id = full_id
                 facts.full_exit_terminal = terminal
+            elif historical_kind == PaperExitCommandKind.FIRST_REDUCTION.value:
+                facts.first_reduction_filled += filled
             if classify_order_status(order.status) in {
                 AlpacaOrderStatusClass.WORKING,
                 AlpacaOrderStatusClass.PARTIALLY_FILLED,
@@ -1139,6 +1149,7 @@ def _broker_facts(
 def _current_plan_order_ids(plan: PaperTradePlan, exit: PaperExit) -> frozenset[str]:
     entry_id = client_order_id_for(f"paper-entry:{plan.decision_hash}")
     identities = {
+        *_restored_market_ids(exit),
         entry_id,
         *(
             client_order_id_for(f"protect:{entry_id}:{filled}")
@@ -1151,6 +1162,20 @@ def _current_plan_order_ids(plan: PaperTradePlan, exit: PaperExit) -> frozenset[
     if exit.pending_command_id is not None:
         identities.add(exit.pending_command_id)
     return frozenset(identities)
+
+
+def _restored_market_ids(exit: PaperExit) -> dict[str, str]:
+    """Only exact durable command identities; never ignore arbitrary old sells."""
+    market_kinds = {PaperExitCommandKind.FIRST_REDUCTION.value,
+                    PaperExitCommandKind.TIME_EXIT.value, PaperExitCommandKind.EVENT_EXIT.value,
+                    PaperExitCommandKind.EMERGENCY_EXIT.value}
+    result = {record[3]: record[0] for record in exit.restored_actions
+              if record[0] in market_kinds}
+    context = exit.restore_context
+    if context is not None and context.original_kind in market_kinds:
+        assert context.original_kind is not None
+        result[context.original_command_id] = context.original_kind
+    return result
 
 
 def _order_submitted_at(order: AlpacaPaperOrder) -> datetime | None:

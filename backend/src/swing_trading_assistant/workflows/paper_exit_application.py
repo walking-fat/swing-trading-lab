@@ -330,7 +330,19 @@ class PaperExitApplicationWorkflow:
             command = transition.commands[0]
             if command.compensation is None and command.required_protective_release_quantity:
                 stops = broker_snapshot.protective_orders
-                if len(stops) != 1 or stops[0].stop_price is None:
+                if (
+                    not stops
+                    or len(stops) > 100
+                    or stops[0].stop_price is None
+                    or any(
+                        s.stop_price != stops[0].stop_price
+                        or s.filled_quantity != 0
+                        or _whole(s.quantity) is None
+                        for s in stops
+                    )
+                    or len({s.client_order_id for s in stops}) != len(stops)
+                    or len({s.broker_order_id for s in stops}) != len(stops)
+                ):
                     return self._blocked(previous_exit, "EXIT_COMPENSATION_UNAVAILABLE", 0)
                 stop = stops[0]
                 assert stop.stop_price is not None
@@ -353,6 +365,10 @@ class PaperExitApplicationWorkflow:
                                 if r[0] == command.kind.value
                             ),
                             command.command_id,
+                        ),
+                        tuple(
+                            (s.client_order_id, s.broker_order_id, int(s.quantity))
+                            for s in stops[1:]
                         ),
                     ),
                 )
@@ -598,13 +614,7 @@ class PaperExitApplicationWorkflow:
                     or request.quantity + snapshot.aggregate_open_sell_quantity
                     != snapshot.position_quantity
                     or request.stop_price != command.compensation.stop_price
-                    or not any(
-                        order.broker_order_id == command.compensation.broker_order_id
-                        and order.client_order_id == command.compensation.client_order_id
-                        and order.status == "canceled"
-                        and order.stop_price == command.compensation.stop_price
-                        for order in snapshot.recent_orders
-                    )
+                    or _confirmed_prior_orders(command.compensation, snapshot) is None
                 ):
                     return self._blocked(
                         transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", calls
@@ -708,6 +718,22 @@ class PaperExitApplicationWorkflow:
         ):
             return self._blocked(transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", prior_calls)
         for item in dispatches:
+            if item.action.kind is ExitBrokerActionKind.CANCEL_ORDER and item.should_dispatch:
+                identity = item.action.cancel_identity
+                assert identity is not None
+                # An earlier cancellation can succeed before later evidence
+                # expires. Retain the still-working leg and retire its unsent cancel.
+                if any(
+                    order.broker_order_id == identity.broker_order_id
+                    for order in snapshot.protective_orders
+                ) and not self._journal.abandon_unsent_dispatch(
+                    dispatch_id=item.dispatch_id,
+                    observed_at=now,
+                    reason_code="EXIT_ACTION_EVIDENCE_EXPIRED",
+                ):
+                    return self._blocked(
+                        transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", prior_calls
+                    )
             if item.action.kind is not ExitBrokerActionKind.CANCEL_ORDER:
                 if item.action.request is not None and any(
                     _submitted_order_matches(item.action, order)
@@ -2071,19 +2097,17 @@ def _prior_stop_confirmed_absent(
     snapshot: PaperExitBrokerSnapshot,
     dispatches: tuple[JournaledExitDispatch, ...] = (),
 ) -> bool:
-    matches = tuple(
-        order for order in snapshot.recent_orders if order.broker_order_id == prior.broker_order_id
-    )
+    matches = _confirmed_prior_orders(prior, snapshot)
     if (
         not snapshot.complete
-        or len(matches) != 1
-        or not 0 < snapshot.position_quantity <= prior.quantity
+        or matches is None
+        or not 0 < snapshot.position_quantity <= prior.total_quantity
         or snapshot.available_long_quantity <= 0
         or snapshot.available_long_quantity + snapshot.aggregate_open_sell_quantity
         != snapshot.position_quantity
     ):
         return False
-    order = matches[0]
+    assert matches is not None
     market_filled = Decimal(0)
     for item in dispatches:
         if item.action.kind is not ExitBrokerActionKind.SUBMIT_MARKET_SELL:
@@ -2109,10 +2133,13 @@ def _prior_stop_confirmed_absent(
         any(
             stop.stop_price != prior.stop_price
             or stop.filled_quantity != 0
-            or not any(
-                item.action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
-                and _submitted_order_matches(item.action, stop)
-                for item in dispatches
+            or (
+                stop not in matches
+                and not any(
+                    item.action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
+                    and _submitted_order_matches(item.action, stop)
+                    for item in dispatches
+                )
             )
             for stop in snapshot.protective_orders
         )
@@ -2120,18 +2147,45 @@ def _prior_stop_confirmed_absent(
         != snapshot.aggregate_open_sell_quantity
     ):
         return False
-    return bool(
-        order.client_order_id == prior.client_order_id
-        and order.symbol == snapshot.symbol
-        and order.side is PaperOrderSide.SELL
-        and order.order_type == "stop"
-        and order.time_in_force == "gtc"
-        and order.stop_price == prior.stop_price
-        and order.quantity == prior.quantity
-        and order.status == "canceled"
-        and 0 <= order.filled_quantity < order.quantity
-        and snapshot.position_quantity == prior.quantity - order.filled_quantity - market_filled
+    return snapshot.position_quantity == (
+        prior.total_quantity - sum((o.filled_quantity for o in matches), Decimal(0)) - market_filled
     )
+
+
+def _confirmed_prior_orders(
+    prior: PriorProtection,
+    snapshot: PaperExitBrokerSnapshot,
+) -> tuple[AlpacaPaperOrder, ...] | None:
+    """Confirm every original leg; a working leg stays protected, never assumed canceled."""
+    result = []
+    for client_id, broker_id, quantity in prior.stop_identities:
+        found = [o for o in snapshot.recent_orders if o.broker_order_id == broker_id]
+        if len(found) != 1:
+            return None
+        order = found[0]
+        if (
+            order.client_order_id != client_id
+            or order.quantity != quantity
+            or order.symbol != snapshot.symbol
+            or order.side is not PaperOrderSide.SELL
+            or order.order_type != "stop"
+            or order.time_in_force != "gtc"
+            or order.stop_price != prior.stop_price
+            or not 0 <= order.filled_quantity < order.quantity
+            or (
+                order.status != "canceled"
+                and not (
+                    _status(order.status) is AlpacaOrderStatusClass.WORKING
+                    and order.filled_quantity == 0
+                    and order in snapshot.protective_orders
+                )
+            )
+        ):
+            return None
+        result.append(order)
+    if not any(order.status == "canceled" for order in result):
+        return None
+    return tuple(result)
 
 
 def _identity(order: AlpacaPaperOrder, quantity: int, filled_quantity: int) -> ExitOrderIdentity:

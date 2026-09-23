@@ -324,6 +324,65 @@ def test_expiry_during_sent_journal_never_reaches_broker():
     assert journal.outcomes == [ExitDispatchOutcome.REJECTED]
 
 
+@pytest.mark.parametrize("lose_quote_after_first_cancel", [False, True])
+def test_multiple_original_stops_exit_or_restore_only_released_leg(lose_quote_after_first_cancel):
+    plan, template, journal, broker, refresher, workflow = setup()
+    stops = (
+        replace(_protective(), quantity=Decimal(3)),
+        replace(
+            _protective(),
+            quantity=Decimal(2),
+            broker_order_id="second-stop",
+            client_order_id="second-stop-client",
+        ),
+    )
+    broker.canceled_orders = {o.broker_order_id: o for o in stops}
+    transition = _transition(
+        plan, kind=PaperExitCommandKind.TIME_EXIT, quantity=5, release=5, maximum_aggregate=5
+    )
+    evidence = replace(
+        template.commands[0].action_evidence, action=ExitEvidenceAction.MANDATORY_EXIT
+    )
+    transition = replace(
+        transition, commands=(replace(transition.commands[0], action_evidence=evidence),)
+    )
+    refresh = refresher.refresh_action_facts
+
+    def actual_refresh(**kwargs):
+        _, quote = refresh(**kwargs)
+        current = tuple(
+            replace(o, status="canceled") if o.broker_order_id in broker.cancel_calls else o
+            for o in stops
+        )
+        working = tuple(o for o in current if o.status != "canceled")
+        protected = sum(int(o.quantity) for o in working)
+        snapshot = _snapshot(
+            protective_orders=working,
+            recent_orders=current,
+            open_sells=protected,
+            available=5 - protected,
+        )
+        return snapshot, None if lose_quote_after_first_cancel and broker.cancel_calls else quote
+
+    refresher.refresh_action_facts = actual_refresh
+    result = workflow.apply(
+        plan=plan,
+        previous_exit=_previous(plan),
+        transition=transition,
+        broker_snapshot=_snapshot(protective_orders=stops, recent_orders=stops),
+        gates=PaperExitApplicationGates(True, True),
+        now=NOW,
+    )
+    assert result.status is ExitApplicationStatus.APPLIED, result.discrepancy_codes
+    assert len(broker.cancel_calls) == (1 if lose_quote_after_first_cancel else 2)
+    assert len(broker.submissions) == 1
+    released = sum(int(o.quantity) for o in stops if o.broker_order_id in broker.cancel_calls)
+    assert broker.submissions[0].quantity == released
+    assert broker.submissions[0].order_type is (
+        PaperOrderType.STOP if lose_quote_after_first_cancel else PaperOrderType.MARKET
+    )
+
+
 @pytest.mark.parametrize("partial", [False, True])
 def test_reduction_residual_stop_is_preserved_and_only_uncovered_shares_restored(partial):
     plan, _, journal, broker, refresher, workflow = setup()

@@ -4,6 +4,7 @@ import os
 from dataclasses import asdict, replace
 from datetime import timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -21,9 +22,19 @@ from test_paper_exit_application_workflow import (
 )
 from test_paper_research_activation import _seed_baseline, _seed_unsubmitted_plan
 
-from swing_trading_assistant.brokers import AlpacaPaperAmbiguousSubmission, PaperOrderType
-from swing_trading_assistant.execution import PaperExitPhase, PaperExitTransition
+from swing_trading_assistant.brokers import (
+    AlpacaPaperAmbiguousSubmission,
+    AlpacaPaperFill,
+    PaperOrderSide,
+    PaperOrderType,
+)
+from swing_trading_assistant.execution import (
+    PaperExitCommandKind,
+    PaperExitPhase,
+    PaperExitTransition,
+)
 from swing_trading_assistant.execution.exit_evidence import ExitEvidenceAction
+from swing_trading_assistant.paper_exit_observation import PostgresPaperExitObservationSource
 from swing_trading_assistant.persistence.paper_execution import (
     PostgresPaperExecutionRepository,
     canonical_hash,
@@ -45,7 +56,7 @@ from swing_trading_assistant.workflows.paper_exit_application import (
 
 
 @pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
-@pytest.mark.parametrize("rejected", [False, True, "partial"])
+@pytest.mark.parametrize("rejected", [False, True, "partial", "mandatory-partial"])
 def test_real_journal_persists_evidence_and_compensation(rejected):
     engine = create_engine(os.environ["DATABASE_URL"])
     assert engine.url.database.startswith("swing_ui_positions_")
@@ -139,15 +150,28 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
                 recorded_at=NOW - timedelta(seconds=1),
             )
             _, transition, _, broker, refresher, _ = setup(plan)
-            partial = rejected == "partial"
+            partial = rejected in {"partial", "mandatory-partial"}
+            mandatory = rejected == "mandatory-partial"
             if partial:
                 evidence = replace(
                     transition.commands[0].action_evidence,
-                    action=ExitEvidenceAction.TRADE_TARGET,
+                    action=(
+                        ExitEvidenceAction.MANDATORY_EXIT
+                        if mandatory
+                        else ExitEvidenceAction.TRADE_TARGET
+                    ),
                     trade_at=NOW,
                     last_trade=Decimal("110"),
                 )
-                transition = _transition(plan, quantity=2, release=2, maximum_aggregate=5)
+                transition = _transition(
+                    plan,
+                    quantity=5 if mandatory else 2,
+                    release=5 if mandatory else 2,
+                    maximum_aggregate=5,
+                    kind=PaperExitCommandKind.TIME_EXIT
+                    if mandatory
+                    else PaperExitCommandKind.FIRST_REDUCTION,
+                )
                 transition = replace(
                     transition,
                     commands=(replace(transition.commands[0], action_evidence=evidence),),
@@ -160,6 +184,8 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
                     pending_command_id=transition.exit.pending_command_id,
                     pending_runner_stop=transition.exit.pending_runner_stop,
                     first_reduction_quantity=transition.exit.first_reduction_quantity,
+                    pending_full_exit_kind=transition.exit.pending_full_exit_kind,
+                    pending_full_exit_quantity=transition.exit.pending_full_exit_quantity,
                     last_observed_at=NOW,
                 ),
             )
@@ -169,7 +195,9 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
                 refresh = refresher.refresh_action_facts
 
                 def unknown_then_partial(request):
-                    if request.order_type is PaperOrderType.MARKET:
+                    if request.order_type is PaperOrderType.MARKET and not any(
+                        o.order_type == "market" for o in observed
+                    ):
                         broker.submissions.append(request)
                         order = replace(
                             _submitted(request), status="canceled", filled_quantity=Decimal(1)
@@ -179,11 +207,22 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
                         raise AlpacaPaperAmbiguousSubmission("response lost")
                     order = submit(request)
                     observed.append(order)
+                    broker.canceled_orders[order.broker_order_id] = order
                     return order
 
                 def current_capacity(**kwargs):
                     snapshot, quote = refresh(**kwargs)
-                    stops = tuple(o for o in observed if o.order_type == "stop")
+                    current_orders = tuple(
+                        replace(o, status="canceled")
+                        if o.broker_order_id in broker.cancel_calls
+                        else o
+                        for o in observed
+                    )
+                    stops = tuple(
+                        o
+                        for o in current_orders
+                        if o.order_type == "stop" and o.status != "canceled"
+                    )
                     filled = sum(
                         int(o.filled_quantity) for o in observed if o.order_type == "market"
                     )
@@ -192,7 +231,7 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
                         snapshot = replace(
                             snapshot,
                             protective_orders=stops,
-                            recent_orders=(*snapshot.recent_orders, *observed),
+                            recent_orders=(*snapshot.recent_orders, *current_orders),
                             position_quantity=5 - filled,
                             aggregate_open_sell_quantity=protected,
                             available_long_quantity=5 - filled - protected,
@@ -214,6 +253,88 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
             workflow = PaperExitApplicationWorkflow(
                 journal=journal, broker=broker, clock=lambda: NOW, action_refresher=refresher
             )
+            if partial:
+                # Use the real production assembler, not a fabricated refreshed
+                # snapshot, throughout the real journal/HTTP-outcome workflow.
+                from test_paper_exit_observation import Broker as SourceBroker
+                from test_paper_exit_observation import _order
+
+                wire = SourceBroker(plan)
+                entry = _order(
+                    broker_id="entry-wire",
+                    client_id=initial.entry_client_order_id,
+                    side=PaperOrderSide.BUY,
+                    quantity="5",
+                    filled="5",
+                    order_type="limit",
+                    time_in_force="day",
+                    status="filled",
+                    limit="100",
+                )
+
+                def wire_snapshot():
+                    return refresher.refresh_action_facts()[0]
+
+                wire.list_orders = lambda **kwargs: (entry, *wire_snapshot().recent_orders)
+                wire.list_positions = lambda: (
+                    replace(
+                        wire.positions[0],
+                        quantity=Decimal(wire_snapshot().position_quantity),
+                        available_quantity=Decimal(wire_snapshot().available_long_quantity),
+                    ),
+                )
+                wire.clock = lambda: {"is_open": True, "timestamp": NOW.isoformat()}
+
+                def wire_fills(**kwargs):
+                    rows = []
+                    cumulative = 0
+                    for fill in initial.frozen_entry_fills:
+                        cumulative += fill.quantity
+                        rows.append(
+                            AlpacaPaperFill(
+                                fill.fill_id,
+                                entry.broker_order_id,
+                                plan.symbol,
+                                PaperOrderSide.BUY,
+                                Decimal(fill.quantity),
+                                fill.price,
+                                Decimal(cumulative),
+                                Decimal(5 - cumulative),
+                                fill.filled_at,
+                                "filled" if cumulative == 5 else "partially_filled",
+                            )
+                        )
+                    for order in observed:
+                        if order.filled_quantity:
+                            rows.append(
+                                AlpacaPaperFill(
+                                    "real-partial-fill",
+                                    order.broker_order_id,
+                                    plan.symbol,
+                                    PaperOrderSide.SELL,
+                                    Decimal(1),
+                                    Decimal(110),
+                                    Decimal(1),
+                                    order.quantity - 1,
+                                    NOW,
+                                    "partially_filled",
+                                )
+                            )
+                    return tuple(f for f in rows if f.broker_order_id == kwargs["broker_order_id"])
+
+                wire.list_fill_activities = wire_fills
+                real_source = PostgresPaperExitObservationSource(
+                    factory,
+                    wire,
+                    SimpleNamespace(
+                        exit_snapshot=lambda symbol: refresher.refresh_action_facts()[1]
+                    ),
+                    None,
+                    None,
+                    clock=lambda: NOW,
+                    action_specific_evidence_enabled=True,
+                )
+                workflow._action_refresher = real_source
             result = workflow.apply(
                 plan=plan,
                 previous_exit=initial,
@@ -263,10 +384,12 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
                     .mappings()
                     .all()
                 )
-                assert len(evidence) == (4 if partial else 3 if rejected else 2)
+                assert len(evidence) == (3 if mandatory else 4 if partial else 3 if rejected else 2)
                 if partial:
-                    assert result.exit.first_reduction_filled_quantity == 1
-                    assert [r.quantity for r in broker.submissions] == [3, 2, 1]
+                    assert result.exit.first_reduction_filled_quantity == (0 if mandatory else 1)
+                    assert [r.quantity for r in broker.submissions] == (
+                        [5, 4] if mandatory else [3, 2, 1]
+                    )
                     fact = session.execute(
                         text(
                             "SELECT event_data FROM paper_order_attempt_events "
@@ -301,6 +424,72 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
             )
             assert restarted.status is ExitApplicationStatus.APPLIED
             assert len(broker.submissions) == count
+            if partial and not mandatory:
+                from test_exit_action_domain import evidence_observation
+
+                from swing_trading_assistant.execution.paper_exit import apply_exit_observation
+
+                now = NOW + timedelta(seconds=2)
+                observation = evidence_observation(
+                    ExitEvidenceAction.BROKER_RECONCILIATION,
+                    None,
+                    runner_stop_id=result.exit.pending_command_id,
+                )
+                observation = replace(
+                    observation,
+                    setup_key=plan.setup_key,
+                    plan_decision_hash=plan.decision_hash,
+                    entry_client_order_id=initial.entry_client_order_id,
+                    entry_fills=initial.frozen_entry_fills,
+                    broker_position_quantity=4,
+                    aggregate_open_sell_quantity=4,
+                    confirmed_protective_quantity=4,
+                    first_reduction_filled_quantity=1,
+                    action_evidence=replace(
+                        observation.action_evidence, plan_decision_hash=plan.decision_hash
+                    ),
+                )
+                confirmed = apply_exit_observation(result.exit, plan, observation)
+                assert confirmed.exit.phase is PaperExitPhase.INITIAL_PROTECTION
+                journal.journal_transition(
+                    plan=plan, transition=confirmed, actions=(), recorded_at=now
+                )
+                now += timedelta(seconds=1)
+                obligation = replace(
+                    observation,
+                    observed_at=now,
+                    broker_observed_at=now,
+                    mandatory_event_exit_due=True,
+                    runner_stop_client_order_id=None,
+                    action_evidence=replace(
+                        observation.action_evidence,
+                        action=ExitEvidenceAction.MANDATORY_EXIT,
+                        evaluated_at=now,
+                        broker_observed_at=now,
+                        quote_at=now,
+                    ),
+                )
+                mandatory_transition = apply_exit_observation(confirmed.exit, plan, obligation)
+                assert len(mandatory_transition.commands) == 1, (
+                    mandatory_transition.discrepancy_codes
+                )
+                workflow._clock = lambda: now
+                real_source._clock = lambda: now
+                wire.clock = lambda: {"is_open": True, "timestamp": now.isoformat()}
+                current = real_source.refresh_action_facts(plan=plan, exit=confirmed.exit, now=now)
+                assert current is not None and len(current[0].protective_orders) == 2
+                followup = workflow.apply(
+                    plan=plan,
+                    previous_exit=confirmed.exit,
+                    transition=mandatory_transition,
+                    broker_snapshot=current[0],
+                    gates=PaperExitApplicationGates(True, True),
+                    now=now,
+                )
+                assert followup.status is ExitApplicationStatus.APPLIED, followup.discrepancy_codes
+                assert broker.submissions[-1].order_type is PaperOrderType.MARKET
+                assert broker.submissions[-1].quantity == 4
+                assert len(broker.cancel_calls) == 3  # Original + both restored protective legs.
             outer.rollback()
     finally:
         engine.dispose()

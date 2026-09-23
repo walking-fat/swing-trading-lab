@@ -118,6 +118,36 @@ class PriorProtection:
     broker_order_id: str
     original_kind: str | None = None
     root_command_id: str | None = None
+    additional_stops: tuple[tuple[str, str, int], ...] = ()
+
+    def __post_init__(self) -> None:
+        identities = self.stop_identities
+        if (
+            not isinstance(self.stop_price, Decimal)
+            or not self.stop_price.is_finite()
+            or self.stop_price <= 0
+            or len(identities) > 100
+            or any(
+                not isinstance(client, str)
+                or not client
+                or not isinstance(broker, str)
+                or not broker
+                or type(quantity) is not int
+                or quantity <= 0
+                for client, broker, quantity in identities
+            )
+            or len({item[0] for item in identities}) != len(identities)
+            or len({item[1] for item in identities}) != len(identities)
+        ):
+            raise ValueError("Invalid original protection identity set")
+
+    @property
+    def stop_identities(self) -> tuple[tuple[str, str, int], ...]:
+        return ((self.client_order_id, self.broker_order_id, self.quantity), *self.additional_stops)
+
+    @property
+    def total_quantity(self) -> int:
+        return sum(item[2] for item in self.stop_identities)
 
 
 @dataclass(frozen=True, slots=True)
@@ -161,7 +191,7 @@ class PaperExit:
     observation_evidence_version: int = 0
     last_full_trade_observed_at: datetime | None = None
     restore_context: PriorProtection | None = None
-    restored_actions: tuple[tuple[str, str, str], ...] = ()
+    restored_actions: tuple[tuple[str, str, str, str], ...] = ()
 
 
 def last_full_trade_observation(exit: PaperExit) -> datetime | None:
@@ -398,6 +428,21 @@ def _apply_exit_observation(
                 and exit.first_reduction_filled_quantity >= exit.first_reduction_quantity
                 and exit.first_reduction_filled_quantity > 0
             )
+            if (
+                exit.restore_context.original_kind
+                in {
+                    PaperExitCommandKind.TIME_EXIT.value,
+                    PaperExitCommandKind.EVENT_EXIT.value,
+                    PaperExitCommandKind.EMERGENCY_EXIT.value,
+                }
+                and observation.broker_position_quantity < exit.restore_context.total_quantity
+            ):
+                # Protection is restored, but a partial mandatory exit is still
+                # an unresolved obligation, never a completed strategy action.
+                return PaperExitTransition(
+                    replace(exit, last_observed_at=observation.observed_at),
+                    discrepancy_codes=("MANDATORY_PARTIAL_REVIEW_REQUIRED",),
+                )
             assert observation.runner_stop_client_order_id is not None
             return PaperExitTransition(
                 replace(
@@ -420,6 +465,7 @@ def _apply_exit_observation(
                             exit.restore_context.original_kind,
                             exit.restore_context.root_command_id,
                             observation.runner_stop_client_order_id,
+                            exit.restore_context.original_command_id,
                         ),
                     ),
                     restore_context=None,

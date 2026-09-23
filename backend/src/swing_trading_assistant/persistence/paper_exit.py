@@ -1692,6 +1692,7 @@ def _hydrate_prior_protection(raw: object) -> PriorProtection:
         "broker_order_id",
         "original_kind",
         "root_command_id",
+        "additional_stops",
     }:
         raise ValueError("Invalid prior protection fields")
     return PriorProtection(
@@ -1702,6 +1703,9 @@ def _hydrate_prior_protection(raw: object) -> PriorProtection:
         broker_order_id=str(raw["broker_order_id"]),
         original_kind=_optional_string(raw["original_kind"]),
         root_command_id=_optional_string(raw["root_command_id"]),
+        additional_stops=tuple(
+            (str(item[0]), str(item[1]), _required_int(item[2])) for item in raw["additional_stops"]
+        ),
     )
 
 
@@ -2166,6 +2170,7 @@ def _validate_exit_transition(
                 context.original_kind,
                 context.root_command_id,
                 previous.pending_command_id,
+                context.original_command_id,
             )
         )
         if (
@@ -2230,7 +2235,7 @@ def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
     if (
         len(exit.restored_actions) > 12
         or any(
-            len(item) != 3
+            len(item) != 4
             or any(not isinstance(v, str) or not v for v in item)
             or item[0] not in {k.value for k in PaperExitCommandKind}
             for item in exit.restored_actions
