@@ -626,7 +626,8 @@ class PostgresPaperExitJournal:
             latest = (
                 session.execute(
                     text(
-                        "SELECT event_type, event_data FROM paper_order_attempt_events "
+                        "SELECT event_type, event_data, event_sequence, event_hash "
+                        "FROM paper_order_attempt_events "
                         "WHERE attempt_id = :id ORDER BY event_sequence DESC LIMIT 1"
                     ),
                     {"id": attempt_id},
@@ -642,17 +643,28 @@ class PostgresPaperExitJournal:
             # even after lookup, never authorizes retiring an unknown order.
             if latest["event_type"] not in {"REJECTED", "EXIT_TERMINAL_PARTIAL"}:
                 return False
+            original_data = latest["event_data"]
+            data = {
+                **original_data,
+                "dispatch_id": str(parsed_id),
+                "boundary": "COMPENSATION_AFTER_DEFINITIVE_REJECTION",
+                "source_event_type": latest["event_type"],
+                "source_event_sequence": latest["event_sequence"],
+                "source_event_hash": latest["event_hash"],
+                "source_event_data": original_data,
+            }
             _append_attempt_event(
                 session,
                 attempt_id=attempt_id,
                 event_type="ABANDONED",
-                event_data={
-                    "dispatch_id": str(parsed_id),
-                    "boundary": "COMPENSATION_AFTER_DEFINITIVE_REJECTION",
-                },
+                event_data=data,
                 key=f"paper-exit-rejected-compensation:{parsed_id}",
                 observed_at=observed_at,
             )
+            if original_data.get("order") is None:
+                _reject_exit_intent_without_order(
+                    session, row["order_intent_id"], data, observed_at
+                )
             return True
 
     def record_dispatch_outcome(
@@ -2708,6 +2720,47 @@ def _append_terminal_exit_intent_fact(
             },
         )
         current = state
+
+
+def _reject_exit_intent_without_order(
+    session: Session,
+    intent_id: uuid.UUID,
+    data: Mapping[str, object],
+    observed_at: datetime,
+) -> None:
+    _lock(session, f"intent:{intent_id}")
+    current = (
+        session.execute(
+            text(
+                "SELECT state,event_version FROM order_intent_events WHERE order_intent_id=:id "
+                "ORDER BY event_version DESC LIMIT 1"
+            ),
+            {"id": intent_id},
+        )
+        .mappings()
+        .one()
+    )
+    if current["state"] == "REJECTED":
+        return
+    validate_intent_transition(str(current["state"]), "REJECTED")
+    key = f"exit-definitive-rejection:{intent_id}"
+    session.execute(
+        text(
+            "INSERT INTO order_intent_events (id,order_intent_id,event_version,state,reason_code,"
+            "event_hash,event_data,idempotency_key,occurred_at) VALUES "
+            "(:id,:intent,:version,'REJECTED','EXIT_DEFINITIVE_REJECTION',:hash,"
+            "CAST(:data AS jsonb),:key,:now)"
+        ),
+        {
+            "id": stable_id(key),
+            "intent": intent_id,
+            "version": current["event_version"] + 1,
+            "hash": canonical_hash({"intent_id": intent_id, "state": "REJECTED", "data": data}),
+            "data": canonical_json(data),
+            "key": key,
+            "now": observed_at,
+        },
+    )
 
 
 def _latest_attempt_event(session: Session, attempt_id: uuid.UUID) -> str | None:

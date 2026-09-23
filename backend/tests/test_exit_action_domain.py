@@ -96,6 +96,24 @@ def test_runner_bid_boundary_blocks_without_quarantine():
     assert "RUNNER_STOP_NOT_BELOW_EXECUTABLE_BID" in result.discrepancy_codes
 
 
+def test_runner_new_price_cannot_reset_plan_action_kind_recovery_limit():
+    plan = _plan()
+    previous = replace(
+        _frozen_exit(plan),
+        phase=PaperExitPhase.RUNNER,
+        restored_actions=(
+            ("RAISE_RUNNER_STOP", "different-root", "old-restore", "old-command"),
+            ("RAISE_RUNNER_STOP", "different-root", "old-restore2", "old-retry"),
+        ),
+    )
+    obs = evidence_observation(ExitEvidenceAction.RUNNER_STOP, None, highest_close=Decimal("115"))
+    unrestricted = apply_exit_observation(replace(previous, restored_actions=()), plan, obs)
+    assert unrestricted.commands[0].stop_price == Decimal("105")
+    blocked = apply_exit_observation(previous, plan, obs)
+    assert not blocked.commands
+    assert blocked.discrepancy_codes == ("ACTION_RETRY_EXHAUSTED",)
+
+
 def test_broker_confirmation_does_not_fall_through_to_runner():
     plan = _plan()
     previous = replace(

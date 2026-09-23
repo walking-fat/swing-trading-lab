@@ -3351,6 +3351,11 @@ def _known_terminal_recent_orders_from_rows(
         codes.append("RECENT_ORDER_JOURNAL_SATURATED")
         rows = rows[:limit]
     for row in rows:
+        if _verified_exit_without_broker_order(row):
+            # Commit the absence proof without inventing a broker identity.
+            evidence_commitments.append((str(row["client_order_id"]),
+                                         _known_terminal_order_evidence_hash(row)))
+            continue
         row_codes = _known_terminal_order_codes(row)
         codes.extend(row_codes)
         if not row_codes:
@@ -3525,7 +3530,7 @@ def _known_order_codes(row: RowMapping, *, terminal: bool) -> tuple[str, ...]:
     if str(row["latest_attempt_event"]) not in {
         "ACKNOWLEDGED",
         "LOOKUP_CONFIRMED_ORDER",
-    }:
+    } and not (terminal and _verified_compensated_broker_outcome(row)):
         codes.append("RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED")
 
     raw = row["raw_snapshot"]
@@ -3833,6 +3838,85 @@ def _recent_order_request_semantics_match(
         )
     except (ArithmeticError, TypeError, ValueError):
         return False
+
+
+def _compensation_source_verified(row: RowMapping) -> bool:
+    data = row["latest_attempt_data"]
+    return bool(
+        isinstance(data, dict)
+        and row["latest_attempt_event"] == "ABANDONED"
+        and data.get("boundary") == "COMPENSATION_AFTER_DEFINITIVE_REJECTION"
+        and data.get("source_event_type") in {"REJECTED", "EXIT_TERMINAL_PARTIAL"}
+        and type(data.get("source_event_sequence")) is int
+        and type(row["latest_attempt_sequence"]) is int
+        and data["source_event_sequence"] > 0
+        and data["source_event_sequence"] == int(row["latest_attempt_sequence"])-1
+        and data.get("source_event_hash") == canonical_hash({
+            "attempt_id": row["attempt_id"], "event_type": data["source_event_type"],
+            "data": data.get("source_event_data"),
+        })
+        and isinstance(data.get("source_event_data"), dict)
+        and data.get("order") == data["source_event_data"].get("order")
+        and data.get("broker") == data["source_event_data"].get("broker") == "ALPACA_PAPER"
+    )
+
+
+def _verified_compensated_broker_outcome(row: RowMapping) -> bool:
+    data = row["latest_attempt_data"]
+    if not str(row["purpose"]).startswith("EXIT_SUBMIT_") or not isinstance(data, dict):
+        return False
+    direct = row["latest_attempt_event"] == "EXIT_TERMINAL_PARTIAL"
+    if not direct and not _compensation_source_verified(row):
+        return False
+    order = data.get("order")
+    raw = row["raw_snapshot"]
+    if not isinstance(order, dict) or not isinstance(raw, dict):
+        return False
+    try:
+        filled = Decimal(str(order["filled_quantity"]))
+        quantity = Decimal(str(order["quantity"]))
+        actual = Decimal(str(raw["filled_quantity"]))
+        partial = direct or data.get("source_event_type") == "EXIT_TERMINAL_PARTIAL"
+        return bool(
+            filled.is_finite() and quantity.is_finite() and actual.is_finite()
+            and 0 <= filled < quantity and filled == actual
+            and (not partial or (row["purpose"] == "EXIT_SUBMIT_MARKET_SELL" and filled > 0))
+            and str(order.get("status", "")).lower() in {"rejected", "canceled", "expired"}
+            and str(order.get("status", "")).lower() == str(raw.get("status", "")).lower()
+        )
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return False
+
+
+def _verified_exit_without_broker_order(row: RowMapping) -> bool:
+    data = row["latest_attempt_data"]
+    if (
+        row["purpose"] not in {"EXIT_SUBMIT_MARKET_SELL", "EXIT_SUBMIT_STOP_SELL"}
+        or row["latest_intent_state"] != "REJECTED"
+        or row["latest_attempt_event"] != "ABANDONED"
+        or row["broker_order_id"] is not None or row["raw_snapshot"] is not None
+        or not isinstance(data, dict)
+    ):
+        return False
+    never_sent = (row["latest_attempt_sequence"] == row["attempt_event_count"] == 1
+                  and data.get("boundary") == "ABANDONED_BEFORE_BROKER_HTTP"
+                  and data.get("reason") == "EXIT_ACTION_EVIDENCE_EXPIRED")
+    rejected = (_compensation_source_verified(row)
+                and data.get("source_event_type") == "REJECTED" and data.get("order") is None)
+    if not never_sent and not rejected:
+        return False
+    expected_absences = {
+        "RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED", "RECENT_ORDER_BROKER_OBSERVATION_CORRUPT",
+        "RECENT_ORDER_REQUEST_SEMANTIC_MISMATCH", "RECENT_ORDER_ATTEMPT_OUTCOME_IDENTITY_MISMATCH",
+        "RECENT_ORDER_BROKER_STATUS_NOT_TERMINAL",
+    }
+    if set(_known_terminal_order_codes(row)) - expected_absences:
+        return False
+    attempt = row["attempt_request_snapshot"]
+    request = attempt.get("request") if isinstance(attempt, dict) else None
+    return bool(isinstance(request, dict) and _recent_order_request_semantics_match(
+        row, request, row["client_order_id"],
+    ))
 
 
 def _attempt_outcome_identity_matches(

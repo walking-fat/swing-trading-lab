@@ -107,3 +107,42 @@ Position snapshot hashes retain the original checkpoint quantity strings. The
 reader compares their finite, nonnegative Decimal values against SQL quantities
 and expected positions, then verifies the original serialized hash. SQL numeric
 scale changes do not redefine an immutable evidence commitment.
+
+## Action-specific exit evidence — September 23 release contract
+
+This extension is pending final release acceptance, not a claim of cloud activation.
+Mandatory exits use fresh broker and executable quote evidence without requiring
+a last trade. Targets still require a fresh trade; runner raises require complete
+history, the existing frozen-ATR formula and a stop below the fresh bid. Every
+side effect receives separately refreshed, journaled evidence; original source
+timestamps and entry admission deadlines remain unchanged.
+
+Before releasing protection, persist the complete original same-price stop set.
+Unknown submissions remain lookup-only. Definitive failure restores only confirmed
+uncovered quantity at the original approved stop. Preserve terminal broker order
+and fill evidence through compensation so reconciliation can verify actual orders;
+verified never-sent actions have no fabricated broker identity.
+
+The automatic recovery limit is deliberately **per plan and action kind**, not
+per price or command root: two confirmed protection restorations exhaust that
+action family's automatic retry allowance. A different runner price cannot reset
+it. Original and actual command identities remain immutable for audit/restart.
+Partial first reductions retain actual fills and require review before another
+target reduction; mandatory obligations are still evaluated. A partially executed
+mandatory exit may restore the remaining protection but retains its unresolved
+obligation as `MANDATORY_PARTIAL_REVIEW_REQUIRED`, not a completed exit or FULL state.
+
+Migration 0035 is forward-only. Deploy a compatible API/readiness reader before
+enabling new worker producers; retain compatible reader images for rollback.
+`ACTION_SPECIFIC_EXIT_EVIDENCE_ENABLED=false` stops new version-1 admission only:
+existing version-1 lifecycles still require version-1 recovery and protection.
+It is not a return to the old execution behavior. Never downgrade the database,
+erase audit history, or roll back to an incompatible reader after new-state writes.
+
+Before any new-state writes, a strict database negative proof may permit reverting
+the worker to C2 while retaining the migration-0035-compatible API. After new-state
+writes, prefer a compatible forward repair. Failure containment may disable Paper
+submissions only at safe idle with fresh CLEAR reconciliation, complete protection,
+and no pending, unknown or SENT dispatches; retain compatible readers and alerts.
+An unfinished or unprotected recovery chain requires forward repair, not automatic
+recovery termination or blind resubmission. This is containment, not rollback.

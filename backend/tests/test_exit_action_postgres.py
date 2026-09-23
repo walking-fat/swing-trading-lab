@@ -1,6 +1,7 @@
 """Real journal writes and restarted readers for action evidence and compensation."""
 
 import os
+from copy import deepcopy
 from dataclasses import asdict, replace
 from datetime import timedelta
 from decimal import Decimal
@@ -36,7 +37,11 @@ from swing_trading_assistant.execution import (
 from swing_trading_assistant.execution.exit_evidence import ExitEvidenceAction
 from swing_trading_assistant.paper_exit_observation import PostgresPaperExitObservationSource
 from swing_trading_assistant.persistence.paper_execution import (
+    KNOWN_OPEN_ORDERS_SQL,
+    KNOWN_TERMINAL_RECENT_ORDERS_SQL,
     PostgresPaperExecutionRepository,
+    _known_open_order_codes,
+    _known_terminal_recent_orders_from_rows,
     canonical_hash,
     canonical_json,
 )
@@ -410,6 +415,60 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
                     ).scalar_one()
                     == 1
                 )
+                portfolio_id = session.execute(
+                    text("SELECT id FROM portfolios WHERE portfolio_key='CHAMPION_PAPER'")
+                ).scalar_one()
+                bounds = dict(
+                    portfolio_id=portfolio_id,
+                    observed_after=NOW - timedelta(days=1),
+                    observed_through=NOW,
+                    row_limit=501,
+                )
+                terminal_rows = [
+                    row
+                    for row in session.execute(
+                        text(KNOWN_TERMINAL_RECENT_ORDERS_SQL), bounds
+                    ).mappings()
+                    if row["purpose"].startswith("EXIT_SUBMIT_")
+                ]
+                known = _known_terminal_recent_orders_from_rows(
+                    portfolio_id=portfolio_id,
+                    observed_after=bounds["observed_after"],
+                    observed_through=NOW,
+                    limit=500,
+                    rows=terminal_rows,
+                )
+                assert known.complete, known.discrepancy_codes
+                assert bool(known.client_order_ids) is partial
+                for original_row in terminal_rows:
+                    if original_row["latest_attempt_event"] != "ABANDONED":
+                        continue
+                    for tamper in ("unknown", "missing_boundary", "corrupt_request"):
+                        changed = deepcopy(dict(original_row))
+                        if tamper == "unknown":
+                            changed["latest_attempt_event"] = "UNKNOWN"
+                        elif tamper == "missing_boundary":
+                            changed["latest_attempt_data"].pop("boundary", None)
+                        else:
+                            changed["attempt_request_hash"] = "0" * 64
+                        changed["latest_attempt_hash"] = canonical_hash(
+                            {
+                                "attempt_id": changed["attempt_id"],
+                                "event_type": changed["latest_attempt_event"],
+                                "data": changed["latest_attempt_data"],
+                            }
+                        )
+                        unverified = _known_terminal_recent_orders_from_rows(
+                            portfolio_id=portfolio_id,
+                            observed_after=bounds["observed_after"],
+                            observed_through=NOW,
+                            limit=500,
+                            rows=[changed],
+                        )
+                        assert not unverified.complete, tamper
+                for row in session.execute(text(KNOWN_OPEN_ORDERS_SQL), bounds).mappings():
+                    if row["purpose"].startswith("EXIT_SUBMIT_"):
+                        assert not _known_open_order_codes(row), _known_open_order_codes(row)
             count = len(broker.submissions)
             restarted = PaperExitApplicationWorkflow(
                 journal=PostgresPaperExitJournal(factory),

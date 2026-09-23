@@ -81,7 +81,8 @@ def test_final_rejection_stage_visible_without_payloads(failure, expected):
     with d.cycle(lines.append):
         assert _limited_capability_report(runtime, preflight, result((proof,)),
                                           clock=lambda: NOW) is None
-    assert reasons(lines) == (["BOUND_BROKER_AGE", expected] if failure == "expired" else [expected])
+    expected_reasons = ["BOUND_BROKER_AGE", expected] if failure == "expired" else [expected]
+    assert reasons(lines) == expected_reasons
     assert "secret-account-and-provider-url" not in "".join(lines)
 
 
