@@ -76,6 +76,20 @@ class ProtectionObservation:
     quantity: int
     orders: tuple[PaperOrderSemanticIdentity, ...]
     monitoring_deadline: datetime
+    deadline_sources: tuple[str, ...] = ()
+
+
+def _deadline_sources(
+    deadline: datetime, events_until: datetime, session_close: datetime,
+    observed: datetime, holding_day: int,
+) -> tuple[str, ...]:
+    candidates = [("BOUND_EVENT_CONTEXT", events_until),
+                  ("BOUND_SESSION_CLOSE", session_close),
+                  ("BOUND_BROKER_AGE", observed + timedelta(minutes=2))]
+    if holding_day == 10:
+        candidates.append(("BOUND_DAY_TEN_CUTOFF", observed.astimezone(
+            ZoneInfo("America/New_York")).replace(hour=15, minute=45, second=0, microsecond=0)))
+    return tuple(source for source, value in candidates if value == deadline)
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,6 +223,8 @@ def broker_protection_observation(
             current.last_observed_at.isoformat(), current.last_observed_at.isoformat(),
             (action, "TRADE_THRESHOLD_HISTORY"),
         ), plan.decision_hash, current, quantity, orders, deadline,
+        _deadline_sources(deadline, facts.events_valid_until, facts.session_close_at,
+                          observed, facts.holding_day),
     )
 
 
@@ -339,4 +355,6 @@ def protection_observation(
         plan_decision_hash=work.plan.decision_hash,
         expected_exit=expected_exit or current, quantity=quantity, orders=orders,
         monitoring_deadline=deadline,
+        deadline_sources=_deadline_sources(deadline, facts.events_valid_until,
+                                          facts.session_close_at, o.observed_at, o.holding_day),
     )

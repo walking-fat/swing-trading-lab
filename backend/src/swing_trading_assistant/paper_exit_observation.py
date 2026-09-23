@@ -188,6 +188,7 @@ class PostgresPaperExitObservationSource:
         *,
         emergency_state: EmergencyExitStateSource | None = None,
         slow_cache: PaperExitSlowFactsCache | None = None,
+        poll_seconds: float = 30.0,
         clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._broker = broker
@@ -196,6 +197,9 @@ class PostgresPaperExitObservationSource:
         self._earnings = earnings
         self._emergency = emergency_state or PostgresEmergencyExitStateSource(factory)
         self._slow_cache = slow_cache or PaperExitSlowFactsCache()
+        if not 0 < poll_seconds < 285:
+            raise ValueError("Slow-facts renewal requires poll interval below 285 seconds.")
+        self._refresh_headroom = timedelta(seconds=poll_seconds + 15)
         self._clock = clock or _utc_now
 
     def closed_emergency_clear(self, *, plan: PaperTradePlan, now: datetime) -> bool:
@@ -550,7 +554,40 @@ class PostgresPaperExitObservationSource:
         )
         cached = self._slow_cache.current(key, now)
         if cached is not None:
+            diagnostics.slow_facts_evidence(symbol, cached.refreshed_at, cached.expires_at,
+                                           now, self._refresh_headroom, "SLOW_CACHE_HIT")
+            for source in cached.expiry_sources:
+                diagnostics.capability_deadline(symbol, source, cached.expires_at, now)
+            if (cached.expires_at - now > self._refresh_headroom
+                    or _slow_facts_expiry(cached.sessions, now) <= cached.expires_at
+                    or not self._slow_cache.reserve_early_refresh(key, cached)):
+                return cached
+            diagnostics.slow_facts_evidence(symbol, cached.refreshed_at, cached.expires_at,
+                                           now, self._refresh_headroom, "SLOW_REFRESH_ATTEMPT")
+        try:
+            result = self._read_slow_facts(symbol=symbol, calendar_start=calendar_start,
+                calendar_end=calendar_end, entry_fills=entry_fills, now=now)
+        except Exception:
+            if cached is None:
+                raise
+            result = None
+        if result is None:
+            if cached is not None:
+                diagnostics.slow_facts_evidence(symbol, cached.refreshed_at, cached.expires_at,
+                                               now, self._refresh_headroom, "SLOW_REFRESH_FAILED")
+            # Keep original source times. The consumer checks expiry after collection.
             return cached
+        self._slow_cache.replace(key, result)
+        diagnostics.slow_facts_evidence(symbol, result.refreshed_at, result.expires_at,
+                                       now, self._refresh_headroom, "SLOW_REFRESH_SUCCESS")
+        for source in result.expiry_sources:
+            diagnostics.capability_deadline(symbol, source, result.expires_at, now)
+        return result
+
+    def _read_slow_facts(
+        self, *, symbol: str, calendar_start: date, calendar_end: date,
+        entry_fills: tuple[EntryFillFact, ...], now: datetime,
+    ) -> _SlowFacts | None:
         diagnostics.stage("calendar")
         sessions = normalize_market_calendar(self._broker.calendar(calendar_start, calendar_end))
         if not sessions:
@@ -580,8 +617,8 @@ class PostgresPaperExitObservationSource:
             mandatory_event_exit=mandatory_event_exit,
             refreshed_at=now,
             expires_at=_slow_facts_expiry(sessions, now),
+            expiry_sources=_slow_facts_expiry_sources(sessions, now),
         )
-        self._slow_cache.replace(key, result)
         return result
 
 
@@ -601,6 +638,7 @@ class _SlowFacts:
     mandatory_event_exit: bool
     refreshed_at: datetime
     expires_at: datetime
+    expiry_sources: tuple[str, ...] = ()
 
 
 class PaperExitSlowFactsCache:
@@ -611,6 +649,15 @@ class PaperExitSlowFactsCache:
     def __init__(self) -> None:
         self._lock = Lock()
         self._values: OrderedDict[_SlowFactsKey, _SlowFacts] = OrderedDict()
+        self._early_attempts: dict[_SlowFactsKey, datetime] = {}
+
+    def reserve_early_refresh(self, key: _SlowFactsKey, cached: _SlowFacts) -> bool:
+        """One attempt per original cache generation; failures cannot loop every tick."""
+        with self._lock:
+            if self._early_attempts.get(key) == cached.refreshed_at:
+                return False
+            self._early_attempts[key] = cached.refreshed_at
+            return True
 
     def current(self, key: _SlowFactsKey, now: datetime) -> _SlowFacts | None:
         with self._lock:
@@ -619,6 +666,7 @@ class PaperExitSlowFactsCache:
                 return None
             if now >= cached.expires_at:
                 del self._values[key]
+                self._early_attempts.pop(key, None)
                 return None
             self._values.move_to_end(key)
             return cached
@@ -628,7 +676,8 @@ class PaperExitSlowFactsCache:
             self._values[key] = value
             self._values.move_to_end(key)
             while len(self._values) > self.MAX_ENTRIES:
-                self._values.popitem(last=False)
+                evicted, _ = self._values.popitem(last=False)
+                self._early_attempts.pop(evicted, None)
 
 
 class _BrokerFacts:
@@ -1223,6 +1272,18 @@ def _slow_facts_expiry(sessions: tuple[MarketSession, ...], now: datetime) -> da
         if session.close_at + timedelta(minutes=20) > now
     )
     return min(candidates)
+
+
+def _slow_facts_expiry_sources(
+    sessions: tuple[MarketSession, ...], now: datetime,
+) -> tuple[str, ...]:
+    expiry = _slow_facts_expiry(sessions, now)
+    candidates = [("BOUND_SLOW_TTL", now + _SLOW_FACT_MAX_AGE),
+                  ("BOUND_EVENT_CUTOFF", now.astimezone(_NEW_YORK).replace(
+                      hour=15, minute=45, second=0, microsecond=0))]
+    candidates.extend(("BOUND_POST_CLOSE", session.close_at + timedelta(minutes=20))
+                      for session in sessions)
+    return tuple(dict.fromkeys(source for source, value in candidates if value == expiry))
 
 
 def _holding_day(

@@ -1571,6 +1571,23 @@ def _limited_capability_report(
         ):
             diagnostics.reporting_rejection("CAPABILITY_PREFLIGHT_INVALID")
             return None
+        until = min(context.broker_observed_at + timedelta(minutes=2),
+                    *(datetime.fromisoformat(item.report.protection_verified_at)
+                      + timedelta(minutes=2) for item in observations),
+                    *(item.monitoring_deadline for item in observations))
+        if until == context.broker_observed_at + timedelta(minutes=2):
+            diagnostics.capability_deadline(
+                "PORTFOLIO", "BOUND_CHECKPOINT_AGE", until, completed_at,
+            )
+        for item in observations:
+            broker_expiry = datetime.fromisoformat(item.report.protection_verified_at)
+            if until == broker_expiry + timedelta(minutes=2):
+                diagnostics.capability_deadline(
+                    item.report.symbol, "BOUND_BROKER_AGE", until, completed_at,
+                )
+            if until == item.monitoring_deadline:
+                for source in item.deadline_sources:
+                    diagnostics.capability_deadline(item.report.symbol, source, until, completed_at)
         if completed_at < checked_at or any(
             not timedelta(0) <= completed_at - datetime.fromisoformat(
                 item.report.protection_verified_at
@@ -1579,10 +1596,6 @@ def _limited_capability_report(
         ):
             diagnostics.reporting_rejection("CAPABILITY_EXPIRED")
             return None
-        until = min(context.broker_observed_at + timedelta(minutes=2),
-                    *(datetime.fromisoformat(item.report.protection_verified_at)
-                      + timedelta(minutes=2) for item in observations),
-                    *(item.monitoring_deadline for item in observations))
         return ExitCapabilityAssessment(
             classification_as_of=completed_at.astimezone(UTC).isoformat(),
             reporting_valid_until=until.astimezone(UTC).isoformat(),
@@ -1980,6 +1993,7 @@ def run_worker_loop(
     """Run sanitized cycles; a failed cycle never widens authorization."""
     if poll_seconds <= 0:
         raise ValueError("poll_seconds must be positive.")
+    settings = replace(settings, worker_poll_seconds=poll_seconds)
     completed = 0
     try:
         while max_cycles is None or completed < max_cycles:
