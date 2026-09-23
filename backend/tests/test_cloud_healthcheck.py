@@ -380,7 +380,7 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
     def run(*args):
         calls.append(args)
         if args[:2] == ("docker", "logs"):
-            assert args == ("docker", "logs", "--since", "2m", worker)
+            assert args == ("docker", "logs", "--since", "2042-01-02T02:58:00+00:00", worker)
             return "\n".join(json.dumps(report) for report in reports)
         return "healthy"
 
@@ -395,16 +395,17 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         original_check(role, value) if role == "worker" else True
     ))
-    result = cloud_healthcheck.collect_health()
+    at = datetime(2042, 1, 2, 3, tzinfo=UTC)
+    result = cloud_healthcheck.collect_health(now=at)
     assert result["checks"]["worker_heartbeat"] is True
     assert result["failed"] == ["worker_execution_health"]
     assert result["status"] == "unhealthy"
     assert sum(args[:2] == ("docker", "logs") for args in calls) == 1
     # Recovery is possible only after the failed cycle leaves the overlap window.
     reports[:] = [healthy, healthy]
-    assert cloud_healthcheck.collect_health()["status"] == "healthy"
+    assert cloud_healthcheck.collect_health(now=at)["status"] == "healthy"
     reports.clear()
-    assert cloud_healthcheck.collect_health()["failed"] == [
+    assert cloud_healthcheck.collect_health(now=at)["failed"] == [
         "worker_execution_health", "worker_heartbeat",
     ]
 
