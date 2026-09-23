@@ -52,7 +52,7 @@ def worker_report():
     }
 
 
-def collect(monkeypatch, reports):
+def collect(monkeypatch, reports, *, now=NOW):
     monkeypatch.setattr(health, "_container_running", lambda name: True)
     monkeypatch.setattr(health, "_run", lambda *args: "healthy")
     monkeypatch.setattr(health, "_api_ready", lambda: True)
@@ -67,7 +67,51 @@ def collect(monkeypatch, reports):
         "_runtime_report_healthy",
         lambda role, value: original(role, value) if role == "worker" else True,
     )
-    return health.collect_health(now=NOW)
+    return health.collect_health(now=now)
+
+
+@pytest.mark.parametrize("failure", [None, "critical", "malformed", "expired", "future"])
+def test_collection_delay_does_not_age_history_but_latest_must_be_current(monkeypatch, failure):
+    old = worker_report()
+    # Shift every original evidence timestamp together; preserve proof integrity.
+    def shift(value, seconds):
+        if isinstance(value, dict):
+            return {key: shift(item, seconds) for key, item in value.items()}
+        if isinstance(value, list):
+            return [shift(item, seconds) for item in value]
+        if isinstance(value, str) and value.startswith("2042-"):
+            return (datetime.fromisoformat(value) + timedelta(seconds=seconds)).isoformat()
+        return value
+
+    old = shift(old, -119)
+    latest = worker_report()
+    if failure == "critical":
+        old["reason_codes"] = ["EXIT_REQUIRED_BLOCKED"]
+    elif failure == "malformed":
+        old["capability_assessment"]["holdings"] = []
+    elif failure == "expired":
+        latest["capability_assessment"]["reporting_valid_until"] = (
+            NOW + timedelta(seconds=3)
+        ).isoformat()
+    elif failure == "future":
+        old = shift(worker_report(), 10)
+
+    class CollectionClock(datetime):
+        calls = 0
+
+        @classmethod
+        def now(cls, tz=None):
+            cls.calls += 1
+            return NOW + timedelta(seconds=0 if cls.calls == 1 else 5)
+
+    monkeypatch.setattr(health, "datetime", CollectionClock)
+    result = collect(monkeypatch, [old, latest], now=None)
+    assert result["worker_execution_status"] == (
+        "PROTECTED_DATA_LIMITED" if failure is None else "FAILED"
+    )
+    assert old["capability_assessment"]["classification_as_of"] == (
+        NOW + timedelta(seconds=10 if failure == "future" else -119)
+    ).isoformat()
 
 
 def test_long_cycle_and_old_last_full_are_reporting_only(monkeypatch):

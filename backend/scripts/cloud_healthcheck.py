@@ -748,7 +748,11 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         if role == "worker":
             # Polls may be up to two minutes apart during recovery. Overlapping
             # history must include failed 30-second cycles between host polls.
-            reports = _recent_reports(CONTAINERS[role], since="2m", diagnostics=diagnostics)
+            history_started_at = now or datetime.now(UTC)
+            history_floor = history_started_at - timedelta(minutes=2)
+            reports = _recent_reports(
+                CONTAINERS[role], since=history_floor.isoformat(), diagnostics=diagnostics,
+            )
             checks["worker_heartbeat"] = (
                 checks["worker_running"]
                 and bool(reports)
@@ -766,11 +770,11 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
             elif checks["worker_heartbeat"]:
                 limitations = [_worker_degradation(value) for value in reports]
                 completed_at = now or datetime.now(UTC)
-                limitations = [value if value is not None and timedelta(0) <= (
-                    completed_at - datetime.fromisoformat(
+                limitations = [value if value is not None and history_floor <= (
+                    datetime.fromisoformat(
                         value["observed_at"].replace("Z", "+00:00")
                     )
-                ) <= timedelta(minutes=2) else None for value in limitations]
+                ) <= completed_at else None for value in limitations]
                 # Historical noncritical evidence is judged at its own cycle time.
                 # Its expired display lifetime must not create a new critical incident.
                 capabilities = []
@@ -780,8 +784,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
                         raw, dict
                     ) else None
                     capabilities.append(_worker_capability(value, now=as_of) if (
-                        as_of is not None and timedelta(0) <= completed_at - as_of
-                        <= timedelta(minutes=2)
+                        as_of is not None and history_floor <= as_of <= completed_at
                     ) else None)
                 noncritical_history = all(
                     _runtime_report_healthy(role, value)
