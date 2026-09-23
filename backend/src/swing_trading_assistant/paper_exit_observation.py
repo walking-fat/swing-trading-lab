@@ -37,6 +37,7 @@ from swing_trading_assistant.execution import (
     PaperExitCommandKind,
     PaperExitPhase,
 )
+from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
 from swing_trading_assistant.exit_capabilities import BrokerProtectionFacts
 from swing_trading_assistant.ingestion import (
     BarIngestionError,
@@ -58,6 +59,7 @@ from swing_trading_assistant.providers import (
 )
 from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
+    AlpacaExitSnapshot,
     AlpacaMarketDataClient,
 )
 from swing_trading_assistant.worker import (
@@ -189,6 +191,7 @@ class PostgresPaperExitObservationSource:
         emergency_state: EmergencyExitStateSource | None = None,
         slow_cache: PaperExitSlowFactsCache | None = None,
         clock: Callable[[], datetime] | None = None,
+        action_specific_evidence_enabled: bool = False,
     ) -> None:
         self._broker = broker
         self._market_data = market_data
@@ -197,10 +200,77 @@ class PostgresPaperExitObservationSource:
         self._emergency = emergency_state or PostgresEmergencyExitStateSource(factory)
         self._slow_cache = slow_cache or PaperExitSlowFactsCache()
         self._clock = clock or _utc_now
+        self._action_specific_evidence_enabled = action_specific_evidence_enabled
 
     def closed_emergency_clear(self, *, plan: PaperTradePlan, now: datetime) -> bool:
         """Re-read mutable emergency state at closed-proof consumption."""
         return self._emergency.emergency_exit_required(plan=plan, now=now) is False
+
+    def refresh_action_facts(
+        self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime,
+    ) -> tuple[PaperExitBrokerSnapshot, AlpacaExitSnapshot | None] | None:
+        """Bounded dispatch refresh; no new session/event authority is created.
+
+        A complete broker snapshot may contain no protection after confirmed
+        cancellation. The caller must prove its durable cancellation/reservation
+        and original action deadlines before interpreting that gap or restoring.
+        Quote failure never fabricates quote/trade evidence or broker freshness.
+        """
+        if not _local_identity_valid(plan, exit, now):
+            return None
+        started = self._clock()
+        started_monotonic = monotonic()
+        try:
+            orders = self._broker.list_orders(
+                status="all", limit=_ORDER_LIMIT, direction="asc",
+                after=max(plan.valid_from.astimezone(UTC) - _ORDER_LOOKBACK_PADDING,
+                          now - timedelta(days=45)), symbols=(plan.symbol,),
+            )
+            if len(orders) >= _ORDER_LIMIT:
+                return None
+            ids = _current_plan_fill_order_ids(plan, exit, orders)
+            if ids is None:
+                return None
+            fills = _complete_order_fill_history(self._broker, symbol=plan.symbol,
+                                                broker_order_ids=ids)
+            if fills is None:
+                return None
+            positions = self._broker.list_positions()
+            clock = self._broker.clock()
+            received = self._clock()
+            raw_clock = clock.get("timestamp")
+            if not isinstance(raw_clock, str) or clock.get("is_open") is not True:
+                return None
+            clock_at = datetime.fromisoformat(raw_clock.replace("Z", "+00:00"))
+            if (not all(_aware(t) for t in (started, received, clock_at))
+                    or not now <= started <= received
+                    or not timedelta(0) <= received - started <= _MARKET_MAX_AGE
+                    or not timedelta(0) <= received - clock_at <= _MARKET_MAX_AGE
+                    or not 0 <= monotonic() - started_monotonic <= 5):
+                return None
+            facts = _broker_facts(plan, exit, orders, fills, positions, received)
+            if facts is None:
+                return None
+            snapshot = PaperExitBrokerSnapshot(
+                observed_at=received, complete=True, regular_session_open=True,
+                symbol=plan.symbol, position_quantity=facts.position_quantity,
+                available_long_quantity=facts.available_quantity,
+                aggregate_open_sell_quantity=facts.open_sell_quantity,
+                entry_order=facts.entry_order, protective_orders=facts.open_protective_orders,
+                recent_orders=facts.recent_orders, recent_fills=facts.recent_fills,
+            )
+        except (ArithmeticError, KeyError, RuntimeError, TypeError, ValueError):
+            return None
+        try:
+            market = self._market_data.exit_snapshot(plan.symbol)
+            completed = self._clock()
+            if (not _aware(completed)
+                    or not timedelta(0) <= completed - received <= _MARKET_MAX_AGE
+                    or not _exit_quote_is_current(market, plan.symbol, completed)):
+                return snapshot, None
+            return snapshot, market
+        except (ArithmeticError, KeyError, RuntimeError, TypeError, ValueError):
+            return snapshot, None
 
     @diagnostics.observed_collection
     def facts_for_exit(
@@ -405,9 +475,16 @@ class PostgresPaperExitObservationSource:
             # Read prices last: a cold calendar/history/event refresh must not
             # consume the market snapshot's five-second freshness budget.
             diagnostics.stage("market_snapshot")
-            market = self._market_data.activation_snapshot(plan.symbol)
+            exit_reader = getattr(self._market_data, "exit_snapshot", None)
+            action_specific = self._action_specific_evidence_enabled and callable(exit_reader)
+            if action_specific:
+                assert callable(exit_reader)
+                market = exit_reader(plan.symbol)
+            else:
+                market = self._market_data.activation_snapshot(plan.symbol)
             stop = exit.previous_confirmed_stop or plan.initial_stop
-            if any(p.is_finite() and p > 0 and p <= stop for p in (market.bid, market.last_trade)):
+            if any(isinstance(p, Decimal) and p.is_finite() and p > 0 and p <= stop
+                   for p in (market.bid, market.last_trade)):
                 # Known stop-crossing evidence cannot be hidden by an order-presence report.
                 protection = None
             received_at = self._clock()
@@ -424,7 +501,9 @@ class PostgresPaperExitObservationSource:
                 not timedelta(0)
                 <= clock_elapsed
                 <= timedelta(seconds=_SNAPSHOT_ASSEMBLY_MAX_SECONDS)
-                or not _quote_is_current(market, plan.symbol, received_at, reporting_only=True)
+                or not (_exit_quote_is_current(market, plan.symbol, received_at)
+                        if action_specific else _quote_is_current(
+                            market, plan.symbol, received_at, reporting_only=True))
                 or not slow.refreshed_at <= received_at < slow.expires_at
                 or calendar_end
                 != received_at.astimezone(_NEW_YORK).date()
@@ -457,15 +536,48 @@ class PostgresPaperExitObservationSource:
             return limited_facts()
 
         diagnostics.stage("exit_validation")
+        close_at = next((session.close_at for session in slow.sessions
+                         if session.open_at <= received_at < session.close_at), None)
+        action_evidence = None
+        if action_specific and close_at is not None:
+            trade_current = _exit_trade_is_current(market, received_at)
+            if broker_facts.position_quantity == 0 or broker_facts.protective_triggered:
+                action = ExitEvidenceAction.BROKER_RECONCILIATION
+            elif required is not None:
+                action = ExitEvidenceAction.MANDATORY_EXIT
+            elif exit.phase in {PaperExitPhase.FIRST_REDUCTION_PENDING,
+                                PaperExitPhase.RUNNER_STOP_PENDING,
+                                PaperExitPhase.PROTECTION_RESTORE_PENDING,
+                                PaperExitPhase.FULL_EXIT_PENDING}:
+                action = ExitEvidenceAction.BROKER_RECONCILIATION
+            elif exit.phase is PaperExitPhase.RUNNER:
+                action = ExitEvidenceAction.RUNNER_STOP
+            else:
+                action = (ExitEvidenceAction.TRADE_TARGET if trade_current
+                          else ExitEvidenceAction.BROKER_RECONCILIATION)
+            action_evidence = ExitActionEvidence(
+                action=action, plan_decision_hash=plan.decision_hash, symbol=plan.symbol,
+                evaluated_at=received_at, broker_observed_at=broker_received_at,
+                quote_at=market.quote_at, bid=market.bid, ask=market.ask,
+                trade_at=market.trade_at, last_trade=market.last_trade,
+                events_valid_until=slow.expires_at, session_close_at=close_at,
+                complete_close=slow.highest_complete_close,
+                complete_close_at=slow.highest_complete_close_at,
+                complete_history_verified=True,
+            )
+            if action_evidence.validation_codes(received_at):
+                diagnostics.reject("EXIT_FACTS_INVALID")
+                return limited_facts()
         observation = ExitObservation(
             setup_key=plan.setup_key,
             plan_decision_hash=plan.decision_hash,
             symbol=plan.symbol,
             observed_at=received_at,
-            broker_observed_at=received_at,
+            broker_observed_at=broker_received_at if action_specific else received_at,
             broker_snapshot_complete=True,
             event_snapshot_current=True,
-            market_snapshot_current=_market_is_current(market, plan.symbol, received_at),
+            market_snapshot_current=(True if action_evidence is not None
+                                     else _market_is_current(market, plan.symbol, received_at)),
             regular_session_open=regular_session_open,
             entry_client_order_id=exit.entry_client_order_id,
             entry_intent_status=broker_facts.entry_status,
@@ -490,9 +602,10 @@ class PostgresPaperExitObservationSource:
             runner_stop_order_terminal=broker_facts.runner_stop_terminal,
             full_exit_client_order_id=broker_facts.full_exit_client_id,
             full_exit_order_terminal=broker_facts.full_exit_terminal,
+            action_evidence=action_evidence,
         )
         snapshot = PaperExitBrokerSnapshot(
-            observed_at=received_at,
+            observed_at=broker_received_at if action_specific else received_at,
             complete=True,
             regular_session_open=regular_session_open,
             symbol=plan.symbol,
@@ -909,7 +1022,9 @@ def _broker_facts(
     reduction_id = _first_reduction_id(plan, exit)
     full_id = exit.pending_command_id if exit.phase is PaperExitPhase.FULL_EXIT_PENDING else None
     runner_id = (
-        exit.pending_command_id if exit.phase is PaperExitPhase.RUNNER_STOP_PENDING else None
+        exit.pending_command_id if exit.phase in {
+            PaperExitPhase.RUNNER_STOP_PENDING, PaperExitPhase.PROTECTION_RESTORE_PENDING,
+        } else None
     )
     protective = tuple(
         order
@@ -1165,7 +1280,38 @@ def _first_reduction_id(plan: PaperTradePlan, exit: PaperExit) -> str | None:
             "none",
         )
     )
+    generations = sum(r[0] == PaperExitCommandKind.FIRST_REDUCTION.value
+                      for r in exit.restored_actions)
+    if 0 < exit.first_reduction_filled_quantity < quantity:
+        generations -= 1  # Partial-fill review continues to inspect the actual failed attempt.
+    if generations > 0:
+        key += ":retry1"
     return client_order_id_for(key)
+
+
+def _exit_quote_is_current(
+    snapshot: AlpacaActivationSnapshot | AlpacaExitSnapshot, symbol: str, now: datetime,
+) -> bool:
+    return bool(
+        snapshot.symbol == symbol and snapshot.feed in {"iex", "sip"}
+        and snapshot.bid.is_finite() and snapshot.ask.is_finite()
+        and snapshot.bid > 0 and snapshot.ask > snapshot.bid
+        and all(isinstance(v, str) and bool(v) and v.isascii() for v in snapshot.quote_conditions)
+        and _aware(snapshot.quote_at)
+        and timedelta(0) <= now - snapshot.quote_at <= _MARKET_MAX_AGE
+    )
+
+
+def _exit_trade_is_current(
+    snapshot: AlpacaActivationSnapshot | AlpacaExitSnapshot, now: datetime,
+) -> bool:
+    return bool(
+        snapshot.last_trade is not None and snapshot.last_trade.is_finite()
+        and snapshot.last_trade > 0 and snapshot.trade_at is not None
+        and _aware(snapshot.trade_at)
+        and timedelta(0) <= now - snapshot.trade_at <= _MARKET_MAX_AGE
+        and all(isinstance(v, str) and bool(v) and v.isascii() for v in snapshot.trade_conditions)
+    )
 
 
 def _market_is_current(snapshot: AlpacaActivationSnapshot, symbol: str, now: datetime) -> bool:

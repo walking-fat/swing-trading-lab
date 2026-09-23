@@ -3645,7 +3645,9 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
         }
         plans = source.facts["published_plans"]
         assert isinstance(plans, list)
-        assert plans[0]["lifecycle_reason_codes"] == ["TEST_RETIREMENT"]
+        # Two plans share a symbol; symbol ordering does not identify the retired plan.
+        retired = next(item for item in plans if str(item["plan_id"]) == str(plan_id))
+        assert retired["lifecycle_reason_codes"] == ["TEST_RETIREMENT"]
         assert source.facts["detail_set_scope"]["published_plans"]["complete"] is True
         performance = source.facts["paper_performance"]
         assert isinstance(performance, dict)

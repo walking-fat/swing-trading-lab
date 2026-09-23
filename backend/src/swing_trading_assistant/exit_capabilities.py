@@ -295,7 +295,7 @@ def protection_observation(
         or not o.observed_at < min(facts.events_valid_until, facts.session_close_at)
         or not all(p.is_finite() and p > 0 for p in (facts.bid, facts.ask))
         or not stop < facts.bid < facts.ask
-        or o.last_trade <= stop
+        or o.last_trade is None or o.last_trade <= stop
         or (facts.ask - facts.bid) / ((facts.ask + facts.bid) / 2) > Decimal("0.0025")
     ):
         diagnostics.reporting_rejection("PROOF_PRICE_INVALID", work.plan.symbol)

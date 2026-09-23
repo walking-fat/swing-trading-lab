@@ -389,6 +389,7 @@ def _source(
     *,
     clock: Callable[[], datetime] = lambda: NOW,
     slow_cache: PaperExitSlowFactsCache | None = None,
+    action_specific_evidence_enabled: bool = False,
 ) -> PostgresPaperExitObservationSource:
     return PostgresPaperExitObservationSource(
         object(),  # type: ignore[arg-type]
@@ -399,6 +400,7 @@ def _source(
         emergency_state=emergency or Emergency(),
         clock=clock,
         slow_cache=slow_cache,
+        action_specific_evidence_enabled=action_specific_evidence_enabled,
     )
 
 
@@ -419,6 +421,111 @@ def test_typed_exit_source_builds_coherent_entry_protection_market_and_calendar_
     assert facts.broker_snapshot.aggregate_open_sell_quantity == 4
     assert facts.broker_snapshot.recent_orders == broker.orders
     assert facts.broker_snapshot.recent_fills == (broker.fills[-1],)
+
+
+@pytest.mark.parametrize("age", [None, 8, 24, 120])
+def test_action_specific_source_keeps_trade_unavailable_for_mandatory_exit(age) -> None:
+    from swing_trading_assistant.execution.exit_evidence import ExitEvidenceAction
+    from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
+
+    class ExitMarket(Market):
+        def exit_snapshot(self, symbol):
+            self.calls += 1
+            return AlpacaExitSnapshot(
+                symbol, "iex", self.snapshot.bid, self.snapshot.ask,
+                None if age is None else self.snapshot.last_trade,
+                self.snapshot.quote_at, None if age is None else NOW - timedelta(seconds=age),
+                (), (),
+            )
+
+    plan = _plan()
+    market = ExitMarket()
+    facts = _source(Broker(plan), market, Events(), Emergency(True),
+                    action_specific_evidence_enabled=True).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    )
+    assert facts is not None
+    evidence = facts.observation.action_evidence
+    assert evidence.action is ExitEvidenceAction.MANDATORY_EXIT
+    assert evidence.trade_at == (None if age is None else NOW - timedelta(seconds=age))
+    assert evidence.validation_codes(NOW) == ()
+    assert not evidence.trade_current(NOW)
+    assert market.calls == 1
+
+
+@pytest.mark.parametrize("offset", [-6, 1])
+def test_action_specific_source_blocks_bad_quote_clock(offset) -> None:
+    class ExitMarket(Market):
+        def exit_snapshot(self, symbol):
+            return replace(self.snapshot, quote_at=NOW + timedelta(seconds=offset))
+
+    plan = _plan()
+    facts = _source(Broker(plan), ExitMarket(), Events(), Emergency(True),
+                    action_specific_evidence_enabled=True).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    )
+    assert isinstance(facts, observation_module.PaperExitRequiredBlockedFacts)
+
+
+def test_dispatch_refresh_retains_broker_when_quote_unavailable(monkeypatch) -> None:
+    class ExitMarket(Market):
+        def exit_snapshot(self, symbol):
+            raise RuntimeError("unavailable")
+
+    plan = _plan()
+    broker = Broker(plan)
+    monkeypatch.setattr(broker, "clock", lambda: {"is_open": True, "timestamp": NOW.isoformat()})
+    result = _source(broker, ExitMarket(), Events()).refresh_action_facts(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    )
+    assert result is not None
+    snapshot, quote = result
+    assert snapshot.observed_at == NOW
+    assert snapshot.position_quantity == 4
+    assert snapshot.complete
+    assert quote is None
+
+
+def test_dispatch_refresh_reports_actual_gap_after_confirmed_cancel(monkeypatch) -> None:
+    class ExitMarket(Market):
+        def exit_snapshot(self, symbol):
+            raise RuntimeError("unavailable")
+
+    plan = _plan()
+    broker = Broker(plan)
+    broker.orders = (broker.orders[0], replace(broker.orders[1], status="canceled"))
+    broker.positions = (replace(broker.positions[0], available_quantity=Decimal("4")),)
+    monkeypatch.setattr(broker, "clock", lambda: {"is_open": True, "timestamp": NOW.isoformat()})
+    result = _source(broker, ExitMarket(), Events()).refresh_action_facts(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    )
+    assert result is not None
+    snapshot, quote = result
+    assert snapshot.protective_orders == ()
+    assert snapshot.aggregate_open_sell_quantity == 0
+    assert snapshot.available_long_quantity == 4
+    assert snapshot.recent_orders[-1].status == "canceled"
+    assert quote is None
+
+
+def test_action_source_does_not_restamp_broker_after_market_request() -> None:
+    current = [NOW]
+
+    class ExitMarket(Market):
+        def exit_snapshot(self, symbol):
+            current[0] += timedelta(seconds=2)
+            return self.snapshot
+
+    plan = _plan()
+    facts = _source(Broker(plan), ExitMarket(), Events(), clock=lambda: current[0],
+                    action_specific_evidence_enabled=True).facts_for_exit(
+        plan=plan, exit=new_paper_exit(plan), now=NOW,
+    )
+    assert facts is not None
+    assert facts.observation.observed_at == NOW + timedelta(seconds=2)
+    assert facts.observation.broker_observed_at == NOW
+    assert facts.broker_snapshot.observed_at == NOW
+    assert facts.observation.action_evidence.broker_observed_at == NOW
 
 
 @pytest.mark.parametrize("closed_at", [

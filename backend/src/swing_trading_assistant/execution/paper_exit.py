@@ -13,6 +13,7 @@ from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 from swing_trading_assistant.brokers import client_order_id_for
+from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
 from swing_trading_assistant.planning import CHAMPION_PORTFOLIO, PaperTradePlan
 from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_down_cent,
@@ -42,6 +43,7 @@ class PaperExitPhase(StrEnum):
     FIRST_REDUCTION_PENDING = "FIRST_REDUCTION_PENDING"
     RUNNER = "RUNNER"
     RUNNER_STOP_PENDING = "RUNNER_STOP_PENDING"
+    PROTECTION_RESTORE_PENDING = "PROTECTION_RESTORE_PENDING"
     FULL_EXIT_PENDING = "FULL_EXIT_PENDING"
     PROTECTIVE_EXIT_PENDING = "PROTECTIVE_EXIT_PENDING"
     CLOSED = "CLOSED"
@@ -55,6 +57,7 @@ class PaperExitCommandKind(StrEnum):
     EMERGENCY_EXIT = "EMERGENCY_EXIT"
     EVENT_EXIT = "EVENT_EXIT"
     TIME_EXIT = "TIME_EXIT"
+    RESTORE_PRIOR_PROTECTION = "RESTORE_PRIOR_PROTECTION"
 
 
 @dataclass(frozen=True, slots=True)
@@ -90,8 +93,8 @@ class ExitObservation:
     emergency_exit_required: bool
     mandatory_event_exit_due: bool
     holding_day: int
-    last_trade: Decimal
-    last_trade_at: datetime
+    last_trade: Decimal | None
+    last_trade_at: datetime | None
     highest_complete_close: Decimal | None
     highest_complete_close_at: datetime | None
     first_reduction_filled_quantity: int = 0
@@ -101,6 +104,20 @@ class ExitObservation:
     runner_stop_order_terminal: bool = False
     full_exit_client_order_id: str | None = None
     full_exit_order_terminal: bool = False
+    action_evidence: ExitActionEvidence | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PriorProtection:
+    """Exact already-approved stop identity, persisted before any release."""
+
+    original_command_id: str
+    stop_price: Decimal
+    quantity: int
+    client_order_id: str
+    broker_order_id: str
+    original_kind: str | None = None
+    root_command_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +131,8 @@ class PaperExitCommand:
     stop_price: Decimal | None = None
     required_protective_release_quantity: int = 0
     maximum_aggregate_sell_quantity: int = 0
+    action_evidence: ExitActionEvidence | None = None
+    compensation: PriorProtection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -141,6 +160,8 @@ class PaperExit:
     discrepancy_codes: tuple[str, ...] = ()
     observation_evidence_version: int = 0
     last_full_trade_observed_at: datetime | None = None
+    restore_context: PriorProtection | None = None
+    restored_actions: tuple[tuple[str, str, str], ...] = ()
 
 
 def last_full_trade_observation(exit: PaperExit) -> datetime | None:
@@ -169,6 +190,107 @@ def new_paper_exit(plan: PaperTradePlan) -> PaperExit:
 
 
 def apply_exit_observation(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    """Validate selected v1 authority without changing legacy replay behavior."""
+    evidence = observation.action_evidence
+    if evidence is None:
+        return _apply_exit_observation(exit, plan, observation)
+    codes = list(evidence.validation_codes(observation.observed_at))
+    if not observation.broker_snapshot_complete:
+        codes.append("BROKER_SNAPSHOT_INCOMPLETE")
+    if not observation.event_snapshot_current:
+        codes.append("EVENT_SNAPSHOT_STALE")
+    if (
+        not observation.regular_session_open
+        and evidence.action is not ExitEvidenceAction.BROKER_RECONCILIATION
+    ):
+        codes.append("ACTION_SESSION_CLOSED")
+    if (
+        evidence.plan_decision_hash != plan.decision_hash
+        or evidence.symbol != plan.symbol
+        or evidence.evaluated_at != observation.observed_at
+        or evidence.broker_observed_at != observation.broker_observed_at
+        or evidence.trade_at != observation.last_trade_at
+        or evidence.last_trade != observation.last_trade
+        or evidence.complete_close != observation.highest_complete_close
+        or evidence.complete_close_at != observation.highest_complete_close_at
+    ):
+        codes.append("ACTION_EVIDENCE_OBSERVATION_MISMATCH")
+    if codes:
+        return _action_blocked(exit, observation, codes)
+    if (
+        evidence.action is ExitEvidenceAction.TRADE_TARGET
+        and exit.first_reduction_quantity is not None
+        and 0 < exit.first_reduction_filled_quantity < exit.first_reduction_quantity
+        and exit.phase is PaperExitPhase.INITIAL_PROTECTION
+    ):
+        return _action_blocked(exit, observation, ["PARTIAL_REDUCTION_REVIEW_REQUIRED"])
+    transition = _apply_exit_observation(exit, plan, observation)
+    retried_commands = []
+    for command in transition.commands:
+        completed_restores = [r for r in exit.restored_actions if r[0] == command.kind.value]
+        if len(completed_restores) >= 2:
+            return _action_blocked(exit, observation, ["ACTION_RETRY_EXHAUSTED"])
+        if completed_restores:
+            key = command.idempotency_key + ":retry1"
+            identity = client_order_id_for(key)
+            command = replace(command, idempotency_key=key, command_id=identity)
+            transition = replace(
+                transition, exit=replace(transition.exit, pending_command_id=identity)
+            )
+        retried_commands.append(command)
+    transition = replace(transition, commands=tuple(retried_commands))
+    for command in transition.commands:
+        codes.extend(
+            evidence.command_codes(
+                command.kind.value,
+                plan_decision_hash=plan.decision_hash,
+                symbol=plan.symbol,
+                now=observation.observed_at,
+                proposed_stop=command.stop_price,
+            )
+        )
+    if codes:
+        return _action_blocked(exit, observation, codes)
+    # Even valid broker/runner work cannot renew trade-dependent admission grace.
+    full_at = last_full_trade_observation(exit)
+    if (
+        evidence.action is ExitEvidenceAction.TRADE_TARGET
+        and evidence.trade_current(observation.observed_at)
+        and not replace(evidence, action=ExitEvidenceAction.TRADE_TARGET).validation_codes(
+            observation.observed_at
+        )
+    ):
+        full_at = observation.observed_at
+    return replace(
+        transition,
+        exit=replace(
+            transition.exit,
+            observation_evidence_version=1,
+            last_full_trade_observed_at=full_at,
+        ),
+        commands=tuple(
+            replace(command, action_evidence=evidence) for command in transition.commands
+        ),
+    )
+
+
+def _action_blocked(
+    exit: PaperExit, observation: ExitObservation, codes: list[str]
+) -> PaperExitTransition:
+    if (
+        observation.emergency_exit_required
+        or observation.mandatory_event_exit_due
+        or _time_exit_due(observation)
+    ):
+        codes = ["EXIT_REQUIRED_BLOCKED", *codes]
+    return PaperExitTransition(exit, discrepancy_codes=tuple(dict.fromkeys(codes)))
+
+
+def _apply_exit_observation(
     exit: PaperExit,
     plan: PaperTradePlan,
     observation: ExitObservation,
@@ -260,6 +382,56 @@ def apply_exit_observation(
                 last_observed_at=observation.observed_at,
             )
         )
+    if exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING:
+        # Compensation confirmation is broker work, never a fresh strategy action.
+        if observation.runner_stop_client_order_id == exit.pending_command_id:
+            if (
+                observation.confirmed_stop != exit.pending_runner_stop
+                or observation.confirmed_protective_quantity != observation.broker_position_quantity
+                or exit.restore_context is None
+                or exit.restore_context.original_kind is None
+                or exit.restore_context.root_command_id is None
+            ):
+                return _quarantine(exit, ["RESTORED_STOP_CONFIRMATION_MISMATCH"])
+            reduced = (
+                exit.first_reduction_quantity is not None
+                and exit.first_reduction_filled_quantity >= exit.first_reduction_quantity
+                and exit.first_reduction_filled_quantity > 0
+            )
+            assert observation.runner_stop_client_order_id is not None
+            return PaperExitTransition(
+                replace(
+                    exit,
+                    phase=(
+                        PaperExitPhase.RUNNER
+                        if reduced
+                        or exit.restore_context.original_kind
+                        == PaperExitCommandKind.RAISE_RUNNER_STOP.value
+                        else PaperExitPhase.INITIAL_PROTECTION
+                    ),
+                    first_reduction_quantity=(
+                        exit.first_reduction_quantity
+                        if exit.first_reduction_filled_quantity
+                        else None
+                    ),
+                    restored_actions=(
+                        *exit.restored_actions,
+                        (
+                            exit.restore_context.original_kind,
+                            exit.restore_context.root_command_id,
+                            observation.runner_stop_client_order_id,
+                        ),
+                    ),
+                    restore_context=None,
+                    previous_confirmed_stop=exit.pending_runner_stop,
+                    pending_runner_stop=None,
+                    pending_command_id=None,
+                    last_observed_at=observation.observed_at,
+                )
+            )
+        if observation.runner_stop_order_terminal:
+            return _quarantine(exit, ["RESTORED_STOP_TERMINAL_UNCONFIRMED"])
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
     if observation.emergency_exit_required:
         return _request_full_exit(exit, observation, PaperExitCommandKind.EMERGENCY_EXIT)
     if exit.phase is PaperExitPhase.FULL_EXIT_PENDING:
@@ -292,7 +464,15 @@ def apply_exit_observation(
         return _consider_runner_stop(current, plan, observation)
 
     assert current.first_target is not None
-    if observation.regular_session_open and observation.last_trade >= current.first_target:
+    if (
+        observation.regular_session_open
+        and observation.last_trade is not None
+        and (
+            observation.action_evidence is None
+            or observation.action_evidence.action is ExitEvidenceAction.TRADE_TARGET
+        )
+        and observation.last_trade >= current.first_target
+    ):
         return _request_first_reduction(current, plan, observation)
     return PaperExitTransition(replace(current, last_observed_at=observation.observed_at))
 
@@ -359,6 +539,8 @@ def initial_protection_recovery_transition(
         previous_confirmed_stop=plan.initial_stop,
         last_broker_position_quantity=quantity,
         last_observed_at=current.last_observed_at,
+        observation_evidence_version=current.observation_evidence_version,
+        last_full_trade_observed_at=current.last_full_trade_observed_at,
     )
 
 
@@ -371,10 +553,14 @@ def _while_entry_working(
         return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
     if not observation.entry_fills or not observation.regular_session_open:
         return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if observation.action_evidence is not None and (
+        observation.action_evidence.action is not ExitEvidenceAction.TRADE_TARGET
+    ):
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
     provisional_entry, _, provisional_target = _entry_metrics(plan, observation.entry_fills)
     if provisional_entry is None or provisional_target is None:
         return _quarantine(exit, ["ENTRY_FILL_METRICS_INVALID"])
-    if observation.last_trade < provisional_target:
+    if observation.last_trade is None or observation.last_trade < provisional_target:
         return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
     filled = sum(fill.quantity for fill in observation.entry_fills)
     remainder = plan.quantity - filled
@@ -499,6 +685,11 @@ def _consider_runner_stop(
     plan: PaperTradePlan,
     observation: ExitObservation,
 ) -> PaperExitTransition:
+    if (
+        observation.action_evidence is not None
+        and observation.action_evidence.action is ExitEvidenceAction.BROKER_RECONCILIATION
+    ):
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
     if not observation.regular_session_open:
         return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
     if observation.highest_complete_close is None or observation.highest_complete_close_at is None:
@@ -715,16 +906,14 @@ def _observation_codes(
         codes.append("EXIT_OBSERVATION_BINDING_MISMATCH")
     if observation.entry_client_order_id != exit.entry_client_order_id:
         codes.append("ENTRY_CLIENT_ORDER_ID_MISMATCH")
-    for value in (
+    timestamps: tuple[datetime | None, ...] = (
         observation.observed_at,
         observation.broker_observed_at,
-        observation.last_trade_at,
-    ):
-        if (
-            not isinstance(value, datetime)
-            or value.tzinfo is None
-            or value.utcoffset() is None
-        ):
+    )
+    if observation.action_evidence is None:
+        timestamps += (observation.last_trade_at,)
+    for value in timestamps:
+        if not isinstance(value, datetime) or value.tzinfo is None or value.utcoffset() is None:
             codes.append("NAIVE_EXIT_TIMESTAMP")
             break
     flags = (
@@ -749,14 +938,19 @@ def _observation_codes(
         codes.append("BROKER_SNAPSHOT_INCOMPLETE")
     if not observation.event_snapshot_current:
         codes.append("EVENT_SNAPSHOT_STALE")
-    if not observation.market_snapshot_current:
+    if not observation.market_snapshot_current and observation.action_evidence is None:
         codes.append("MARKET_SNAPSHOT_STALE")
-    if not 0 <= (observation.observed_at - observation.broker_observed_at).total_seconds() <= (
-        _BROKER_FACT_MAX_AGE.total_seconds()
+    if (
+        not 0
+        <= (observation.observed_at - observation.broker_observed_at).total_seconds()
+        <= (_BROKER_FACT_MAX_AGE.total_seconds())
     ):
         codes.append("BROKER_SNAPSHOT_STALE")
-    if not 0 <= (observation.observed_at - observation.last_trade_at).total_seconds() <= (
-        _LAST_TRADE_MAX_AGE.total_seconds()
+    if observation.action_evidence is None and not (
+        observation.last_trade_at is not None
+        and 0
+        <= (observation.observed_at - observation.last_trade_at).total_seconds()
+        <= (_LAST_TRADE_MAX_AGE.total_seconds())
     ):
         codes.append("LAST_TRADE_STALE")
     if exit.last_observed_at is not None and observation.observed_at <= exit.last_observed_at:
@@ -769,8 +963,7 @@ def _observation_codes(
         observation.first_reduction_filled_quantity,
     )
     quantities_valid = not any(
-        isinstance(value, bool) or not isinstance(value, int) or value < 0
-        for value in quantities
+        isinstance(value, bool) or not isinstance(value, int) or value < 0 for value in quantities
     )
     if not quantities_valid:
         codes.append("BROKER_QUANTITY_INVALID")
@@ -779,8 +972,7 @@ def _observation_codes(
     elif observation.aggregate_open_sell_quantity > observation.broker_position_quantity:
         codes.append("OPEN_SELL_EXCEEDS_POSITION")
     elif (
-        observation.broker_available_long_quantity
-        + observation.aggregate_open_sell_quantity
+        observation.broker_available_long_quantity + observation.aggregate_open_sell_quantity
         > observation.broker_position_quantity
     ):
         codes.append("AVAILABLE_PLUS_OPEN_SELL_EXCEEDS_POSITION")
@@ -792,8 +984,7 @@ def _observation_codes(
         and not observation.emergency_exit_required
         and (
             observation.confirmed_stop is None
-            or observation.confirmed_protective_quantity
-            < observation.broker_position_quantity
+            or observation.confirmed_protective_quantity < observation.broker_position_quantity
         )
     ):
         codes.append("UNPROTECTED_POSITION")
@@ -803,7 +994,7 @@ def _observation_codes(
         or observation.confirmed_stop <= 0
     ):
         codes.append("CONFIRMED_STOP_INVALID")
-    if (
+    if observation.action_evidence is None and (
         not isinstance(observation.last_trade, Decimal)
         or not observation.last_trade.is_finite()
         or observation.last_trade <= 0
