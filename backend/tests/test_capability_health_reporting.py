@@ -24,7 +24,7 @@ def worker_report():
             "schema_version": 1,
             "classification": "PROTECTED_DATA_LIMITED",
             "classification_as_of": NOW.isoformat(),
-            "reporting_valid_until": (NOW + timedelta(seconds=120)).isoformat(),
+            "reporting_valid_until": (NOW + timedelta(seconds=112)).isoformat(),
             "exposure_symbols": ["JNJ", "MSFT"],
             "reconciliation_status": "CLEAR",
             "new_entry_authorized": False,
@@ -86,6 +86,25 @@ def test_long_cycle_and_old_last_full_are_reporting_only(monkeypatch):
     assert "144" not in decision.body  # Historical lastFULL is not protection age.
     assert "8.0s" in decision.body
     assert "TARGET_EVALUATION" in decision.body
+    assert "Broker protection:" in decision.body
+    assert "Price-action readiness:" in decision.body
+    assert "Notification:" in decision.body
+    assert "does not guarantee execution" in decision.body
+
+
+def test_expiry_cannot_be_extended_from_cycle_completion():
+    report = worker_report()
+    report["capability_assessment"]["reporting_valid_until"] = (
+        NOW + timedelta(seconds=120)
+    ).isoformat()
+    assert health._worker_capability(report, now=NOW) is None
+
+
+def test_full_price_observation_can_follow_original_broker_observation():
+    report = worker_report()
+    holding = report["capability_assessment"]["holdings"][1]
+    holding["last_full_observed_at"] = NOW.isoformat()
+    assert health._worker_capability(report, now=NOW) is not None
 
 
 @pytest.mark.parametrize(
@@ -172,7 +191,7 @@ def test_malformed_or_contradictory_proof_remains_critical(monkeypatch, case):
 def test_expiry_never_renews_on_poll_or_alert(monkeypatch):
     worker = worker_report()
     report = collect(monkeypatch, [worker])
-    assert health.validate_degraded_health_report(report, now=NOW + timedelta(seconds=119))
+    assert health.validate_degraded_health_report(report, now=NOW + timedelta(seconds=111))
     assert not health.validate_degraded_health_report(report, now=NOW + timedelta(seconds=120))
     with pytest.raises(ValueError):
         decide_alert(report, HealthAlertState(), now=NOW + timedelta(seconds=120))

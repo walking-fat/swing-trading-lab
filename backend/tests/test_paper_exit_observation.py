@@ -937,7 +937,7 @@ def test_exit_source_rejects_future_or_stale_market_at_receive_time(
 def test_exit_source_rejects_a_snapshot_that_took_too_long_to_assemble(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    ticks = iter((100.0, 106.0))
+    ticks = iter((100.0, 100.1, 106.0))
     monkeypatch.setattr(observation_module, "monotonic", lambda: next(ticks))
     plan = _plan()
     assert (

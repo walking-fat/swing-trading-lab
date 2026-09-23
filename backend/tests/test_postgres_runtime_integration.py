@@ -4018,7 +4018,7 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
         ).one()
         assert (stored_subject, stored_body) == (pending.subject, pending.body)
         assert "RECOMMENDATIONS UNAVAILABLE" in pending.body
-        assert "Evaluations: 1 total; accepted=1" in pending.body
+        assert "Signal-cohort evaluations: 1 total; accepted=1" in pending.body
         assert "quarantined=0" in pending.body
         assert "BUY" not in pending.body
         assert "NOTIFYBUY" not in pending.body

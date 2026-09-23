@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
@@ -12,13 +13,19 @@ from swing_trading_assistant.brokers import (
     PaperOrderSemanticIdentity,
     PaperOrderSide,
 )
-from swing_trading_assistant.execution import EntryIntentStatus, PaperExit, PaperExitPhase
+from swing_trading_assistant.execution import (
+    EntryFillFact,
+    EntryIntentStatus,
+    PaperExit,
+    PaperExitPhase,
+)
 from swing_trading_assistant.execution.paper_exit import (
     _entry_metrics,
     _observation_codes,
     _time_exit_due,
 )
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
+from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
 
 if TYPE_CHECKING:
     from swing_trading_assistant.worker import PaperExitMarketEvidenceFacts, PaperExitRecoveryWork
@@ -60,12 +67,150 @@ class ProtectionObservation:
     monitoring_deadline: datetime
 
 
+@dataclass(frozen=True, slots=True)
+class BrokerProtectionFacts:
+    """Non-executable broker observation: no price or ExitObservation is fabricated."""
+
+    setup_key: str
+    plan_decision_hash: str
+    entry_client_order_id: str
+    broker_snapshot: PaperExitBrokerSnapshot
+    entry_fills: tuple[EntryFillFact, ...]
+    first_reduction_filled_quantity: int
+    confirmed_protective_quantity: int
+    confirmed_stop: Decimal | None
+    entry_intent_status: EntryIntentStatus
+    collection_started_at: datetime
+    broker_clock_at: datetime
+    collection_seconds: float
+    events_valid_until: datetime
+    session_close_at: datetime
+    holding_day: int
+    emergency_exit_required: bool
+    mandatory_event_exit_due: bool
+    protective_triggered_or_filled: bool
+
+
+def broker_protection_observation(
+    work: PaperExitRecoveryWork, facts: BrokerProtectionFacts, *, now: datetime,
+) -> ProtectionObservation | None:
+    """Observe exact broker orders independently of source quote/trade freshness."""
+    snapshot, current, plan = facts.broker_snapshot, work.exit, work.plan
+    observed = snapshot.observed_at
+    times = (now, observed, facts.collection_started_at, facts.broker_clock_at,
+             facts.events_valid_until, facts.session_close_at, current.last_observed_at)
+    if any(t is None or t.tzinfo is None or t.utcoffset() is None for t in times):
+        return None
+    assert current.last_observed_at is not None
+    elapsed = (observed - facts.collection_started_at).total_seconds()
+    if (
+        not 0 <= elapsed <= 5 or not math.isfinite(facts.collection_seconds)
+        or not 0 <= facts.collection_seconds <= 5
+        or abs(elapsed - facts.collection_seconds) > 0.1
+        or not timedelta(0) <= observed - facts.broker_clock_at <= timedelta(seconds=5)
+        or not timedelta(0) <= now - observed < timedelta(minutes=2)
+        or not current.last_observed_at <= observed
+        or now >= min(facts.events_valid_until, facts.session_close_at)
+        or type(facts.holding_day) is not int or facts.holding_day < 1
+        or facts.holding_day > 10
+        or facts.holding_day == 10 and now.astimezone(ZoneInfo("America/New_York")).time()
+        >= datetime.min.replace(hour=15, minute=45).time()
+        or facts.emergency_exit_required or facts.mandatory_event_exit_due
+        or facts.protective_triggered_or_filled
+    ):
+        return None
+    quantity = current.frozen_entry_quantity - current.first_reduction_filled_quantity
+    stop = current.previous_confirmed_stop or plan.initial_stop
+    if (
+        (facts.setup_key, facts.plan_decision_hash, facts.entry_client_order_id)
+        != (plan.setup_key, plan.decision_hash, current.entry_client_order_id)
+        or snapshot.symbol != plan.symbol or not snapshot.complete
+        or not snapshot.regular_session_open
+        or current.phase not in {PaperExitPhase.INITIAL_PROTECTION, PaperExitPhase.RUNNER}
+        or current.pending_command_id is not None or current.pending_runner_stop is not None
+        or current.discrepancy_codes or work.transition.commands
+        or work.transition.discrepancy_codes or work.dispatches
+        or not current.frozen_entry_fills or facts.entry_fills != current.frozen_entry_fills
+        or facts.entry_intent_status is not EntryIntentStatus.FILLED
+        or facts.first_reduction_filled_quantity != current.first_reduction_filled_quantity
+        or quantity <= 0 or snapshot.position_quantity != quantity
+        or snapshot.available_long_quantity != 0
+        or snapshot.aggregate_open_sell_quantity != quantity
+        or facts.confirmed_protective_quantity != quantity or facts.confirmed_stop != stop
+        or (current.actual_entry, current.initial_risk, current.first_target)
+        != _entry_metrics(plan, facts.entry_fills)
+    ):
+        return None
+    from swing_trading_assistant.paper_exit_observation import _valid_entry_order
+    from swing_trading_assistant.workflows.paper_exit_application import (
+        _initial_protection_recovery_codes,
+    )
+
+    entry = snapshot.entry_order
+    if (entry is None or not _valid_entry_order(plan, entry) or entry.status != "filled"
+            or entry not in snapshot.recent_orders
+            or current.phase is PaperExitPhase.INITIAL_PROTECTION
+            and _initial_protection_recovery_codes(plan, work.transition, snapshot)):
+        return None
+    actual_fills = tuple(sorted(
+        ((f.activity_id, f.quantity, f.price, f.transaction_at) for f in snapshot.recent_fills
+         if f.broker_order_id == entry.broker_order_id and f.symbol == plan.symbol
+         and f.side is PaperOrderSide.BUY), key=lambda f: (f[3], f[0]),
+    ))
+    if actual_fills != tuple((f.fill_id, Decimal(f.quantity), f.price, f.filled_at)
+                             for f in current.frozen_entry_fills):
+        return None
+    orders = tuple(sorted(
+        (PaperOrderSemanticIdentity.from_order(order) for order in snapshot.protective_orders),
+        key=lambda order: order.client_order_id,
+    ))
+    if (not orders or len({o.client_order_id for o in orders}) != len(orders)
+            or len({o.broker_order_id for o in orders}) != len(orders)
+            or any(o.symbol != plan.symbol or o.side is not PaperOrderSide.SELL
+                   or o.order_type != "stop" or o.time_in_force != "gtc" or o.status != "new"
+                   or o.filled_quantity != 0 or o.stop_price != stop or o.limit_price is not None
+                   or o.quantity <= 0 or o.quantity != o.quantity.to_integral_value()
+                   for o in orders)
+            or sum((o.quantity for o in orders), Decimal(0)) != quantity
+            or any(o not in snapshot.recent_orders for o in snapshot.protective_orders)):
+        return None
+    deadline = min(observed + timedelta(minutes=2),
+                   facts.events_valid_until, facts.session_close_at)
+    if facts.holding_day == 10:
+        deadline = min(deadline, observed.astimezone(ZoneInfo("America/New_York")).replace(
+            hour=15, minute=45, second=0, microsecond=0,
+        ))
+    action = ("TARGET_EVALUATION" if current.phase is PaperExitPhase.INITIAL_PROTECTION
+              else "RUNNER_STOP_EVALUATION")
+    return ProtectionObservation(
+        HoldingCapabilityReport(
+            plan.symbol, current.phase.value, observed.isoformat(),
+            canonical_hash({"symbol": plan.symbol, "quantity": quantity,
+                            "orders": tuple(o.as_snapshot() for o in orders)}),
+            current.last_observed_at.isoformat(), current.last_observed_at.isoformat(),
+            (action, "TRADE_THRESHOLD_HISTORY"),
+        ), plan.decision_hash, current, quantity, orders, deadline,
+    )
+
+
 def protection_observation(
     work: PaperExitRecoveryWork, facts: PaperExitMarketEvidenceFacts, *, limited: bool,
     expected_exit: PaperExit | None = None,
 ) -> ProtectionObservation | None:
     """Verify protection at collection, without asserting unseen trade history."""
     o, snapshot, current = facts.observation, facts.broker_snapshot, work.exit
+    if facts.broker_protection is not None:
+        proof = broker_protection_observation(work, facts.broker_protection, now=o.observed_at)
+        if proof is None:
+            return None
+        if limited:
+            return proof
+        if _observation_codes(current, work.plan, o):
+            return None
+        return replace(proof, expected_exit=expected_exit or current, report=replace(
+            proof.report, last_full_observed_at=o.observed_at.isoformat(),
+            missing_observation_since=None, unavailable_actions=(),
+        ))
     allowed = {"MARKET_SNAPSHOT_STALE", "LAST_TRADE_STALE"} if limited else set()
     if set(_observation_codes(current, work.plan, o)) != allowed:
         return None

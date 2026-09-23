@@ -246,6 +246,7 @@ def _degraded_decision(
                 transition + "Paper protection was verified in the reported cycle; "
                 "market-data-dependent actions remain unavailable.\n\n"
                 f"Host observed at: {_utc_text(now)}\n"
+                f"{_worker_health_summary(report)}"
                 f"Cycle classified as of: {proof['classification_as_of']}\n"
                 f"Reporting evidence expires: {proof['reporting_valid_until']}\n"
                 "Reconciliation was CLEAR in that cycle.\n"
@@ -253,6 +254,8 @@ def _degraded_decision(
                 + ("Planner nomination coverage is also incomplete.\n"
                    if report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS" else "")
                 + "This is as-of protection evidence, not current execution authority. "
+                "Order presence does not guarantee execution, sufficient liquidity, no price gap, "
+                "or continuous protection after that observation. "
                 "New Paper entries remain blocked under this reporting-only classification. "
                 "Execution freshness and risk gates are unchanged. "
                 "Real-account execution remains manual only."
@@ -375,10 +378,27 @@ def _worker_health_summary(report: Mapping[str, Any]) -> str:
     execution = (
         "healthy" if checks.get("worker_execution_health") is True else "degraded or blocked"
     )
+    protection = (
+        "broker orders verified at the reported observation only; no fill or safety guarantee"
+        if report.get("worker_execution_status") == "PROTECTED_DATA_LIMITED"
+        else "not separately established by this summary"
+    )
+    price_actions = (
+        "limited; fresh action-time evidence is required"
+        if report.get("worker_execution_status") in {"DEGRADED", "PROTECTED_DATA_LIMITED"}
+        else "must pass the existing action-time evidence and risk checks"
+    )
+    notification = (
+        "notifier heartbeat current; delivery is not guaranteed"
+        if checks.get("notifier_heartbeat") is True else "notifier health not confirmed"
+    )
     return (
         f"Worker process: {running}.\n"
         f"Worker heartbeat: {heartbeat}.\n"
         f"Paper execution/data checks: {execution}.\n"
+        f"Broker protection: {protection}.\n"
+        f"Price-action readiness: {price_actions}.\n"
+        f"Notification: {notification}.\n"
         "A current heartbeat does not establish execution readiness or broker protection.\n\n"
     )
 

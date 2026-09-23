@@ -37,6 +37,7 @@ from swing_trading_assistant.execution import (
     PaperExitCommandKind,
     PaperExitPhase,
 )
+from swing_trading_assistant.exit_capabilities import BrokerProtectionFacts
 from swing_trading_assistant.ingestion import (
     BarIngestionError,
     MarketSession,
@@ -204,7 +205,10 @@ class PostgresPaperExitObservationSource:
     @diagnostics.observed_collection
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
-    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | PaperExitRequiredBlockedFacts | None:
+    ) -> (
+        PaperExitCycleFacts | PaperExitClosedSessionFacts | PaperExitRequiredBlockedFacts
+        | BrokerProtectionFacts | None
+    ):
         diagnostics.stage("identity")
         if not _local_identity_valid(plan, exit, now):
             diagnostics.reject("IDENTITY_INVALID")
@@ -212,6 +216,19 @@ class PostgresPaperExitObservationSource:
         started_at = monotonic()
         facts_started_at = self._clock()
         required: PaperExitRequiredBlockedFacts | None = None
+        protection: BrokerProtectionFacts | None = None
+        broker_facts: _BrokerFacts | None = None
+        slow: _SlowFacts | None = None
+        emergency: bool | None = None
+
+        def limited_facts() -> PaperExitRequiredBlockedFacts | BrokerProtectionFacts | None:
+            if broker_facts is not None and emergency is not None:
+                # Recheck obligation timing after a slow/failed market request.
+                due = _required_exit_without_market(
+                    plan, exit, broker_facts, self._clock(), emergency=emergency, slow=slow,
+                )
+                return due or required or protection
+            return required
         try:
             diagnostics.stage("emergency")
             emergency = self._emergency.emergency_exit_required(plan=plan, now=now)
@@ -344,6 +361,7 @@ class PostgresPaperExitObservationSource:
                 return closed_facts
             diagnostics.stage("broker_validation")
             broker_received_at = self._clock()
+            broker_collection_seconds = monotonic() - started_at
             if not _aware(broker_received_at) or broker_received_at < now:
                 diagnostics.reject("BROKER_FACTS_INVALID")
                 return None
@@ -379,14 +397,23 @@ class PostgresPaperExitObservationSource:
             required = _required_exit_without_market(
                 plan, exit, broker_facts, broker_received_at, emergency=emergency, slow=slow,
             )
+            protection = _broker_protection_facts(
+                plan, exit, broker_facts, slow, clock, started_at=facts_started_at,
+                observed_at=broker_received_at, collection_seconds=broker_collection_seconds,
+                emergency=emergency,
+            )
             # Read prices last: a cold calendar/history/event refresh must not
             # consume the market snapshot's five-second freshness budget.
             diagnostics.stage("market_snapshot")
             market = self._market_data.activation_snapshot(plan.symbol)
+            stop = exit.previous_confirmed_stop or plan.initial_stop
+            if any(p.is_finite() and p > 0 and p <= stop for p in (market.bid, market.last_trade)):
+                # Known stop-crossing evidence cannot be hidden by an order-presence report.
+                protection = None
             received_at = self._clock()
             if not _aware(received_at):
                 diagnostics.reject("MARKET_INVALID")
-                return required
+                return limited_facts()
             required = _required_exit_without_market(
                 plan, exit, broker_facts, received_at, emergency=emergency, slow=slow,
             )
@@ -407,12 +434,12 @@ class PostgresPaperExitObservationSource:
                     collection_ms=diagnostics.age_ms(received_at, facts_started_at),
                     cycle_age_ms=diagnostics.age_ms(received_at, now),
                     assembly_limit_ms=5000)
-                return required
+                return limited_facts()
             regular_session_open = _regular_session_open(slow.sessions, received_at)
             holding_day = _holding_day(slow.sessions, broker_facts.entry_fills, received_at)
             if holding_day is None:
                 diagnostics.reject("MARKET_INVALID")
-                return required
+                return limited_facts()
         except (
             ArithmeticError, BarIngestionError, KeyError, RuntimeError, TypeError, ValueError,
         ) as error:
@@ -421,13 +448,13 @@ class PostgresPaperExitObservationSource:
                 if isinstance(error, (ValueError, TypeError, KeyError, ArithmeticError))
                 else "PROVIDER_ERROR"
             )
-            return required
+            return limited_facts()
         diagnostics.stage("assembly")
         if monotonic() - started_at > _SNAPSHOT_ASSEMBLY_MAX_SECONDS:
             diagnostics.reject("ASSEMBLY_EXPIRED",
                 collection_ms=diagnostics.age_ms(received_at, facts_started_at),
                 assembly_limit_ms=5000)
-            return required
+            return limited_facts()
 
         diagnostics.stage("exit_validation")
         observation = ExitObservation(
@@ -492,11 +519,13 @@ class PostgresPaperExitObservationSource:
                 return PaperExitDegradedFacts(
                     observation, snapshot, market.quote_at, market.bid, market.ask,
                     facts_started_at, slow.expires_at, close_at,
+                    protection,
                 )
             if close_at is not None:
                 return PaperExitMarketEvidenceFacts(
                     observation, snapshot, market.quote_at, market.bid, market.ask,
                     facts_started_at, slow.expires_at, close_at,
+                    protection,
                 )
             return PaperExitCycleFacts(observation, snapshot)
         except ValueError:
@@ -625,6 +654,43 @@ class _BrokerFacts:
         self.recent_fills: tuple[AlpacaPaperFill, ...] = ()
 
 
+def _broker_protection_facts(
+    plan: PaperTradePlan, exit: PaperExit, broker: _BrokerFacts, slow: _SlowFacts,
+    clock: dict[str, object], *, started_at: datetime, observed_at: datetime,
+    collection_seconds: float, emergency: bool,
+) -> BrokerProtectionFacts | None:
+    """Retain the original broker collection time, independently of the later price request."""
+    raw = clock.get("timestamp")
+    if not isinstance(raw, str):
+        return None
+    try:
+        clock_at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if not slow.refreshed_at <= observed_at < slow.expires_at:
+        return None
+    close_at = next((s.close_at for s in slow.sessions
+                     if s.open_at <= observed_at < s.close_at), None)
+    holding_day = _holding_day(slow.sessions, broker.entry_fills, observed_at)
+    if close_at is None or holding_day is None:
+        return None
+    snapshot = PaperExitBrokerSnapshot(
+        observed_at=observed_at, complete=True, regular_session_open=True, symbol=plan.symbol,
+        position_quantity=broker.position_quantity,
+        available_long_quantity=broker.available_quantity,
+        aggregate_open_sell_quantity=broker.open_sell_quantity, entry_order=broker.entry_order,
+        protective_orders=broker.open_protective_orders, recent_orders=broker.recent_orders,
+        recent_fills=broker.recent_fills,
+    )
+    return BrokerProtectionFacts(
+        plan.setup_key, plan.decision_hash, exit.entry_client_order_id, snapshot,
+        broker.entry_fills, broker.first_reduction_filled, broker.protective_quantity,
+        broker.confirmed_stop, broker.entry_status, started_at, clock_at, collection_seconds,
+        slow.expires_at, close_at, holding_day, emergency, slow.mandatory_event_exit,
+        broker.protective_triggered,
+    )
+
+
 def _required_exit_without_market(
     plan: PaperTradePlan, exit: PaperExit, broker: _BrokerFacts, detected_at: datetime,
     *, emergency: bool, slow: _SlowFacts | None = None,
@@ -638,14 +704,16 @@ def _required_exit_without_market(
         action = "PROTECTIVE_TRIGGER_REVIEW"
     elif emergency:
         action = "EMERGENCY_EXIT"
-    elif slow is not None and slow.refreshed_at <= detected_at < slow.expires_at:
+    elif slow is not None and slow.refreshed_at <= detected_at:
         holding_day = _holding_day(slow.sessions, broker.entry_fills, detected_at)
-        if slow.mandatory_event_exit:
+        if detected_at < slow.expires_at and slow.mandatory_event_exit:
             action = "EVENT_EXIT"
         elif holding_day is not None and (
             holding_day > 10 or holding_day == 10
             and detected_at.astimezone(_NEW_YORK).time() >= time(15, 45)
         ):
+            # The verified calendar's day-ten deadline is an obligation, even if
+            # the event cache expires exactly as a delayed market read crosses it.
             action = "TIME_EXIT"
     if action is None:
         return None

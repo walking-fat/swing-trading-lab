@@ -46,8 +46,10 @@ from swing_trading_assistant.execution.paper_exit import (
     initial_protection_quarantine,
 )
 from swing_trading_assistant.exit_capabilities import (
+    BrokerProtectionFacts,
     ExitCapabilityAssessment,
     ProtectionObservation,
+    broker_protection_observation,
     protection_observation,
 )
 from swing_trading_assistant.paper_account_policy import (
@@ -313,6 +315,7 @@ class PaperExitMarketEvidenceFacts(PaperExitCycleFacts):
     facts_started_at: datetime
     events_valid_until: datetime
     session_close_at: datetime
+    broker_protection: BrokerProtectionFacts | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -563,7 +566,10 @@ class PaperExitObservationSource(Protocol):
 
     def facts_for_exit(
         self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
-    ) -> PaperExitCycleFacts | PaperExitClosedSessionFacts | PaperExitRequiredBlockedFacts | None:
+    ) -> (
+        PaperExitCycleFacts | PaperExitClosedSessionFacts | PaperExitRequiredBlockedFacts
+        | BrokerProtectionFacts | None
+    ):
         ...
 
 
@@ -1282,6 +1288,26 @@ def _run_exit_supervision(
                     facts.symbol, facts.required_action, facts.detected_at.isoformat(),
                 ))
             continue
+        if isinstance(facts, BrokerProtectionFacts):
+            # This type has no executable observation and must never reach apply/claim.
+            all_stable = False
+            proof = broker_protection_observation(work, facts, now=clock())
+            if proof is None:
+                statuses.append(ExitApplicationStatus.BLOCKED.value)
+                codes.append("EXIT_FACTS_UNAVAILABLE")
+                continue
+            journal_codes = application.record_broker_observations(
+                broker_snapshot=facts.broker_snapshot,
+                observed_at=facts.broker_snapshot.observed_at,
+            )
+            if journal_codes:
+                statuses.append(ExitApplicationStatus.BLOCKED.value)
+                codes.extend(journal_codes)
+            else:
+                statuses.append("DATA_LIMITED")
+                codes.append("PROTECTED_DATA_LIMITED")
+                protection_observations.append(proof)
+            continue
         if isinstance(facts, PaperExitDegradedFacts):
             deadline, degraded_codes = _degraded_exit_assessment(work, facts, now)
             reporting_proof = protection_observation(work, facts, limited=True)
@@ -1538,7 +1564,8 @@ def _limited_capability_report(
             or completed_at >= item.monitoring_deadline for item in observations
         ):
             return None
-        until = min(completed_at + timedelta(minutes=2),
+        until = min(*(datetime.fromisoformat(item.report.protection_verified_at)
+                      + timedelta(minutes=2) for item in observations),
                     *(item.monitoring_deadline for item in observations))
         return ExitCapabilityAssessment(
             classification_as_of=completed_at.astimezone(UTC).isoformat(),

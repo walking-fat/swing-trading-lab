@@ -15,7 +15,7 @@ claiming complete trade-triggered strategy evaluation.
 |---|---|---|---|---|
 | Complete fresh strategy and broker evidence | Verified at observation | Existing rules | Existing gates | Existing execution route |
 | Exact existing ADR0027 admission | Existing bounded degraded proof | Still unavailable on stale trade | Original five-second/60-second deadline only | Due obligation excludes admission |
-| Fresh broker/quote/event/calendar, exact stop/position, old trade or old last-FULL outside ADR0027 | PROTECTED_DATA_LIMITED, as-of only | Unavailable; observation gap explicit | Blocked | Independently detect before market rejection |
+| Fresh broker/event/calendar, exact stop/position, stale or missing quote/trade evidence or old last-FULL outside ADR0027 | PROTECTED_DATA_LIMITED, as-of only; refined source path pending acceptance | Unavailable; observation gap explicit | Blocked | Independently detect before market rejection |
 | Runner protected but trade-trigger evidence incomplete | PROTECTED_DATA_LIMITED only after exact runner identity/quantity/stop validation | Target/runner evaluation unavailable | Blocked | Independently detect |
 | Quote crosses a stop/target or evidence misses an interval | Never infer that no crossing occurred | No quote substitution for trade triggers | Existing gates, no new permission | Unresolved protective trigger is critical |
 | Emergency, event exit or time exit due with insufficient authorized dispatch evidence | EXIT_REQUIRED_BLOCKED; not protected-only | No new stale-data dispatch branch | Blocked | Named obligation remains critical |
@@ -28,6 +28,38 @@ timestamp, renew any five-second executable proof, or bypass portfolio blocking.
 The old ADR0027 branch is neither broadened nor revoked.
 
 ## Reporting proof
+
+### September 22 refinement — broker observations independent of price readiness
+
+The refinement is source work pending release acceptance; it does not change
+action-time execution gates. `BrokerProtectionFacts` contains no price and no
+executable `ExitObservation`. It records the original broker snapshot time and
+requires a coherent collection within five seconds on both wall and monotonic
+clocks, a current broker clock, exact positions/fills/orders, and known calendar
+and event evidence. Quote/trade source age is a separate concern: stale or missing
+prices may leave a reporting-only order-presence observation, not action authority.
+Known stop-crossing evidence, triggered/partially filled or pending orders,
+quantity/identity contradictions, missing protection, unknown events/calendar,
+and unclear reconciliation cannot be hidden by that observation.
+
+The two-minute reporting ceiling starts at the original broker collection time,
+not cycle completion, polling, display, or restart. Every holding must still pass
+the same-cycle final reconciliation/journal check. A completed full price
+observation may follow its earlier broker snapshot; neither timestamp is restamped.
+The five-second quote/trade action gates and legacy ADR0027 admission stay unchanged.
+Order presence does not establish that prices never crossed a stop, that a stop
+will fill, adequate liquidity, or continuing protection after the observation.
+
+Mandatory time exits are detected from the verified calendar even if a delayed
+market request crosses the day-ten cutoff at the same moment an event cache expires.
+This detects an obligation only: unknown event evidence stays blocking and no
+stale-data dispatch is added.
+
+Existing diagnostics distinguish source quote/trade ages, request elapsed time,
+collection elapsed time, and worker phase timing. September 22 failure-path samples
+showed subsecond collection with quote ages above five seconds; they are not an
+unbiased distribution of all quotes. No new timer, provider, or age threshold is
+introduced to make status appear healthy.
 
 An additive versioned capability assessment is separate from all admission inputs.
 It identifies each nonzero holding, its protection verification time, exact coverage,

@@ -452,17 +452,19 @@ def _capability_assessment(value: object, *, now: datetime) -> dict[str, Any] | 
             return None
         verified = _utc_timestamp(holding["protection_verified_at"])
         full = _utc_timestamp(holding["last_full_observed_at"])
-        if (verified is None or full is None or not full <= verified <= completed
-                or completed - verified > timedelta(minutes=2)):
+        if (verified is None or full is None or not verified <= completed or full > completed
+                or completed - verified > timedelta(minutes=2)
+                or deadline > verified + timedelta(minutes=2)):
             return None
         actions = holding["unavailable_actions"]
         expected = ["TARGET_EVALUATION" if phase == "INITIAL_PROTECTION"
                     else "RUNNER_STOP_EVALUATION", "TRADE_THRESHOLD_HISTORY"]
         if actions == expected:
-            if _utc_timestamp(holding["missing_observation_since"]) != full:
+            if full > verified or _utc_timestamp(holding["missing_observation_since"]) != full:
                 return None
             limited = True
-        elif actions != [] or holding["missing_observation_since"] is not None or full != verified:
+        elif (actions != [] or holding["missing_observation_since"] is not None
+              or full < verified):
             return None
     return value if limited and set(symbols) == set(value["exposure_symbols"]) else None
 
