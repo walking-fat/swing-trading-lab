@@ -102,6 +102,11 @@ SQLite adapter/CLI restrict ingestion to explicitly marked `FIXTURE` records and
 `fixture:` account IDs. Production persistence/API/UI wiring, read-only broker
 ingestion, verified valuation/sizing and lot-matched return accounting remain
 integration gaps; this release does not claim those capabilities.
+This observation ledger is not a complete suitability or recommendation engine;
+sector/correlation assessment is not implemented. Entry-window validation applies
+only to long-entry BUY fills, not later SELL exits. An expired entry window does
+not expire a holding; exit-policy compliance remains unavailable without verified
+exit evidence, and recorded owner approval never creates broker authority.
 
 ## Secret-handling rule
 

@@ -237,3 +237,39 @@ def test_cli_import_review_and_manual_event(tmp_path):
     result = subprocess.run([*base, "review", bundle().snapshot.account_id], check=True,
                             capture_output=True, text=True)
     assert json.loads(result.stdout)["recommendations"][0]["owner_decision"] == "NOT_EXECUTED"
+
+
+@pytest.mark.parametrize("buy_outside", [False, True])
+def test_persisted_entry_window_does_not_expire_sell_exit(tmp_path, buy_outside):
+    path = tmp_path / "lifecycle.sqlite"
+    store = FixtureReviewStore(path)
+    b = bundle()
+    store.import_fixture(b, now=NOW)
+    after_expiry = b.recommendations[0].signal.expires_at + timedelta(days=1)
+    buy_at = after_expiry if buy_outside else NOW + timedelta(minutes=1)
+    sell_at = after_expiry + timedelta(hours=1)
+    trail = (
+        event(b),
+        event(b, "FILL", occurred_at=buy_at),
+        event(b, "FILL", execution_id="fixture-sell-1", side="SELL", price="110",
+              occurred_at=sell_at),
+        event(b, "OUTCOME", occurred_at=sell_at + timedelta(minutes=1),
+              related_execution_ids=("fixture-fill-1", "fixture-sell-1")),
+    )
+    for item in trail:
+        store.record_event(item, now=sell_at + timedelta(minutes=2))
+    store.close()
+    store = FixtureReviewStore(path)
+    result = store.review(b.snapshot.account_id, now=sell_at + timedelta(minutes=2))
+    item = result["recommendations"][0]
+    assert len(item["events"]) == 4
+    assert item["window_status"] == "EXPIRED"
+    assert item["execution_discrepancies"] == (
+        ["FILL_OUTSIDE_SIGNAL_ENTRY_WINDOW"] if buy_outside else []
+    )
+    assert item["exit_policy_assessment"] == "UNAVAILABLE_NO_VERIFIED_EXIT_EVIDENCE"
+    assert item["outcome"]["fill_count"] == 2
+    assert item["outcome"]["net_cash_flow"] == "16"
+    assert item["outcome"]["realized_profit"] is None
+    assert not item["execution_authority"]
+    store.close()

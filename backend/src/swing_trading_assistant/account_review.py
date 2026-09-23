@@ -401,7 +401,9 @@ def assess_recommendation(r: ResearchRecord, s: AccountSnapshot, m: Mandate,
                 if prior else set())
         if last != {"APPROVED"}:
             discrepancies.add("FILL_WITHOUT_UNAMBIGUOUS_PRIOR_OWNER_APPROVAL")
-        if not any(w.opens_at <= fill.occurred_at < w.closes_at for w in r.signal.entry_windows):
+        if fill.side == "BUY" and not any(
+            w.opens_at <= fill.occurred_at < w.closes_at for w in r.signal.entry_windows
+        ):
             discrepancies.add("FILL_OUTSIDE_SIGNAL_ENTRY_WINDOW")
     return {"recommendation_id": str(r.recommendation_id), "dataset": s.dataset,
             "signal_origin": r.signal_origin,
@@ -418,6 +420,7 @@ def assess_recommendation(r: ResearchRecord, s: AccountSnapshot, m: Mandate,
                                  "additional_exposure": "NOT_SIZED",
                                  "holding_stop_or_clock_modified": False},
             "owner_decision": owner_decision, "execution_discrepancies": sorted(discrepancies),
+            "exit_policy_assessment": "UNAVAILABLE_NO_VERIFIED_EXIT_EVIDENCE",
             "execution_status": "FILLS_RECORDED" if fills else "NOT_EXECUTED",
             "events": [e.model_dump(mode="json") for e in visible],
             "outcome": {"fill_count": len(fills), "data_origin": s.dataset,
