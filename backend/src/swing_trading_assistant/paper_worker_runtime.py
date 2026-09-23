@@ -2221,6 +2221,7 @@ class PostgresPaperRuntimeFactory:
                     alpha_vantage,
                     slow_cache=self._exit_slow_cache,
                     action_specific_evidence_enabled=settings.action_specific_exit_evidence_enabled,
+                    poll_seconds=settings.worker_poll_seconds,
                 )
             else:
                 exit_observations = self._exit_observation_builder(

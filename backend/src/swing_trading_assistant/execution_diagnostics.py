@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 
@@ -56,6 +56,10 @@ STAGES = frozenset(
 )
 REASONS = frozenset(
     {
+        "SLOW_CACHE_HIT", "SLOW_REFRESH_ATTEMPT", "SLOW_REFRESH_FAILED", "SLOW_REFRESH_SUCCESS",
+        "BOUND_EVENT_CONTEXT", "BOUND_SESSION_CLOSE", "BOUND_DAY_TEN_CUTOFF",
+        "BOUND_CHECKPOINT_AGE", "BOUND_BROKER_AGE",
+        "BOUND_SLOW_TTL", "BOUND_EVENT_CUTOFF", "BOUND_POST_CLOSE",
         "PROOF_TIME_INVALID",
         "PROOF_OBLIGATION_PRESENT",
         "PROOF_STATE_INVALID",
@@ -149,6 +153,7 @@ REASONS = frozenset(
 )
 METRICS = frozenset(
     {
+        "headroom_ms", "remaining_ms",
         "collection_wall_ms",
         "consume_age_ms",
         "after_collection_ms",
@@ -237,6 +242,9 @@ def event(reason: str, *, elapsed_ms: float | None = None, **metrics: object) ->
         }:
             record["provider"] = metrics["provider"]
         for key, value in metrics.items():
+            if (key in {"source_refreshed_at", "source_expires_at", "source_checked_at"}
+                    and isinstance(value, datetime) and value.tzinfo is not None):
+                record[key] = value.astimezone(UTC).isoformat()
             if key in METRICS and isinstance(value, (int, float)) and not isinstance(value, bool):
                 number = float(value)
                 if math.isfinite(number) and abs(number) <= 1e12:
@@ -482,5 +490,27 @@ def reporting_rejection(reason: str, symbol: str = "PORTFOLIO") -> None:
         with collection(symbol):
             stage("capability_reporting")
             event(reason)
+    except Exception:
+        pass
+
+
+def slow_facts_evidence(symbol: str, refreshed: datetime, expires: datetime,
+                        checked: datetime, headroom: timedelta, reason: str) -> None:
+    try:
+        with collection(symbol):
+            stage("slow_facts")
+            event(reason, source_refreshed_at=refreshed, source_expires_at=expires,
+                  source_checked_at=checked, headroom_ms=headroom.total_seconds()*1000,
+                  remaining_ms=(expires-checked).total_seconds()*1000)
+    except Exception:
+        pass
+
+
+def capability_deadline(symbol: str, source: str, deadline: datetime, now: datetime) -> None:
+    try:
+        with collection(symbol):
+            stage("capability_reporting")
+            event(source, source_expires_at=deadline, source_checked_at=now,
+                  remaining_ms=(deadline-now).total_seconds()*1000)
     except Exception:
         pass

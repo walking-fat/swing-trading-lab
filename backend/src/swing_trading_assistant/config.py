@@ -38,6 +38,7 @@ def _as_positive_int(value: str | None, *, default: int, name: str) -> int:
 
 @dataclass(frozen=True, slots=True)
 class Settings:
+    worker_poll_seconds: float = 30.0
     app_env: str = "development"
     log_level: str = "INFO"
     database_url: str = "postgresql+psycopg://swing:swing@localhost:5432/swing"

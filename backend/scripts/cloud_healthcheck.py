@@ -92,6 +92,10 @@ DIAGNOSTIC_STAGES = frozenset({
     "degraded_exit", "account", "order_lookup", "other_read",
 })
 DIAGNOSTIC_REASONS = frozenset({
+    "SLOW_CACHE_HIT", "SLOW_REFRESH_ATTEMPT", "SLOW_REFRESH_FAILED", "SLOW_REFRESH_SUCCESS",
+    "BOUND_EVENT_CONTEXT", "BOUND_SESSION_CLOSE", "BOUND_DAY_TEN_CUTOFF",
+    "BOUND_CHECKPOINT_AGE", "BOUND_BROKER_AGE",
+    "BOUND_SLOW_TTL", "BOUND_EVENT_CUTOFF", "BOUND_POST_CLOSE",
     "PHASE_COMPLETE",
         "PROOF_TIME_INVALID",
         "PROOF_OBLIGATION_PRESENT",
@@ -156,6 +160,7 @@ DIAGNOSTIC_REASONS = frozenset({
     "DEGRADATION_OBSERVATION_INVALID", "DEGRADATION_EXPIRED", "DEGRADATION_BROKER_INVALID",
 })
 DIAGNOSTIC_NUMBERS = frozenset({
+    "headroom_ms", "remaining_ms",
         "collection_wall_ms",
         "consume_age_ms",
         "after_collection_ms",
@@ -222,6 +227,10 @@ def sanitize_execution_diagnostic(value: object) -> dict[str, Any] | None:
         ):
             result[key] = number
     provider = value.get("provider")
+    for key in ("source_refreshed_at", "source_expires_at", "source_checked_at"):
+        parsed = _utc_timestamp(value.get(key))
+        if parsed is not None:
+            result[key] = parsed.isoformat()
     if isinstance(provider, str) and provider in DIAGNOSTIC_PROVIDERS:
         result["provider"] = provider
     return result
