@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import re
 import smtplib
 import ssl
 import time
@@ -84,6 +85,7 @@ class NotificationCycleResult:
     reason_codes: tuple[str, ...]
     enqueued: int = 0
     notification_id: str | None = None
+    delivery_diagnostic: dict[str, str | int] | None = None
 
 
 class NotificationRepository(Protocol):
@@ -1288,6 +1290,29 @@ def render_execution_starvation_email(
     )
 
 
+def smtp_failure_diagnostic(error: Exception) -> dict[str, str | int]:
+    """Emit fixed protocol metadata only, never arbitrary exception/server text."""
+    allowed = (
+        smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected,
+        smtplib.SMTPConnectError, smtplib.SMTPHeloError, smtplib.SMTPSenderRefused,
+        smtplib.SMTPDataError, smtplib.SMTPRecipientsRefused, smtplib.SMTPNotSupportedError,
+        smtplib.SMTPResponseException, smtplib.SMTPException, TimeoutError, OSError,
+    )
+    label = next((kind.__name__ for kind in allowed if type(error) is kind), "OTHER")
+    result: dict[str, str | int] = {"exception_class": label}
+    code = getattr(error, "smtp_code", None)
+    if type(code) is int and 100 <= code <= 599:
+        result["reply_code"] = code
+    reply = getattr(error, "smtp_error", None)
+    if isinstance(reply, bytes):
+        reply = reply[:32].decode("ascii", errors="replace")
+    if isinstance(reply, str):
+        match = re.match(r"^([245]\.[0-9]{1,3}\.[0-9]{1,3})(?=[ \t\r\n]|$)", reply[:32])
+        if match:
+            result["enhanced_status"] = match.group(1)
+    return result
+
+
 def run_notification_cycle(
     *,
     settings: Settings,
@@ -1338,7 +1363,7 @@ def run_notification_cycle(
             return NotificationCycleResult("IDLE", ("NO_PENDING_NOTIFICATION",), enqueued)
         try:
             sender.send(subject=notification.subject, body=notification.body)
-        except (OSError, smtplib.SMTPException):
+        except (OSError, smtplib.SMTPException) as error:
             repository.mark_failed(
                 notification=notification,
                 error_class="SMTP_DELIVERY_FAILED",
@@ -1349,6 +1374,7 @@ def run_notification_cycle(
                 ("SMTP_DELIVERY_FAILED",),
                 enqueued,
                 str(notification.id),
+                smtp_failure_diagnostic(error),
             )
         repository.mark_sent(notification=notification, now=now)
         return NotificationCycleResult("COMPLETE", (), enqueued, str(notification.id))

@@ -325,6 +325,26 @@ def test_smtp_failure_is_bounded_and_journaled_for_retry() -> None:
     assert not repository.sent
 
 
+def test_smtp_auth_diagnostic_preserves_existing_retry_contract() -> None:
+    import smtplib
+
+    class AuthFailure:
+        def send(self, *, subject: str, body: str) -> None:
+            raise smtplib.SMTPAuthenticationError(535, b"5.7.8 SECRET owner@example.com")
+
+    repository = _Repository(PendingNotification(uuid.uuid4(), "subject", "body", 2))
+    result = run_notification_cycle(
+        settings=_settings(), repository=repository, sender=AuthFailure(),
+        now=datetime(2042, 1, 2, tzinfo=UTC),
+    )
+    assert result.reason_codes == ("SMTP_DELIVERY_FAILED",)
+    assert repository.failed == "SMTP_DELIVERY_FAILED" and not repository.sent
+    assert result.delivery_diagnostic == {
+        "exception_class": "SMTPAuthenticationError", "reply_code": 535,
+        "enhanced_status": "5.7.8",
+    }
+
+
 def test_missing_owner_artifact_suppresses_model_actions_but_keeps_facts() -> None:
     row: dict[str, Any] = {
         "signal_session": date(2042, 1, 2),

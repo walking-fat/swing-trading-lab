@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import smtplib
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -672,6 +673,113 @@ def test_run_persists_sanitized_state_and_append_only_delivery_event(
     assert second_status == 1
     assert second["notification_action"] == "NONE"
     assert len(delivered) == 1
+
+
+@pytest.mark.parametrize("failure", [
+    smtplib.SMTPAuthenticationError(535, b"5.7.8 SECRET owner@example.com"),
+    smtplib.SMTPServerDisconnected("SECRET"),
+])
+@pytest.mark.parametrize("recover", [False, True])
+def test_smtp_cooldown_samples_health_and_retries_latest_context(tmp_path, failure, recover):
+    env_file = tmp_path / ".env.notification"
+    _env(env_file)
+    state_file, event_file = tmp_path / "state.json", tmp_path / "events.jsonl"
+    attempts = []
+
+    def deliver(config, decision):
+        attempts.append(decision)
+        if len(attempts) == 1:
+            raise failure
+
+    for minute in range(16):
+        report = (_healthy() if recover and minute >= 2 else
+                  _unhealthy("api_ready" if minute == 0 else "worker_running"))
+        output, _ = run(
+            env_file=env_file, state_file=state_file, event_file=event_file,
+            now=NOW + timedelta(minutes=minute),
+            collect=lambda report=report: report, deliver=deliver,
+        )
+        state = load_state(state_file)
+        expected_at = (NOW + timedelta(minutes=minute)).isoformat().replace("+00:00", "Z")
+        assert state.updated_at == expected_at
+        if minute < 15:
+            assert len(attempts) == 1
+            assert state.status == "unhealthy"
+            assert state.last_failure_email_at is None
+            assert state.delivery_retry_after == (NOW + timedelta(minutes=15)).isoformat().replace(
+                "+00:00", "Z",
+            )
+            assert not event_file.exists()
+        if minute == 0:
+            assert output["notification_action"] == "FAILED"
+            assert "SECRET" not in json.dumps(output)
+            diagnostic = output["delivery_diagnostic"]
+            assert diagnostic["exception_class"] == type(failure).__name__
+            if isinstance(failure, smtplib.SMTPAuthenticationError):
+                assert diagnostic["reply_code"] == 535 and diagnostic["enhanced_status"] == "5.7.8"
+        elif minute < 15 and (not recover or minute >= 7):
+            assert output["notification_action"] == "DEFERRED"
+    assert len(attempts) == 2
+    assert load_state(state_file).delivery_retry_after is None
+    assert output["notification_action"].endswith("EMAIL_SENT")
+    if recover:
+        assert load_state(state_file).status == "healthy"
+    else:
+        assert "worker_running" in attempts[-1].body
+        assert load_state(state_file).last_failure_email_at == "2042-01-02T03:15:00Z"
+
+
+@pytest.mark.parametrize("deadline", [42, "invalid", "2042-01-02T03:01:00",
+                                         "2042-01-02T03:16:00Z", "2042-01-02T04:10:00+01:00"])
+def test_invalid_delivery_deadline_is_rejected(tmp_path, deadline):
+    path = tmp_path / "state.json"
+    save_state(path, HealthAlertState(status="unhealthy", failed=("api_ready",),
+                                    updated_at=NOW.isoformat()))
+    data = json.loads(path.read_text())
+    data["delivery_retry_after"] = deadline
+    path.write_text(json.dumps(data))
+    with pytest.raises(ValueError):
+        load_state(path)
+
+
+def test_smtp_diagnostics_are_identical_bounded_and_do_not_guess_reply_codes():
+    from scripts.cloud_health_alert import smtp_failure_diagnostic as host_diagnostic
+    from swing_trading_assistant.notifier import smtp_failure_diagnostic as notifier_diagnostic
+
+    for reply, expected in [(b"5.7.8 secret", "5.7.8"), (b"SECRET 5.7.8", None),
+                            (b"5.7.8SECRET", None), (b"5.7777.1 secret", None)]:
+        error = smtplib.SMTPAuthenticationError(535, reply)
+        result = host_diagnostic(error)
+        assert result == notifier_diagnostic(error)
+        assert result.get("enhanced_status") == expected
+        assert set(result) <= {"exception_class", "reply_code", "enhanced_status"}
+    disconnected = host_diagnostic(smtplib.SMTPServerDisconnected("535 SECRET"))
+    assert disconnected == {"exception_class": "SMTPServerDisconnected"}
+    for code in (True, "535", 999, -1):
+        assert "reply_code" not in host_diagnostic(smtplib.SMTPResponseException(code, b"SECRET"))
+
+
+def test_repeated_auth_failure_renews_only_delivery_cooldown(tmp_path):
+    env_file = tmp_path / ".env.notification"
+    _env(env_file)
+    attempts = []
+
+    def fail(config, decision):
+        attempts.append(decision)
+        raise smtplib.SMTPAuthenticationError(454, b"4.7.0 temporary SECRET")
+
+    for minute in (0, 14, 15, 16, 29, 30):
+        output, _ = run(
+            env_file=env_file, state_file=tmp_path / "state.json",
+            event_file=tmp_path / "events.jsonl", now=NOW + timedelta(minutes=minute),
+            collect=lambda: _unhealthy("api_ready"), deliver=fail,
+        )
+        state = load_state(tmp_path / "state.json")
+        assert state.last_failure_email_at is None and state.notification_pending
+        assert not (tmp_path / "events.jsonl").exists()
+    assert len(attempts) == 3
+    assert state.delivery_retry_after == "2042-01-02T03:45:00Z"
+    assert output["delivery_diagnostic"]["reply_code"] == 454
 
 
 def test_delivery_failure_preserves_incident_without_acknowledging_email(tmp_path: Path) -> None:

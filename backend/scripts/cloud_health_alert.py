@@ -62,6 +62,7 @@ class HealthAlertState:
     noncritical_started_at: str | None = None
     critical_failed: tuple[str, ...] = ()
     notification_pending: bool = False
+    delivery_retry_after: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -529,6 +530,7 @@ def load_state(path: Path) -> HealthAlertState:
     noncritical_started_at = value.get("noncritical_started_at")
     critical_failed = value.get("critical_failed", [])
     notification_pending = value.get("notification_pending", False)
+    delivery_retry_after = value.get("delivery_retry_after")
     if not isinstance(status, str) or status not in {"unknown", "healthy", "degraded", "unhealthy"}:
         raise ValueError("Stored health-alert status is invalid.")
     if type(notification_pending) is not bool or (
@@ -545,12 +547,21 @@ def load_state(path: Path) -> HealthAlertState:
         raise ValueError("Stored health-alert incident is inconsistent.")
     for timestamp in (
         last_failure_email_at, updated_at, recovery_started_at, noncritical_started_at,
+        delivery_retry_after,
     ):
         if timestamp is not None and not isinstance(timestamp, str):
             raise ValueError("Stored health-alert timestamp is invalid.")
         _optional_timestamp(timestamp)
     recovery_start = _optional_timestamp(recovery_started_at)
     last_checked = _optional_timestamp(updated_at)
+    retry_at = _optional_timestamp(delivery_retry_after)
+    if retry_at is not None and (
+        not isinstance(delivery_retry_after, str)
+        or last_checked is None or retry_at > last_checked + timedelta(minutes=15)
+        or datetime.fromisoformat(delivery_retry_after.replace("Z", "+00:00")).utcoffset()
+        != timedelta(0)
+    ):
+        raise ValueError("Stored delivery retry deadline is invalid.")
     if recovery_start is not None and (
         status not in {"unhealthy", "degraded"}
         or last_checked is None
@@ -564,7 +575,7 @@ def load_state(path: Path) -> HealthAlertState:
         raise ValueError("Stored noncritical window is invalid.")
     return HealthAlertState(
         status, normalized, last_failure_email_at, updated_at, recovery_started_at,
-        noncritical_started_at, normalized_critical, notification_pending,
+        noncritical_started_at, normalized_critical, notification_pending, delivery_retry_after,
     )
 
 
@@ -667,6 +678,41 @@ def send_email(config: Mapping[str, str], decision: AlertDecision) -> None:
         smtp.send_message(message)
 
 
+def smtp_failure_diagnostic(error: Exception) -> dict[str, str | int]:
+    """Emit fixed protocol metadata only, never arbitrary exception/server text."""
+    allowed = (
+        smtplib.SMTPAuthenticationError, smtplib.SMTPServerDisconnected,
+        smtplib.SMTPConnectError, smtplib.SMTPHeloError, smtplib.SMTPSenderRefused,
+        smtplib.SMTPDataError, smtplib.SMTPRecipientsRefused, smtplib.SMTPNotSupportedError,
+        smtplib.SMTPResponseException, smtplib.SMTPException, TimeoutError, OSError,
+    )
+    label = next((kind.__name__ for kind in allowed if type(error) is kind), "OTHER")
+    result: dict[str, str | int] = {"exception_class": label}
+    code = getattr(error, "smtp_code", None)
+    if type(code) is int and 100 <= code <= 599:
+        result["reply_code"] = code
+    reply = getattr(error, "smtp_error", None)
+    if isinstance(reply, bytes):
+        reply = reply[:32].decode("ascii", errors="replace")
+    if isinstance(reply, str):
+        match = re.match(r"^([245]\.[0-9]{1,3}\.[0-9]{1,3})(?=[ \t\r\n]|$)", reply[:32])
+        if match:
+            result["enhanced_status"] = match.group(1)
+    return result
+
+
+def _pending_delivery_state(
+    previous: HealthAlertState, current: HealthAlertState,
+    report: Mapping[str, Any], now: datetime,
+) -> HealthAlertState:
+    if report["status"] == "unhealthy":
+        return replace(current, last_failure_email_at=previous.last_failure_email_at,
+                       notification_pending=True)
+    if previous.status in {"unhealthy", "degraded"}:
+        return _noncritical_progress(previous, status=str(report["status"]), now=now)
+    return replace(current, notification_pending=True)
+
+
 def _runtime_failure(error: Exception) -> dict[str, Any]:
     label = f"healthcheck_runtime:{type(error).__name__}"
     return {"status": "unhealthy", "checks": {}, "failed": [label]}
@@ -714,29 +760,29 @@ def run(
     try:
         previous = load_state(state_file)
         decision, current = decide_alert(report, previous, now=observed_at)
+        current = replace(current, delivery_retry_after=previous.delivery_retry_after)
         action = "NONE"
+        retry_at = _optional_timestamp(previous.delivery_retry_after)
+        if decision is not None and retry_at is not None and observed_at < retry_at:
+            current = replace(
+                _pending_delivery_state(previous, current, report, observed_at),
+                delivery_retry_after=previous.delivery_retry_after,
+            )
+            decision = None
+            action = "DEFERRED"
         if decision is not None:
             try:
                 config = read_email_config(env_file)
                 deliver(config, decision)
                 action = f"{decision.priority}_EMAIL_SENT"
-            except (OSError, ValueError, smtplib.SMTPException):
-                if report["status"] == "unhealthy":
-                    # Preserve the observed incident even if its first email
-                    # failed. Retain the last successful notification clock,
-                    # but retry immediately rather than waiting an hour.
-                    retry = replace(
-                        current, last_failure_email_at=previous.last_failure_email_at,
-                        notification_pending=True,
-                    )
-                elif previous.status in {"unhealthy", "degraded"}:
-                    # Do not acknowledge recovery/downgrade before delivery.
-                    # Still retain clock resets caused by gaps/degradation.
-                    retry = _noncritical_progress(
-                        previous, status=str(report["status"]), now=observed_at,
-                    )
-                else:
-                    retry = replace(current, notification_pending=True)
+                current = replace(current, delivery_retry_after=None)
+            except (OSError, ValueError, smtplib.SMTPException) as error:
+                retry = _pending_delivery_state(previous, current, report, observed_at)
+                deadline = previous.delivery_retry_after
+                if isinstance(error, (smtplib.SMTPAuthenticationError,
+                                      smtplib.SMTPServerDisconnected)):
+                    deadline = _utc_text(observed_at + timedelta(minutes=15))
+                retry = replace(retry, delivery_retry_after=deadline)
                 save_state(state_file, retry)
                 raise
         if decision is not None:
@@ -748,6 +794,7 @@ def run(
             "recovery_pending": current.recovery_started_at is not None,
             "downgrade_pending": current.noncritical_started_at is not None,
             "notification_action": action,
+            "delivery_retry_after": current.delivery_retry_after,
             "state_fingerprint": hashlib.sha256(
                 json.dumps(asdict(current), sort_keys=True).encode()
             ).hexdigest(),
@@ -757,6 +804,7 @@ def run(
         output = {
             "health": report,
             "notification_action": "FAILED",
+            "delivery_diagnostic": smtp_failure_diagnostic(error),
             "reason": f"health_alert_runtime:{type(error).__name__}",
         }
         return output, 1
