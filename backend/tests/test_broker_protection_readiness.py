@@ -94,6 +94,11 @@ def test_broker_only_path_never_applies_or_claims_and_requires_final_portfolio_p
         preflight=_preflight(checkpoint_hash="a" * 64),
     )
     verifier = Mock()
+    from swing_trading_assistant.exit_capabilities import ProtectionReportingContext
+    preflight = _preflight(checkpoint_hash="a" * 64)
+    verifier.reporting_context.return_value = ProtectionReportingContext(
+        preflight.checkpoint_id, preflight.checkpoint_hash, NOW,
+    )
     verifier.verify.return_value = verified
     runtime = replace(runtime, protection_reporting_verifier=verifier)
     report = run_worker_cycle(

@@ -11,7 +11,10 @@ from test_worker import NOW, _preflight, _runtime
 
 from swing_trading_assistant import execution_diagnostics as d
 from swing_trading_assistant.execution import PaperExitPhase, PaperExitTransition
-from swing_trading_assistant.exit_capabilities import broker_protection_observation
+from swing_trading_assistant.exit_capabilities import (
+    ProtectionReportingContext,
+    broker_protection_observation,
+)
 from swing_trading_assistant.worker import PaperExitSupervisorResult, _limited_capability_report
 
 
@@ -26,6 +29,10 @@ def context():
     assert proof is not None
     runtime, _ = _runtime([])
     verifier = Mock()
+    preflight = _preflight(checkpoint_hash="a" * 64)
+    verifier.reporting_context.return_value = ProtectionReportingContext(
+        preflight.checkpoint_id, preflight.checkpoint_hash, NOW,
+    )
     verifier.verify.return_value = True
     return replace(runtime, protection_reporting_verifier=verifier), proof, verifier
 
@@ -63,7 +70,7 @@ def test_final_rejection_stage_visible_without_payloads(failure, expected):
     runtime, proof, verifier = context()
     preflight = _preflight(checkpoint_hash="a" * 64)
     if failure == "preflight":
-        preflight = replace(preflight, reconciliation_clear=False)
+        verifier.reporting_context.return_value = None
     if failure == "verifier":
         verifier.verify.return_value = False
     if failure == "exception":
@@ -108,3 +115,53 @@ def test_symbol_specific_proof_failure_is_visible(failure, expected):
 def test_diagnostic_failure_cannot_change_proof_rejection(monkeypatch):
     monkeypatch.setattr(d, "collection", Mock(side_effect=RuntimeError("sink failed")))
     assert d.reporting_rejection("PROOF_TIME_INVALID") is None
+
+
+@pytest.mark.parametrize("refresh_due", [False, True])
+def test_actual_idle_preflight_does_not_decide_protection_reporting(refresh_due):
+    from test_paper_worker_runtime import (
+        PORTFOLIO_COMMITMENT_HASH,
+        PORTFOLIO_ID,
+        FakeBootstrapBroker,
+        FakeRepository,
+        FixedInputs,
+        PaperBootstrapInputs,
+        PaperBootstrapWorkflow,
+        PostgresPaperPreflightAdapter,
+    )
+    broker, repository = FakeBootstrapBroker(), FakeRepository()
+    preflight = PostgresPaperPreflightAdapter(
+        repository=repository, bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=FixedInputs(PaperBootstrapInputs(
+            portfolio_id=PORTFOLIO_ID, instrument_ids={}, expected_positions={},
+            portfolio_commitment_snapshot_hash=PORTFOLIO_COMMITMENT_HASH,
+            kill_switch_engaged=False, checkpoint_refresh_due=refresh_due,
+        )),
+    ).run_preflight(now=NOW)
+    assert not preflight.market_session_open and not preflight.safe_for_new_entry
+    runtime, proof, verifier = context()
+    assessment = _limited_capability_report(runtime, preflight, result((proof,)), clock=lambda: NOW)
+    assert assessment is not None and assessment.new_entry_authorized is False
+    verifier.verify.assert_called_once()
+    if not refresh_due:
+        assert preflight.checkpoint_id is None and not preflight.account_complete
+        assert broker.events == [] and repository.events == []
+
+
+@pytest.mark.parametrize("failure", ["missing", "superseded", "stale", "future"])
+def test_durable_reporting_context_must_remain_current(failure):
+    runtime, proof, verifier = context()
+    original = verifier.reporting_context.return_value
+    if failure == "missing":
+        verifier.reporting_context.return_value = None
+    elif failure == "superseded":
+        verifier.reporting_context.side_effect = [
+            original, replace(original, checkpoint_hash="b" * 64),
+        ]
+    else:
+        verifier.reporting_context.return_value = replace(
+            original,
+            broker_observed_at=NOW + timedelta(seconds=1 if failure == "future" else -121),
+        )
+    assert _limited_capability_report(runtime, _preflight(), result((proof,)),
+                                      clock=lambda: NOW) is None

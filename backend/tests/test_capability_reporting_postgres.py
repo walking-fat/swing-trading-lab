@@ -166,7 +166,13 @@ def test_current_cycle_reporting_check_rejects_contradictions(monkeypatch, failu
 
 
 @pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
-def test_checkpoint_writer_numeric_round_trip_remains_verified(monkeypatch):
+@pytest.mark.parametrize("context_failure", [
+    None, "stale", "future", "account_incomplete", "account_blocked", "trading_blocked",
+    "suspended", "account_time", "account_status", "currency", "cash_zero",
+    "equity_zero", "open_incomplete", "checkpoint_mismatch",
+    "discrepancy", "control_open", "control_hash", "control_future",
+])
+def test_checkpoint_writer_numeric_round_trip_remains_verified(monkeypatch, context_failure):
     """Use the production writer and migrated SQL types, not a hand-built JSON hash."""
     from swing_trading_assistant.persistence import paper_execution as persistence
 
@@ -206,6 +212,7 @@ def test_checkpoint_writer_numeric_round_trip_remains_verified(monkeypatch):
                 "portfolios", "instruments", "paper_account_observations",
                 "paper_position_snapshots", "paper_position_snapshot_items",
                 "paper_position_reconciliations", "paper_broker_checkpoints", "audit_events",
+                "circuit_breaker_events",
             ):
                 connection.execute(text(
                     f"CREATE TEMP TABLE {table} (LIKE public.{table} INCLUDING ALL)"
@@ -263,5 +270,51 @@ def test_checkpoint_writer_numeric_round_trip_remains_verified(monkeypatch):
                 (proof,), checkpoint_id=recorded.checkpoint_id,
                 checkpoint_hash=recorded.checkpoint_hash, now=NOW + timedelta(seconds=8),
             )
+            mutations = {
+                "account_incomplete": "UPDATE paper_account_observations SET is_complete=false",
+                "account_blocked": "UPDATE paper_account_observations SET account_blocked=true",
+                "trading_blocked": "UPDATE paper_account_observations SET trading_blocked=true",
+                "suspended": "UPDATE paper_account_observations SET trade_suspended_by_user=true",
+                "account_time": "UPDATE paper_account_observations SET "
+                "broker_observed_at=broker_observed_at + interval '1 second'",
+                "account_status": "UPDATE paper_broker_checkpoints SET account_status='INACTIVE'",
+                "currency": "UPDATE paper_broker_checkpoints SET currency='CAD'",
+                "cash_zero": "UPDATE paper_account_observations SET cash=0, "
+                "non_marginable_buying_power=0",
+                "equity_zero": "UPDATE paper_account_observations SET equity=0",
+                "open_incomplete": "UPDATE paper_broker_checkpoints SET open_orders_complete=false",
+                "checkpoint_mismatch": "UPDATE paper_broker_checkpoints SET status='MISMATCH'",
+                "discrepancy": "UPDATE paper_broker_checkpoints "
+                "SET discrepancy_codes='[\"UNKNOWN\"]'::jsonb",
+            }
+            if context_failure in mutations:
+                connection.execute(text(mutations[context_failure]))
+            if context_failure in {"control_open", "control_hash", "control_future"}:
+                control = dict(scope_type="PORTFOLIO", scope_key="CHAMPION_PAPER",
+                               breaker_type="TEST_CONTROL", state="OPEN", reason_code="TEST",
+                               evidence={})
+                connection.execute(text("""
+                    INSERT INTO circuit_breaker_events
+                      (id,scope_type,scope_key,breaker_type,event_version,state,reason_code,
+                       event_hash,evidence,occurred_at,idempotency_key)
+                    VALUES (:id,'PORTFOLIO','CHAMPION_PAPER','TEST_CONTROL',1,'OPEN','TEST',
+                            :hash,'{}'::jsonb,:at,:key)
+                """), {"id": uuid4(), "hash": "0"*64 if context_failure == "control_hash"
+                        else canonical_hash(control), "key": uuid4().hex, "at": NOW + timedelta(
+                            seconds=20 if context_failure == "control_future" else 0)})
+            connection.commit()
+            checked_at = NOW + timedelta(
+                seconds={"stale": 121, "future": -1}.get(context_failure, 8),
+            )
+            context = module.PostgresProtectionReportingVerifier(factory).reporting_context(
+                now=checked_at,
+            )
+            if context_failure in {None, "cash_zero"}:
+                assert context is not None
+                assert context.checkpoint_id == recorded.checkpoint_id
+                assert context.checkpoint_hash == recorded.checkpoint_hash
+                assert context.broker_observed_at == NOW
+            else:
+                assert context is None
     finally:
         engine.dispose()
