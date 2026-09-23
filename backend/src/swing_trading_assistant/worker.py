@@ -1476,6 +1476,8 @@ def _run_exit_supervision(
                 )
                 if reporting_proof is not None:
                     protection_observations.append(reporting_proof)
+            else:
+                diagnostics.reporting_rejection("PROOF_FULL_UNAVAILABLE", work.plan.symbol)
         else:
             all_stable = False
             codes.extend(applied.discrepancy_codes)
@@ -1532,21 +1534,28 @@ def _limited_capability_report(
     """Require complete same-cycle coverage and a final known-state check."""
     observations = result.protection_observations
     verifier = runtime.protection_reporting_verifier
+    if not observations or len(observations) != result.recovered_exits:
+        diagnostics.reporting_rejection("CAPABILITY_COVERAGE_INCOMPLETE")
+        return None
     if (
         verifier is None or result.stable or result.required_exit_actions
-        or not observations or len(observations) != result.recovered_exits
         or not set(result.reason_codes) <= {"PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE"}
         or "PROTECTED_DATA_LIMITED" not in result.reason_codes
         or any(status not in {"APPLIED", "DEGRADED", "DATA_LIMITED"}
                for status in result.application_statuses)
-        or not all((preflight.account_complete, preflight.account_eligible,
-                    preflight.reconciliation_complete, preflight.reconciliation_clear,
-                    preflight.bootstrap_clear, preflight.broker_policy_eligible,
-                    preflight.market_session_open))
-        or preflight.kill_switch_engaged or preflight.checkpoint_id is None
-        or preflight.checkpoint_hash is None
         or len({item.report.symbol for item in observations}) != len(observations)
     ):
+        diagnostics.reporting_rejection("CAPABILITY_CONTEXT_INVALID")
+        return None
+    if (
+        not all((preflight.account_complete, preflight.account_eligible,
+                 preflight.reconciliation_complete, preflight.reconciliation_clear,
+                 preflight.bootstrap_clear, preflight.broker_policy_eligible,
+                 preflight.market_session_open))
+        or preflight.kill_switch_engaged or preflight.checkpoint_id is None
+        or preflight.checkpoint_hash is None
+    ):
+        diagnostics.reporting_rejection("CAPABILITY_PREFLIGHT_INVALID")
         return None
     try:
         checked_at = clock()
@@ -1554,6 +1563,7 @@ def _limited_capability_report(
             observations, checkpoint_id=preflight.checkpoint_id,
             checkpoint_hash=preflight.checkpoint_hash, now=checked_at,
         ):
+            diagnostics.reporting_rejection("CAPABILITY_VERIFIER_REJECTED")
             return None
         completed_at = clock()
         _require_aware(completed_at)
@@ -1563,6 +1573,7 @@ def _limited_capability_report(
             ) <= timedelta(minutes=2)
             or completed_at >= item.monitoring_deadline for item in observations
         ):
+            diagnostics.reporting_rejection("CAPABILITY_EXPIRED")
             return None
         until = min(*(datetime.fromisoformat(item.report.protection_verified_at)
                       + timedelta(minutes=2) for item in observations),
@@ -1575,6 +1586,7 @@ def _limited_capability_report(
         )
     except Exception:
         # Reporting failure cannot authorize a trade or hide the blocked cycle.
+        diagnostics.reporting_rejection("CAPABILITY_EXCEPTION")
         return None
 
 
@@ -2021,6 +2033,7 @@ def _completed_capability_assessment(
     ) or any(not timedelta(0) <= completed_at - datetime.fromisoformat(
         item.protection_verified_at
     ) <= timedelta(minutes=2) for item in assessment.holdings):
+        diagnostics.reporting_rejection("CAPABILITY_EXPIRED")
         return replace(report, capability_assessment=None)
     return replace(report, capability_assessment=replace(
         assessment, classification_as_of=completed_at.astimezone(UTC).isoformat(),

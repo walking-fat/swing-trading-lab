@@ -15,6 +15,7 @@ from sqlalchemy.orm import sessionmaker
 from test_exit_capability_producer import NOW, _limited
 
 from swing_trading_assistant import capability_reporting_repository as module
+from swing_trading_assistant import execution_diagnostics as diagnostics
 from swing_trading_assistant.exit_capabilities import protection_observation
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
 
@@ -134,8 +135,32 @@ def test_current_cycle_reporting_check_rejects_contradictions(monkeypatch, failu
                                     "at": NOW + timedelta(seconds=1)})
             connection.commit()
             verifier = module.PostgresProtectionReportingVerifier(sessionmaker(bind=connection))
-            assert verifier.verify((proof,), checkpoint_id=checkpoint, checkpoint_hash="a" * 64,
-                                   now=NOW + timedelta(seconds=8)) is (failure is None)
+            lines = []
+            with diagnostics.cycle(lines.append):
+                assert verifier.verify((proof,), checkpoint_id=checkpoint, checkpoint_hash="a" * 64,
+                                       now=NOW + timedelta(seconds=8)) is (failure is None)
+            expected_reason = {
+                "position_hash": "VERIFY_POSITION_HASH_INVALID",
+                "position_quantity": "VERIFY_POSITION_VALUE_INVALID",
+                "original_quantity": "VERIFY_POSITION_VALUE_INVALID",
+                "original_missing": "VERIFY_POSITION_SHAPE_INVALID",
+                "original_extra": "VERIFY_POSITION_SHAPE_INVALID",
+                "original_nan": "VERIFY_POSITION_VALUE_INVALID",
+                "original_infinity": "VERIFY_POSITION_VALUE_INVALID",
+                "original_invalid": "VERIFY_POSITION_VALUE_INVALID",
+                "original_not_mapping": "VERIFY_POSITION_SHAPE_INVALID",
+                "new_snapshot": "VERIFY_SNAPSHOT_SUPERSEDED",
+                "changed_order": "VERIFY_ORDERS_MISMATCH",
+                "incomplete_orders": "VERIFY_ORDERS_MISMATCH",
+                "changed_exit": "VERIFY_LIFECYCLE_CHANGED",
+                "pending_command": "VERIFY_LIFECYCLE_CHANGED",
+                "pending_dispatch": "VERIFY_LIFECYCLE_CHANGED",
+                "emergency": "VERIFY_EMERGENCY_UNCLEAR",
+                "checkpoint": "VERIFY_CHECKPOINT_INVALID",
+            }.get(failure)
+            emitted = [json.loads(line)["reason"] for line in lines
+                       if json.loads(line).get("stage") == "capability_reporting"]
+            assert emitted == ([expected_reason] if expected_reason else [])
     finally:
         engine.dispose()
 

@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import TYPE_CHECKING
 from zoneinfo import ZoneInfo
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
 from swing_trading_assistant.brokers import (
     PaperOrderSemanticIdentity,
     PaperOrderSide,
@@ -100,6 +101,7 @@ def broker_protection_observation(
     times = (now, observed, facts.collection_started_at, facts.broker_clock_at,
              facts.events_valid_until, facts.session_close_at, current.last_observed_at)
     if any(t is None or t.tzinfo is None or t.utcoffset() is None for t in times):
+        diagnostics.reporting_rejection("PROOF_TIME_INVALID", plan.symbol)
         return None
     assert current.last_observed_at is not None
     elapsed = (observed - facts.collection_started_at).total_seconds()
@@ -115,9 +117,12 @@ def broker_protection_observation(
         or facts.holding_day > 10
         or facts.holding_day == 10 and now.astimezone(ZoneInfo("America/New_York")).time()
         >= datetime.min.replace(hour=15, minute=45).time()
-        or facts.emergency_exit_required or facts.mandatory_event_exit_due
-        or facts.protective_triggered_or_filled
     ):
+        diagnostics.reporting_rejection("PROOF_TIME_INVALID", plan.symbol)
+        return None
+    if (facts.emergency_exit_required or facts.mandatory_event_exit_due
+            or facts.protective_triggered_or_filled):
+        diagnostics.reporting_rejection("PROOF_OBLIGATION_PRESENT", plan.symbol)
         return None
     quantity = current.frozen_entry_quantity - current.first_reduction_filled_quantity
     stop = current.previous_confirmed_stop or plan.initial_stop
@@ -140,6 +145,7 @@ def broker_protection_observation(
         or (current.actual_entry, current.initial_risk, current.first_target)
         != _entry_metrics(plan, facts.entry_fills)
     ):
+        diagnostics.reporting_rejection("PROOF_STATE_INVALID", plan.symbol)
         return None
     from swing_trading_assistant.paper_exit_observation import _valid_entry_order
     from swing_trading_assistant.workflows.paper_exit_application import (
@@ -151,6 +157,7 @@ def broker_protection_observation(
             or entry not in snapshot.recent_orders
             or current.phase is PaperExitPhase.INITIAL_PROTECTION
             and _initial_protection_recovery_codes(plan, work.transition, snapshot)):
+        diagnostics.reporting_rejection("PROOF_ENTRY_INVALID", plan.symbol)
         return None
     actual_fills = tuple(sorted(
         ((f.activity_id, f.quantity, f.price, f.transaction_at) for f in snapshot.recent_fills
@@ -159,6 +166,7 @@ def broker_protection_observation(
     ))
     if actual_fills != tuple((f.fill_id, Decimal(f.quantity), f.price, f.filled_at)
                              for f in current.frozen_entry_fills):
+        diagnostics.reporting_rejection("PROOF_FILLS_INVALID", plan.symbol)
         return None
     orders = tuple(sorted(
         (PaperOrderSemanticIdentity.from_order(order) for order in snapshot.protective_orders),
@@ -173,6 +181,7 @@ def broker_protection_observation(
                    for o in orders)
             or sum((o.quantity for o in orders), Decimal(0)) != quantity
             or any(o not in snapshot.recent_orders for o in snapshot.protective_orders)):
+        diagnostics.reporting_rejection("PROOF_ORDERS_INVALID", plan.symbol)
         return None
     deadline = min(observed + timedelta(minutes=2),
                    facts.events_valid_until, facts.session_close_at)
@@ -206,6 +215,7 @@ def protection_observation(
         if limited:
             return proof
         if _observation_codes(current, work.plan, o):
+            diagnostics.reporting_rejection("PROOF_OBSERVATION_INVALID", work.plan.symbol)
             return None
         return replace(proof, expected_exit=expected_exit or current, report=replace(
             proof.report, last_full_observed_at=o.observed_at.isoformat(),
@@ -213,6 +223,7 @@ def protection_observation(
         ))
     allowed = {"MARKET_SNAPSHOT_STALE", "LAST_TRADE_STALE"} if limited else set()
     if set(_observation_codes(current, work.plan, o)) != allowed:
+        diagnostics.reporting_rejection("PROOF_OBSERVATION_INVALID", work.plan.symbol)
         return None
     quantity = current.frozen_entry_quantity - current.first_reduction_filled_quantity
     stop = current.previous_confirmed_stop or work.plan.initial_stop
@@ -236,6 +247,7 @@ def protection_observation(
         or o.protective_triggered_or_filled or o.emergency_exit_required
         or o.mandatory_event_exit_due or _time_exit_due(o)
     ):
+        diagnostics.reporting_rejection("PROOF_STATE_INVALID", work.plan.symbol)
         return None
     from swing_trading_assistant.paper_exit_observation import (
         _valid_entry_order,
@@ -257,10 +269,12 @@ def protection_observation(
         or current.phase is PaperExitPhase.INITIAL_PROTECTION
         and _initial_protection_recovery_codes(work.plan, work.transition, snapshot)
     ):
+        diagnostics.reporting_rejection("PROOF_ENTRY_INVALID", work.plan.symbol)
         return None
     times = (facts.quote_at, facts.facts_started_at, facts.events_valid_until,
              facts.session_close_at, o.observed_at)
     if any(t.tzinfo is None or t.utcoffset() is None for t in times):
+        diagnostics.reporting_rejection("PROOF_TIME_INVALID", work.plan.symbol)
         return None
     if (
         not timedelta(0) <= o.observed_at - facts.quote_at <= timedelta(seconds=5)
@@ -271,6 +285,7 @@ def protection_observation(
         or o.last_trade <= stop
         or (facts.ask - facts.bid) / ((facts.ask + facts.bid) / 2) > Decimal("0.0025")
     ):
+        diagnostics.reporting_rejection("PROOF_PRICE_INVALID", work.plan.symbol)
         return None
     orders = tuple(sorted(
         (PaperOrderSemanticIdentity.from_order(order) for order in snapshot.protective_orders),
@@ -288,6 +303,7 @@ def protection_observation(
         or sum((order.quantity for order in orders), Decimal(0)) != quantity
         or any(order not in snapshot.recent_orders for order in snapshot.protective_orders)
     ):
+        diagnostics.reporting_rejection("PROOF_ORDERS_INVALID", work.plan.symbol)
         return None
     action = ("TARGET_EVALUATION" if current.phase is PaperExitPhase.INITIAL_PROTECTION
               else "RUNNER_STOP_EVALUATION")

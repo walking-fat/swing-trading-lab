@@ -21,6 +21,7 @@ from uuid import uuid4
 
 STAGES = frozenset(
     {
+        "capability_reporting",
         "closed_pre_journal",
         "closed_post_journal",
         "cycle",
@@ -55,6 +56,31 @@ STAGES = frozenset(
 )
 REASONS = frozenset(
     {
+        "PROOF_TIME_INVALID",
+        "PROOF_OBLIGATION_PRESENT",
+        "PROOF_STATE_INVALID",
+        "PROOF_ENTRY_INVALID",
+        "PROOF_FILLS_INVALID",
+        "PROOF_ORDERS_INVALID",
+        "PROOF_PRICE_INVALID",
+        "PROOF_OBSERVATION_INVALID",
+        "PROOF_FULL_UNAVAILABLE",
+        "CAPABILITY_COVERAGE_INCOMPLETE",
+        "CAPABILITY_CONTEXT_INVALID",
+        "CAPABILITY_PREFLIGHT_INVALID",
+        "CAPABILITY_VERIFIER_REJECTED",
+        "CAPABILITY_EXPIRED",
+        "CAPABILITY_EXCEPTION",
+        "VERIFY_INPUT_INVALID",
+        "VERIFY_CHECKPOINT_INVALID",
+        "VERIFY_POSITION_SHAPE_INVALID",
+        "VERIFY_POSITION_VALUE_INVALID",
+        "VERIFY_POSITION_HASH_INVALID",
+        "VERIFY_EXPOSURE_MISMATCH",
+        "VERIFY_SNAPSHOT_SUPERSEDED",
+        "VERIFY_ORDERS_MISMATCH",
+        "VERIFY_LIFECYCLE_CHANGED",
+        "VERIFY_EMERGENCY_UNCLEAR",
         "CLOSED_TIMING_MISSING",
         "CLOSED_TIMEZONE_INVALID",
         "CLOSED_MONOTONIC_INVALID",
@@ -447,3 +473,14 @@ def parsed_response[T](function: Callable[..., T]) -> Callable[..., T]:
             raise
 
     return wrapped
+
+
+
+def reporting_rejection(reason: str, symbol: str = "PORTFOLIO") -> None:
+    """Fixed reason tokens only; preserve existing emission bounds and safety decisions."""
+    try:
+        with collection(symbol):
+            stage("capability_reporting")
+            event(reason)
+    except Exception:
+        pass
