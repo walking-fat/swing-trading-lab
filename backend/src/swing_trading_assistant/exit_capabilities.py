@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from swing_trading_assistant import execution_diagnostics as diagnostics
@@ -30,6 +31,15 @@ from swing_trading_assistant.workflows.paper_exit_application import PaperExitBr
 
 if TYPE_CHECKING:
     from swing_trading_assistant.worker import PaperExitMarketEvidenceFacts, PaperExitRecoveryWork
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectionReportingContext:
+    """Read-only durable evidence; never an entry preflight or an admission grant."""
+
+    checkpoint_id: UUID
+    checkpoint_hash: str
+    broker_observed_at: datetime
 
 
 @dataclass(frozen=True, slots=True)

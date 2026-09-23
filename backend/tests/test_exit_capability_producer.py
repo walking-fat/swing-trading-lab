@@ -10,7 +10,10 @@ from test_protected_exit_degradation import _degraded
 from test_worker import NOW, FakeFactory, _plan, _preflight, _runtime, _settings, _stable_exit_work
 
 from swing_trading_assistant.execution import PaperExitPhase, PaperExitTransition
-from swing_trading_assistant.exit_capabilities import protection_observation
+from swing_trading_assistant.exit_capabilities import (
+    ProtectionReportingContext,
+    protection_observation,
+)
 from swing_trading_assistant.worker import (
     PaperExitRecoveryBatch,
     _completed_capability_assessment,
@@ -35,6 +38,10 @@ def test_limited_report_after_eight_second_cycle_never_reaches_claim(verified):
         preflight=_preflight(checkpoint_hash="a" * 64),
     )
     verifier = Mock()
+    preflight = _preflight(checkpoint_hash="a" * 64)
+    verifier.reporting_context.return_value = ProtectionReportingContext(
+        preflight.checkpoint_id, preflight.checkpoint_hash, NOW,
+    )
     verifier.verify.return_value = verified
     runtime = replace(runtime, protection_reporting_verifier=verifier)
     report = run_worker_cycle(

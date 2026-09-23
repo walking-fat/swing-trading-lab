@@ -49,6 +49,7 @@ from swing_trading_assistant.exit_capabilities import (
     BrokerProtectionFacts,
     ExitCapabilityAssessment,
     ProtectionObservation,
+    ProtectionReportingContext,
     broker_protection_observation,
     protection_observation,
 )
@@ -684,6 +685,8 @@ class PaperExecutionRunner(Protocol):
 
 
 class ProtectionReportingVerifier(Protocol):
+    def reporting_context(self, *, now: datetime) -> ProtectionReportingContext | None: ...
+
     def verify(
         self, observations: tuple[ProtectionObservation, ...], *, checkpoint_id: UUID,
         checkpoint_hash: str, now: datetime,
@@ -1547,26 +1550,27 @@ def _limited_capability_report(
     ):
         diagnostics.reporting_rejection("CAPABILITY_CONTEXT_INVALID")
         return None
-    if (
-        not all((preflight.account_complete, preflight.account_eligible,
-                 preflight.reconciliation_complete, preflight.reconciliation_clear,
-                 preflight.bootstrap_clear, preflight.broker_policy_eligible,
-                 preflight.market_session_open))
-        or preflight.kill_switch_engaged or preflight.checkpoint_id is None
-        or preflight.checkpoint_hash is None
-    ):
-        diagnostics.reporting_rejection("CAPABILITY_PREFLIGHT_INVALID")
-        return None
     try:
         checked_at = clock()
+        context = verifier.reporting_context(now=checked_at)
+        if not isinstance(context, ProtectionReportingContext):
+            diagnostics.reporting_rejection("CAPABILITY_PREFLIGHT_INVALID")
+            return None
         if not verifier.verify(
-            observations, checkpoint_id=preflight.checkpoint_id,
-            checkpoint_hash=preflight.checkpoint_hash, now=checked_at,
+            observations, checkpoint_id=context.checkpoint_id,
+            checkpoint_hash=context.checkpoint_hash, now=checked_at,
         ):
             diagnostics.reporting_rejection("CAPABILITY_VERIFIER_REJECTED")
             return None
         completed_at = clock()
         _require_aware(completed_at)
+        if (
+            verifier.reporting_context(now=completed_at) != context
+            or not timedelta(0) <= completed_at - context.broker_observed_at
+            <= timedelta(minutes=2)
+        ):
+            diagnostics.reporting_rejection("CAPABILITY_PREFLIGHT_INVALID")
+            return None
         if completed_at < checked_at or any(
             not timedelta(0) <= completed_at - datetime.fromisoformat(
                 item.report.protection_verified_at
@@ -1575,7 +1579,8 @@ def _limited_capability_report(
         ):
             diagnostics.reporting_rejection("CAPABILITY_EXPIRED")
             return None
-        until = min(*(datetime.fromisoformat(item.report.protection_verified_at)
+        until = min(context.broker_observed_at + timedelta(minutes=2),
+                    *(datetime.fromisoformat(item.report.protection_verified_at)
                       + timedelta(minutes=2) for item in observations),
                     *(item.monitoring_deadline for item in observations))
         return ExitCapabilityAssessment(
