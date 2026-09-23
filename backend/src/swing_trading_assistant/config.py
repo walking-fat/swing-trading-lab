@@ -84,6 +84,7 @@ class Settings:
     provider_connectivity_enabled: bool = False
     openai_research_enabled: bool = False
     paper_order_submission_enabled: bool = False
+    action_specific_exit_evidence_enabled: bool = False
     live_execution_enabled: bool = False
 
     @classmethod
@@ -172,6 +173,9 @@ class Settings:
             provider_connectivity_enabled=_as_bool(source.get("PROVIDER_CONNECTIVITY_ENABLED")),
             openai_research_enabled=_as_bool(source.get("OPENAI_RESEARCH_ENABLED")),
             paper_order_submission_enabled=_as_bool(source.get("PAPER_ORDER_SUBMISSION_ENABLED")),
+            action_specific_exit_evidence_enabled=_as_bool(
+                source.get("ACTION_SPECIFIC_EXIT_EVIDENCE_ENABLED")
+            ),
             live_execution_enabled=_as_bool(source.get("LIVE_EXECUTION_ENABLED")),
         )
         settings.validate()

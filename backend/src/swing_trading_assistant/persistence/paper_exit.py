@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from hashlib import sha256
 from typing import Any, cast
 
 from sqlalchemy import text
@@ -38,7 +39,11 @@ from swing_trading_assistant.execution import (
     PaperExitTransition,
     new_paper_exit,
 )
-from swing_trading_assistant.execution.paper_exit import initial_protection_recovery_transition
+from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
+from swing_trading_assistant.execution.paper_exit import (
+    PriorProtection,
+    initial_protection_recovery_transition,
+)
 from swing_trading_assistant.persistence.paper_execution import (
     FillObservation,
     PersistenceConflict,
@@ -168,7 +173,7 @@ ALL_EVENT_EXIT_DISPATCHES_SQL = OUTSTANDING_EXIT_DISPATCHES_SQL.replace(
 )
 
 EXIT_DISPATCH_BY_ID_SQL = """
-SELECT dispatch.id, dispatch.attempt_id, dispatch.order_intent_id,
+SELECT dispatch.id, dispatch.attempt_id, dispatch.order_intent_id, dispatch.outbox_action_id,
        attempt.client_order_id AS attempt_client_order_id,
        action.action_id, action.action_kind, action.action_hash,
        action.action_snapshot, action.idempotency_key,
@@ -244,6 +249,7 @@ ORDER BY event.event_version, command.id, action.action_sequence
 
 ATTEMPT_EVENT_TYPES = frozenset(
     {
+        "EXIT_TERMINAL_PARTIAL",
         "SENT",
         "ACKNOWLEDGED",
         "REJECTED",
@@ -251,6 +257,7 @@ ATTEMPT_EVENT_TYPES = frozenset(
         "ERROR",
         "LOOKUP_CONFIRMED_ORDER",
         "LOOKUP_CONFIRMED_ABSENT",
+        "ABANDONED",
     }
 )
 
@@ -472,6 +479,194 @@ class PostgresPaperExitJournal:
             )
             return True
 
+    def record_action_evidence(
+        self,
+        *,
+        dispatch_id: str,
+        evidence: ExitActionEvidence,
+        recorded_at: datetime,
+    ) -> None:
+        """Persist immutable original timestamps before authorizing the HTTP boundary."""
+        _aware(recorded_at, "recorded_at")
+        parsed_id = _dispatch_id(dispatch_id)
+        with self._factory.begin() as session:
+            row = (
+                session.execute(text(EXIT_DISPATCH_BY_ID_SQL), {"dispatch_id": parsed_id})
+                .mappings()
+                .one()
+            )
+            _validate_dispatch_row(row)
+            command = _hydrate_exit_command(row["command_snapshot"], str(row["command_hash"]))
+            if evidence.command_codes(
+                command.kind.value,
+                plan_decision_hash=_command_plan_hash(command.idempotency_key),
+                symbol=command.symbol,
+                now=recorded_at,
+                proposed_stop=command.stop_price,
+            ):
+                raise PersistenceConflict("Invalid refreshed exit action evidence.")
+            payload = asdict(evidence)
+            digest = canonical_hash(payload)
+            session.execute(
+                text(
+                    "INSERT INTO paper_exit_action_evidence "
+                    "(id, dispatch_id, evidence_hash, evidence_snapshot, recorded_at) "
+                    "VALUES (:id, :dispatch, :hash, CAST(:snapshot AS jsonb), :now) "
+                    "ON CONFLICT (dispatch_id, evidence_hash) DO NOTHING"
+                ),
+                {
+                    "id": stable_id(f"exit-evidence:{parsed_id}:{digest}"),
+                    "dispatch": parsed_id,
+                    "hash": digest,
+                    "snapshot": canonical_json(payload),
+                    "now": recorded_at,
+                },
+            )
+
+    def abandon_unsent_dispatch(
+        self, *, dispatch_id: str, observed_at: datetime, reason_code: str
+    ) -> bool:
+        """Terminally reject a prepared action only if no HTTP boundary was crossed.
+
+        The same attempt lock is used by SENT, so abandonment cannot race a
+        broker submission. Unknown/SENT attempts remain lookup-only forever.
+        """
+        _aware(observed_at, "observed_at")
+        if reason_code != "EXIT_ACTION_EVIDENCE_EXPIRED":
+            raise ValueError("Unsupported unsent abandonment reason.")
+        parsed_id = _dispatch_id(dispatch_id)
+        with self._factory.begin() as session:
+            row = (
+                session.execute(text(EXIT_DISPATCH_BY_ID_SQL), {"dispatch_id": parsed_id})
+                .mappings()
+                .one()
+            )
+            _validate_dispatch_row(row)
+            attempt_id = row["attempt_id"]
+            _lock(session, f"attempt:{attempt_id}")
+            latest = _latest_attempt_event(session, attempt_id)
+            if latest == "ABANDONED":
+                return True
+            if latest is not None:
+                return False
+            intent_id = row["order_intent_id"]
+            _lock(session, f"intent:{intent_id}")
+            current = (
+                session.execute(
+                    text(
+                        "SELECT state, event_version FROM order_intent_events "
+                        "WHERE order_intent_id = :intent_id ORDER BY event_version DESC LIMIT 1"
+                    ),
+                    {"intent_id": intent_id},
+                )
+                .mappings()
+                .one()
+            )
+            if current["state"] != "SUBMITTING":
+                raise PersistenceConflict("Unsent exit intent is not prepared.")
+            validate_intent_transition(str(current["state"]), "REJECTED")
+            data = {
+                "dispatch_id": str(parsed_id),
+                "reason": reason_code,
+                "boundary": "ABANDONED_BEFORE_BROKER_HTTP",
+            }
+            _append_attempt_event(
+                session,
+                attempt_id=attempt_id,
+                event_type="ABANDONED",
+                event_data=data,
+                key=f"paper-exit-abandoned:{parsed_id}",
+                observed_at=observed_at,
+            )
+            key = f"paper-exit-intent-abandoned:{parsed_id}"
+            session.execute(
+                text(
+                    "INSERT INTO order_intent_events "
+                    "(id, order_intent_id, event_version, state, reason_code, "
+                    "event_hash, event_data, idempotency_key, occurred_at) "
+                    "VALUES (:id, :intent_id, :version, 'REJECTED', 'EXIT_UNSENT_ABANDONED', "
+                    ":hash, CAST(:data AS jsonb), :key, :now)"
+                ),
+                {
+                    "id": stable_id(key),
+                    "intent_id": intent_id,
+                    "version": int(current["event_version"]) + 1,
+                    "hash": canonical_hash(
+                        {"intent_id": intent_id, "state": "REJECTED", "data": data}
+                    ),
+                    "data": canonical_json(data),
+                    "key": key,
+                    "now": observed_at,
+                },
+            )
+            session.execute(
+                text(
+                    "UPDATE outbox_actions SET state = 'ABANDONED', updated_at = :now "
+                    "WHERE id = :id AND state = 'PENDING'"
+                ),
+                {"id": row["outbox_action_id"], "now": observed_at},
+            )
+            return True
+
+    def retire_rejected_dispatch(self, *, dispatch_id: str, observed_at: datetime) -> bool:
+        """Persist a compensation obligation only for a definitive rejected submission."""
+        parsed_id = _dispatch_id(dispatch_id)
+        _aware(observed_at, "observed_at")
+        with self._factory.begin() as session:
+            row = (
+                session.execute(text(EXIT_DISPATCH_BY_ID_SQL), {"dispatch_id": parsed_id})
+                .mappings()
+                .one()
+            )
+            action = _validate_dispatch_row(row)
+            if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+                return False
+            attempt_id = row["attempt_id"]
+            _lock(session, f"attempt:{attempt_id}")
+            latest = (
+                session.execute(
+                    text(
+                        "SELECT event_type, event_data, event_sequence, event_hash "
+                        "FROM paper_order_attempt_events "
+                        "WHERE attempt_id = :id ORDER BY event_sequence DESC LIMIT 1"
+                    ),
+                    {"id": attempt_id},
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if latest is None:
+                return False
+            if latest["event_type"] == "ABANDONED":
+                return True
+            # LOOKUP_CONFIRMED_REJECTED is persisted as REJECTED. An ACK,
+            # even after lookup, never authorizes retiring an unknown order.
+            if latest["event_type"] not in {"REJECTED", "EXIT_TERMINAL_PARTIAL"}:
+                return False
+            original_data = latest["event_data"]
+            data = {
+                **original_data,
+                "dispatch_id": str(parsed_id),
+                "boundary": "COMPENSATION_AFTER_DEFINITIVE_REJECTION",
+                "source_event_type": latest["event_type"],
+                "source_event_sequence": latest["event_sequence"],
+                "source_event_hash": latest["event_hash"],
+                "source_event_data": original_data,
+            }
+            _append_attempt_event(
+                session,
+                attempt_id=attempt_id,
+                event_type="ABANDONED",
+                event_data=data,
+                key=f"paper-exit-rejected-compensation:{parsed_id}",
+                observed_at=observed_at,
+            )
+            if original_data.get("order") is None:
+                _reject_exit_intent_without_order(
+                    session, row["order_intent_id"], data, observed_at
+                )
+            return True
+
     def record_dispatch_outcome(
         self,
         *,
@@ -517,9 +712,10 @@ class PostgresPaperExitJournal:
             _lock(session, f"attempt:{attempt_id}")
             latest = _latest_attempt_event(session, attempt_id)
             allowed = {
-                "SENT": ATTEMPT_EVENT_TYPES - {"SENT"},
+                "SENT": ATTEMPT_EVENT_TYPES - {"SENT", "ABANDONED"},
                 "UNKNOWN": frozenset(
                     {
+                        "EXIT_TERMINAL_PARTIAL",
                         "UNKNOWN",
                         "REJECTED",
                         "LOOKUP_CONFIRMED_ORDER",
@@ -529,6 +725,7 @@ class PostgresPaperExitJournal:
                 ),
                 "ERROR": frozenset(
                     {
+                        "EXIT_TERMINAL_PARTIAL",
                         "UNKNOWN",
                         "REJECTED",
                         "LOOKUP_CONFIRMED_ORDER",
@@ -1283,11 +1480,26 @@ def _dispatches_for_event(
 
 
 def _exit_snapshot(exit: PaperExit) -> dict[str, object]:
-    return {str(key): value for key, value in asdict(exit).items()}
+    snapshot = {str(key): value for key, value in asdict(exit).items()}
+    if exit.restore_context is None and not exit.restored_actions:
+        snapshot.pop("restore_context")
+        snapshot.pop("restored_actions")
+    if exit.observation_evidence_version == 0:
+        # Preserve byte-for-byte canonical legacy commitments. Reader support
+        # ships before any v1 producer; old history is never rewritten.
+        snapshot.pop("observation_evidence_version")
+        snapshot.pop("last_full_trade_observed_at")
+    return snapshot
 
 
 def _command_snapshot(command: PaperExitCommand) -> dict[str, object]:
-    return {str(key): value for key, value in asdict(command).items()}
+    snapshot = {str(key): value for key, value in asdict(command).items()}
+    # These two fields did not exist in legacy commands. Omit absent extensions
+    # to preserve the exact nine-field legacy snapshot and its canonical hash.
+    for field in ("action_evidence", "compensation"):
+        if snapshot[field] is None:
+            snapshot.pop(field)
+    return snapshot
 
 
 def _action_snapshot(action: ExitBrokerAction) -> dict[str, object]:
@@ -1320,7 +1532,14 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
         "last_observed_at",
         "discrepancy_codes",
     }
-    if set(raw) != required:
+    versioned = {"observation_evidence_version", "last_full_trade_observed_at"}
+    retry_fields = {"restore_context", "restored_actions"}
+    if set(raw) not in (
+        required,
+        required | versioned,
+        required | retry_fields,
+        required | versioned | retry_fields,
+    ):
         raise PersistenceConflict("Stored Paper exit snapshot fields are invalid.")
     try:
         fill_rows = raw["frozen_entry_fills"]
@@ -1333,6 +1552,11 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
         ):
             raise ValueError("invalid discrepancy codes")
         last_observed_at = _optional_datetime(raw["last_observed_at"])
+        evidence_version = raw.get("observation_evidence_version", 0)
+        if type(evidence_version) is not int or (
+            evidence_version != (1 if versioned <= set(raw) else 0)
+        ):
+            raise ValueError("invalid observation evidence version")
         pending_kind = (
             PaperExitCommandKind(str(raw["pending_full_exit_kind"]))
             if raw["pending_full_exit_kind"] is not None
@@ -1360,6 +1584,12 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
             last_broker_position_quantity=_optional_int(raw["last_broker_position_quantity"]),
             last_observed_at=last_observed_at,
             discrepancy_codes=tuple(codes),
+            observation_evidence_version=evidence_version,
+            last_full_trade_observed_at=_optional_datetime(raw.get("last_full_trade_observed_at")),
+            restore_context=_hydrate_prior_protection(raw["restore_context"])
+            if raw.get("restore_context") is not None
+            else None,
+            restored_actions=tuple(tuple(item) for item in raw.get("restored_actions", ())),
         )
     except (TypeError, ValueError) as error:
         raise PersistenceConflict("Stored Paper exit snapshot is invalid.") from error
@@ -1397,7 +1627,7 @@ def _hydrate_exit_command(raw: object, command_hash: str) -> PaperExitCommand:
         "required_protective_release_quantity",
         "maximum_aggregate_sell_quantity",
     }
-    if set(raw) != required:
+    if not required <= set(raw) or set(raw) - required - {"action_evidence", "compensation"}:
         raise PersistenceConflict("Stored Paper exit command fields are invalid.")
     try:
         command = PaperExitCommand(
@@ -1410,11 +1640,85 @@ def _hydrate_exit_command(raw: object, command_hash: str) -> PaperExitCommand:
             stop_price=_optional_decimal(raw["stop_price"]),
             required_protective_release_quantity=int(raw["required_protective_release_quantity"]),
             maximum_aggregate_sell_quantity=int(raw["maximum_aggregate_sell_quantity"]),
+            action_evidence=_hydrate_action_evidence(raw["action_evidence"])
+            if "action_evidence" in raw
+            else None,
+            compensation=_hydrate_prior_protection(raw["compensation"])
+            if "compensation" in raw
+            else None,
         )
     except (TypeError, ValueError) as error:
         raise PersistenceConflict("Stored Paper exit command is invalid.") from error
     _validate_exit_command(command)
     return command
+
+
+def _hydrate_action_evidence(raw: object) -> ExitActionEvidence:
+    if not isinstance(raw, dict) or set(raw) != {
+        "action",
+        "plan_decision_hash",
+        "symbol",
+        "evaluated_at",
+        "broker_observed_at",
+        "quote_at",
+        "bid",
+        "ask",
+        "trade_at",
+        "last_trade",
+        "events_valid_until",
+        "session_close_at",
+        "complete_close_at",
+        "complete_close",
+        "complete_history_verified",
+        "version",
+    }:
+        raise ValueError("Invalid action evidence fields")
+    if type(raw["version"]) is not int or raw["version"] != 1:
+        raise ValueError("Invalid action evidence version")
+    return ExitActionEvidence(
+        action=ExitEvidenceAction(str(raw["action"])),
+        plan_decision_hash=str(raw["plan_decision_hash"]),
+        symbol=str(raw["symbol"]),
+        evaluated_at=datetime.fromisoformat(str(raw["evaluated_at"])),
+        broker_observed_at=datetime.fromisoformat(str(raw["broker_observed_at"])),
+        quote_at=_optional_datetime(raw["quote_at"]),
+        bid=_optional_decimal(raw["bid"]),
+        ask=_optional_decimal(raw["ask"]),
+        trade_at=_optional_datetime(raw["trade_at"]),
+        last_trade=_optional_decimal(raw["last_trade"]),
+        events_valid_until=datetime.fromisoformat(str(raw["events_valid_until"])),
+        session_close_at=datetime.fromisoformat(str(raw["session_close_at"])),
+        complete_close_at=_optional_datetime(raw["complete_close_at"]),
+        complete_close=_optional_decimal(raw["complete_close"]),
+        complete_history_verified=_strict_bool(raw["complete_history_verified"]),
+        version=1,
+    )
+
+
+def _hydrate_prior_protection(raw: object) -> PriorProtection:
+    if not isinstance(raw, dict) or set(raw) != {
+        "original_command_id",
+        "stop_price",
+        "quantity",
+        "client_order_id",
+        "broker_order_id",
+        "original_kind",
+        "root_command_id",
+        "additional_stops",
+    }:
+        raise ValueError("Invalid prior protection fields")
+    return PriorProtection(
+        original_command_id=str(raw["original_command_id"]),
+        stop_price=Decimal(str(raw["stop_price"])),
+        quantity=_required_int(raw["quantity"]),
+        client_order_id=str(raw["client_order_id"]),
+        broker_order_id=str(raw["broker_order_id"]),
+        original_kind=_optional_string(raw["original_kind"]),
+        root_command_id=_optional_string(raw["root_command_id"]),
+        additional_stops=tuple(
+            (str(item[0]), str(item[1]), _required_int(item[2])) for item in raw["additional_stops"]
+        ),
+    )
 
 
 def _hydrate_action(raw: object, action_hash: str) -> ExitBrokerAction:
@@ -1578,6 +1882,8 @@ def _dispatch_value(
         # emergency-exit journal recoverable on the next worker cycle.
         should_dispatch, requires_lookup = False, True
     elif allow_terminal and latest in {
+        "ABANDONED",
+        "EXIT_TERMINAL_PARTIAL",
         "ACKNOWLEDGED",
         "LOOKUP_CONFIRMED_ORDER",
         "LOOKUP_CONFIRMED_ABSENT",
@@ -1593,6 +1899,7 @@ def _dispatch_value(
         outbox_persisted=True,
         attempt_persisted=True,
         requires_lookup=requires_lookup,
+        compensation_required=latest in {"ABANDONED", "EXIT_TERMINAL_PARTIAL"},
     )
 
 
@@ -1652,6 +1959,15 @@ def _validate_transition_actions(
     if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
         if final.kind is not ExitBrokerActionKind.SUBMIT_STOP_SELL or not cancels or residual != 0:
             raise PersistenceConflict("Runner stop command does not finish with a stop sell.")
+    elif command.kind is PaperExitCommandKind.RESTORE_PRIOR_PROTECTION:
+        if (
+            final.kind is not ExitBrokerActionKind.SUBMIT_STOP_SELL
+            or cancels
+            or residual != 0
+            or command.compensation is None
+            or final_request.stop_price != command.compensation.stop_price
+        ):
+            raise PersistenceConflict("Compensation must restore exactly the prior stop.")
     elif final.kind is not ExitBrokerActionKind.SUBMIT_MARKET_SELL:
         raise PersistenceConflict("Paper exit command does not finish with a market sell.")
     aggregate_after = residual + command.quantity
@@ -1822,10 +2138,61 @@ def _validate_exit_transition(
         PaperExitPhase.CLOSED: {PaperExitPhase.CLOSED},
         PaperExitPhase.QUARANTINED: {PaperExitPhase.QUARANTINED},
     }
-    if transition.exit.phase not in allowed[previous.phase] and not (
-        initial_protection_recovery_transition(previous, plan, transition)
+    restore = (
+        len(transition.commands) == 1
+        and transition.commands[0].kind is PaperExitCommandKind.RESTORE_PRIOR_PROTECTION
+        and transition.commands[0].compensation is not None
+        and transition.commands[0].compensation.original_command_id == previous.pending_command_id
+        and transition.exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
+        and previous.phase
+        in {
+            PaperExitPhase.RUNNER_STOP_PENDING,
+            PaperExitPhase.FIRST_REDUCTION_PENDING,
+            PaperExitPhase.FULL_EXIT_PENDING,
+        }
+    )
+    allowed[PaperExitPhase.PROTECTION_RESTORE_PENDING] = {
+        PaperExitPhase.PROTECTION_RESTORE_PENDING,
+        PaperExitPhase.RUNNER,
+        PaperExitPhase.INITIAL_PROTECTION,
+        PaperExitPhase.FULL_EXIT_PENDING,
+        PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+        PaperExitPhase.CLOSED,
+        PaperExitPhase.QUARANTINED,
+    }
+    if (
+        transition.exit.phase not in allowed[previous.phase]
+        and not restore
+        and not (initial_protection_recovery_transition(previous, plan, transition))
     ):
         raise PersistenceConflict("Paper exit phase transition is invalid.")
+    if transition.exit.observation_evidence_version < previous.observation_evidence_version:
+        raise PersistenceConflict("Paper exit evidence version cannot move backwards.")
+    if previous.last_full_trade_observed_at is not None and (
+        transition.exit.last_full_trade_observed_at is None
+        or transition.exit.last_full_trade_observed_at < previous.last_full_trade_observed_at
+    ):
+        raise PersistenceConflict("Paper exit full-trade clock cannot move backwards.")
+    if transition.exit.restored_actions != previous.restored_actions:
+        context = previous.restore_context
+        expected_record = (
+            None
+            if context is None
+            else (
+                context.original_kind,
+                context.root_command_id,
+                previous.pending_command_id,
+                context.original_command_id,
+            )
+        )
+        if (
+            previous.phase is not PaperExitPhase.PROTECTION_RESTORE_PENDING
+            or expected_record is None
+            or transition.exit.restore_context is not None
+            or transition.exit.restored_actions != (*previous.restored_actions, expected_record)
+            or transition.commands
+        ):
+            raise PersistenceConflict("Retry authority requires confirmed protection restoration.")
     if (
         previous.frozen_entry_fills
         and transition.exit.frozen_entry_fills != previous.frozen_entry_fills
@@ -1841,10 +2208,15 @@ def _validate_exit_transition(
         previous.last_observed_at is not None
         and transition.exit.last_observed_at == previous.last_observed_at
         and not _same_observation_emergency_fallback(previous, transition)
+        and not restore
     ):
         raise PersistenceConflict("Paper exit observations must advance monotonically.")
     for command in transition.commands:
         _validate_exit_command(command)
+        if command.kind is not PaperExitCommandKind.RESTORE_PRIOR_PROTECTION:
+            attempts = sum(r[0] == command.kind.value for r in previous.restored_actions)
+            if attempts >= 2 or command.idempotency_key.endswith(":retry1") != (attempts == 1):
+                raise PersistenceConflict("Exit action retry authority does not verify.")
         if (
             command.symbol != plan.symbol
             or _command_plan_hash(command.idempotency_key) != plan.decision_hash
@@ -1873,6 +2245,19 @@ def _same_observation_emergency_fallback(
 
 def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
     if (
+        len(exit.restored_actions) > 12
+        or any(
+            len(item) != 4
+            or any(not isinstance(v, str) or not v for v in item)
+            or item[0] not in {k.value for k in PaperExitCommandKind}
+            for item in exit.restored_actions
+        )
+        or any(
+            sum(r[0] == k.value for r in exit.restored_actions) > 2 for k in PaperExitCommandKind
+        )
+    ):
+        raise PersistenceConflict("Invalid action retry history.")
+    if (
         exit.setup_key != plan.setup_key
         or exit.plan_decision_hash != plan.decision_hash
         or exit.symbol != plan.symbol
@@ -1881,6 +2266,19 @@ def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
         raise PersistenceConflict("Paper exit identity does not match the Trade Plan.")
     if exit.last_observed_at is not None:
         _aware(exit.last_observed_at, "last_observed_at")
+    if (
+        type(exit.observation_evidence_version) is not int
+        or exit.observation_evidence_version not in (0, 1)
+        or (exit.observation_evidence_version == 0 and exit.last_full_trade_observed_at is not None)
+    ):
+        raise PersistenceConflict("Paper exit evidence version is invalid.")
+    if exit.last_full_trade_observed_at is not None:
+        _aware(exit.last_full_trade_observed_at, "last_full_trade_observed_at")
+        if (
+            exit.last_observed_at is None
+            or exit.last_full_trade_observed_at > exit.last_observed_at
+        ):
+            raise PersistenceConflict("Paper exit full-trade clock exceeds observation clock.")
     if any(not code or not isinstance(code, str) for code in exit.discrepancy_codes):
         raise PersistenceConflict("Paper exit discrepancy codes are invalid.")
     fills = exit.frozen_entry_fills
@@ -1907,6 +2305,7 @@ def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
     if exit.last_broker_position_quantity is not None and exit.last_broker_position_quantity < 0:
         raise PersistenceConflict("Paper exit broker position is invalid.")
     pending_phases = {
+        PaperExitPhase.PROTECTION_RESTORE_PENDING,
         PaperExitPhase.ENTRY_CANCEL_PENDING,
         PaperExitPhase.FIRST_REDUCTION_PENDING,
         PaperExitPhase.RUNNER_STOP_PENDING,
@@ -1977,6 +2376,16 @@ def _validate_exit_command(command: PaperExitCommand) -> None:
             price_component,
         )
     )
+    if command.kind is PaperExitCommandKind.RESTORE_PRIOR_PROTECTION:
+        if command.compensation is None:
+            raise PersistenceConflict("Restore command has no original protection.")
+        expected_key = (
+            f"paper-exit:{_command_plan_hash(command.idempotency_key)}:"
+            "RESTORE_PRIOR_PROTECTION:"
+            + sha256(command.compensation.original_command_id.encode()).hexdigest()[:24]
+        )
+    elif command.idempotency_key.endswith(":retry1"):
+        expected_key += ":retry1"
     if command.idempotency_key != expected_key or command.command_id != client_order_id_for(
         expected_key
     ):
@@ -2005,6 +2414,15 @@ def _validate_exit_command(command: PaperExitCommand) -> None:
             and command.stop_price is None
             and command.required_protective_release_quantity == command.quantity
             and command.quantity <= command.maximum_aggregate_sell_quantity
+        )
+    elif command.kind is PaperExitCommandKind.RESTORE_PRIOR_PROTECTION:
+        valid = (
+            command.reduce_only
+            and command.stop_price is not None
+            and command.compensation is not None
+            and command.stop_price == command.compensation.stop_price
+            and command.quantity <= command.maximum_aggregate_sell_quantity
+            and command.required_protective_release_quantity == 0
         )
     elif command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
         valid = (
@@ -2036,13 +2454,17 @@ def _validate_command_phase(exit: PaperExit, command: PaperExitCommand) -> None:
         PaperExitCommandKind.EMERGENCY_EXIT: PaperExitPhase.FULL_EXIT_PENDING,
         PaperExitCommandKind.EVENT_EXIT: PaperExitPhase.FULL_EXIT_PENDING,
         PaperExitCommandKind.TIME_EXIT: PaperExitPhase.FULL_EXIT_PENDING,
+        PaperExitCommandKind.RESTORE_PRIOR_PROTECTION: PaperExitPhase.PROTECTION_RESTORE_PENDING,
     }[command.kind]
     if exit.phase is not expected_phase:
         raise PersistenceConflict("Paper exit command is invalid for the durable phase.")
     if command.kind is PaperExitCommandKind.FIRST_REDUCTION:
         if exit.first_reduction_quantity != command.quantity:
             raise PersistenceConflict("First-reduction quantity differs from its command.")
-    elif command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
+    elif command.kind in {
+        PaperExitCommandKind.RAISE_RUNNER_STOP,
+        PaperExitCommandKind.RESTORE_PRIOR_PROTECTION,
+    }:
         if exit.pending_runner_stop != command.stop_price:
             raise PersistenceConflict("Runner stop differs from its command.")
     elif command.kind in {
@@ -2058,7 +2480,14 @@ def _validate_command_phase(exit: PaperExit, command: PaperExitCommand) -> None:
 
 def _command_plan_hash(idempotency_key: str) -> str:
     parts = idempotency_key.split(":")
-    if len(parts) != 6 or parts[0] != "paper-exit":
+    restore_key = (
+        len(parts) == 4
+        and parts[2] == "RESTORE_PRIOR_PROTECTION"
+        and len(parts[3]) == 24
+        and all(c in "0123456789abcdef" for c in parts[3])
+    )
+    retry_key = len(parts) == 7 and parts[-1] == "retry1"
+    if (len(parts) != 6 and not restore_key and not retry_key) or parts[0] != "paper-exit":
         raise PersistenceConflict("Paper exit command idempotency key is invalid.")
     _decision_hash(parts[1])
     return parts[1]
@@ -2082,6 +2511,7 @@ def _outcome_event_type(outcome: ExitDispatchOutcome) -> str:
         "LOOKUP_ACKNOWLEDGED": "LOOKUP_CONFIRMED_ORDER",
         "LOOKUP_CONFIRMED_ABSENT": "LOOKUP_CONFIRMED_ABSENT",
         "LOOKUP_CONFIRMED_REJECTED": "REJECTED",
+        "LOOKUP_TERMINAL_PARTIAL": "EXIT_TERMINAL_PARTIAL",
         "LOOKUP_UNRESOLVED": "ERROR",
     }
     try:
@@ -2095,6 +2525,13 @@ def _validate_broker_outcome(
     broker_order: AlpacaPaperOrder | None,
     event_type: str,
 ) -> None:
+    if event_type == "EXIT_TERMINAL_PARTIAL" and (
+        broker_order is None
+        or action.kind is not ExitBrokerActionKind.SUBMIT_MARKET_SELL
+        or broker_order.status.lower() not in {"canceled", "expired"}
+        or not Decimal(0) < broker_order.filled_quantity < broker_order.quantity
+    ):
+        raise PersistenceConflict("Terminal partial exit requires a verified partial market fill.")
     if event_type in {"ACKNOWLEDGED", "LOOKUP_CONFIRMED_ORDER"} and broker_order is None:
         raise PersistenceConflict("Confirmed Paper exit outcome has no broker order fact.")
     if broker_order is None:
@@ -2283,6 +2720,47 @@ def _append_terminal_exit_intent_fact(
             },
         )
         current = state
+
+
+def _reject_exit_intent_without_order(
+    session: Session,
+    intent_id: uuid.UUID,
+    data: Mapping[str, object],
+    observed_at: datetime,
+) -> None:
+    _lock(session, f"intent:{intent_id}")
+    current = (
+        session.execute(
+            text(
+                "SELECT state,event_version FROM order_intent_events WHERE order_intent_id=:id "
+                "ORDER BY event_version DESC LIMIT 1"
+            ),
+            {"id": intent_id},
+        )
+        .mappings()
+        .one()
+    )
+    if current["state"] == "REJECTED":
+        return
+    validate_intent_transition(str(current["state"]), "REJECTED")
+    key = f"exit-definitive-rejection:{intent_id}"
+    session.execute(
+        text(
+            "INSERT INTO order_intent_events (id,order_intent_id,event_version,state,reason_code,"
+            "event_hash,event_data,idempotency_key,occurred_at) VALUES "
+            "(:id,:intent,:version,'REJECTED','EXIT_DEFINITIVE_REJECTION',:hash,"
+            "CAST(:data AS jsonb),:key,:now)"
+        ),
+        {
+            "id": stable_id(key),
+            "intent": intent_id,
+            "version": current["event_version"] + 1,
+            "hash": canonical_hash({"intent_id": intent_id, "state": "REJECTED", "data": data}),
+            "data": canonical_json(data),
+            "key": key,
+            "now": observed_at,
+        },
+    )
 
 
 def _latest_attempt_event(session: Session, attempt_id: uuid.UUID) -> str | None:

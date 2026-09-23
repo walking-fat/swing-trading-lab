@@ -2220,6 +2220,7 @@ class PostgresPaperRuntimeFactory:
                     massive,
                     alpha_vantage,
                     slow_cache=self._exit_slow_cache,
+                    action_specific_evidence_enabled=settings.action_specific_exit_evidence_enabled,
                     poll_seconds=settings.worker_poll_seconds,
                 )
             else:
@@ -2278,6 +2279,9 @@ class PostgresPaperRuntimeFactory:
                 exit_application_workflow=PaperExitApplicationWorkflow(
                     journal=exit_journal,
                     broker=alpaca,
+                    action_refresher=(exit_observations if isinstance(
+                        exit_observations, PostgresPaperExitObservationSource,
+                    ) else None),
                 ),
                 exit_initializer=exit_journal,
                 shadow_observer=PostgresShadowObservationAdapter(

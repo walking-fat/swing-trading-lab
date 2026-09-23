@@ -36,6 +36,25 @@ class AlpacaActivationSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class AlpacaExitSnapshot:
+    """Independent source quote/trade evidence, not execution authorization.
+
+    No receipt timestamp replaces a source timestamp. Age and future-clock
+    checks belong to the selected action's validator immediately before use.
+    """
+
+    symbol: str
+    feed: str
+    bid: Decimal
+    ask: Decimal
+    last_trade: Decimal | None
+    quote_at: datetime
+    trade_at: datetime | None
+    quote_conditions: tuple[str, ...]
+    trade_conditions: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class AlpacaIntervalTrade:
     symbol: str
     trade_id: int
@@ -139,6 +158,17 @@ class AlpacaMarketDataClient:
             params={"feed": self._feed, "currency": "USD"},
         )
         return _parse_snapshot(payload, symbol=normalized_symbol, feed=self._feed)
+
+    def exit_snapshot(self, symbol: str) -> AlpacaExitSnapshot:
+        """Read one snapshot without requiring a trade for quote-only actions."""
+        normalized_symbol = symbol.strip().upper()
+        if not _SYMBOL.fullmatch(normalized_symbol):
+            raise ValueError("Invalid equity symbol.")
+        payload = self._request_payload(
+            f"/v2/stocks/{normalized_symbol}/snapshot",
+            params={"feed": self._feed, "currency": "USD"},
+        )
+        return _parse_exit_snapshot(payload, symbol=normalized_symbol, feed=self._feed)
 
     def activation_snapshots(self, symbols: Sequence[str]) -> dict[str, AlpacaActivationSnapshot]:
         """Read one strict, complete multi-symbol activation snapshot.
@@ -485,6 +515,31 @@ def _parse_snapshot(payload: dict[str, Any], *, symbol: str, feed: str) -> Alpac
         trade_at=_timestamp(trade.get("t"), "latestTrade.t"),
         quote_conditions=_conditions(quote.get("c"), "latestQuote.c"),
         trade_conditions=_conditions(trade.get("c"), "latestTrade.c"),
+    )
+
+
+def _parse_exit_snapshot(payload: dict[str, Any], *, symbol: str, feed: str) -> AlpacaExitSnapshot:
+    response_symbol = payload.get("symbol")
+    if response_symbol is not None and response_symbol != symbol:
+        raise ValueError("Alpaca snapshot symbol does not match the request.")
+    quote = _object(payload.get("latestQuote"), "latestQuote")
+    bid = _positive_decimal(quote.get("bp"), "latestQuote.bp")
+    ask = _positive_decimal(quote.get("ap"), "latestQuote.ap")
+    if ask <= bid:
+        raise ValueError("Alpaca latest quote must have ask greater than bid.")
+    raw_trade = payload.get("latestTrade")
+    trade = _object(raw_trade, "latestTrade") if raw_trade is not None else None
+    return AlpacaExitSnapshot(
+        symbol=symbol,
+        feed=feed,
+        bid=bid,
+        ask=ask,
+        last_trade=(_positive_decimal(trade.get("p"), "latestTrade.p")
+                    if trade is not None else None),
+        quote_at=_timestamp(quote.get("t"), "latestQuote.t"),
+        trade_at=_timestamp(trade.get("t"), "latestTrade.t") if trade is not None else None,
+        quote_conditions=_conditions(quote.get("c"), "latestQuote.c"),
+        trade_conditions=_conditions(trade.get("c"), "latestTrade.c") if trade is not None else (),
     )
 
 

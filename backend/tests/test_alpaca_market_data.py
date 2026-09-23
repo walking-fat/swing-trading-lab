@@ -8,6 +8,65 @@ from swing_trading_assistant.providers import AlpacaMarketDataClient, AlpacaMark
 
 
 class AlpacaMarketDataTest(unittest.TestCase):
+    def test_exit_snapshot_preserves_independent_optional_trade_and_source_clocks(self) -> None:
+        quote_at = datetime(2026, 9, 1, 17, tzinfo=UTC)
+        for age in (None, 8, 24, 120, -1):
+            with self.subTest(age=age):
+                payload = {
+                    "latestQuote": {"bp": 100, "ap": 101, "t": quote_at.isoformat()},
+                    "latestTrade": None if age is None else {
+                        "p": 100.5,
+                        "t": (quote_at - timedelta(seconds=age)).isoformat(),
+                        "c": ["@"],
+                    },
+                }
+                seen = []
+
+                def handler(request: httpx.Request, seen=seen, payload=payload) -> httpx.Response:
+                    seen.append(request)
+                    return httpx.Response(200, json=payload)
+
+                client = AlpacaMarketDataClient(
+                    "unused", "unused", transport=httpx.MockTransport(handler)
+                )
+                try:
+                    result = client.exit_snapshot("aapl")
+                    self.assertEqual(len(seen), 1)
+                    self.assertEqual(result.quote_at, quote_at)
+                    self.assertEqual(result.trade_at, None if age is None else
+                                     quote_at - timedelta(seconds=age))
+                    self.assertEqual(result.last_trade, None if age is None else Decimal("100.5"))
+                    if age is None:
+                        self.assertEqual(result.trade_conditions, ())
+                        with self.assertRaises(ValueError):
+                            client.activation_snapshot("AAPL")
+                finally:
+                    client.close()
+
+    def test_exit_snapshot_rejects_invalid_quote_and_malformed_present_trade(self) -> None:
+        valid_quote = {"bp": 100, "ap": 101, "t": "2026-09-01T17:00:00Z"}
+        for quote, trade in (
+            (None, None),
+            ({**valid_quote, "bp": "NaN"}, None),
+            ({**valid_quote, "ap": 100}, None),
+            ({**valid_quote, "t": "2026-09-01T17:00:00"}, None),
+            (valid_quote, {}),
+            (valid_quote, {"p": 100, "t": "not-a-time"}),
+        ):
+            with self.subTest(quote=quote, trade=trade):
+                client = AlpacaMarketDataClient(
+                    "unused", "unused", transport=httpx.MockTransport(
+                        lambda request, quote=quote, trade=trade: httpx.Response(200, json={
+                            "latestQuote": quote, "latestTrade": trade,
+                        })
+                    ),
+                )
+                try:
+                    with self.assertRaises(ValueError):
+                        client.exit_snapshot("AAPL")
+                finally:
+                    client.close()
+
     def test_reads_valid_realtime_snapshot_from_official_host(self) -> None:
         seen: list[httpx.Request] = []
 

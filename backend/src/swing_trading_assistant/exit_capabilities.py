@@ -25,6 +25,7 @@ from swing_trading_assistant.execution.paper_exit import (
     _entry_metrics,
     _observation_codes,
     _time_exit_due,
+    last_full_trade_observation,
 )
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
 from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
@@ -122,12 +123,14 @@ def broker_protection_observation(
     """Observe exact broker orders independently of source quote/trade freshness."""
     snapshot, current, plan = facts.broker_snapshot, work.exit, work.plan
     observed = snapshot.observed_at
+    last_full = last_full_trade_observation(current)
     times = (now, observed, facts.collection_started_at, facts.broker_clock_at,
-             facts.events_valid_until, facts.session_close_at, current.last_observed_at)
+             facts.events_valid_until, facts.session_close_at, current.last_observed_at, last_full)
     if any(t is None or t.tzinfo is None or t.utcoffset() is None for t in times):
         diagnostics.reporting_rejection("PROOF_TIME_INVALID", plan.symbol)
         return None
     assert current.last_observed_at is not None
+    assert last_full is not None
     elapsed = (observed - facts.collection_started_at).total_seconds()
     if (
         not 0 <= elapsed <= 5 or not math.isfinite(facts.collection_seconds)
@@ -220,7 +223,7 @@ def broker_protection_observation(
             plan.symbol, current.phase.value, observed.isoformat(),
             canonical_hash({"symbol": plan.symbol, "quantity": quantity,
                             "orders": tuple(o.as_snapshot() for o in orders)}),
-            current.last_observed_at.isoformat(), current.last_observed_at.isoformat(),
+            last_full.isoformat(), last_full.isoformat(),
             (action, "TRADE_THRESHOLD_HISTORY"),
         ), plan.decision_hash, current, quantity, orders, deadline,
         _deadline_sources(deadline, facts.events_valid_until, facts.session_close_at,
@@ -308,7 +311,7 @@ def protection_observation(
         or not o.observed_at < min(facts.events_valid_until, facts.session_close_at)
         or not all(p.is_finite() and p > 0 for p in (facts.bid, facts.ask))
         or not stop < facts.bid < facts.ask
-        or o.last_trade <= stop
+        or o.last_trade is None or o.last_trade <= stop
         or (facts.ask - facts.bid) / ((facts.ask + facts.bid) / 2) > Decimal("0.0025")
     ):
         diagnostics.reporting_rejection("PROOF_PRICE_INVALID", work.plan.symbol)
@@ -333,7 +336,10 @@ def protection_observation(
         return None
     action = ("TARGET_EVALUATION" if current.phase is PaperExitPhase.INITIAL_PROTECTION
               else "RUNNER_STOP_EVALUATION")
-    last_full = current.last_observed_at if limited else o.observed_at
+    last_full = last_full_trade_observation(current) if limited else o.observed_at
+    if last_full is None:
+        diagnostics.reporting_rejection("PROOF_FULL_UNAVAILABLE", work.plan.symbol)
+        return None
     deadline = min(facts.events_valid_until, facts.session_close_at)
     if o.holding_day == 10:
         cutoff = o.observed_at.astimezone(ZoneInfo("America/New_York")).replace(
@@ -349,7 +355,7 @@ def protection_observation(
                 "orders": tuple(order.as_snapshot() for order in orders),
             }),
             last_full_observed_at=last_full.isoformat(),
-            missing_observation_since=current.last_observed_at.isoformat() if limited else None,
+            missing_observation_since=last_full.isoformat() if limited else None,
             unavailable_actions=(action, "TRADE_THRESHOLD_HISTORY") if limited else (),
         ),
         plan_decision_hash=work.plan.decision_hash,

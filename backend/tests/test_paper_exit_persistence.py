@@ -221,6 +221,37 @@ def test_exit_snapshot_round_trips_with_hash_verification() -> None:
     assert hydrated == exit
 
 
+def test_legacy_exit_hash_is_unchanged_and_v1_reader_preserves_separate_clock() -> None:
+    from swing_trading_assistant.execution.paper_exit import last_full_trade_observation
+
+    plan = _plan()
+    legacy = replace(new_paper_exit(plan), last_observed_at=NOW)
+    snapshot = _exit_snapshot(legacy)
+    assert "observation_evidence_version" not in snapshot
+    assert "last_full_trade_observed_at" not in snapshot
+    hydrated = _hydrate_exit(snapshot, canonical_hash(snapshot), plan)
+    assert _exit_snapshot(hydrated) == snapshot
+    assert last_full_trade_observation(hydrated) == NOW
+    versioned = replace(legacy, observation_evidence_version=1,
+                        last_full_trade_observed_at=None)
+    raw = _exit_snapshot(versioned)
+    hydrated_v1 = _hydrate_exit(raw, canonical_hash(raw), plan)
+    assert hydrated_v1 == versioned
+    assert last_full_trade_observation(hydrated_v1) is None
+    versioned = replace(versioned, last_full_trade_observed_at=NOW)
+    raw = _exit_snapshot(versioned)
+    assert _hydrate_exit(raw, canonical_hash(raw), plan) == versioned
+
+
+@pytest.mark.parametrize("version", [True, False, 0, 2, "1"])
+def test_versioned_exit_reader_rejects_unknown_or_coerced_versions(version) -> None:
+    plan = _plan()
+    raw = _exit_snapshot(new_paper_exit(plan))
+    raw.update(observation_evidence_version=version, last_full_trade_observed_at=None)
+    with pytest.raises(PersistenceConflict):
+        _hydrate_exit(raw, canonical_hash(raw), plan)
+
+
 def test_corrupt_exit_snapshot_fails_closed() -> None:
     plan = _plan()
     snapshot = _exit_snapshot(new_paper_exit(plan))

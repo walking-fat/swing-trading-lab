@@ -319,3 +319,30 @@ promotion, or broker authority.
 submission adapter exists. OpenAI output is an untrusted explanatory artifact.
 It cannot create a signal, change prices or sizing, submit an order, or promote
 a strategy version.
+
+
+## Preserve effective configuration during component releases
+
+The checked-in `compose.cloud-paper.yaml` is a configurable template, not an
+export of the running host's configuration. Derive bounded production edits from
+the retained current cloud Compose file, changing only reviewed settings. Do not
+replace it with a locally rendered template. Before stopping a worker, resolve
+Compose against the actual cloud project and merge its environment with the
+pinned candidate image environment. Require exact equality to the previous
+container environment plus the explicitly approved changes; compare credentials
+in memory and retain only hashes or nonsecret differing key names/boolean values.
+
+The September23 B2 rollout initially detected `CANCELLATION_STUDY_ENABLED=false`
+from the template instead of the cloud's existing `true`. Its reviewed fallback
+restored C2 worker while retaining schema0035 and compatible API/UI. The bounded
+resume preserves the cloud value and adds only
+`ACTION_SPECIFIC_EXIT_EVIDENCE_ENABLED=true` to the worker. This does not authorize
+changing generic defaults or planner configuration. Worker Live remains false;
+Paper submission and provider connectivity retain their existing true values.
+API/UI retain their disabled execution authority.
+
+Schema0035 is forward-only. Disabling new action-specific admissions does not
+make existing versioned recovery chains readable by old workers. Keep compatible
+API/UI readers. Old-worker fallback requires a safely quiescent writer plus
+zero new-format history; otherwise use the reviewed compatible containment or
+forward-repair path. Never downgrade the database or delete evidence to roll back.

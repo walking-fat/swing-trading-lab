@@ -60,6 +60,18 @@ def _degraded(work, *, at=NOW):
     )
 
 
+@pytest.mark.parametrize("full_age", [30, 61, None])
+def test_v1_broker_observation_cannot_renew_full_trade_grace(full_age):
+    work = _stable_exit_work(_plan())
+    current = replace(work.exit, observation_evidence_version=1,
+                      last_observed_at=NOW - timedelta(seconds=1),
+                      last_full_trade_observed_at=(None if full_age is None else
+                                                  NOW - timedelta(seconds=full_age)))
+    work = replace(work, previous_exit=current, transition=PaperExitTransition(current))
+    deadline, _ = _degraded_exit_assessment(work, _degraded(work), NOW)
+    assert (deadline is not None) is (full_age == 30)
+
+
 @pytest.mark.parametrize('failure', [
     None, 'stop', 'quantity', 'emergency', 'event', 'day11', 'entry_working',
     'triggered', 'phase', 'pending', 'discrepancy', 'wrong_fills', 'quote_stale',
