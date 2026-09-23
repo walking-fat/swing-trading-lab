@@ -384,6 +384,9 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert instructions == BOUNDARY_INSTRUCTIONS
     assert "never compare a current_signal_session detail count" in instructions
     assert "lifetime_snapshot total" in instructions
+    assert "signal-origin cohort, NOT an execution-date or market-day" in instructions
+    assert "Zero cohort fills does not mean no trades occurred today" in instructions
+    assert "Do not infer\ndaily execution totals" in instructions
     assert "published_plans as the complete plan list" in instructions
     assert "paper_performance as deterministic arithmetic" in instructions
     assert "decision_diagnostics is the immutable feature snapshot" in instructions
@@ -395,7 +398,7 @@ def test_openai_advisor_uses_strict_no_tool_response_and_validates_identity() ->
     assert "EARLY_DIAGNOSTIC_REPLAY" in instructions
     assert "non-promotable Challenger replay" in instructions
     assert "Execution starvation is NOT_ASSESSABLE" in instructions
-    assert PROMPT_VERSION == "daily-paper-evidence-v12"
+    assert PROMPT_VERSION == "daily-paper-evidence-v13"
     assert "Capability is not proof" in instructions
     assert report.response_id == "resp_advisor"
     assert report.sample_sufficient_for_strategy_change is False

@@ -381,9 +381,11 @@ def test_missing_owner_artifact_suppresses_model_actions_but_keeps_facts() -> No
     assert "DECISION" in body
     assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert (
-        "Evaluations: 100 total; accepted=4, capacity-skipped=1, quarantined=0, rejected=95."
+        "Signal-cohort evaluations: 100 total; accepted=4, capacity-skipped=1, "
+        "quarantined=0, rejected=95."
     ) in body
-    assert "Paper lifecycle: plans=4, entry intents=0, fills=0, closed trades=0." in body
+    assert "Signal-cohort lifecycle (2042-01-02): plans=4, entry intents=0, fills=0" in body
+    assert "Zero cohort fills does not mean no trading today" in body
     for injected in (
         "MODEL_EXEC_BUY",
         "MODEL_ACTIVITY_SELL",
@@ -516,6 +518,8 @@ def test_advisor_email_uses_deterministic_ranked_manual_recommendations() -> Non
     subject, body = render_advisor_email(row)
 
     assert subject == "[Swing Paper] Daily brief — 2042-01-02"
+    assert "not trades executed that day" in body
+    assert body.index("Signal-cohort activity") < body.index("AI CONTEXT")
     assert "PAPER LIFECYCLE REFERENCES — NOT REAL-ACCOUNT INSTRUCTIONS" in body
     assert "Deterministic Paper evidence produced 2 ranked manual-review items" in body
     assert "SELL 1, BUY 1" in body
@@ -623,9 +627,11 @@ def test_advisor_email_downgrades_actionable_items_after_snapshot_expiry() -> No
     assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert "Current Paper evidence could not verify" in body
     assert (
-        "Evaluations: 100 total; accepted=4, capacity-skipped=1, quarantined=0, rejected=95."
+        "Signal-cohort evaluations: 100 total; accepted=4, capacity-skipped=1, "
+        "quarantined=0, rejected=95."
     ) in body
-    assert "Paper lifecycle: plans=4, entry intents=0, fills=0, closed trades=0." in body
+    assert "Signal-cohort lifecycle (2042-01-02): plans=4, entry intents=0, fills=0" in body
+    assert "Zero cohort fills does not mean no trading today" in body
 
 
 def test_invalid_owner_artifact_never_falls_back_to_actionable_legacy_digest() -> None:
@@ -651,7 +657,8 @@ def test_invalid_owner_artifact_never_falls_back_to_actionable_legacy_digest() -
     assert "RECOMMENDATIONS UNAVAILABLE" in body
     assert "BUY" not in body
     assert "MODEL_ONLY" not in body
-    assert "Evaluations:" not in body
+    assert "Signal-cohort evaluations:" not in body
+    assert "not trades executed that day" in body
 
 
 def test_unverified_empty_snapshot_keeps_non_actionable_paper_evidence() -> None:
@@ -696,8 +703,8 @@ def test_unverified_empty_snapshot_keeps_non_actionable_paper_evidence() -> None
     _, body = render_advisor_email(row)
 
     assert "RECOMMENDATIONS UNAVAILABLE" in body
-    assert "Evaluations: 100 total" in body
-    assert "Open Paper positions: 0." in body
+    assert "Signal-cohort evaluations: 100 total" in body
+    assert "Open Paper positions (portfolio snapshot): 0." in body
     assert "MODEL_EMPTY" not in body
 
 

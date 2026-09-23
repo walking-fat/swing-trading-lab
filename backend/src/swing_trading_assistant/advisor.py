@@ -53,7 +53,7 @@ from swing_trading_assistant.recommendations import (
     parse_recommendation_snapshot,
 )
 
-PROMPT_VERSION = "daily-paper-evidence-v12"
+PROMPT_VERSION = "daily-paper-evidence-v13"
 REPORT_SCHEMA_VERSION = "1.1"
 MINIMUM_CLOSED_PAPER_TRADES = 30
 MAX_REJECTED_FOCUS_CANDIDATES = 6
@@ -234,6 +234,14 @@ promotion or signal-starvation credit even when selected members have usable pla
 Evidence scopes are explicit: never compare a current_signal_session detail count
 with a lifetime_snapshot total or describe that difference as missing data. Treat
 published_plans as the complete plan list for the current signal session. Treat
+current_signal_session as a signal-origin cohort, NOT an execution-date or market-day
+activity window. Its entries, fills and closed trades belong to plans originating
+from that signal date and strategy version, regardless of when they execute.
+Zero cohort fills does not mean no trades occurred today: older signal cohorts may
+have entries, reductions or exits today. Label these counts "signal-cohort activity";
+never call them "today's trades" or "current-session trading activity". Do not infer
+daily execution totals from cohort counts, lifetime totals or their difference.
+Open Paper positions are a portfolio snapshot, not a signal-cohort activity count. Treat
 paper_performance as deterministic arithmetic over immutable Paper fills: report
 it exactly, never recalculate it, and never treat a closed lifecycle without a
 complete reconciled trade as performance evidence. In each notable evaluation,

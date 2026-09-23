@@ -43,6 +43,11 @@ CLAIM_TTL = timedelta(minutes=10)
 MAX_BODY_CHARACTERS = 24_000
 MAX_ADVISOR_EMAIL_CHARACTERS = 4_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
+SIGNAL_COHORT_SCOPE_NOTICE = (
+    "Signal-cohort activity covers plans originating on the signal date, not trades "
+    "executed that day. Zero cohort fills does not mean no trading today; older plans "
+    "may execute today."
+)
 STALE_RECOMMENDATION_WARNING = (
     "Current Paper evidence could not verify this recommendation snapshot. "
     "Do not take any real-account action from this email; wait for a fresh, "
@@ -813,6 +818,7 @@ def _render_paper_advisor_email(
         decision = _bounded_text(report.get("executive_summary"), 700)
     lines = [
         f"Swing Trading Assistant — daily Paper brief ({signal_session})",
+        SIGNAL_COHORT_SCOPE_NOTICE,
         "",
         "DECISION",
         decision,
@@ -1026,12 +1032,13 @@ def _validated_notification_facts(
 def _format_notification_facts(facts: DailyNotificationFacts) -> tuple[str, ...]:
     statuses = facts.candidate_status_counts
     return (
-        f"Evaluations: {facts.evaluations} total; accepted={statuses.ACCEPTED}, "
+        f"Signal-cohort evaluations: {facts.evaluations} total; accepted={statuses.ACCEPTED}, "
         f"capacity-skipped={statuses.CAPACITY_SKIPPED}, "
         f"quarantined={statuses.QUARANTINED}, rejected={statuses.REJECTED}.",
-        f"Paper lifecycle: plans={facts.plans}, entry intents={facts.entries}, "
+        f"Signal-cohort lifecycle ({facts.signal_session.isoformat()}): "
+        f"plans={facts.plans}, entry intents={facts.entries}, "
         f"fills={facts.fills}, closed trades={facts.closed_trades}.",
-        f"Open Paper positions: {facts.open_paper_positions}.",
+        f"Open Paper positions (portfolio snapshot): {facts.open_paper_positions}.",
     )
 
 
@@ -1042,6 +1049,7 @@ def _render_minimal_unavailable_card(
     body = "\n".join(
         (
             f"Swing Trading Assistant — daily Paper brief ({signal_session})",
+            SIGNAL_COHORT_SCOPE_NOTICE,
             "",
             "RECOMMENDATIONS UNAVAILABLE",
             STALE_RECOMMENDATION_WARNING,
