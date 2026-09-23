@@ -216,7 +216,15 @@ and the monitor sends a transition-deduplicated P2 warning, never full recovery.
 Any actual failed gate or missing/malformed proof remains P1. Downgrading an
 existing critical incident requires five gap-aware noncritical minutes; full
 recovery independently requires five fully current minutes. SMTP failures retain
-retryable incident state. Explicit warning exits zero; pending critical incidents
+retryable incident state. Host authentication failures and server disconnects persist
+a 15-minute delivery cooldown; minute health observations and recovery tracking
+continue. Changed incidents cannot bypass the cooldown. Failed or deferred delivery
+does not advance the last successful notification time or acknowledge recovery.
+Successful delivery clears the deadline. Normal failed attempts expose only an
+allowlisted exception class, numeric SMTP reply code and leading enhanced status;
+never log server reply text, addresses or credentials. The application notifier
+retains its existing per-message backoff and durable backlog. A disconnect alone
+does not prove invalid credentials. Explicit warning exits zero; pending critical incidents
 and notification failures exit nonzero. Diagnostics never grant this classification.
 It deliberately runs outside Compose so PostgreSQL or the
 notifier can fail without suppressing the alert. Its sanitized root-only state
