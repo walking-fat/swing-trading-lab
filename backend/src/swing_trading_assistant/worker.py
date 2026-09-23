@@ -44,6 +44,7 @@ from swing_trading_assistant.execution.paper_exit import (
     _time_exit_due,
     initial_protection_pending,
     initial_protection_quarantine,
+    last_full_trade_observation,
 )
 from swing_trading_assistant.exit_capabilities import (
     BrokerProtectionFacts,
@@ -1596,7 +1597,7 @@ def _degraded_exit_assessment(
     with diagnostics.collection(work.plan.symbol):
         diagnostics.stage("degraded_exit")
         result = _degraded_exit_assessment_impl(work, facts, now)
-        diagnostics.degraded_metrics(facts, work.exit.last_observed_at)
+        diagnostics.degraded_metrics(facts, last_full_trade_observation(work.exit))
         diagnostics.event("DEGRADATION_REJECTED" if result[1] else "DEGRADATION_ACCEPTED")
     return result
 
@@ -1606,13 +1607,14 @@ def _degraded_exit_assessment_impl(
 ) -> tuple[datetime | None, tuple[str, ...]]:
     """PS-069: bounded Paper-only exception; no stale-price exit authority."""
     o, snapshot, exit, plan = facts.observation, facts.broker_snapshot, work.exit, work.plan
+    last_full = last_full_trade_observation(exit)
     invalid = (None, ("PROTECTED_EXIT_DEGRADATION_INVALID",))
     # Preserve every ordinary observation invariant except the two explicit
     # stale-market flags. Future/invalid trades are rejected separately below.
     if set(_observation_codes(exit, plan, o)) != {"MARKET_SNAPSHOT_STALE", "LAST_TRADE_STALE"}:
         diagnostics.event("DEGRADATION_OBSERVATION_INVALID")
         return invalid
-    if exit.last_observed_at is None or not o.entry_fills:
+    if exit.last_observed_at is None or last_full is None or not o.entry_fills:
         diagnostics.event("DEGRADATION_STATE_INVALID")
         return invalid
     actual, risk, target = _entry_metrics(plan, o.entry_fills)
@@ -1624,6 +1626,8 @@ def _degraded_exit_assessment_impl(
         actual_entry=actual, initial_risk=risk, first_target=target,
         previous_confirmed_stop=plan.initial_stop,
         last_broker_position_quantity=quantity, last_observed_at=exit.last_observed_at,
+        observation_evidence_version=exit.observation_evidence_version,
+        last_full_trade_observed_at=exit.last_full_trade_observed_at,
     )
     if (
         plan.portfolio != "CHAMPION_PAPER" or exit != canonical or target is None
@@ -1676,7 +1680,7 @@ def _degraded_exit_assessment_impl(
         diagnostics.event("DEGRADATION_BROKER_INVALID")
         return invalid
     timestamps = (facts.quote_at, facts.facts_started_at, facts.events_valid_until,
-                  facts.session_close_at, exit.last_observed_at)
+                  facts.session_close_at, last_full)
     if any(t.tzinfo is None or t.utcoffset() is None for t in timestamps):
         diagnostics.event("DEGRADATION_TIME_INVALID")
         return invalid
@@ -1685,7 +1689,7 @@ def _degraded_exit_assessment_impl(
         or not timedelta(0) <= o.observed_at - facts.facts_started_at <= MAX_EXIT_FACT_AGE
         or not timedelta(0) <= o.observed_at - facts.quote_at <= MAX_EXIT_FACT_AGE
         or not MAX_EXIT_FACT_AGE < o.observed_at - o.last_trade_at <= timedelta(seconds=60)
-        or not timedelta(0) < o.observed_at - exit.last_observed_at <= timedelta(seconds=60)
+        or not timedelta(0) < o.observed_at - last_full <= timedelta(seconds=60)
         or not all(p.is_finite() and p > 0 for p in (facts.bid, facts.ask))
         or not plan.initial_stop < facts.bid < facts.ask < target
         or not plan.initial_stop < o.last_trade < target
@@ -1701,7 +1705,7 @@ def _degraded_exit_assessment_impl(
         facts.quote_at + MAX_EXIT_FACT_AGE,
         facts.facts_started_at + MAX_EXIT_FACT_AGE,
         o.last_trade_at + timedelta(seconds=60),
-        exit.last_observed_at + timedelta(seconds=60),
+        last_full + timedelta(seconds=60),
         facts.events_valid_until, facts.session_close_at,
         time_boundary if o.holding_day == 10 else facts.session_close_at,
     )

@@ -139,6 +139,15 @@ class PaperExit:
     last_broker_position_quantity: int | None = None
     last_observed_at: datetime | None = None
     discrepancy_codes: tuple[str, ...] = ()
+    observation_evidence_version: int = 0
+    last_full_trade_observed_at: datetime | None = None
+
+
+def last_full_trade_observation(exit: PaperExit) -> datetime | None:
+    """Legacy snapshots had one clock; v1 must never infer trade freshness from broker work."""
+    if exit.observation_evidence_version == 0:
+        return exit.last_observed_at
+    return exit.last_full_trade_observed_at
 
 
 @dataclass(frozen=True, slots=True)

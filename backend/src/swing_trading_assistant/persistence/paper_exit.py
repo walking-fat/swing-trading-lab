@@ -1283,7 +1283,13 @@ def _dispatches_for_event(
 
 
 def _exit_snapshot(exit: PaperExit) -> dict[str, object]:
-    return {str(key): value for key, value in asdict(exit).items()}
+    snapshot = {str(key): value for key, value in asdict(exit).items()}
+    if exit.observation_evidence_version == 0:
+        # Preserve byte-for-byte canonical legacy commitments. Reader support
+        # ships before any v1 producer; old history is never rewritten.
+        snapshot.pop("observation_evidence_version")
+        snapshot.pop("last_full_trade_observed_at")
+    return snapshot
 
 
 def _command_snapshot(command: PaperExitCommand) -> dict[str, object]:
@@ -1320,7 +1326,8 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
         "last_observed_at",
         "discrepancy_codes",
     }
-    if set(raw) != required:
+    versioned = {"observation_evidence_version", "last_full_trade_observed_at"}
+    if set(raw) not in (required, required | versioned):
         raise PersistenceConflict("Stored Paper exit snapshot fields are invalid.")
     try:
         fill_rows = raw["frozen_entry_fills"]
@@ -1333,6 +1340,11 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
         ):
             raise ValueError("invalid discrepancy codes")
         last_observed_at = _optional_datetime(raw["last_observed_at"])
+        evidence_version = raw.get("observation_evidence_version", 0)
+        if type(evidence_version) is not int or (
+            evidence_version != (1 if versioned <= set(raw) else 0)
+        ):
+            raise ValueError("invalid observation evidence version")
         pending_kind = (
             PaperExitCommandKind(str(raw["pending_full_exit_kind"]))
             if raw["pending_full_exit_kind"] is not None
@@ -1360,6 +1372,8 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
             last_broker_position_quantity=_optional_int(raw["last_broker_position_quantity"]),
             last_observed_at=last_observed_at,
             discrepancy_codes=tuple(codes),
+            observation_evidence_version=evidence_version,
+            last_full_trade_observed_at=_optional_datetime(raw.get("last_full_trade_observed_at")),
         )
     except (TypeError, ValueError) as error:
         raise PersistenceConflict("Stored Paper exit snapshot is invalid.") from error
@@ -1826,6 +1840,13 @@ def _validate_exit_transition(
         initial_protection_recovery_transition(previous, plan, transition)
     ):
         raise PersistenceConflict("Paper exit phase transition is invalid.")
+    if transition.exit.observation_evidence_version < previous.observation_evidence_version:
+        raise PersistenceConflict("Paper exit evidence version cannot move backwards.")
+    if previous.last_full_trade_observed_at is not None and (
+        transition.exit.last_full_trade_observed_at is None
+        or transition.exit.last_full_trade_observed_at < previous.last_full_trade_observed_at
+    ):
+        raise PersistenceConflict("Paper exit full-trade clock cannot move backwards.")
     if (
         previous.frozen_entry_fills
         and transition.exit.frozen_entry_fills != previous.frozen_entry_fills
@@ -1881,6 +1902,16 @@ def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
         raise PersistenceConflict("Paper exit identity does not match the Trade Plan.")
     if exit.last_observed_at is not None:
         _aware(exit.last_observed_at, "last_observed_at")
+    if (type(exit.observation_evidence_version) is not int
+            or exit.observation_evidence_version not in (0, 1)
+            or (exit.observation_evidence_version == 0
+                and exit.last_full_trade_observed_at is not None)):
+        raise PersistenceConflict("Paper exit evidence version is invalid.")
+    if exit.last_full_trade_observed_at is not None:
+        _aware(exit.last_full_trade_observed_at, "last_full_trade_observed_at")
+        if (exit.last_observed_at is None
+                or exit.last_full_trade_observed_at > exit.last_observed_at):
+            raise PersistenceConflict("Paper exit full-trade clock exceeds observation clock.")
     if any(not code or not isinstance(code, str) for code in exit.discrepancy_codes):
         raise PersistenceConflict("Paper exit discrepancy codes are invalid.")
     fills = exit.frozen_entry_fills
