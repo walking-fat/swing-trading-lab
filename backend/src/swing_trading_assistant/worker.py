@@ -1589,6 +1589,7 @@ def _run_exit_supervision(
             and _exit_application_is_stable(applied)
         ):
             # Broker/runner work is not full trade-dependent entry evidence.
+            statuses[-1] = "DATA_LIMITED"
             all_stable = False
             codes.append("PROTECTED_DATA_LIMITED")
             if (
