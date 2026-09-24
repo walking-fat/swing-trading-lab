@@ -156,6 +156,11 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
     _assert_postgres_filled_entry_reconciliation(
         database_factory, claimable.paper_trade_plan, portfolio_id, now
     )
+    from test_portfolio_commitment_versions_postgres import assert_versioned_commitment
+
+    assert_versioned_commitment(
+        database_factory, connection, claimable.paper_trade_plan, portfolio_id, now
+    )
 
 
 def _assert_postgres_filled_entry_reconciliation(factory, plan, portfolio_id, now):
