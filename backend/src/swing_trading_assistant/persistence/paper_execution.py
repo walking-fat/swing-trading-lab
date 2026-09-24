@@ -2821,6 +2821,8 @@ def _portfolio_commitment_from_session(
     session: Session, *, portfolio_id: uuid.UUID
 ) -> PortfolioCommitment:
     """Verify the latest immutable exit state for every active Champion plan."""
+    from swing_trading_assistant.persistence.paper_exit import _hydrate_exit
+
     codes: list[str] = []
     portfolio = (
         session.execute(
@@ -2853,29 +2855,6 @@ def _portfolio_commitment_from_session(
     maximum_notional = Decimal("0")
     evidence: list[dict[str, object]] = []
     policy_evidence: list[PortfolioPolicyEvidence] = []
-    required_exit_fields = {
-        "setup_key",
-        "plan_decision_hash",
-        "symbol",
-        "entry_client_order_id",
-        "phase",
-        "frozen_entry_fills",
-        "frozen_entry_quantity",
-        "frozen_entry_notional",
-        "actual_entry",
-        "initial_risk",
-        "first_target",
-        "first_reduction_quantity",
-        "first_reduction_filled_quantity",
-        "previous_confirmed_stop",
-        "pending_runner_stop",
-        "pending_command_id",
-        "pending_full_exit_kind",
-        "pending_full_exit_quantity",
-        "last_broker_position_quantity",
-        "last_observed_at",
-        "discrepancy_codes",
-    }
     for row in rows:
         try:
             plan = _hydrate_paper_trade_plan(row)
@@ -2900,7 +2879,6 @@ def _portfolio_commitment_from_session(
                     plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
                     or str(row["state"]) != "ACTIVE"
                     or not isinstance(exit_snapshot, dict)
-                    or set(exit_snapshot) != required_exit_fields
                     or canonical_hash(exit_snapshot) != str(row["exit_hash"])
                     or str(exit_snapshot["plan_decision_hash"]) != plan.decision_hash
                     or str(exit_snapshot["symbol"]) != plan.symbol
@@ -2909,6 +2887,8 @@ def _portfolio_commitment_from_session(
                     or int(row["exit_event_version"]) <= 0
                 ):
                     raise ValueError("active plan or exit snapshot does not verify")
+                # Share the journal's strict legacy/versioned schema and state validation.
+                _hydrate_exit(exit_snapshot, str(row["exit_hash"]), plan)
                 quantity_raw = exit_snapshot["last_broker_position_quantity"]
                 observed_raw = exit_snapshot["last_observed_at"]
                 if quantity_raw is None or observed_raw is None:
