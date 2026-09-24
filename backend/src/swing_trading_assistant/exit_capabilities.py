@@ -242,7 +242,8 @@ def protection_observation(
         if proof is None:
             return None
         if limited:
-            return proof
+            # Bind the post-apply lifecycle without renewing market-evidence clocks.
+            return replace(proof, expected_exit=expected_exit or current)
         if _observation_codes(current, work.plan, o):
             diagnostics.reporting_rejection("PROOF_OBSERVATION_INVALID", work.plan.symbol)
             return None
