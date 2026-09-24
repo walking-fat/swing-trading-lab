@@ -25,7 +25,8 @@ from swing_trading_assistant.persistence.paper_execution import canonical_hash
     None, "position_hash", "position_quantity", "original_quantity", "original_missing",
     "original_extra", "original_nan", "original_infinity", "original_invalid",
     "original_not_mapping", "new_snapshot", "changed_order", "incomplete_orders",
-    "changed_exit", "pending_command", "pending_dispatch", "emergency", "checkpoint",
+    "changed_exit", "changed_exit_state", "pending_command", "pending_dispatch", "emergency",
+    "checkpoint",
 ])
 def test_current_cycle_reporting_check_rejects_contradictions(monkeypatch, failure):
     engine = create_engine(os.environ["DATABASE_URL"])
@@ -43,7 +44,8 @@ def test_current_cycle_reporting_check_rejects_contradictions(monkeypatch, failu
         "positions_are_complete": True, "positions": original,
     })
     expected = SimpleNamespace(
-        exit=proof.expected_exit,
+        exit=replace(proof.expected_exit, last_observed_at=NOW)
+        if failure == "changed_exit_state" else proof.expected_exit,
         transition=SimpleNamespace(commands=(object(),) if failure == "pending_command" else ()),
         dispatches=(object(),) if failure == "pending_dispatch" else (), plan=work.plan,
     )
@@ -153,6 +155,7 @@ def test_current_cycle_reporting_check_rejects_contradictions(monkeypatch, failu
                 "changed_order": "VERIFY_ORDERS_MISMATCH",
                 "incomplete_orders": "VERIFY_ORDERS_MISMATCH",
                 "changed_exit": "VERIFY_LIFECYCLE_CHANGED",
+                "changed_exit_state": "VERIFY_LIFECYCLE_CHANGED",
                 "pending_command": "VERIFY_LIFECYCLE_CHANGED",
                 "pending_dispatch": "VERIFY_LIFECYCLE_CHANGED",
                 "emergency": "VERIFY_EMERGENCY_UNCLEAR",
