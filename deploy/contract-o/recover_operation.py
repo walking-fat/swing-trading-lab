@@ -43,9 +43,9 @@ def ensure_forward(h, op, original, spec, frozen, observed, backup):
         if current['State']['Running']:
             h.stop_idle(original,current['Id'],h.env(current)['EXECUTION_DIAGNOSTICS_REVISION'],backup,'recovery-prestop')
         else:assert current['State']['Pid']==0
-    proof=json.loads(sidecar(h,spec,(original/'broker_check.py').read_text()))
+    proof=json.loads(sidecar(h,spec,(original/'recovery_broker_check.py').read_text()))
     assert proof['regular_session_closed']
-    guard=json.loads(sidecar(h,spec,(original/'exposure_check.py').read_text(),json.dumps(proof)))
+    guard=json.loads(sidecar(h,spec,(original/'recovery_exposure_check.py').read_text(),json.dumps(proof)))
     assert guard['status']=='PASS'
     for role in ('advisor','notifier'):
         record=observed['containers'].get('swing-trading-assistant-'+role+'-1',{'missing':True})

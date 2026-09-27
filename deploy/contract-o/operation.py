@@ -133,7 +133,18 @@ def validate_backup(h, backup, spec):
             '--read-only','--tmpfs','/tmp','--memory','256m',
             '-e','DATABASE_URL=postgresql+psycopg://swing_ui_reader@127.0.0.1:5432/swing',
             spec['roles']['ui']['image'],'python','-B','scripts/check_ui_read_models.py'],timeout=60)
-        result['migration_rehearsal']='PASS'
+        # Real restored historical anchor: obtain fresh GET-only broker evidence,
+        # then exercise the recovery proof against the isolated database only.
+        anchor=h.run(['docker','exec',scratch,'psql','-X','-U','swing','-d','swing',
+            '-At','-c',"SELECT c.known_terminal_recent_orders_observed_after FROM paper_broker_checkpoints c JOIN portfolios p ON p.id=c.portfolio_id WHERE p.portfolio_key='CHAMPION_PAPER' ORDER BY c.recorded_at DESC,c.id DESC LIMIT 1"])
+        sidecar=runpy.run_path(str(backup/'bundle'/'recover_operation.py'))['sidecar']
+        broker_proof=sidecar(h,spec,(backup/'bundle'/'recovery_broker_check.py').read_text(),anchor)
+        result['aged_anchor_recovery_proof']=json.loads(h.run(['docker','run','--rm','-i',
+            '--network','container:'+scratch,'--read-only','--tmpfs','/tmp','--memory','256m',
+            '-e','DATABASE_URL=postgresql+psycopg://swing@127.0.0.1:5432/swing',
+            spec['roles']['worker']['image'],'python','-B','-',broker_proof],
+            stdin=(backup/'bundle'/'recovery_exposure_check.py').read_text(),timeout=30))
+        result['migration_rehearsal']='PASS' 
         result['isolated_restore']='PASS'
         save(backup/'backup-receipt.json',result)
     finally:

@@ -51,7 +51,7 @@ class RecoveryTests(unittest.TestCase):
     def simulate(self,partial):
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory).resolve();state=root/'state';state.mkdir();(state/'runs').mkdir();(state/'mutex').touch()
-            original=root/'original';original.mkdir();(original/'broker_check.py').write_text('broker');(original/'exposure_check.py').write_text('exposure')
+            original=root/'original';original.mkdir();(original/'recovery_broker_check.py').write_text('broker');(original/'recovery_exposure_check.py').write_text('exposure')
             def failed_cutover():
                 self.schema='0036_owner_opportunities'
                 for role in ('worker','advisor','notifier'):self.items[name(role)]['State'].update(Running=False,Pid=0)

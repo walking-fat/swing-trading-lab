@@ -1,6 +1,6 @@
 """Prepare minimal image overlays from measured I inventories; no runtime mutation."""
 import hashlib,json,pathlib,shutil,subprocess,tarfile
-root=pathlib.Path.cwd();ev=root/'backups/contract-o';bundle=ev/'bundle-v2';bundle.mkdir(exist_ok=True)
+root=pathlib.Path.cwd();ev=root/'backups/contract-o';bundle=ev/'bundle-v3';bundle.mkdir(exist_ok=True)
 rev=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
 b=json.loads((ev/'baseline-intake.json').read_text());extra=json.loads((ev/'extra-baseline.json').read_text())
 for p in (root/'deploy/contract-o').glob('*.py'):shutil.copy2(p,bundle/p.name)
