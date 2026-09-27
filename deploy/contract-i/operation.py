@@ -104,11 +104,11 @@ def validate_backup(h, backup, spec):
         save(backup/'backup-receipt.json',result)
     finally:
         if started:
-            result=subprocess.run(['docker','rm','-f',scratch],capture_output=True,timeout=30)
-            assert result.returncode==0 or b'No such container' in result.stderr
+            cleanup=subprocess.run(['docker','rm','-f',scratch],capture_output=True,timeout=30)
+            assert cleanup.returncode==0 or b'No such container' in cleanup.stderr
         if created:
-            result=subprocess.run(['docker','volume','rm',volume],capture_output=True,timeout=30)
-            assert result.returncode==0 or b'no such volume' in result.stderr.lower()
+            cleanup=subprocess.run(['docker','volume','rm',volume],capture_output=True,timeout=30)
+            assert cleanup.returncode==0 or b'no such volume' in cleanup.stderr.lower()
     return result
 
 

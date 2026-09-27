@@ -1,5 +1,9 @@
 """Isolated negative tests for the release acceptance state machine."""
 import importlib.util
+import hashlib
+import json
+import subprocess
+from types import SimpleNamespace
 import tempfile
 import unittest
 from pathlib import Path
@@ -43,6 +47,34 @@ class AcceptanceTests(unittest.TestCase):
     def test_repeated_native_failure_has_bounded_exit(self):
         with self.assertRaisesRegex(RuntimeError,'five-minute'):
             self.window(set(range(0,660,150)))
+
+
+class BackupReceiptTests(unittest.TestCase):
+    def test_actual_restore_cleanup_returns_a_serializable_validated_receipt(self):
+        with tempfile.TemporaryDirectory() as directory:
+            backup=Path(directory)
+            def create_backup(*,directory):
+                directory.mkdir()
+                (directory/'fixture.dump').write_bytes(b'isolated archive fixture')
+                return {'status':'complete','expired_removed':0,'backup':'fixture.dump'}
+            commands=[]
+            def run(args,**kwargs):
+                commands.append(args)
+                return op.SCHEMA if 'psql' in args else ''
+            helper=SimpleNamespace(run=run,digest=lambda p:hashlib.sha256(p.read_bytes()).hexdigest())
+            with patch.object(op.runpy,'run_path',return_value={'create_backup':create_backup}),\
+                 patch.object(op.shutil,'disk_usage',return_value=SimpleNamespace(free=4*1024**3)),\
+                 patch.object(op.subprocess,'run',side_effect=lambda args,**kw:
+                     subprocess.CompletedProcess(args,0,stdout=b'',stderr=b'')) as processes:
+                receipt=op.validate_backup(helper,backup,{'revision':'fixture','postgres_image':'fixture'})
+            self.assertIsInstance(receipt,dict)
+            self.assertEqual(receipt,json.loads((backup/'backup-receipt.json').read_text()))
+            self.assertEqual(json.loads(json.dumps({'backup':receipt}))['backup']['isolated_restore'],'PASS')
+            cleanup=[call.args[0] for call in processes.call_args_list if call.args[0][1] in ('rm','volume')]
+            self.assertEqual(len(cleanup),2)
+            self.assertEqual(cleanup[0][:3],['docker','rm','-f'])
+            self.assertEqual(cleanup[1][:3],['docker','volume','rm'])
+            self.assertEqual(cleanup[1][-1],cleanup[0][-1]+'-data')
 
 
 if __name__=='__main__':unittest.main()
