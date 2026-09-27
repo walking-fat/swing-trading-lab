@@ -9,6 +9,7 @@ for name in ('Dockerfile','alembic.ini'):
 shutil.copy2(root/'backend/scripts/check_component_inventory.py',bundle/'check_component_inventory.py')
 shutil.copy2(ev/'baseline-intake.json',bundle/'baseline.json');shutil.copy2(ev/'extra-baseline.json',bundle/'extra-baseline.json')
 shutil.copy2(ev/'migration.sql',bundle/'migration.sql')
+shutil.copy2(root/'deploy/ui/reader-grants.sql',bundle/'reader-grants.sql')
 spec={'revision':rev,'schema':'0036_owner_opportunities','roles':{},'host_payload':{},'postgres_image':b['containers']['swing-trading-assistant-postgres-1']['image']}
 modules=['notifier.py','opportunities.py','owner_opportunities.py','readiness.py']
 scripts=['export_owner_feedback.py','import_owner_feedback.py']

@@ -59,6 +59,23 @@ def ui_compose():
             '-f',root+'compose.ui-ssh.yaml']
 
 
+
+def fixture_readiness(h,scratch,spec,revision):
+    result={}
+    for role,definition in spec['roles'].items():
+        result[role]={}
+        for kind in ('base_image','image'):
+            expected='ready' if (kind=='base_image')==(revision==BASE_SCHEMA) else 'migration_required'
+            code="from swing_trading_assistant.config import Settings; from swing_trading_assistant.readiness import check_database; import json; r=check_database(Settings.from_env()); print(json.dumps({'status':r.status,'revision':r.revision}))"
+            value=json.loads(h.run(['docker','run','--rm','--network','container:'+scratch,
+                '--read-only','--tmpfs','/tmp','--memory','256m',
+                '-e','DATABASE_URL=postgresql+psycopg://swing@127.0.0.1:5432/swing',
+                definition[kind],'python','-B','-c',code],timeout=30))
+            assert value=={'status':expected,'revision':revision},(role,kind,value)
+            result[role][kind]=value
+    return result
+
+
 def validate_backup(h, backup, spec):
     # Reuse the existing atomic backup code in an owned directory: no retention
     # deletion of historical backups. Restore only into a bounded isolated fixture.
@@ -101,11 +118,21 @@ def validate_backup(h, backup, spec):
         actual=h.run(['docker','exec',scratch,'psql','-X','-U','swing','-d','swing','-At','-c',
                       'BEGIN READ ONLY; SELECT version_num FROM alembic_version; COMMIT;'])
         assert BASE_SCHEMA in actual.splitlines()
+        result['readiness_before']=fixture_readiness(h,scratch,spec,BASE_SCHEMA)
         sql=(backup/'bundle'/'migration.sql').read_text()
         h.run(['docker','exec','-i',scratch,'psql','-X','-v','ON_ERROR_STOP=1',
                '-U','swing','-d','swing'],stdin=sql,timeout=60)
         assert h.run(['docker','exec',scratch,'psql','-X','-U','swing','-d','swing',
                       '-At','-c','SELECT version_num FROM alembic_version'])==SCHEMA
+        result['readiness_after']=fixture_readiness(h,scratch,spec,SCHEMA)
+        # Restore omits production credentials/ACLs; recreate the reviewed least-privilege reader.
+        grants=(backup/'bundle'/'reader-grants.sql').read_text()
+        h.run(['docker','exec','-i',scratch,'psql','-X','-v','ON_ERROR_STOP=1',
+               '-U','swing','-d','swing'],stdin='CREATE ROLE swing_ui_reader LOGIN;\n'+grants)
+        result['ui_read_models']=h.run(['docker','run','--rm','--network','container:'+scratch,
+            '--read-only','--tmpfs','/tmp','--memory','256m',
+            '-e','DATABASE_URL=postgresql+psycopg://swing_ui_reader@127.0.0.1:5432/swing',
+            spec['roles']['ui']['image'],'python','-B','scripts/check_ui_read_models.py'],timeout=60)
         result['migration_rehearsal']='PASS'
         result['isolated_restore']='PASS'
         save(backup/'backup-receipt.json',result)
@@ -207,8 +234,8 @@ def run(bundle):
         stopped.append('advisor');stop_role_idle(h,before['advisor'],'advisor')
         stopped.append('notifier');stop_role_idle(h,before['notifier'],'notifier')
         paused=True;h.stop_monitor()
-        proof=h.stop_idle(bundle,before['worker']['Id'],frozen['roles']['worker']['diagnostic_revision'],backup,'prestop')
         stopped.append('worker')
+        proof=h.stop_idle(bundle,before['worker']['Id'],frozen['roles']['worker']['diagnostic_revision'],backup,'prestop')
         h.run(['docker','exec','-i','swing-trading-assistant-postgres-1','psql','-X',
                '-v','ON_ERROR_STOP=1','-U','swing','-d','swing'],
               stdin=(bundle/'migration.sql').read_text(),timeout=60)
