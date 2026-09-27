@@ -217,8 +217,10 @@ class PostgresTrialRepository:
 
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
+        self.wait_reasons: tuple[str, ...] = ()
 
     def next_input(self, *, evaluator_version: str) -> TrialInput | None:
+        self.wait_reasons = ()
         with self._factory() as session:
             has_candidate = session.execute(
                 text(
@@ -347,7 +349,17 @@ class PostgresTrialRepository:
                       ORDER BY activation.occurred_at DESC, activation.id DESC
                       LIMIT 1
                     )
-                    SELECT hypothesis.id, hypothesis.hypothesis_hash,
+                    SELECT
+                           (
+                        SELECT count(*) FROM audit_events failed
+                        WHERE failed.action = 'STRATEGY_TRIAL_EVALUATION_FAILED'
+                          AND failed.event_data->>'evaluator_version' = :evaluator_version
+                          AND failed.event_data->>'source_set_hash' = :source_set_hash
+                          AND failed.event_data->>'base_parameter_hash' =
+                                hypothesis.base_parameter_hash
+                          AND failed.event_data->'parameters' = hypothesis.hypothesis->'parameters'
+                      ) AS evaluation_failures,
+                           hypothesis.id, hypothesis.hypothesis_hash,
                            hypothesis.base_strategy_id,
                            hypothesis.base_strategy_version,
                            hypothesis.base_parameter_hash,
@@ -454,16 +466,7 @@ class PostgresTrialRepository:
                           AND current_hypothesis.hypothesis->'parameters' =
                                 hypothesis.hypothesis->'parameters'
                       )
-                      AND (
-                        SELECT count(*) FROM audit_events failed
-                        WHERE failed.action = 'STRATEGY_TRIAL_EVALUATION_FAILED'
-                          AND failed.event_data->>'evaluator_version' = :evaluator_version
-                          AND failed.event_data->>'source_set_hash' = :source_set_hash
-                          AND failed.event_data->>'base_parameter_hash' =
-                                hypothesis.base_parameter_hash
-                          AND failed.event_data->'parameters' = hypothesis.hypothesis->'parameters'
-                      ) < :maximum_failures
-                    ORDER BY
+                    ORDER BY evaluation_failures,
                       CASE WHEN EXISTS (
                         SELECT 1
                         FROM strategy_trials prior
@@ -487,13 +490,18 @@ class PostgresTrialRepository:
                         "evaluator_version": evaluator_version,
                         "data_cutoff": data_cutoff,
                         "source_set_hash": source_set_hash,
-                        "maximum_failures": MAXIMUM_EVALUATION_FAILURES_PER_SOURCE,
                     },
                 )
                 .mappings()
                 .one_or_none()
             )
             if row is None:
+                return None
+            if row["evaluation_failures"] >= MAXIMUM_EVALUATION_FAILURES_PER_SOURCE:
+                self.wait_reasons = (
+                    "TRIAL_EVALUATION_BUDGET_EXHAUSTED",
+                    "WAIT_FOR_NEW_REPLAY_SOURCE_OR_EVALUATOR_VERSION",
+                )
                 return None
             if (
                 row["base_strategy_id"] != replay_source.strategy_id
@@ -546,7 +554,7 @@ class PostgresTrialRepository:
                     "EARLY_DIAGNOSTIC_REPLAY",
                     "EXECUTION_DIAGNOSTIC_REPLAY",
                     "SIGNAL_STARVATION_REPLAY",
-            "BOUNDED_RESEARCH_REPLAY",
+                    "BOUNDED_RESEARCH_REPLAY",
                 ],
                 str(row["evidence_mode"]),
             ),
@@ -561,24 +569,29 @@ class PostgresTrialRepository:
         self, *, source: TrialInput, reason_code: str, occurred_at: datetime
     ) -> None:
         """Retain bounded, sanitized recovery evidence without modifying trial history."""
-        key = _hash_json({
-            "evaluator_version": EVALUATOR_VERSION,
-            "source_set_hash": source.source_set_hash,
-            "base_parameter_hash": source.base_parameter_hash,
-            "parameters": source.challenger_parameters.as_json_value(),
-        })
+        key = _hash_json(
+            {
+                "evaluator_version": EVALUATOR_VERSION,
+                "source_set_hash": source.source_set_hash,
+                "base_parameter_hash": source.base_parameter_hash,
+                "parameters": source.challenger_parameters.as_json_value(),
+            }
+        )
         with self._factory.begin() as session:
-            session.execute(text("SELECT pg_advisory_xact_lock(:key)"),
-                            {"key": int(key[:15], 16)})
-            attempts = session.execute(text("""
+            session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(key[:15], 16)})
+            attempts = session.execute(
+                text("""
                 SELECT count(*) FROM audit_events
                 WHERE action = 'STRATEGY_TRIAL_EVALUATION_FAILED'
                   AND event_data->>'recovery_key' = :key
-            """), {"key": key}).scalar_one()
+            """),
+                {"key": key},
+            ).scalar_one()
             if attempts >= MAXIMUM_EVALUATION_FAILURES_PER_SOURCE:
                 return
             identity = f"trial-evaluation-failure:{key}:{attempts + 1}"
-            session.execute(text("""
+            session.execute(
+                text("""
                 INSERT INTO audit_events
                   (id, actor, action, entity_type, entity_id, event_data,
                    occurred_at, idempotency_key)
@@ -586,22 +599,29 @@ class PostgresTrialRepository:
                   'STRATEGY_TRIAL_EVALUATION_FAILED', 'strategy_hypothesis',
                   :entity_id, CAST(:event_data AS jsonb), :occurred_at, :key)
                 ON CONFLICT (idempotency_key) DO NOTHING
-            """), {
-                "id": uuid.uuid5(TRIAL_NAMESPACE, identity),
-                "entity_id": source.hypothesis_id,
-                "key": identity,
-                "occurred_at": occurred_at,
-                "event_data": _json({
-                    "recovery_key": key, "evaluator_version": EVALUATOR_VERSION,
-                    "source_set_hash": source.source_set_hash,
-                    "base_parameter_hash": source.base_parameter_hash,
-                    "parameters": source.challenger_parameters.as_json_value(),
-                    "reason_code": reason_code, "attempt": attempts + 1,
-                    "maximum_attempts": MAXIMUM_EVALUATION_FAILURES_PER_SOURCE,
-                    "next_condition": "NEW_REPLAY_SOURCE_OR_EVALUATOR_VERSION",
-                    "paper_authority": False, "live_authority": False,
-                }),
-            })
+            """),
+                {
+                    "id": uuid.uuid5(TRIAL_NAMESPACE, identity),
+                    "entity_id": source.hypothesis_id,
+                    "key": identity,
+                    "occurred_at": occurred_at,
+                    "event_data": _json(
+                        {
+                            "recovery_key": key,
+                            "evaluator_version": EVALUATOR_VERSION,
+                            "source_set_hash": source.source_set_hash,
+                            "base_parameter_hash": source.base_parameter_hash,
+                            "parameters": source.challenger_parameters.as_json_value(),
+                            "reason_code": reason_code,
+                            "attempt": attempts + 1,
+                            "maximum_attempts": MAXIMUM_EVALUATION_FAILURES_PER_SOURCE,
+                            "next_condition": "NEW_REPLAY_SOURCE_OR_EVALUATOR_VERSION",
+                            "paper_authority": False,
+                            "live_authority": False,
+                        }
+                    ),
+                },
+            )
 
     def persist(
         self,
@@ -713,7 +733,10 @@ def run_trial_cycle(
     try:
         source = repository.next_input(evaluator_version=EVALUATOR_VERSION)
         if source is None:
-            return TrialCycleResult("IDLE", ("NO_PENDING_STRATEGY_HYPOTHESIS",))
+            return TrialCycleResult(
+                "IDLE",
+                getattr(repository, "wait_reasons", ()) or ("NO_PENDING_STRATEGY_HYPOTHESIS",),
+            )
         replay_trial = evaluate_challenger(
             bars_by_symbol=source.bars_by_symbol,
             symbol_buckets=source.symbol_buckets,
@@ -974,7 +997,7 @@ def _data_window_metrics(source: TrialInput, trial: ChallengerTrial) -> dict[str
     windows: dict[str, object] = {}
     for name in ("development", "walk_forward", "holdout"):
         count = getattr(trial.challenger, name).signal_sessions
-        dates = sessions[cursor:cursor + count]
+        dates = sessions[cursor : cursor + count]
         windows[name] = {
             "signal_sessions": count,
             "first_signal_session": dates[0].isoformat() if dates else None,

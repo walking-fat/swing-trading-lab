@@ -16,7 +16,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
-from swing_trading_assistant.learning_health import assess_learning_health, collect_research_budget
+from swing_trading_assistant.learning_health import (
+    COHORT_COMPLETENESS_SQL,
+    assess_learning_health,
+    collect_research_budget,
+)
 from swing_trading_assistant.model_usage import DurableModelUsage
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.champion_v1.identity import (
@@ -217,27 +221,7 @@ class PostgresHypothesisRepository:
                       ),
                       per_session AS (
                         SELECT recent.session_date, recent.recency_ordinal,
-                               release.id IS NOT NULL
-                                 AND release.complete = true
-                                 AND (release.policy_version =
-                                      'paper-research-dynamic-100-v1'
-                                      OR (release.operational_usable = true
-                                          AND release.selection_snapshot->
-                                            'nomination_coverage_complete' = 'true'::jsonb
-                                          AND release.selection_snapshot->
-                                            'selection_processing_complete' = 'true'::jsonb
-                                          AND release.selection_snapshot->
-                                            'unavailable_nominations' = '[]'::jsonb))
-                                 AND release.paper_authority = true
-                                 AND release.live_authority = false
-                                 AND release.target_size = 100
-                                 AND release.core_count + release.dynamic_count =
-                                     release.target_size
-                                 AND coverage.member_count = release.target_size
-                                 AND coverage.unique_member_count = release.target_size
-                                 AND coverage.evaluation_count = release.target_size
-                                 AND coverage.member_sets_match
-                                 AND coverage.quarantined_evaluations = 0
+                               __COHORT_COMPLETENESS__
                                AS population_complete,
                                coverage.candidate_evaluations,
                                coverage.quarantined_evaluations,
@@ -246,6 +230,7 @@ class PostgresHypothesisRepository:
                         LEFT JOIN LATERAL (
                           SELECT * FROM paper_universe_releases
                           WHERE signal_session = recent.session_date
+                            AND created_at <= report.as_of
                             AND policy_version IN ('paper-research-dynamic-100-v1',
                                                    'paper-research-dynamic-100-v2')
                           ORDER BY created_at DESC, id DESC LIMIT 1
@@ -268,6 +253,7 @@ class PostgresHypothesisRepository:
                               ON instrument.id = evaluation.instrument_id
                             WHERE evaluation.strategy_version_id = strategy.id
                               AND evaluation.signal_session = recent.session_date
+                              AND evaluation.created_at <= report.as_of
                           )
                           SELECT (SELECT count(*) FROM members) AS member_count,
                                  (SELECT count(DISTINCT symbol) FROM members)
@@ -347,7 +333,7 @@ class PostgresHypothesisRepository:
                           AND event.entity_id = report.id
                           AND event.event_data->>'prompt_version' = :prompt_version
                       )
-                    """
+                    """.replace("__COHORT_COMPLETENESS__", COHORT_COMPLETENESS_SQL)
                     ),
                     {
                         "prompt_version": prompt_version,
@@ -413,15 +399,19 @@ class PostgresHypothesisRepository:
                 strategy_version=str(row["strategy_version"]),
                 signal_session=row["signal_session"],
                 as_of=datetime.now(UTC),
+                evidence_as_of=row["report_as_of"],
             )
         health = assess_learning_health(
             strategy_id=str(row["strategy_id"]),
             strategy_version=str(row["strategy_version"]),
-            as_of=row["report_as_of"],
+            as_of=datetime.now(UTC),
             population_complete=bool(row["latest_population_complete"]),
             sample_sufficient=elapsed_gate,
-            budget={**budget, "history_symbols": history_symbols,
-                    "complete_recent_sessions": early_window.fully_evaluated_sessions},
+            budget={
+                **budget,
+                "history_symbols": history_symbols,
+                "complete_recent_sessions": early_window.fully_evaluated_sessions,
+            },
         )
         if not elapsed_gate and history_symbols < BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS:
             self.wait_reasons = tuple(health["wait_reasons"])
@@ -444,7 +434,8 @@ class PostgresHypothesisRepository:
                 assessment=early_assessment.evidence_value(),
             )
         elif (
-            health["research_eligible"] and early_window.candidate_evaluations > 0
+            health["prerequisite_research_eligible"]
+            and early_window.candidate_evaluations > 0
             and early_window.fully_evaluated_sessions >= 5
         ):
             evidence_mode = "BOUNDED_RESEARCH_REPLAY"

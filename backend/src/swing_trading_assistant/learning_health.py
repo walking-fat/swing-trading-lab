@@ -15,6 +15,31 @@ RESEARCH_WINDOW_SESSIONS = 20
 RESEARCH_WINDOW_ATTEMPTS = 3
 
 
+COHORT_COMPLETENESS_SQL = """
+release.id IS NOT NULL
+                                 AND release.complete = true
+                                 AND (release.policy_version =
+                                      'paper-research-dynamic-100-v1'
+                                      OR (release.operational_usable = true
+                                          AND release.selection_snapshot->
+                                            'nomination_coverage_complete' = 'true'::jsonb
+                                          AND release.selection_snapshot->
+                                            'selection_processing_complete' = 'true'::jsonb
+                                          AND release.selection_snapshot->
+                                            'unavailable_nominations' = '[]'::jsonb))
+                                 AND release.paper_authority = true
+                                 AND release.live_authority = false
+                                 AND release.target_size = 100
+                                 AND release.core_count + release.dynamic_count =
+                                     release.target_size
+                                 AND coverage.member_count = release.target_size
+                                 AND coverage.unique_member_count = release.target_size
+                                 AND coverage.evaluation_count = release.target_size
+                                 AND coverage.member_sets_match
+                                 AND coverage.quarantined_evaluations = 0
+"""
+
+
 def collect_research_budget(
     session: Session,
     *,
@@ -22,35 +47,45 @@ def collect_research_budget(
     strategy_version: str,
     signal_session: date,
     as_of: datetime,
+    evidence_as_of: datetime | None = None,
 ) -> dict[str, Any]:
     return dict(
         session.execute(
-            text("""
+            text(f"""
     WITH sessions AS (
       SELECT session_date FROM market_sessions
       WHERE session_date<=:signal_session AND close_at<=:as_of
       ORDER BY session_date DESC LIMIT 20
     ), cohorts AS (
-      SELECT s.session_date,
-        (SELECT count(*) FROM strategy_evaluations e JOIN strategy_versions v
-          ON v.id=e.strategy_version_id WHERE v.strategy_id=:strategy_id
-          AND v.version=:strategy_version AND e.signal_session=s.session_date
-          AND e.created_at<=:as_of) AS evaluations,
-        NOT EXISTS(SELECT 1 FROM strategy_evaluations e JOIN strategy_versions v
-          ON v.id=e.strategy_version_id WHERE v.strategy_id=:strategy_id
-          AND v.version=:strategy_version AND e.signal_session=s.session_date
-          AND e.status='QUARANTINED') AS no_quarantine,
-        COALESCE((SELECT r.complete AND r.paper_authority AND NOT r.live_authority
-          AND r.target_size=100 AND r.core_count+r.dynamic_count=100
-          AND (r.policy_version='paper-research-dynamic-100-v1' OR
-            (r.operational_usable
-             AND r.selection_snapshot->'nomination_coverage_complete'='true'::jsonb
-             AND r.selection_snapshot->'selection_processing_complete'='true'::jsonb
-             AND r.selection_snapshot->'unavailable_nominations'='[]'::jsonb))
-          FROM paper_universe_releases r WHERE r.signal_session=s.session_date
-            AND r.created_at<=:as_of
-          ORDER BY r.created_at DESC,r.id DESC LIMIT 1),false) AS release_complete
-      FROM (SELECT session_date FROM sessions ORDER BY session_date DESC LIMIT 5) s
+      SELECT recent.session_date, {COHORT_COMPLETENESS_SQL} AS population_complete
+      FROM (SELECT session_date FROM sessions ORDER BY session_date DESC LIMIT 5) recent
+      LEFT JOIN LATERAL (
+        SELECT * FROM paper_universe_releases r
+        WHERE r.signal_session=recent.session_date AND r.created_at<=:evidence_as_of
+          AND r.policy_version IN ('paper-research-dynamic-100-v1','paper-research-dynamic-100-v2')
+        ORDER BY r.created_at DESC,r.id DESC LIMIT 1
+      ) release ON true
+      LEFT JOIN LATERAL (
+        WITH members AS (
+          SELECT jsonb_array_elements_text(release.selection_snapshot->'core_symbols') AS symbol
+          UNION ALL
+          SELECT member->>'symbol' FROM
+            jsonb_array_elements(release.selection_snapshot->'dynamic_members') member
+        ), evaluated AS (
+          SELECT i.symbol,e.status FROM strategy_evaluations e
+          JOIN strategy_versions v ON v.id=e.strategy_version_id
+          JOIN instruments i ON i.id=e.instrument_id
+          WHERE v.strategy_id=:strategy_id AND v.version=:strategy_version
+            AND e.signal_session=recent.session_date AND e.created_at<=:evidence_as_of
+        )
+        SELECT (SELECT count(*) FROM members) AS member_count,
+          (SELECT count(DISTINCT symbol) FROM members) AS unique_member_count,
+          (SELECT count(*) FROM evaluated) AS evaluation_count,
+          NOT EXISTS ((SELECT symbol FROM members EXCEPT SELECT symbol FROM evaluated)
+            UNION ALL (SELECT symbol FROM evaluated EXCEPT SELECT symbol FROM members))
+            AS member_sets_match,
+          (SELECT count(*) FROM evaluated WHERE status='QUARANTINED') AS quarantined_evaluations
+      ) coverage ON true
     ), attempts AS (
       SELECT event.occurred_at, report.signal_session
       FROM audit_events event JOIN advisor_reports report ON report.id=event.entity_id
@@ -63,11 +98,11 @@ def collect_research_budget(
       WHERE member.universe='CORE' AND member.review_status='ACTIVE'
         AND member.effective_through IS NULL AND bar.quality_status='VALID'
         AND bar.is_complete=true AND bar.session_date<=:signal_session
-        AND bar.ingested_at<=:as_of AND bar.provider_timestamp<=:as_of
+        AND bar.ingested_at<=:evidence_as_of AND bar.provider_timestamp<=:evidence_as_of
       GROUP BY bar.instrument_id HAVING count(DISTINCT bar.session_date)>=252
     )
     SELECT (SELECT count(*) FROM history) AS history_symbols,
-      (SELECT count(*) FROM cohorts WHERE evaluations=100 AND no_quarantine AND release_complete)
+      (SELECT count(*) FROM cohorts WHERE population_complete)
         AS complete_recent_sessions,
       (SELECT count(*) FROM attempts WHERE signal_session IN
          (SELECT session_date FROM sessions)) AS recent_attempts,
@@ -82,6 +117,7 @@ def collect_research_budget(
                 strategy_version=strategy_version,
                 signal_session=signal_session,
                 as_of=as_of,
+                evidence_as_of=evidence_as_of or as_of,
             ),
         )
         .mappings()
@@ -107,9 +143,6 @@ def assess_learning_health(
     if int(budget.get("complete_recent_sessions", 0)) < 5:
         reasons.append("RESEARCH_COHORT_WINDOW_INCOMPLETE")
         conditions.append("Five complete recent current-strategy cohorts without quarantine.")
-    if incomplete_trades:
-        reasons.append("EXECUTED_TRADE_EVIDENCE_INCOMPLETE")
-        conditions.append("Reconcile incomplete executed-trade evidence.")
     if int(budget["history_symbols"]) < MIN_HISTORY_SYMBOLS:
         reasons.append("REPLAY_HISTORY_INSUFFICIENT")
         conditions.append("At least 50 core symbols with 252 completed bars known at cutoff.")
@@ -125,9 +158,16 @@ def assess_learning_health(
         "strategy_id": strategy_id,
         "strategy_version": strategy_version,
         "as_of": as_of.isoformat(),
-        "status": "RESEARCH_READY" if eligible else "WAITING",
+        "status": "PREREQUISITES_READY" if eligible else "WAITING",
+        "eligibility_scope": "BOUNDED_RESEARCH_PREREQUISITES_ONLY",
+        "prerequisite_research_eligible": eligible,
+        "authoritative_gate_status": "REQUIRES_GOVERNOR_AND_ATOMIC_ATTEMPT_RESERVATION",
+        "incomplete_executed_trades": incomplete_trades,
+        "data_quality_warnings": (
+            ["EXECUTED_TRADE_EVIDENCE_INCOMPLETE"] if incomplete_trades else []
+        ),
         "diagnostic_eligible": True,
-        "research_eligible": eligible,
+        "research_eligible": False,
         "promotion_sample_eligible": sample_sufficient,
         "promotion_eligible": False,
         "promotion_reason": "DETERMINISTIC_TRIAL_AND_PROSPECTIVE_QUALIFICATION_REQUIRED",
@@ -136,7 +176,10 @@ def assess_learning_health(
         "next_conditions": conditions,
         "next_condition": " ".join(conditions)
         if conditions
-        else "One bounded non-executing replay proposal.",
+        else (
+            "Governor must validate activity/source and reserve shared model budget "
+            "before one proposal."
+        ),
         "budget": {
             key: value.isoformat() if isinstance(value, datetime) else value
             for key, value in budget.items()

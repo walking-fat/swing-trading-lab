@@ -1405,7 +1405,8 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
                     "signal_session": session_date,
                     "decision_hash": hashlib.sha256(f"release:{session_date}".encode()).hexdigest(),
                     "snapshot": json.dumps(member_snapshot),
-                    "created_at": recorded_at,
+                    "created_at": datetime.combine(session_date, datetime.min.time(), tzinfo=UTC)
+                    + timedelta(hours=21),
                 }
                 for session_date in signal_sessions
             ],
@@ -1426,7 +1427,9 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
                         "decision_hash": hashlib.sha256(
                             f"evaluation:{session_date}:{symbol}".encode()
                         ).hexdigest(),
-                        "created_at": recorded_at,
+                        "created_at": datetime.combine(
+                            session_date, datetime.min.time(), tzinfo=UTC
+                        ) + timedelta(hours=21),
                     }
                 )
         evaluation_insert = text(
@@ -1482,9 +1485,47 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
                 "decision_hash": hashlib.sha256(
                     f"evaluation:{missing_session}:{missing_symbol}".encode()
                 ).hexdigest(),
-                "created_at": recorded_at,
+                "created_at": datetime.combine(missing_session, datetime.min.time(), tzinfo=UTC)
+                + timedelta(hours=21),
             },
         )
+        from swing_trading_assistant.learning_health import collect_research_budget
+
+        evidence_cutoff = datetime(2099, 1, 11, 22, tzinfo=UTC)
+        extra_day = evidence_cutoff.date()
+        for broken_symbol in (symbols[0], "MISSING_MEMBER"):
+            mismatch = connection.begin_nested()
+            malformed = {**member_snapshot, "dynamic_members": [
+                *member_snapshot["dynamic_members"][:-1], {"symbol": broken_symbol}]}
+            connection.execute(text("""
+                INSERT INTO market_sessions
+                  (session_date,open_at,close_at,source,calendar_version,ingested_at)
+                VALUES (:day,:open,:close,'test','test',:at)
+            """), {"day":extra_day,"open":evidence_cutoff-timedelta(hours=8),
+                    "close":evidence_cutoff-timedelta(hours=1),"at":evidence_cutoff})
+            connection.execute(evaluation_insert, [dict(
+                id=uuid.uuid4(), instrument_id=instrument_ids[symbol],
+                strategy_version_id=strategy_version_id, status="CAPACITY_SKIPPED",
+                signal_session=extra_day,decision_hash=hashlib.sha256(symbol.encode()).hexdigest(),
+                created_at=evidence_cutoff-timedelta(minutes=2),
+            ) for symbol in symbols])
+            connection.execute(text("""
+                INSERT INTO paper_universe_releases
+                  (id,policy_version,signal_session,base_universe_version,target_size,
+                   core_count,dynamic_count,decision_hash,selection_snapshot,
+                   paper_authority,live_authority,complete,created_at)
+                VALUES (:id,'paper-research-dynamic-100-v1',:day,'mismatch-test',100,
+                  50,50,:hash,CAST(:snapshot AS jsonb),true,false,true,:at)
+            """), {"id":uuid.uuid4(), "day":extra_day,
+                    "hash":hashlib.sha256(broken_symbol.encode()).hexdigest(),
+                    "snapshot":json.dumps(malformed), "at":evidence_cutoff-timedelta(minutes=1)})
+            with factory() as budget_session:
+                budget = collect_research_budget(
+                    budget_session, strategy_id="signal_starvation_test", strategy_version="1.0.0",
+                    signal_session=extra_day, as_of=evidence_cutoff,
+                )
+            assert budget["complete_recent_sessions"] == 4
+            mismatch.rollback()
         early_source = repository.next_input(prompt_version="starvation-test-v2")
         assert early_source is not None
         early_gate = early_source.evidence["deterministic_sample_gate"]
@@ -1779,7 +1820,7 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
             "id": uuid.uuid4(), "signal_session": signal_sessions[-1],
             "decision_hash": hashlib.sha256(json.dumps(degraded_snapshot).encode()).hexdigest(),
             "snapshot": json.dumps(degraded_snapshot),
-            "created_at": recorded_at + timedelta(seconds=1),
+            "created_at": recorded_at - timedelta(microseconds=1),
         })
         assert repository.next_input(prompt_version="starvation-test-v2") is None
         coverage_savepoint.rollback()
@@ -2238,6 +2279,15 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
             )
             candidate = repository.next_input(evaluator_version=EVALUATOR_VERSION)
             assert (candidate is not None) == (attempt < 2)
+        assert repository.wait_reasons == (
+            "TRIAL_EVALUATION_BUDGET_EXHAUSTED",
+            "WAIT_FOR_NEW_REPLAY_SOURCE_OR_EVALUATOR_VERSION",
+        )
+        from swing_trading_assistant.config import Settings
+        from swing_trading_assistant.strategy.trials import run_trial_cycle
+        waiting = run_trial_cycle(settings=Settings.from_env({"STRATEGY_TRIAL_ENABLED":"true"}),
+                                  repository=repository, now=now)
+        assert waiting.reason_codes == repository.wait_reasons
         # Roll back only synthetic failures, restoring the immutable source for replay.
         recovery_savepoint.rollback()
         assert repository.next_input(evaluator_version=EVALUATOR_VERSION) is not None
