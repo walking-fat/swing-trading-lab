@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid5
 
-from pydantic import AwareDatetime, Field, SerializerFunctionWrapHandler, model_serializer
+from pydantic import AwareDatetime, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -35,19 +35,20 @@ class PositionCondition(UiContract):
     filled_quantity: str | None = None
     trigger_time_et: Literal["15:45"] | None = None
     state: Literal["REFERENCE", "COMPLETED"] = "REFERENCE"
-    exit_policy: Literal["fixed-10-v1", "conditional-hold-v1"] | None = None
-    maximum_holding_day: int | None = Field(default=None, ge=10, le=15)
-    cutoff_rule: Literal["EARLIER_OF_15_45_ET_OR_SESSION_CLOSE_MINUS_15_MINUTES"] | None = None
-    description: str | None = Field(default=None, max_length=900)
+    # Omit absent additions while retaining typed OpenAPI and legacy null fields.
+    exit_policy: Literal["fixed-10-v1", "conditional-hold-v1"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    maximum_holding_day: int | None = Field(
+        default=None, ge=10, le=15, exclude_if=lambda value: value is None
+    )
+    cutoff_rule: Literal["EARLIER_OF_15_45_ET_OR_SESSION_CLOSE_MINUS_15_MINUTES"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
+    description: str | None = Field(
+        default=None, max_length=900, exclude_if=lambda value: value is None
+    )
 
-    @model_serializer(mode="wrap")
-    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
-        result: dict[str, Any] = handler(self)
-        # Existing API responses keep their exact legacy keys and null semantics.
-        for key in ("exit_policy", "maximum_holding_day", "cutoff_rule", "description"):
-            if result.get(key) is None:
-                result.pop(key, None)
-        return result
 
 
 class ProtectiveOrder(UiContract):

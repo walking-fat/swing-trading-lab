@@ -277,6 +277,12 @@ export interface components {
         };
         /** PositionCondition */
         PositionCondition: {
+            /** Cutoff Rule */
+            cutoff_rule?: "EARLIER_OF_15_45_ET_OR_SESSION_CLOSE_MINUS_15_MINUTES" | null;
+            /** Description */
+            description?: string | null;
+            /** Exit Policy */
+            exit_policy?: ("fixed-10-v1" | "conditional-hold-v1") | null;
             /** Filled Quantity */
             filled_quantity?: string | null;
             /** Holding Day */
@@ -286,6 +292,8 @@ export interface components {
              * @enum {string}
              */
             kind: "INITIAL_STOP" | "PARTIAL_TAKE_PROFIT" | "TRAILING_STOP" | "TIME_EXIT" | "EVENT_EXIT";
+            /** Maximum Holding Day */
+            maximum_holding_day?: number | null;
             /** Price */
             price?: string | null;
             /** Quantity */

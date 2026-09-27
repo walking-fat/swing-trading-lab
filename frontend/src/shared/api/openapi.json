@@ -214,6 +214,45 @@
       "PositionCondition": {
         "additionalProperties": false,
         "properties": {
+          "cutoff_rule": {
+            "anyOf": [
+              {
+                "const": "EARLIER_OF_15_45_ET_OR_SESSION_CLOSE_MINUS_15_MINUTES",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Cutoff Rule"
+          },
+          "description": {
+            "anyOf": [
+              {
+                "maxLength": 900,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Description"
+          },
+          "exit_policy": {
+            "anyOf": [
+              {
+                "enum": [
+                  "fixed-10-v1",
+                  "conditional-hold-v1"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Exit Policy"
+          },
           "filled_quantity": {
             "anyOf": [
               {
@@ -246,6 +285,19 @@
             ],
             "title": "Kind",
             "type": "string"
+          },
+          "maximum_holding_day": {
+            "anyOf": [
+              {
+                "maximum": 15.0,
+                "minimum": 10.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Maximum Holding Day"
           },
           "price": {
             "anyOf": [

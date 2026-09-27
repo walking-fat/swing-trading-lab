@@ -1234,7 +1234,7 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
 )
 @pytest.mark.parametrize("normal_activity", [False, True])
 def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
-    normal_activity: bool,
+    normal_activity: bool, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     connection = engine.connect()
@@ -1531,8 +1531,6 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
         early_gate = early_source.evidence["deterministic_sample_gate"]
         assert isinstance(early_gate, dict)
         if normal_activity:
-            from unittest.mock import Mock
-
             import httpx
 
             from swing_trading_assistant.config import Settings
@@ -1573,6 +1571,15 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
                     WHERE action = 'STRATEGY_RESEARCH_ATTEMPT_RESERVED'
                       AND event_data->>'strategy_id' = 'signal_starvation_test'
                 """)).scalar_one() == 1
+                if request.url.path.endswith("/input_tokens"):
+                    return httpx.Response(200, json={
+                        "object": "response.input_tokens", "input_tokens": 100,
+                    })
+                assert connection.execute(text("""
+                    SELECT count(*) FROM audit_events
+                    WHERE action='MODEL_GENERATION_RESERVED'
+                      AND event_data->>'purpose'='hypothesis'
+                """)).scalar_one() == 1
                 payload = json.loads(request.content)
                 assert payload["tools"] == []
                 calls.append(payload)
@@ -1594,12 +1601,15 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
                     assert smoke_session.execute(text("SELECT 1")).scalar_one() == 1
             finally:
                 built_client.close()
-            client = OpenAIHypothesisClient(
-                "test-only", model="gpt-5.6-sol", reasoning_effort="medium",
-                max_output_tokens=4000, base_url="https://api.openai.com/v1",
-                input_budget=Mock(require=Mock(return_value=100)),
-                transport=httpx.MockTransport(response),
+            # Keep the actual default factory, durable PG budget and accounting;
+            # replace only the test database binding and external HTTP transport.
+            monkeypatch.setattr(
+                "swing_trading_assistant.strategy.governance.build_session_factory",
+                lambda _settings: factory,
             )
+            repository, client = build_hypothesis_runtime(settings)
+            client._client.close()
+            client._client = httpx.Client(transport=httpx.MockTransport(response))
             try:
                 result = run_hypothesis_cycle(
                     settings=settings, repository=repository, client=client, now=recorded_at

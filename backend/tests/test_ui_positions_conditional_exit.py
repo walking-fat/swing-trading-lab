@@ -85,3 +85,16 @@ def test_unverified_conditional_plan_never_emits_extension_claim(bad):
     assert view.conditions == ()
     assert view.plan_id is None
     assert "POSITION_PLAN_UNVERIFIED" in view.reason_codes
+
+
+def test_openapi_keeps_typed_legacy_and_optional_conditional_fields() -> None:
+    from swing_trading_assistant.ui_api.app import app
+
+    schema = app.openapi()["components"]["schemas"]["PositionCondition"]
+    assert schema["additionalProperties"] is False
+    assert schema["required"] == ["kind"]
+    assert schema["properties"]["kind"]["enum"] == [
+        "INITIAL_STOP", "PARTIAL_TAKE_PROFIT", "TRAILING_STOP", "TIME_EXIT", "EVENT_EXIT"
+    ]
+    assert {"price", "holding_day", "exit_policy", "maximum_holding_day",
+            "cutoff_rule", "description"} <= schema["properties"].keys()
