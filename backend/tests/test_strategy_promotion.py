@@ -382,7 +382,9 @@ def test_legacy_trial_verdicts_can_never_promote(legacy_evaluator: str) -> None:
         )
 
 
-def test_switch_rejects_stale_checkpoint_open_position_and_pending_entry() -> None:
+def test_switch_rejects_stale_checkpoint_open_position_and_pending_entry(monkeypatch) -> None:
+    monkeypatch.setattr("swing_trading_assistant.strategy.switch_safety.unresolved_entries",
+                        lambda *args, **kwargs: True)
     class _Result:
         def __init__(self, value: object) -> None:
             self.value = value
@@ -405,8 +407,9 @@ def test_switch_rejects_stale_checkpoint_open_position_and_pending_entry() -> No
                         "broker": "ALPACA_PAPER",
                         "broker_observed_at": NOW - timedelta(minutes=11),
                         "is_complete": True,
+                        "snapshot_has_positions": False,
+                        "actual_positions": {}, "expected_positions": {},
                     },
-                    1,
                     1,
                     0,
                 )

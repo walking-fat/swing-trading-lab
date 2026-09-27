@@ -1066,13 +1066,19 @@ def _persist_assessment(
 
 
 def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...]:
+    from swing_trading_assistant.strategy.switch_safety import complete_switch_checkpoint
+
     reasons: list[str] = []
     checkpoint = (
         session.execute(
             text(
                 """
-                SELECT checkpoint.status, checkpoint.broker,
-                       checkpoint.broker_observed_at, snapshot.is_complete
+                SELECT checkpoint.*, snapshot.is_complete,
+                       snapshot.broker AS snapshot_broker,
+                       snapshot.broker_observed_at AS snapshot_observed_at,
+                       EXISTS (SELECT 1 FROM paper_position_snapshot_items item
+                               WHERE item.snapshot_id = snapshot.id
+                                 AND item.quantity <> 0) AS snapshot_has_positions
                 FROM paper_broker_checkpoints checkpoint
                 JOIN portfolios portfolio ON portfolio.id = checkpoint.portfolio_id
                 JOIN paper_position_snapshots snapshot
@@ -1094,6 +1100,7 @@ def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...
         or checkpoint["is_complete"] is not True
         or checkpoint["broker_observed_at"] < now - MAXIMUM_CHECKPOINT_AGE
         or checkpoint["broker_observed_at"] > now
+        or not complete_switch_checkpoint(checkpoint)
     ):
         reasons.append("PAPER_STRATEGY_SWITCH_REQUIRES_FRESH_CLEAR_CHECKPOINT")
     open_positions = session.execute(
@@ -1107,29 +1114,15 @@ def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...
             """
         )
     ).scalar_one()
-    if open_positions:
+    if open_positions or (checkpoint is not None and (
+        checkpoint["snapshot_has_positions"]
+        or checkpoint["actual_positions"] != {}
+        or checkpoint["expected_positions"] != {}
+    )):
         reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_OPEN_POSITIONS")
-    nonterminal_entries = session.execute(
-        text(
-            """
-            SELECT count(*)
-            FROM order_intents intent
-            JOIN trade_plans plan ON plan.id = intent.trade_plan_id
-            LEFT JOIN LATERAL (
-              SELECT event.state
-              FROM order_intent_events event
-              WHERE event.order_intent_id = intent.id
-              ORDER BY event.event_version DESC
-              LIMIT 1
-            ) latest ON true
-            WHERE plan.portfolio = 'CHAMPION_PAPER'
-              AND intent.purpose = 'ENTRY'
-              AND COALESCE(latest.state, intent.state) NOT IN
-                  ('CLOSED', 'REJECTED', 'EXPIRED', 'CANCELED', 'QUARANTINED')
-            """
-        )
-    ).scalar_one()
-    if nonterminal_entries:
+    from swing_trading_assistant.strategy.switch_safety import unresolved_entries
+
+    if unresolved_entries(session, checkpoint=checkpoint):
         reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_NONTERMINAL_ENTRY")
     open_breakers = session.execute(
         text(
