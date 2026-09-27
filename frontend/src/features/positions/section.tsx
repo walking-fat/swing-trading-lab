@@ -37,7 +37,7 @@ export function PositionsSection({ full = false }: { full?: boolean }) {
       {!full && !query.isError && (data?.total ?? 0) > 5 && <Button variant="ghost" asChild><Link to="/positions">{t("all")} {data?.total}<ArrowUpRight /></Link></Button>}
     </div>
     {query.isPending ? <DataState loading /> : query.isError || !data || data.availability === "UNAVAILABLE" ? <div className="px-6 pb-7" role="alert"><p className="font-medium">{t("failed")}</p><p className="mt-2 text-sm text-muted-foreground">{t("positionsUnavailable")}</p></div> : <>
-      {(data.reconciliation !== "CLEAR" || (data.attention_total ?? 0) > 0) && <div role="status" className="mx-6 mb-5 flex items-start gap-2 rounded-lg border border-amber-600/30 bg-amber-500/5 p-3 text-sm"><TriangleAlert className="mt-1 shrink-0" size={16} /><div>
+      {(data.reconciliation !== "CLEAR" || (data.attention_total ?? 0) > 0) && <div role="status" className="notice mx-6 mb-5"><TriangleAlert aria-hidden="true" /><div>
         {data.reconciliation !== "CLEAR" && <p>{t("reconciliationMismatch")}</p>}
         {(data.attention_total ?? 0) > 0 && <p>{data.attention_total} {t("attentionPositions")}</p>}
       </div></div>}

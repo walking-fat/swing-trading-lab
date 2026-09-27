@@ -5,6 +5,7 @@ import { Button } from "@/shared/ui/button";
 import { Badge } from "@/shared/ui/badge";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/shared/ui/table";
 import type { Position } from "./queries";
+import { timeExitLabel } from "./exit-label";
 
 export function money(value: string | null | undefined, language: string) {
   if (value == null) return "—";
@@ -66,7 +67,7 @@ export function PositionsTable({ items }: { items: Position[] }) {
           <div className="grid gap-6 md:grid-cols-2"><div><h3 className="mb-3 font-semibold">{t("exit")}</h3>
             {item.conditions.length === 0 ? <p className="text-muted-foreground">{t("planUnverified")}</p> : <ul className="space-y-2">{item.conditions.map(c => <li key={c.kind} className="flex flex-wrap justify-between gap-2">
               <span>{c.kind === "INITIAL_STOP" ? t("initialStop") : c.kind === "PARTIAL_TAKE_PROFIT" ? t("partialProfit") : c.kind === "TRAILING_STOP" ? t("trailingStop") : c.kind === "EVENT_EXIT" ? t("eventExit") : t("timeExit")}</span>
-              <span className="tabular-nums">{c.price != null ? money(c.price, language) : c.kind === "EVENT_EXIT" ? t("eventDueUnknown") : `${c.holding_day} ${t("holdingDays")} · ${c.trigger_time_et} NY`}{c.quantity != null && ` · ${c.quantity} ${t("shares")}`}{c.filled_quantity != null && ` · ${t("filled")} ${c.filled_quantity}`}{c.state === "COMPLETED" && ` · ${t("completed")}`}</span>
+              <span className="tabular-nums">{c.price != null ? money(c.price, language) : c.kind === "EVENT_EXIT" ? t("eventDueUnknown") : timeExitLabel(c, language)}{c.quantity != null && ` · ${c.quantity} ${t("shares")}`}{c.filled_quantity != null && ` · ${t("filled")} ${c.filled_quantity}`}{c.state === "COMPLETED" && ` · ${t("completed")}`}</span>
             </li>)}</ul>}
             {item.strategy_version && <p className="mt-4 break-words text-xs text-muted-foreground">{item.strategy_id} / {item.strategy_version}</p>}
             <PricePosition item={item} /><p className="mt-4 text-xs text-muted-foreground">{t("conditionReference")}</p>

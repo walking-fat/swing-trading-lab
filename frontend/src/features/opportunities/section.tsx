@@ -6,7 +6,6 @@ import { opportunitiesQuery } from "./queries";
 import { OpportunityTable, tradingTime } from "./opportunity-table";
 import { useLanguage } from "@/shared/i18n/context";
 import { Button } from "@/shared/ui/button";
-import { Badge } from "@/shared/ui/badge";
 import { DataState } from "@/shared/ui/data-state";
 import { positionsQuery, usePositionsStale } from "@/features/positions/queries";
 
@@ -35,13 +34,17 @@ export function OpportunitiesSection({ full = false }: { full?: boolean }) {
     </div>
     {query.isPending ? <DataState loading /> : query.isError ? <DataState error={query.error} /> : stale || unavailable ? <DataState error={new Error("unverified")} /> : <>
       <div className="px-6 pb-5">
-        <dl className="mb-4 flex flex-wrap gap-x-6 gap-y-2 text-sm">
-          <div className="flex gap-2"><dt className="text-muted-foreground">{t("evaluated")}</dt><dd className="font-medium tabular-nums">{query.data.evaluated_symbols ?? "—"}</dd></div>
-          <div className="flex gap-2"><dt className="text-muted-foreground">{t("qualified")}</dt><dd className="font-medium tabular-nums">{query.data.total ?? "—"}</dd></div>
+        <dl className="mb-5 grid max-w-sm grid-cols-2 gap-6">
+          <div><dt className="text-xs font-medium text-muted-foreground">{t("evaluated")}</dt><dd className="mt-1 text-2xl font-semibold leading-8 tracking-tight tabular-nums">{query.data.evaluated_symbols ?? "—"}</dd></div>
+          <div className="border-l pl-6"><dt className="text-xs font-medium text-muted-foreground">{t("qualified")}</dt><dd className="mt-1 text-2xl font-semibold leading-8 tracking-tight tabular-nums">{query.data.total ?? "—"}</dd></div>
         </dl>
-        <Badge variant="secondary">{t("priceUnchecked")}</Badge>
-        <p className="mt-2 text-sm text-muted-foreground">{t("noPrice")}</p>
-        <p className="mt-2 text-sm text-muted-foreground">{t("researchWindowNote")}</p>
+        <div className="rounded-lg border bg-muted/50 px-4 py-3">
+          <p className="text-xs font-semibold leading-5">{t("priceUnchecked")}</p>
+          <ul className="mt-1.5 list-disc space-y-1 pl-4 text-xs leading-5 text-muted-foreground marker:text-muted-foreground/60">
+            <li>{t("noPrice")}</li>
+            <li>{t("researchWindowNote")}</li>
+          </ul>
+        </div>
       </div>
       {items.length === 0 ? <DataState /> : <OpportunityTable items={visible} positions={holdings.data?.items ?? []} holdingsVerified={holdingsVerified} />}
       <div className="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-4 text-xs text-muted-foreground">
