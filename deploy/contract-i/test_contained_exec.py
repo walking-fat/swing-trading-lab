@@ -13,20 +13,40 @@ class ContainedExecTests(unittest.TestCase):
         responses=[{'Id':'fixture'}, {'Running':True}, {'Running':True}, {'Running':False,'ExitCode':0}]
         with patch.object(m,'DockerConnection',return_value=connection),\
              patch.object(m,'request',side_effect=responses) as requests,\
-             patch.object(m.time,'sleep'),self.assertRaisesRegex(RuntimeError,'contained exec ended'):
-            m.run('fixture',['python','supervisor'])
+             patch.object(m.time,'sleep'),self.assertRaisesRegex(RuntimeError,'after exec ended'):
+            m.attached('fixture',['python','supervisor'])
         self.assertEqual(requests.call_count,4)
         started=json.loads(connection.request.call_args.kwargs['body'])
         self.assertFalse(started['Detach'])
 
-    def test_completed_exec_still_requires_backend_and_child_proof(self):
-        result={'contained':True,'child_exited':True,'backend_absent':False}
-        body=json.dumps(result).encode();frame=b'\x01\x00\x00\x00'+len(body).to_bytes(4,'big')+body
-        connection=Mock();connection.getresponse.return_value.status=200
-        connection.getresponse.return_value.read.return_value=frame
-        with patch.object(m,'DockerConnection',return_value=connection),\
-             patch.object(m,'request',side_effect=[{'Id':'fixture'},{'Running':False,'ExitCode':0}]),\
-             self.assertRaises(AssertionError):m.run('fixture',['python','supervisor'])
+    def test_supervisor_death_and_failed_cleanup_retain_boundary_until_independent_proof(self):
+        identity='swing-i-activation-'+'a'*32
+        proof={'contained':True,'child_exited':True,'backend_absent':True,
+               'launch_revoked':True,'application_name':identity}
+        fake_uuid=Mock();fake_uuid.hex='a'*32
+        responses=[RuntimeError('supervisor failed'),RuntimeError('cleanup also killed'),
+                   {**proof,'backend_absent':False},proof]
+        with patch.object(m.uuid,'uuid4',return_value=fake_uuid),\
+             patch.object(m,'attached',side_effect=responses) as calls,\
+             patch.object(m.time,'sleep') as sleep,\
+             self.assertRaisesRegex(RuntimeError,'supervisor failed'):
+            m.run('fixture',['python','supervisor'])
+        self.assertEqual(calls.call_count,4)
+        self.assertEqual(sleep.call_count,2)
+        self.assertEqual(calls.call_args_list[0].args[2],
+                         ['SWING_ACTIVATION_APPLICATION_NAME='+identity])
+        self.assertEqual(calls.call_args_list[-1].args[1][-2:],['--contain',identity])
+
+    def test_even_success_requires_independent_containment(self):
+        identity='swing-i-activation-'+'b'*32
+        proof={'contained':True,'child_exited':True,'backend_absent':True,
+               'launch_revoked':True,'application_name':identity}
+        fake_uuid=Mock();fake_uuid.hex='b'*32
+        with patch.object(m.uuid,'uuid4',return_value=fake_uuid),\
+             patch.object(m,'attached',side_effect=[proof,proof]) as calls:
+            result=m.run('fixture',['python','supervisor'])
+        self.assertEqual(calls.call_count,2)
+        self.assertEqual(result['independent_containment'],proof)
 
 
 if __name__=='__main__':unittest.main()

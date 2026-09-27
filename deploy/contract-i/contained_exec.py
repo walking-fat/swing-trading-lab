@@ -3,6 +3,7 @@ import http.client
 import json
 import socket
 import time
+import uuid
 
 
 class DockerConnection(http.client.HTTPConnection):
@@ -37,9 +38,9 @@ def stdout(data):
     return result.decode()
 
 
-def run(container,command):
+def attached(container,command,environment=None):
     identity=request('POST','/containers/'+container+'/exec',{
-        'AttachStdout':True,'AttachStderr':True,'Tty':False,'Cmd':command})['Id']
+        'AttachStdout':True,'AttachStderr':True,'Tty':False,'Cmd':command,'Env':environment or []})['Id']
     connection=DockerConnection();data=b'';transport_failed=False
     try:
         connection.request('POST','/exec/'+identity+'/start',
@@ -52,7 +53,7 @@ def run(container,command):
         transport_failed=True
     finally:
         connection.close()
-        # The in-container supervisor owns its bounded child and DB cleanup.
+        # Wait for this exec; the outer controller independently contains actors.
         # Transport loss is not process completion. Retain the caller's flock
         # until the actual exec is observed stopped, even during Docker outages.
         while True:
@@ -61,8 +62,32 @@ def run(container,command):
                 if state['Running'] is False:break
             except Exception:pass
             time.sleep(1)
-    if transport_failed:raise RuntimeError('Activation transport failed after contained exec ended')
+    if transport_failed:raise RuntimeError('Activation transport failed after exec ended')
     if state['ExitCode']!=0:raise RuntimeError('Activation supervisor failed')
-    result=json.loads(stdout(data))
-    assert result['contained'] and result['child_exited'] and result['backend_absent']
+    return json.loads(stdout(data))
+
+
+def run(container,command):
+    # Retain identity outside the potentially killed supervisor.
+    application_name='swing-i-activation-'+uuid.uuid4().hex
+    try:
+        result=attached(container,command,[
+            'SWING_ACTIVATION_APPLICATION_NAME='+application_name])
+        assert result['application_name']==application_name
+        assert result['contained'] and result['child_exited'] and result['backend_absent']
+    finally:
+        # ExecID completion alone is insufficient. Independently revoke delayed
+        # launches, kill orphaned children, and prove their backend is absent.
+        # An unavailable/killed cleanup process cannot release the target flock.
+        while True:
+            try:
+                proof=attached(container,['python','-B','scripts/supervise_conditional_hold.py',
+                                          '--contain',application_name])
+                if (proof.get('application_name')==application_name and
+                    all(proof.get(key) is True for key in
+                        ('contained','child_exited','backend_absent','launch_revoked'))):
+                    break
+            except Exception:pass
+            time.sleep(1)
+    result['independent_containment']=proof
     return result
