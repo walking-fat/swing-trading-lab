@@ -199,7 +199,7 @@ def test_empty_email_explains_learning_and_never_invents_fill():
     )
     assert "No qualified manual opportunity" in body
     assert "LOW_SAMPLE" in body and "NEW_CLOSED_TRADE" in body
-    assert "not verified equity/buying power" in body
+    assert "Not verified balance, equity or buying power" in body
     assert "Research is not an entry instruction" in body
 
 
