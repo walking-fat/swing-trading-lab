@@ -38,6 +38,7 @@ from swing_trading_assistant.execution import (
     PaperExitPhase,
 )
 from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
+from swing_trading_assistant.execution.paper_exit import _entry_metrics
 from swing_trading_assistant.exit_capabilities import BrokerProtectionFacts
 from swing_trading_assistant.ingestion import (
     BarIngestionError,
@@ -62,6 +63,7 @@ from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaExitSnapshot,
     AlpacaMarketDataClient,
 )
+from swing_trading_assistant.strategy.exit_policy import time_exit_due
 from swing_trading_assistant.worker import (
     PaperExitClosedSessionFacts,
     PaperExitCycleFacts,
@@ -597,10 +599,14 @@ class PostgresPaperExitObservationSource:
             emergency_exit_required=emergency,
             mandatory_event_exit_due=slow.mandatory_event_exit,
             holding_day=holding_day,
+            session_close_at=close_at,
             last_trade=market.last_trade,
             last_trade_at=market.trade_at,
             highest_complete_close=slow.highest_complete_close,
             highest_complete_close_at=slow.highest_complete_close_at,
+            completed_closes=slow.completed_closes,
+            completed_closes_at=slow.completed_closes_at,
+            completed_closes_expected_at=slow.completed_closes_expected_at,
             first_reduction_filled_quantity=broker_facts.first_reduction_filled,
             first_reduction_client_order_id=broker_facts.first_reduction_client_id,
             first_reduction_order_terminal=broker_facts.first_reduction_terminal,
@@ -708,7 +714,7 @@ class PostgresPaperExitObservationSource:
         if not sessions:
             return None
         diagnostics.stage("history")
-        highest_close, highest_close_at = _highest_complete_close(
+        highest_close, highest_close_at, closes, closes_at = _complete_close_history(
             self._market_history,
             symbol,
             sessions,
@@ -729,6 +735,9 @@ class PostgresPaperExitObservationSource:
             sessions=sessions,
             highest_complete_close=highest_close,
             highest_complete_close_at=highest_close_at,
+            completed_closes=closes,
+            completed_closes_at=closes_at,
+            completed_closes_expected_at=_expected_complete_close(sessions, now),
             mandatory_event_exit=mandatory_event_exit,
             refreshed_at=now,
             expires_at=_slow_facts_expiry(sessions, now),
@@ -754,6 +763,9 @@ class _SlowFacts:
     refreshed_at: datetime
     expires_at: datetime
     expiry_sources: tuple[str, ...] = ()
+    completed_closes: tuple[Decimal, ...] = ()
+    completed_closes_at: datetime | None = None
+    completed_closes_expected_at: datetime | None = None
 
 
 class PaperExitSlowFactsCache:
@@ -852,6 +864,7 @@ def _broker_protection_facts(
         broker.confirmed_stop, broker.entry_status, started_at, clock_at, collection_seconds,
         slow.expires_at, close_at, holding_day, emergency, slow.mandatory_event_exit,
         broker.protective_triggered,
+        slow.completed_closes, slow.completed_closes_at, slow.completed_closes_expected_at,
     )
 
 
@@ -872,12 +885,9 @@ def _required_exit_without_market(
         holding_day = _holding_day(slow.sessions, broker.entry_fills, detected_at)
         if detected_at < slow.expires_at and slow.mandatory_event_exit:
             action = "EVENT_EXIT"
-        elif holding_day is not None and (
-            holding_day > 10 or holding_day == 10
-            and detected_at.astimezone(_NEW_YORK).time() >= time(15, 45)
+        elif holding_day is not None and _slow_time_exit_due(
+            plan, exit, broker, slow, holding_day, detected_at,
         ):
-            # The verified calendar's day-ten deadline is an obligation, even if
-            # the event cache expires exactly as a delayed market read crosses it.
             action = "TIME_EXIT"
     if action is None:
         return None
@@ -1472,15 +1482,15 @@ def _holding_day(
     return sum(entry_date <= session_date <= today for session_date in dates)
 
 
-def _highest_complete_close(
+def _complete_close_history(
     events: MassiveClient,
     symbol: str,
     sessions: tuple[MarketSession, ...],
     fills: tuple[EntryFillFact, ...],
     now: datetime,
-) -> tuple[Decimal | None, datetime | None]:
+) -> tuple[Decimal | None, datetime | None, tuple[Decimal, ...], datetime | None]:
     if not fills:
-        return None, None
+        return None, None, (), None
     entry_date = fills[0].filled_at.astimezone(_NEW_YORK).date()
     complete = tuple(
         session
@@ -1488,14 +1498,14 @@ def _highest_complete_close(
         if session.session_date >= entry_date and session.close_at + timedelta(minutes=20) <= now
     )
     if not complete:
-        return None, None
+        return None, None, (), None
     response = events.daily_bars_response(
         symbol,
         complete[0].session_date,
         complete[-1].session_date,
     )
     if response.symbol != symbol:
-        return None, None
+        return None, None, (), None
     normalized = normalize_massive_daily_bars(
         response,
         expected_sessions=complete,
@@ -1507,7 +1517,33 @@ def _highest_complete_close(
         key=lambda item: item.bar.session,
     )
     session = next(value for value in complete if value.session_date == latest_high.bar.session)
-    return highest, session.close_at
+    ordered = sorted(normalized, key=lambda item: item.bar.session)
+    closes = tuple(item.bar.close for item in ordered[-6:]) if len(ordered) >= 6 else ()
+    return highest, session.close_at, closes, complete[-1].close_at if closes else None
+
+
+def _expected_complete_close(sessions: tuple[MarketSession, ...], now: datetime) -> datetime | None:
+    complete = [s.close_at for s in sessions if s.close_at + timedelta(minutes=20) <= now]
+    return max(complete) if complete else None
+
+
+def _slow_time_exit_due(
+    plan: PaperTradePlan, exit: PaperExit, broker: _BrokerFacts, slow: _SlowFacts,
+    holding_day: int, now: datetime,
+) -> bool:
+    entry, risk = exit.actual_entry, exit.initial_risk
+    if entry is None and broker.entry_fills:
+        entry, risk, _ = _entry_metrics(plan, broker.entry_fills)
+    current = slow.refreshed_at <= now < slow.expires_at
+    return time_exit_due(
+        policy=plan.exit_lifecycle.exit_policy, holding_day=holding_day, observed_at=now,
+        entry=entry, initial_risk=risk,
+        closes=slow.completed_closes if current else (),
+        complete_at=slow.completed_closes_at if current else None,
+        expected_complete_at=slow.completed_closes_expected_at,
+        session_close_at=next((s.close_at for s in slow.sessions
+                              if s.open_at <= now < s.close_at), None),
+    )
 
 
 class MandatoryExitProfileSource(Protocol):

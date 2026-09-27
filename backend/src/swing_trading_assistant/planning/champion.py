@@ -36,6 +36,7 @@ class ExitLifecycle:
     fixed_atr14: str
     time_exit_holding_day: int
     after_hours_disabled: bool
+    exit_policy: str = "fixed-10-v1"
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +145,7 @@ def build_paper_trade_plan(
         fixed_atr14=str(candidate.atr14),
         time_exit_holding_day=10,
         after_hours_disabled=True,
+        exit_policy=release.parameters.exit_policy,
     )
     canonical = {
         "strategy_id": release.strategy_id,
@@ -165,7 +167,7 @@ def build_paper_trade_plan(
         "initial_stop": str(candidate.initial_stop),
         "valid_from": valid_from.isoformat(),
         "expires_at": expires_at.isoformat(),
-        "exit_lifecycle": asdict(exit_lifecycle),
+        "exit_lifecycle": lifecycle_snapshot(exit_lifecycle),
         "setup_key": setup_key,
     }
     decision_hash = hashlib.sha256(
@@ -204,6 +206,7 @@ def build_paper_trade_plan(
 def plan_snapshot(plan: PaperTradePlan) -> dict[str, object]:
     """Return a stable JSON-safe representation for persistence and audits."""
     values = asdict(plan)
+    values["exit_lifecycle"] = lifecycle_snapshot(plan.exit_lifecycle)
     for key, value in tuple(values.items()):
         if isinstance(value, Decimal):
             values[key] = str(value)
@@ -212,3 +215,11 @@ def plan_snapshot(plan: PaperTradePlan) -> dict[str, object]:
         elif isinstance(value, Regime):
             values[key] = value.value
     return values
+
+
+def lifecycle_snapshot(lifecycle: ExitLifecycle) -> dict[str, object]:
+    """Preserve the exact legacy plan identity and encode opt-in research only."""
+    result = asdict(lifecycle)
+    if lifecycle.exit_policy == "fixed-10-v1":
+        result.pop("exit_policy")
+    return result

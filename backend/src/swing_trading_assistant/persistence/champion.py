@@ -23,7 +23,11 @@ from swing_trading_assistant.paper_universe import (
     paper_research_universe_snapshot,
 )
 from swing_trading_assistant.plan_only_state import PlanOnlyRuntimeState
-from swing_trading_assistant.planning.champion import PaperTradePlan, plan_snapshot
+from swing_trading_assistant.planning.champion import (
+    PaperTradePlan,
+    lifecycle_snapshot,
+    plan_snapshot,
+)
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
@@ -1485,7 +1489,7 @@ class PostgresChampionRepository:
                             "decision_hash": plan.decision_hash,
                             "planned_risk": plan.planned_risk,
                             "maximum_notional": plan.maximum_notional,
-                            "exit_lifecycle": _json(asdict(plan.exit_lifecycle)),
+                            "exit_lifecycle": _json(lifecycle_snapshot(plan.exit_lifecycle)),
                             "decision_snapshot": _json(plan_snapshot(plan)),
                         },
                     ).scalar_one_or_none()

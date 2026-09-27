@@ -2290,6 +2290,12 @@ class PostgresShadowChallengerRepository:
                     highest_complete_close_at = highest["close_at"]
                     highest_complete_close_hash = str(highest["raw_content_hash"])
                     highest_complete_close_source_at = highest["ingested_at"]
+            close_evidence: dict[str, Any] = {}
+            if plan.paper_plan.exit_lifecycle.exit_policy == "conditional-hold-v1":
+                close_evidence = _conditional_close_evidence(
+                    session, plan_id=plan_id, market_session=facts.market_session,
+                    evidence_cutoff_at=facts.evidence_cutoff_at,
+                )
             sequence = 1 if latest_observation is None else int(latest_observation["sequence"]) + 1
             previous_hash = (
                 None if latest_observation is None else str(latest_observation["observation_hash"])
@@ -2325,6 +2331,7 @@ class PostgresShadowChallengerRepository:
                 interval_evidence_hash=facts.interval_evidence_hash,
                 interval_complete=facts.interval_complete,
                 previous_observation_hash=previous_hash,
+                **close_evidence,
             )
             if observation is None:
                 return lifecycle
@@ -2345,6 +2352,7 @@ class PostgresShadowChallengerRepository:
                 raw_cycle_hash=raw_cycle_hash,
                 cycle_key=cycle_key,
                 settlement_context={
+                    **observation.completed_close_evidence,
                     "holding_session": holding_session,
                     "highest_complete_close": highest_complete_close,
                     "highest_complete_close_at": highest_complete_close_at,
@@ -2854,6 +2862,73 @@ def _load_plan(session: Session, plan_id: uuid.UUID) -> ShadowPlan:
     )
 
 
+def _conditional_close_evidence(
+    session: Session, *, plan_id: uuid.UUID, market_session: date,
+    evidence_cutoff_at: datetime,
+) -> dict[str, Any]:
+    """Freeze six contiguous prior sessions known at this observation's cutoff.
+
+    Calendar-first LEFT JOIN prevents missing bars from silently substituting an
+    older session. Revisions ingested after the cutoff never enter the evidence.
+    """
+    rows = session.execute(
+        text("""
+            WITH expected AS (
+              SELECT session_date, close_at FROM market_sessions
+              WHERE session_date < :market_session AND close_at < :evidence_cutoff_at
+              ORDER BY session_date DESC LIMIT 6
+            ), lineage AS (
+              SELECT bar.session_date, bar.close, bar.ingested_at, bar.raw_content_hash
+              FROM daily_bars bar
+              JOIN paper_shadow_challenger_plans plan ON plan.id = :plan_id
+              JOIN paper_shadow_challenger_evaluations evaluation
+                ON evaluation.id = plan.source_evaluation_id
+              WHERE bar.instrument_id = evaluation.instrument_id
+                AND bar.provider = 'massive' AND bar.quality_status = 'VALID'
+                AND bar.is_complete = true
+              UNION ALL
+              SELECT revision.session_date, revision.close,
+                     revision.observed_at AS ingested_at, revision.raw_content_hash
+              FROM daily_bar_revisions revision
+              JOIN paper_shadow_challenger_plans plan ON plan.id = :plan_id
+              JOIN paper_shadow_challenger_evaluations evaluation
+                ON evaluation.id = plan.source_evaluation_id
+              WHERE revision.instrument_id = evaluation.instrument_id
+                AND revision.provider = 'massive'
+            ), canonical AS (
+              SELECT DISTINCT ON (session_date)
+                     session_date, close, ingested_at, raw_content_hash
+              FROM lineage WHERE ingested_at <= :evidence_cutoff_at
+              ORDER BY session_date, ingested_at DESC, raw_content_hash DESC
+            )
+            SELECT expected.session_date, expected.close_at, canonical.close,
+                   canonical.ingested_at, canonical.raw_content_hash
+            FROM expected LEFT JOIN canonical USING (session_date)
+            ORDER BY expected.session_date
+        """),
+        {"plan_id": plan_id, "market_session": market_session,
+         "evidence_cutoff_at": evidence_cutoff_at},
+    ).mappings().all()
+    if not rows:
+        return {}
+    result: dict[str, Any] = {"completed_closes_expected_at": rows[-1]["close_at"]}
+    if len(rows) != 6 or any(
+        row["close"] is None or row["ingested_at"] is None
+        or row["raw_content_hash"] is None for row in rows
+    ):
+        return result
+    closes = tuple(Decimal(str(row["close"])) for row in rows)
+    if any(not value.is_finite() or value <= 0 for value in closes):
+        return result
+    result.update(
+        completed_closes=closes,
+        completed_closes_at=rows[-1]["close_at"],
+        completed_close_source_hashes=tuple(str(row["raw_content_hash"]) for row in rows),
+        completed_close_source_times=tuple(row["ingested_at"] for row in rows),
+    )
+    return result
+
+
 def _append_observation(
     session: Session,
     observation: Any,
@@ -3099,10 +3174,15 @@ def _claim_shadow_entry_cycle(
 
 
 def _lifecycle_value(lifecycle: ShadowLifecycle) -> dict[str, object]:
-    return cast(dict[str, object], json.loads(_json(asdict(lifecycle))))
+    snapshot = asdict(lifecycle)
+    if snapshot["exit_state"] is not None and snapshot["exit_state"].get("hold_evaluation") is None:
+        snapshot["exit_state"].pop("hold_evaluation", None)
+    return cast(dict[str, object], json.loads(_json(snapshot)))
 
 
 def _lifecycle_from_value(value: dict[str, Any]) -> ShadowLifecycle:
+    from swing_trading_assistant.persistence.paper_exit import _hydrate_hold_evaluation
+
     exit_value = value.get("exit_state")
     pending_value = value.get("pending_exit_command")
     return ShadowLifecycle(
@@ -3204,6 +3284,8 @@ def _lifecycle_from_value(value: dict[str, Any]) -> ShadowLifecycle:
                     else datetime.fromisoformat(exit_value["last_observed_at"])
                 ),
                 discrepancy_codes=tuple(exit_value["discrepancy_codes"]),
+                hold_evaluation=(None if exit_value.get("hold_evaluation") is None
+                                 else _hydrate_hold_evaluation(exit_value["hold_evaluation"])),
             )
         ),
         synthetic_position_quantity=int(value["synthetic_position_quantity"]),

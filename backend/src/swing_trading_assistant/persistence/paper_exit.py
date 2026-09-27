@@ -41,6 +41,7 @@ from swing_trading_assistant.execution import (
 )
 from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
 from swing_trading_assistant.execution.paper_exit import (
+    HoldEvaluation,
     PriorProtection,
     initial_protection_recovery_transition,
 )
@@ -1481,6 +1482,8 @@ def _dispatches_for_event(
 
 def _exit_snapshot(exit: PaperExit) -> dict[str, object]:
     snapshot = {str(key): value for key, value in asdict(exit).items()}
+    if exit.hold_evaluation is None:
+        snapshot.pop("hold_evaluation")
     if exit.restore_context is None and not exit.restored_actions:
         snapshot.pop("restore_context")
         snapshot.pop("restored_actions")
@@ -1534,7 +1537,7 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
     }
     versioned = {"observation_evidence_version", "last_full_trade_observed_at"}
     retry_fields = {"restore_context", "restored_actions"}
-    if set(raw) not in (
+    if set(raw) - {"hold_evaluation"} not in (
         required,
         required | versioned,
         required | retry_fields,
@@ -1590,11 +1593,44 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
             if raw.get("restore_context") is not None
             else None,
             restored_actions=tuple(tuple(item) for item in raw.get("restored_actions", ())),
+            hold_evaluation=_hydrate_hold_evaluation(raw["hold_evaluation"])
+            if "hold_evaluation" in raw else None,
         )
     except (TypeError, ValueError) as error:
         raise PersistenceConflict("Stored Paper exit snapshot is invalid.") from error
     _validate_exit_state(plan, exit)
     return exit
+
+
+def _hydrate_hold_evaluation(raw: object) -> HoldEvaluation:
+    try:
+        required = {
+            "policy", "holding_day", "observed_at", "closes", "complete_at",
+            "expected_complete_at", "actual_entry", "initial_risk", "time_exit_due",
+            "session_close_at",
+        }
+        if not isinstance(raw, dict) or set(raw) != required:
+            raise ValueError("Invalid hold evaluation fields")
+        if not isinstance(raw["closes"], list | tuple):
+            raise ValueError("Invalid hold evaluation closes")
+        observed_at = _optional_datetime(raw["observed_at"])
+        complete_at = _optional_datetime(raw["complete_at"])
+        expected_at = _optional_datetime(raw["expected_complete_at"])
+        entry = _optional_decimal(raw["actual_entry"])
+        risk = _optional_decimal(raw["initial_risk"])
+        if any(v is None for v in (observed_at, complete_at, expected_at, entry, risk)):
+            raise ValueError("Missing hold evaluation evidence")
+        assert observed_at is not None and complete_at is not None and expected_at is not None
+        assert entry is not None and risk is not None
+        return HoldEvaluation(
+            policy=str(raw["policy"]), holding_day=_required_int(raw["holding_day"]),
+            observed_at=observed_at, closes=tuple(Decimal(str(v)) for v in raw["closes"]),
+            complete_at=complete_at, expected_complete_at=expected_at,
+            actual_entry=entry, initial_risk=risk, time_exit_due=_strict_bool(raw["time_exit_due"]),
+            session_close_at=_optional_datetime(raw["session_close_at"]),
+        )
+    except ArithmeticError as error:
+        raise ValueError("Invalid hold evaluation numeric evidence") from error
 
 
 def _hydrate_entry_fill(raw: object) -> EntryFillFact:
@@ -2073,6 +2109,12 @@ def _validate_exit_transition(
 ) -> None:
     _validate_exit_state(plan, previous)
     _validate_exit_state(plan, transition.exit)
+    previous_audit = previous.hold_evaluation
+    next_audit = transition.exit.hold_evaluation
+    if previous_audit is not None and (
+        next_audit is None or next_audit.observed_at < previous_audit.observed_at
+    ):
+        raise PersistenceConflict("Hold evaluation history cannot disappear or regress.")
     if len(transition.commands) > 1:
         raise PersistenceConflict("A Paper exit transition may prepare at most one command.")
     allowed = {
@@ -2244,6 +2286,15 @@ def _same_observation_emergency_fallback(
 
 
 def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
+    if exit.hold_evaluation is not None:
+        audit = exit.hold_evaluation
+        if (
+            not isinstance(audit, HoldEvaluation)
+            or audit.policy != plan.exit_lifecycle.exit_policy
+            or audit.actual_entry != exit.actual_entry or audit.initial_risk != exit.initial_risk
+            or exit.last_observed_at is None or audit.observed_at > exit.last_observed_at
+        ):
+            raise PersistenceConflict("Hold evaluation does not match immutable exit contract.")
     if (
         len(exit.restored_actions) > 12
         or any(

@@ -7,7 +7,7 @@ and commands. It performs no I/O and grants no broker authority.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from datetime import datetime, time, timedelta
+from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
 from zoneinfo import ZoneInfo
@@ -19,6 +19,7 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_down_cent,
     round_up_cent,
 )
+from swing_trading_assistant.strategy.exit_policy import EXIT_POLICIES, time_exit_due
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _BROKER_FACT_MAX_AGE = timedelta(seconds=5)
@@ -105,6 +106,10 @@ class ExitObservation:
     full_exit_client_order_id: str | None = None
     full_exit_order_terminal: bool = False
     action_evidence: ExitActionEvidence | None = None
+    completed_closes: tuple[Decimal, ...] = ()
+    completed_closes_at: datetime | None = None
+    completed_closes_expected_at: datetime | None = None
+    session_close_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +171,62 @@ class PaperExitCommand:
 
 
 @dataclass(frozen=True, slots=True)
+class HoldEvaluation:
+    """Immutable evidence for a completed conditional time-exit evaluation."""
+
+    policy: str
+    holding_day: int
+    observed_at: datetime
+    closes: tuple[Decimal, ...]
+    complete_at: datetime
+    expected_complete_at: datetime
+    actual_entry: Decimal
+    initial_risk: Decimal
+    time_exit_due: bool
+    session_close_at: datetime | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            self.policy != "conditional-hold-v1"
+            or type(self.holding_day) is not int or self.holding_day < 10
+            or type(self.time_exit_due) is not bool
+            or not isinstance(self.closes, tuple) or len(self.closes) != 6
+            or any(not isinstance(v, Decimal) or not v.is_finite() or v <= 0
+                   for v in (*self.closes, self.actual_entry, self.initial_risk))
+            or any(not isinstance(v, datetime) or v.tzinfo is None or v.utcoffset() is None
+                   for v in (self.observed_at, self.complete_at, self.expected_complete_at))
+        ):
+            raise ValueError("Invalid conditional hold evaluation evidence")
+        if self.session_close_at is not None and (
+            not isinstance(self.session_close_at, datetime)
+            or self.session_close_at.tzinfo is None
+            or self.session_close_at.utcoffset() is None
+        ):
+            raise ValueError("Invalid hold session close")
+        cutoff = self.observed_at.astimezone(_NEW_YORK).replace(
+            hour=15, minute=45, second=0, microsecond=0
+        )
+        if self.session_close_at is not None:
+            cutoff = min(cutoff, self.session_close_at - timedelta(minutes=15))
+        if (
+            self.complete_at != self.expected_complete_at
+            or self.complete_at >= self.observed_at
+            or self.complete_at.astimezone(_NEW_YORK).date()
+            >= self.observed_at.astimezone(_NEW_YORK).date()
+            or (self.holding_day == 10
+                and self.observed_at < cutoff)
+            or self.time_exit_due != time_exit_due(
+                policy=self.policy, holding_day=self.holding_day,
+                observed_at=self.observed_at, entry=self.actual_entry,
+                initial_risk=self.initial_risk, closes=self.closes,
+                complete_at=self.complete_at, expected_complete_at=self.expected_complete_at,
+                session_close_at=self.session_close_at,
+            )
+        ):
+            raise ValueError("Conditional hold evaluation does not reproduce")
+
+
+@dataclass(frozen=True, slots=True)
 class PaperExit:
     setup_key: str
     plan_decision_hash: str
@@ -192,6 +253,7 @@ class PaperExit:
     last_full_trade_observed_at: datetime | None = None
     restore_context: PriorProtection | None = None
     restored_actions: tuple[tuple[str, str, str, str], ...] = ()
+    hold_evaluation: HoldEvaluation | None = None
 
 
 def last_full_trade_observation(exit: PaperExit) -> datetime | None:
@@ -220,6 +282,51 @@ def new_paper_exit(plan: PaperTradePlan) -> PaperExit:
 
 
 def apply_exit_observation(
+    exit: PaperExit, plan: PaperTradePlan, observation: ExitObservation,
+) -> PaperExitTransition:
+    """Stamp audit only after all lifecycle and action-authority checks accept."""
+    transition = _apply_with_action_evidence(exit, plan, observation)
+    accepted = transition.exit
+    if (
+        plan.exit_lifecycle.exit_policy != "conditional-hold-v1"
+        or transition.discrepancy_codes or accepted.discrepancy_codes
+        or exit.phase in {
+            PaperExitPhase.CLOSED, PaperExitPhase.QUARANTINED,
+            PaperExitPhase.FULL_EXIT_PENDING, PaperExitPhase.PROTECTIVE_EXIT_PENDING,
+            PaperExitPhase.PROTECTION_RESTORE_PENDING,
+        }
+        or accepted.phase in {PaperExitPhase.CLOSED, PaperExitPhase.QUARANTINED}
+        or accepted.last_observed_at != observation.observed_at
+        or not observation.regular_session_open
+        or not observation.entry_intent_status.terminal
+        or observation.protective_triggered_or_filled
+        or observation.emergency_exit_required or observation.mandatory_event_exit_due
+        or accepted.actual_entry is None or accepted.initial_risk is None
+        or observation.completed_closes_at is None
+        or observation.completed_closes_expected_at is None
+        or _observation_codes(exit, plan, observation)
+    ):
+        return transition
+    try:
+        audit = HoldEvaluation(
+            policy=plan.exit_lifecycle.exit_policy,
+            holding_day=observation.holding_day, observed_at=observation.observed_at,
+            closes=observation.completed_closes, complete_at=observation.completed_closes_at,
+            expected_complete_at=observation.completed_closes_expected_at,
+            actual_entry=accepted.actual_entry, initial_risk=accepted.initial_risk,
+            time_exit_due=_time_exit_due(observation, plan, accepted),
+            session_close_at=observation.session_close_at or (
+                observation.action_evidence.session_close_at
+                if observation.action_evidence is not None else None
+            ),
+        )
+    except ValueError:
+        # Missing, stale, malformed or pre-cutoff facts cannot create an approval.
+        return transition
+    return replace(transition, exit=replace(accepted, hold_evaluation=audit))
+
+
+def _apply_with_action_evidence(
     exit: PaperExit,
     plan: PaperTradePlan,
     observation: ExitObservation,
@@ -250,20 +357,20 @@ def apply_exit_observation(
     ):
         codes.append("ACTION_EVIDENCE_OBSERVATION_MISMATCH")
     if codes:
-        return _action_blocked(exit, observation, codes)
+        return _action_blocked(exit, observation, codes, plan)
     if (
         evidence.action is ExitEvidenceAction.TRADE_TARGET
         and exit.first_reduction_quantity is not None
         and 0 < exit.first_reduction_filled_quantity < exit.first_reduction_quantity
         and exit.phase is PaperExitPhase.INITIAL_PROTECTION
     ):
-        return _action_blocked(exit, observation, ["PARTIAL_REDUCTION_REVIEW_REQUIRED"])
+        return _action_blocked(exit, observation, ["PARTIAL_REDUCTION_REVIEW_REQUIRED"], plan)
     transition = _apply_exit_observation(exit, plan, observation)
     retried_commands = []
     for command in transition.commands:
         completed_restores = [r for r in exit.restored_actions if r[0] == command.kind.value]
         if len(completed_restores) >= 2:
-            return _action_blocked(exit, observation, ["ACTION_RETRY_EXHAUSTED"])
+            return _action_blocked(exit, observation, ["ACTION_RETRY_EXHAUSTED"], plan)
         if completed_restores:
             key = command.idempotency_key + ":retry1"
             identity = client_order_id_for(key)
@@ -284,7 +391,7 @@ def apply_exit_observation(
             )
         )
     if codes:
-        return _action_blocked(exit, observation, codes)
+        return _action_blocked(exit, observation, codes, plan)
     # Even valid broker/runner work cannot renew trade-dependent admission grace.
     full_at = last_full_trade_observation(exit)
     if (
@@ -309,12 +416,13 @@ def apply_exit_observation(
 
 
 def _action_blocked(
-    exit: PaperExit, observation: ExitObservation, codes: list[str]
+    exit: PaperExit, observation: ExitObservation, codes: list[str],
+    plan: PaperTradePlan | None = None,
 ) -> PaperExitTransition:
     if (
         observation.emergency_exit_required
         or observation.mandatory_event_exit_due
-        or _time_exit_due(observation)
+        or _time_exit_due(observation, plan, exit)
     ):
         codes = ["EXIT_REQUIRED_BLOCKED", *codes]
     return PaperExitTransition(exit, discrepancy_codes=tuple(dict.fromkeys(codes)))
@@ -499,7 +607,7 @@ def _apply_exit_observation(
 
     if observation.mandatory_event_exit_due:
         return _request_full_exit(current, observation, PaperExitCommandKind.EVENT_EXIT)
-    if _time_exit_due(observation):
+    if _time_exit_due(observation, plan, current):
         return _request_full_exit(current, observation, PaperExitCommandKind.TIME_EXIT)
 
     if current.phase is PaperExitPhase.FIRST_REDUCTION_PENDING:
@@ -1127,12 +1235,25 @@ def _position_shape_codes(exit: PaperExit, observation: ExitObservation) -> list
     return []
 
 
-def _time_exit_due(observation: ExitObservation) -> bool:
-    if observation.holding_day < 10:
-        return False
-    if observation.holding_day > 10:
-        return True
-    return observation.observed_at.astimezone(_NEW_YORK).time() >= time(15, 45)
+def _time_exit_due(
+    observation: ExitObservation, plan: PaperTradePlan | None = None,
+    exit: PaperExit | None = None,
+) -> bool:
+    entry = exit.actual_entry if exit is not None else None
+    risk = exit.initial_risk if exit is not None else None
+    if plan is not None and entry is None and observation.entry_fills:
+        entry, risk, _ = _entry_metrics(plan, observation.entry_fills)
+    return time_exit_due(
+        policy=plan.exit_lifecycle.exit_policy if plan else "fixed-10-v1",
+        holding_day=observation.holding_day, observed_at=observation.observed_at,
+        entry=entry, initial_risk=risk, closes=observation.completed_closes,
+        complete_at=observation.completed_closes_at,
+        expected_complete_at=observation.completed_closes_expected_at,
+        session_close_at=observation.session_close_at or (
+            observation.action_evidence.session_close_at
+            if observation.action_evidence is not None else None
+        ),
+    )
 
 
 def _validate_plan_lifecycle(plan: PaperTradePlan) -> None:
@@ -1147,6 +1268,7 @@ def _validate_plan_lifecycle(plan: PaperTradePlan) -> None:
         and lifecycle.runner_floor == "ACTUAL_ENTRY"
         and lifecycle.runner_trailing_atr_multiple == "2.00"
         and lifecycle.time_exit_holding_day == 10
+        and lifecycle.exit_policy in EXIT_POLICIES
         and lifecycle.after_hours_disabled
     )
     fixed_atr = Decimal(lifecycle.fixed_atr14)

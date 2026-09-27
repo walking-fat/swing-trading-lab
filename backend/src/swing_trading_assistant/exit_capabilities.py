@@ -28,6 +28,7 @@ from swing_trading_assistant.execution.paper_exit import (
     last_full_trade_observation,
 )
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
+from swing_trading_assistant.strategy.exit_policy import time_exit_due
 from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
 
 if TYPE_CHECKING:
@@ -82,15 +83,24 @@ class ProtectionObservation:
 
 def _deadline_sources(
     deadline: datetime, events_until: datetime, session_close: datetime,
-    observed: datetime, holding_day: int,
+    observed: datetime, holding_day: int, policy: str = "fixed-10-v1",
 ) -> tuple[str, ...]:
     candidates = [("BOUND_EVENT_CONTEXT", events_until),
                   ("BOUND_SESSION_CLOSE", session_close),
                   ("BOUND_BROKER_AGE", observed + timedelta(minutes=2))]
-    if holding_day == 10:
-        candidates.append(("BOUND_DAY_TEN_CUTOFF", observed.astimezone(
-            ZoneInfo("America/New_York")).replace(hour=15, minute=45, second=0, microsecond=0)))
+    if holding_day in {10, 15}:
+        source = "BOUND_DAY_TEN_CUTOFF" if policy == "fixed-10-v1" else "BOUND_SESSION_CLOSE"
+        candidates.append((source, _hold_cutoff(policy, observed, session_close)))
     return tuple(source for source, value in candidates if value == deadline)
+
+
+def _hold_cutoff(policy: str, observed: datetime, session_close: datetime) -> datetime:
+    cutoff = observed.astimezone(ZoneInfo("America/New_York")).replace(
+        hour=15, minute=45, second=0, microsecond=0,
+    )
+    if policy == "conditional-hold-v1":
+        return min(cutoff, session_close - timedelta(minutes=15))
+    return cutoff
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +125,9 @@ class BrokerProtectionFacts:
     emergency_exit_required: bool
     mandatory_event_exit_due: bool
     protective_triggered_or_filled: bool
+    completed_closes: tuple[Decimal, ...] = ()
+    completed_closes_at: datetime | None = None
+    completed_closes_expected_at: datetime | None = None
 
 
 def broker_protection_observation(
@@ -141,9 +154,13 @@ def broker_protection_observation(
         or not current.last_observed_at <= observed
         or now >= min(facts.events_valid_until, facts.session_close_at)
         or type(facts.holding_day) is not int or facts.holding_day < 1
-        or facts.holding_day > 10
-        or facts.holding_day == 10 and now.astimezone(ZoneInfo("America/New_York")).time()
-        >= datetime.min.replace(hour=15, minute=45).time()
+        or time_exit_due(
+            policy=plan.exit_lifecycle.exit_policy, holding_day=facts.holding_day,
+            observed_at=now, entry=current.actual_entry, initial_risk=current.initial_risk,
+            closes=facts.completed_closes, complete_at=facts.completed_closes_at,
+            expected_complete_at=facts.completed_closes_expected_at,
+            session_close_at=facts.session_close_at,
+        )
     ):
         diagnostics.reporting_rejection("PROOF_TIME_INVALID", plan.symbol)
         return None
@@ -212,10 +229,10 @@ def broker_protection_observation(
         return None
     deadline = min(observed + timedelta(minutes=2),
                    facts.events_valid_until, facts.session_close_at)
-    if facts.holding_day == 10:
-        deadline = min(deadline, observed.astimezone(ZoneInfo("America/New_York")).replace(
-            hour=15, minute=45, second=0, microsecond=0,
-        ))
+    if facts.holding_day in {10, 15}:
+        cutoff = _hold_cutoff(plan.exit_lifecycle.exit_policy, observed, facts.session_close_at)
+        if observed < cutoff:
+            deadline = min(deadline, cutoff)
     action = ("TARGET_EVALUATION" if current.phase is PaperExitPhase.INITIAL_PROTECTION
               else "RUNNER_STOP_EVALUATION")
     return ProtectionObservation(
@@ -227,7 +244,7 @@ def broker_protection_observation(
             (action, "TRADE_THRESHOLD_HISTORY"),
         ), plan.decision_hash, current, quantity, orders, deadline,
         _deadline_sources(deadline, facts.events_valid_until, facts.session_close_at,
-                          observed, facts.holding_day),
+                          observed, facts.holding_day, plan.exit_lifecycle.exit_policy),
     )
 
 
@@ -275,7 +292,7 @@ def protection_observation(
         or snapshot.available_long_quantity != 0
         or not snapshot.complete or not o.regular_session_open
         or o.protective_triggered_or_filled or o.emergency_exit_required
-        or o.mandatory_event_exit_due or _time_exit_due(o)
+        or o.mandatory_event_exit_due or _time_exit_due(o, work.plan, current)
     ):
         diagnostics.reporting_rejection("PROOF_STATE_INVALID", work.plan.symbol)
         return None
@@ -342,11 +359,12 @@ def protection_observation(
         diagnostics.reporting_rejection("PROOF_FULL_UNAVAILABLE", work.plan.symbol)
         return None
     deadline = min(facts.events_valid_until, facts.session_close_at)
-    if o.holding_day == 10:
-        cutoff = o.observed_at.astimezone(ZoneInfo("America/New_York")).replace(
-            hour=15, minute=45, second=0, microsecond=0,
+    if o.holding_day in {10, 15}:
+        cutoff = _hold_cutoff(
+            work.plan.exit_lifecycle.exit_policy, o.observed_at, facts.session_close_at,
         )
-        deadline = min(deadline, cutoff)
+        if o.observed_at < cutoff:
+            deadline = min(deadline, cutoff)
     return ProtectionObservation(
         report=HoldingCapabilityReport(
             symbol=work.plan.symbol, phase=current.phase.value,
@@ -363,5 +381,6 @@ def protection_observation(
         expected_exit=expected_exit or current, quantity=quantity, orders=orders,
         monitoring_deadline=deadline,
         deadline_sources=_deadline_sources(deadline, facts.events_valid_until,
-                                          facts.session_close_at, o.observed_at, o.holding_day),
+                                          facts.session_close_at, o.observed_at, o.holding_day,
+                                          work.plan.exit_lifecycle.exit_policy),
     )

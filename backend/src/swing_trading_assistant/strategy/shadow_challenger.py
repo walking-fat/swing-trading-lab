@@ -564,6 +564,11 @@ class ShadowCycleObservation:
     interval_evidence_hash: str | None = None
     interval_complete: bool = False
     previous_observation_hash: str | None = None
+    completed_closes: tuple[Decimal, ...] = ()
+    completed_closes_at: datetime | None = None
+    completed_closes_expected_at: datetime | None = None
+    completed_close_source_hashes: tuple[str, ...] = ()
+    completed_close_source_times: tuple[datetime, ...] = ()
 
     def __post_init__(self) -> None:
         received_at = _aware(self.received_at, "received_at")
@@ -582,6 +587,30 @@ class ShadowCycleObservation:
             _digest(self.event_snapshot_hash, "event_snapshot_hash")
             if source_at > evidence_cutoff_at:
                 raise ValueError("Shadow event source cannot look ahead.")
+        if self.completed_closes_expected_at is not None:
+            expected = _aware(self.completed_closes_expected_at, "completed_closes_expected_at")
+            if expected >= evidence_cutoff_at:
+                raise ValueError("Shadow completed closes cannot look ahead.")
+        if self.completed_closes:
+            if (
+                len(self.completed_closes) != 6
+                or len(self.completed_close_source_hashes) != 6
+                or len(self.completed_close_source_times) != 6
+                or self.completed_closes_at is None
+                or self.completed_closes_at != self.completed_closes_expected_at
+                or any(not value.is_finite() or value <= 0 for value in self.completed_closes)
+            ):
+                raise ValueError("Shadow completed close evidence is incomplete.")
+            for digest in self.completed_close_source_hashes:
+                _digest(digest, "completed_close_source_hash")
+            for source_at in self.completed_close_source_times:
+                if _aware(source_at, "completed_close_source_time") > evidence_cutoff_at:
+                    raise ValueError("Shadow completed close source cannot look ahead.")
+        elif (
+            self.completed_closes_at is not None or self.completed_close_source_hashes
+            or self.completed_close_source_times
+        ):
+            raise ValueError("Shadow completed close identity requires prices.")
         if self.sequence <= 0:
             raise ValueError("Shadow observation sequence must be positive.")
         if self.sequence == 1 and self.previous_observation_hash is not None:
@@ -668,10 +697,24 @@ class ShadowCycleObservation:
             raise ValueError("Shadow evidence is restricted to its regular trading window.")
 
     @property
+    def completed_close_evidence(self) -> dict[str, object]:
+        # Omit absent evidence to preserve frozen legacy observation hashes.
+        if self.completed_closes_expected_at is None:
+            return {}
+        return {
+            "completed_closes": self.completed_closes,
+            "completed_closes_at": self.completed_closes_at,
+            "completed_closes_expected_at": self.completed_closes_expected_at,
+            "completed_close_source_hashes": self.completed_close_source_hashes,
+            "completed_close_source_times": self.completed_close_source_times,
+        }
+
+    @property
     def observation_hash(self) -> str:
         return _hash(
             {
                 "schema_version": SHADOW_SCHEMA_VERSION,
+                **self.completed_close_evidence,
                 "shadow_plan_id": str(self.shadow_plan_id),
                 "program_hash": self.program_hash,
                 "cohort": self.cohort.value,
@@ -876,6 +919,11 @@ def capture_shadow_cycle_observation(
     interval_event_count: int = 0,
     interval_evidence_hash: str | None = None,
     interval_complete: bool = False,
+    completed_closes: tuple[Decimal, ...] = (),
+    completed_closes_at: datetime | None = None,
+    completed_closes_expected_at: datetime | None = None,
+    completed_close_source_hashes: tuple[str, ...] = (),
+    completed_close_source_times: tuple[datetime, ...] = (),
 ) -> ShadowCycleObservation | None:
     """Return no row outside the exact plan-window/regular-session intersection."""
     received = _aware(received_at, "received_at")
@@ -929,6 +977,11 @@ def capture_shadow_cycle_observation(
         interval_evidence_hash=interval_evidence_hash,
         interval_complete=interval_complete,
         previous_observation_hash=previous_observation_hash,
+        completed_closes=completed_closes,
+        completed_closes_at=completed_closes_at,
+        completed_closes_expected_at=completed_closes_expected_at,
+        completed_close_source_hashes=completed_close_source_hashes,
+        completed_close_source_times=completed_close_source_times,
     )
 
 
@@ -1378,6 +1431,10 @@ def _apply_shadow_exit(
         last_trade_at=observation.activation.last_trade_at,
         highest_complete_close=highest,
         highest_complete_close_at=highest_complete_close_at,
+        completed_closes=observation.completed_closes,
+        completed_closes_at=observation.completed_closes_at,
+        completed_closes_expected_at=observation.completed_closes_expected_at,
+        session_close_at=observation.regular_window_ended_at,
         first_reduction_filled_quantity=first_reduction_filled,
         first_reduction_client_order_id=first_reduction_client,
         first_reduction_order_terminal=first_reduction_terminal,

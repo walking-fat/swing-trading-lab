@@ -679,6 +679,8 @@ def observation_from_row(
             "reconciliation_healthy",
             "event_snapshot_source_at",
             "event_snapshot_hash",
+            "completed_closes", "completed_closes_at", "completed_closes_expected_at",
+            "completed_close_source_hashes", "completed_close_source_times",
         }
     }
     values.update(
@@ -696,6 +698,18 @@ def observation_from_row(
             else _datetime(row["settlement_context"]["event_snapshot_source_at"])
         ),
         event_snapshot_hash=row["settlement_context"]["event_snapshot_hash"],
+    )
+    extension = row["settlement_context"]
+    values.update(
+        completed_closes=tuple(Decimal(str(v)) for v in extension.get("completed_closes", ())),
+        completed_closes_at=(None if extension.get("completed_closes_at") is None
+                             else _datetime(extension["completed_closes_at"])),
+        completed_closes_expected_at=(
+            None if extension.get("completed_closes_expected_at") is None
+            else _datetime(extension["completed_closes_expected_at"])),
+        completed_close_source_hashes=tuple(extension.get("completed_close_source_hashes", ())),
+        completed_close_source_times=tuple(
+            _datetime(v) for v in extension.get("completed_close_source_times", ())),
     )
     observation = ShadowCycleObservation(**values)
     _require(
@@ -770,7 +784,10 @@ def replay_plan_lifecycle(
     claims: Sequence[Mapping[str, Any]],
 ) -> ShadowLifecycle:
     """Replay every transition, including non-fill expiry and denied entry claims."""
-    from swing_trading_assistant.strategy.shadow_repository import _lifecycle_from_value
+    from swing_trading_assistant.strategy.shadow_repository import (
+        _lifecycle_from_value,
+        _lifecycle_value,
+    )
 
     lifecycle = ShadowLifecycle()
     previous_event_hash = None
@@ -883,7 +900,7 @@ def replay_plan_lifecycle(
                 else:
                     claimed_at.add(observation.evidence_cutoff_at)
         _require(
-            evidence_hash(asdict(rebuilt)) == evidence_hash(event["event_data"]),
+            evidence_hash(_lifecycle_value(rebuilt)) == evidence_hash(event["event_data"]),
             "Shadow lifecycle does not reproduce from ordered inputs.",
         )
         digest = evidence_hash(

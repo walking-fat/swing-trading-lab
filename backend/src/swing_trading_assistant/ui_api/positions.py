@@ -8,7 +8,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID, uuid5
 
-from pydantic import AwareDatetime, Field
+from pydantic import AwareDatetime, Field, SerializerFunctionWrapHandler, model_serializer
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -17,6 +17,11 @@ from swing_trading_assistant.persistence.paper_execution import (
     _checkpoint_open_order_semantics,
 )
 from swing_trading_assistant.persistence.paper_exit import _hydrate_exit, _hydrate_verified_plan
+from swing_trading_assistant.strategy.exit_policy import (
+    CONDITIONAL_EXIT_POLICY,
+    FIXED_EXIT_POLICY,
+    max_holding_sessions,
+)
 from swing_trading_assistant.ui_api.contracts import UiContract
 
 FRESH_FOR = timedelta(seconds=120)
@@ -30,6 +35,19 @@ class PositionCondition(UiContract):
     filled_quantity: str | None = None
     trigger_time_et: Literal["15:45"] | None = None
     state: Literal["REFERENCE", "COMPLETED"] = "REFERENCE"
+    exit_policy: Literal["fixed-10-v1", "conditional-hold-v1"] | None = None
+    maximum_holding_day: int | None = Field(default=None, ge=10, le=15)
+    cutoff_rule: Literal["EARLIER_OF_15_45_ET_OR_SESSION_CLOSE_MINUS_15_MINUTES"] | None = None
+    description: str | None = Field(default=None, max_length=900)
+
+    @model_serializer(mode="wrap")
+    def _serialize(self, handler: SerializerFunctionWrapHandler) -> dict[str, Any]:
+        result: dict[str, Any] = handler(self)
+        # Existing API responses keep their exact legacy keys and null semantics.
+        for key in ("exit_policy", "maximum_holding_day", "cutoff_rule", "description"):
+            if result.get(key) is None:
+                result.pop(key, None)
+        return result
 
 
 class ProtectiveOrder(UiContract):
@@ -206,13 +224,32 @@ def _strategy(
                 )
             )
         conditions.append(PositionCondition(kind="EVENT_EXIT"))
-        conditions.append(
-            PositionCondition(
+        policy = plan.exit_lifecycle.exit_policy
+        if policy == CONDITIONAL_EXIT_POLICY:
+            conditions.append(PositionCondition(
+                kind="TIME_EXIT",
+                holding_day=plan.exit_lifecycle.time_exit_holding_day,
+                exit_policy="conditional-hold-v1",
+                maximum_holding_day=max_holding_sessions(policy),
+                cutoff_rule="EARLIER_OF_15_45_ET_OR_SESSION_CLOSE_MINUS_15_MINUTES",
+                description=(
+                    "第10交易日于15:45 ET或收盘前15分钟（取较早者）评估延期；"
+                    "其后每日重评，条件失效或证据缺失时在下一次合格观察退出；"
+                    "最长第15交易日同一截止时点退出。延期须有截至前一完整交易日的"
+                    "连续6日收盘价：最新收盘价高于当期5日均线，当期5日均线高于前期，"
+                    "且最新收盘价至少达到实际入场价加0.5倍初始每股风险。"
+                    "未知、过期或不完整数据不允许延期；止损、事件及紧急退出优先，"
+                    "不得因亏损放宽止损。本说明是计划合同，不代表当前已满足延期条件。"
+                ),
+            ))
+        elif policy == FIXED_EXIT_POLICY:
+            conditions.append(PositionCondition(
                 kind="TIME_EXIT",
                 holding_day=plan.exit_lifecycle.time_exit_holding_day,
                 trigger_time_et="15:45",
-            )
-        )
+            ))
+        else:
+            raise ValueError("Unsupported exit policy")
         return dict(
             plan_id=row["id"],
             strategy_id=plan.strategy_id,
