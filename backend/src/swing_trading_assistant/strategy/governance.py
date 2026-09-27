@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.learning_health import assess_learning_health, collect_research_budget
+from swing_trading_assistant.model_usage import DurableModelUsage
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.champion_v1.identity import (
     STRATEGY_ID,
@@ -83,8 +85,10 @@ class HypothesisRepository(Protocol):
 class PostgresHypothesisRepository:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
+        self.wait_reasons: tuple[str, ...] = ()
 
     def next_input(self, *, prompt_version: str) -> HypothesisInput | None:
+        self.wait_reasons = ()
         with self._factory() as session:
             row = (
                 session.execute(
@@ -109,6 +113,9 @@ class PostgresHypothesisRepository:
                           AND membership.effective_through IS NULL
                           AND bar.quality_status = 'VALID'
                           AND bar.is_complete = true
+                          AND bar.session_date <= (SELECT signal_session FROM latest_report)
+                          AND bar.ingested_at <= (SELECT as_of FROM latest_report)
+                          AND bar.provider_timestamp <= (SELECT as_of FROM latest_report)
                         GROUP BY instrument.id
                         HAVING count(DISTINCT bar.session_date) >= 252
                       ) complete_symbol
@@ -124,6 +131,7 @@ class PostgresHypothesisRepository:
                              false
                            ) AS elapsed_sample_gate,
                            history_coverage.symbols AS history_symbols,
+                           starvation.latest_population_complete,
                            starvation.closed_market_sessions,
                            starvation.fully_evaluated_sessions,
                            starvation.latest_session_matches_report,
@@ -288,7 +296,9 @@ class PostgresHypothesisRepository:
                                  ) AS published_plans
                         ) coverage ON true
                       )
-                      SELECT count(*) AS closed_market_sessions,
+                      SELECT COALESCE(bool_or(population_complete) FILTER (
+                               WHERE recency_ordinal=1),false) AS latest_population_complete,
+                             count(*) AS closed_market_sessions,
                              count(*) FILTER (WHERE population_complete)
                                AS fully_evaluated_sessions,
                              COALESCE(
@@ -350,6 +360,7 @@ class PostgresHypothesisRepository:
                 .one_or_none()
             )
         if row is None:
+            self.wait_reasons = ("NO_NEW_UNPROCESSED_ADVISOR_REPORT",)
             return None
         stored_parameters = row["parameters"]
         if stored_parameters is None:
@@ -395,7 +406,25 @@ class PostgresHypothesisRepository:
             strategy_version=str(row["strategy_version"]),
             signal_session=row["signal_session"],
         )
+        with self._factory() as session:
+            budget = collect_research_budget(
+                session,
+                strategy_id=str(row["strategy_id"]),
+                strategy_version=str(row["strategy_version"]),
+                signal_session=row["signal_session"],
+                as_of=datetime.now(UTC),
+            )
+        health = assess_learning_health(
+            strategy_id=str(row["strategy_id"]),
+            strategy_version=str(row["strategy_version"]),
+            as_of=row["report_as_of"],
+            population_complete=bool(row["latest_population_complete"]),
+            sample_sufficient=elapsed_gate,
+            budget={**budget, "history_symbols": history_symbols,
+                    "complete_recent_sessions": early_window.fully_evaluated_sessions},
+        )
         if not elapsed_gate and history_symbols < BOOTSTRAP_MINIMUM_HISTORY_SYMBOLS:
+            self.wait_reasons = tuple(health["wait_reasons"])
             return None
         if elapsed_gate:
             evidence_mode = "ELAPSED_EVIDENCE"
@@ -414,7 +443,15 @@ class PostgresHypothesisRepository:
                 base_parameter_hash=str(row["parameter_hash"]),
                 assessment=early_assessment.evidence_value(),
             )
+        elif (
+            health["research_eligible"] and early_window.candidate_evaluations > 0
+            and early_window.fully_evaluated_sessions >= 5
+        ):
+            evidence_mode = "BOUNDED_RESEARCH_REPLAY"
         else:
+            self.wait_reasons = tuple(health["wait_reasons"]) or (
+                "WAIT_FOR_EXISTING_DIAGNOSTIC_WINDOW",
+            )
             return None
         prior_parameter_trials = _prior_parameter_trial_evidence(
             row["prior_parameter_trials"],
@@ -430,6 +467,8 @@ class PostgresHypothesisRepository:
             base_parameters=parameters,
             evidence={
                 "advisor_report": report_value,
+                "learning_health": health,
+                "source_signal_session": row["signal_session"].isoformat(),
                 "deterministic_sample_gate": {
                     "mode": evidence_mode,
                     "elapsed_sample_sufficient": elapsed_gate,
@@ -453,6 +492,60 @@ class PostgresHypothesisRepository:
                 },
             },
         )
+
+    def reserve_attempt(self, *, source: HypothesisInput, created_at: datetime) -> bool:
+        """A failed or uncertain call spends its slot; never retry on each poll."""
+        key = f"research-attempt:{source.source_report_id}"
+        with self._factory.begin() as session:
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key,0))"),
+                {"key": f"research:{source.base_strategy_id}:{source.base_strategy_version}"},
+            )
+            gate = source.evidence.get("deterministic_sample_gate", {})
+            signal_session = session.execute(
+                text("SELECT signal_session FROM advisor_reports WHERE id=:id"),
+                {"id": source.source_report_id},
+            ).scalar_one()
+            budget = collect_research_budget(
+                session,
+                strategy_id=source.base_strategy_id,
+                strategy_version=source.base_strategy_version,
+                signal_session=signal_session,
+                as_of=created_at,
+            )
+            # All paid hypothesis paths obey the same rolling cost ceiling.
+            if budget["recent_attempts"] >= 3 or budget["sessions_since_attempt"] < 5:
+                return False
+            result = session.execute(
+                text("""
+                INSERT INTO audit_events
+                  (id,actor,action,entity_type,entity_id,event_data,occurred_at,idempotency_key)
+                VALUES (:id,'system:strategy-research','STRATEGY_RESEARCH_ATTEMPT_RESERVED',
+                  'advisor_report',:source,CAST(:data AS jsonb),:at,:key)
+                ON CONFLICT(idempotency_key) DO NOTHING RETURNING id
+            """),
+                {
+                    "id": uuid.uuid5(GOVERNANCE_NAMESPACE, key),
+                    "source": source.source_report_id,
+                    "at": created_at,
+                    "key": key,
+                    "data": _json(
+                        {
+                            "strategy_id": source.base_strategy_id,
+                            "strategy_version": source.base_strategy_version,
+                            "parameter_hash": source.base_parameter_hash,
+                            "evidence_mode": gate.get("mode")
+                            if isinstance(gate, Mapping)
+                            else None,
+                            "usage_status": "RESERVED_USAGE_UNKNOWN_UNTIL_RESPONSE",
+                            "source_signal_session": signal_session,
+                            "paper_authority": False,
+                            "live_authority": False,
+                        }
+                    ),
+                },
+            )
+            return result.scalar_one_or_none() is not None
 
     def _execution_diagnostic_assessment(
         self,
@@ -576,6 +669,7 @@ class PostgresHypothesisRepository:
             "EARLY_DIAGNOSTIC_REPLAY",
             "EXECUTION_DIAGNOSTIC_REPLAY",
             "SIGNAL_STARVATION_REPLAY",
+            "BOUNDED_RESEARCH_REPLAY",
         }:
             raise ValueError("Hypothesis deterministic evidence mode is invalid.")
         execution_assessment = deterministic_gate.get("execution_starvation_assessment")
@@ -743,7 +837,13 @@ def run_hypothesis_cycle(
     try:
         source = repository.next_input(prompt_version=HYPOTHESIS_PROMPT_VERSION)
         if source is None:
-            return HypothesisCycleResult("IDLE", ("NO_QUALIFIED_HYPOTHESIS_INPUT",))
+            reasons = getattr(repository, "wait_reasons", ())
+            return HypothesisCycleResult("IDLE", reasons or ("NO_QUALIFIED_HYPOTHESIS_INPUT",))
+        claim = getattr(repository, "reserve_attempt", None)
+        if claim is not None and not claim(source=source, created_at=now):
+            return HypothesisCycleResult(
+                "IDLE", ("RESEARCH_ATTEMPT_ALREADY_RESERVED_OR_BUDGET_WAIT",)
+            )
         hypothesis = client.propose(source)
         if hypothesis.parameters.parameter_hash in tried_parameter_hashes(source):
             repository.record_duplicate_parameter_attempt(
@@ -848,6 +948,7 @@ def build_hypothesis_runtime(
             max_output_tokens=settings.openai_max_output_tokens,
             base_url=settings.openai_base_url,
             input_budget=DurableInputBudget(factory),
+            model_usage=DurableModelUsage(factory),
             max_input_tokens=settings.openai_strategy_max_input_tokens,
         ),
     )

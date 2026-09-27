@@ -85,6 +85,12 @@ def test_replay_bar_resolver_honors_bound_revision_and_uses_latest_elsewhere() -
         evaluation_bar_hashes={"TEST": tuple(expected_hashes)},
     )
 
+    with pytest.raises(RuntimeError, match="immutable evaluation lineage"):
+        _resolve_replay_bar_versions(
+            rows, symbols=("SPY", "TEST"),
+            evaluation_bar_hashes={"TEST": tuple(expected_hashes)}, observed_as_of=NOW,
+        )
+
     assert resolved["TEST"][0]["raw_content_hash"] == earlier_revision_hash
     assert resolved["TEST"][-2]["raw_content_hash"] == base_hashes[-2]
     assert resolved["TEST"][-1]["raw_content_hash"] == bound_selected_revision_hash
@@ -519,3 +525,129 @@ def test_trial_batch_stops_at_a_hard_bound_and_reports_remaining_work() -> None:
     assert result.trials_created == MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE
     assert result.batch_limit_reached
     assert len(repository.sources) == 1
+
+
+def test_bounded_research_is_never_promotable() -> None:
+    source = replace(_source(), evidence_mode="BOUNDED_RESEARCH_REPLAY")
+    replay = evaluate_challenger(
+        bars_by_symbol=source.bars_by_symbol,
+        base_parameters=source.base_parameters,
+        challenger_parameters=source.challenger_parameters,
+        source_set_hash=source.source_set_hash,
+        base_parameter_hash=source.base_parameter_hash,
+    )
+    replay = replace(replay, status="QUALIFIED", promotable=True, reason_codes=())
+    governed = _govern_replay_verdict(source, replay)
+    assert governed.status == "INCOMPLETE"
+    assert governed.promotable is False
+    assert governed.reason_codes == ("BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE",)
+    window = _governed_metrics(source, governed)["data_window"]
+    assert window["aligned_bar_sessions"] == len(source.bars_by_symbol["SPY"])
+    assert window["effective_signal_sessions"] == replay.challenger.all_periods.signal_sessions
+    assert window["pre_signal_bar_sessions"] + window["effective_signal_sessions"] + window[
+        "forward_outcome_bar_sessions"
+    ] == window["aligned_bar_sessions"]
+    assert window["point_in_time_membership_proven"] is False
+    windows = window["windows"]
+    assert windows["development"]["last_signal_session"] < windows["walk_forward"][
+        "first_signal_session"
+    ]
+    assert windows["walk_forward"]["last_signal_session"] < windows["holdout"][
+        "first_signal_session"
+    ]
+
+
+def test_replay_does_not_use_future_corrections() -> None:
+    original = {
+        "symbol": "SPY", "session_date": date(2026, 9, 1),
+        "raw_content_hash": "a" * 64, "observed_at": NOW,
+    }
+    future = {**original, "raw_content_hash": "b" * 64,
+              "observed_at": NOW + timedelta(seconds=1)}
+    resolved = _resolve_replay_bar_versions(
+        [original, future], symbols=("SPY",), evaluation_bar_hashes={}, observed_as_of=NOW
+    )
+    assert resolved["SPY"] == [original]
+    with pytest.raises(RuntimeError, match="missing"):
+        _resolve_replay_bar_versions(
+            [future], symbols=("SPY",), evaluation_bar_hashes={}, observed_as_of=NOW
+        )
+
+
+def test_evaluation_failure_is_sanitized_and_audited(monkeypatch: pytest.MonkeyPatch) -> None:
+    import swing_trading_assistant.strategy.trials as trials
+
+    recorded: list[dict[str, object]] = []
+
+    class Repository(_Repository):
+        def record_evaluation_failure(self, **kwargs: object) -> None:
+            recorded.append(kwargs)
+
+    def fail(**kwargs: object) -> None:
+        raise ValueError("secret unrecoverable data")
+
+    monkeypatch.setattr(trials, "evaluate_challenger", fail)
+    result = run_trial_cycle(settings=_settings(), repository=Repository(_source()), now=NOW)
+    assert result.status == "FAILED_CLOSED"
+    assert recorded[0]["reason_code"] == "STRATEGY_TRIAL_VALUEERROR"
+    assert "secret" not in str(recorded)
+
+
+def test_persistence_failure_does_not_consume_evaluation_budget() -> None:
+    recorded: list[dict[str, object]] = []
+
+    class Repository(_Repository):
+        def record_evaluation_failure(self, **kwargs: object) -> None:
+            recorded.append(kwargs)
+
+    result = run_trial_cycle(
+        settings=_settings(), repository=Repository(_source(), failure=RuntimeError("offline")),
+        now=NOW,
+    )
+    assert result.status == "FAILED_CLOSED"
+    assert recorded == []
+
+
+def test_postgres_evaluation_failure_budget_is_durable_and_recovers() -> None:
+    import os
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from swing_trading_assistant.strategy.trials import PostgresTrialRepository
+
+    if os.environ.get("RUN_POSTGRES_INTEGRATION") != "1":
+        pytest.skip("requires disposable migrated PostgreSQL")
+    engine = create_engine(os.environ["DATABASE_URL"])
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        try:
+            factory = sessionmaker(
+                bind=connection, class_=Session, expire_on_commit=False,
+                join_transaction_mode="create_savepoint",
+            )
+            repository = PostgresTrialRepository(factory)
+            source = _source()
+            for _ in range(5):
+                repository.record_evaluation_failure(
+                    source=source, reason_code="STRATEGY_TRIAL_VALUEERROR", occurred_at=NOW
+                )
+            events = list(connection.execute(text("""
+                SELECT event_data FROM audit_events
+                WHERE entity_id = :id AND action = 'STRATEGY_TRIAL_EVALUATION_FAILED'
+                ORDER BY event_data->>'attempt'
+            """), {"id": source.hypothesis_id}).scalars())
+            assert [event["attempt"] for event in events] == [1, 2, 3]
+            assert events[-1]["next_condition"] == "NEW_REPLAY_SOURCE_OR_EVALUATOR_VERSION"
+            assert events[-1]["paper_authority"] is False
+            repository.record_evaluation_failure(
+                source=replace(source, source_set_hash="f" * 64),
+                reason_code="STRATEGY_TRIAL_VALUEERROR", occurred_at=NOW,
+            )
+            assert connection.execute(text("""
+                SELECT count(*) FROM audit_events
+                WHERE entity_id = :id AND action = 'STRATEGY_TRIAL_EVALUATION_FAILED'
+            """), {"id": source.hypothesis_id}).scalar_one() == 4
+        finally:
+            transaction.rollback()
+    engine.dispose()

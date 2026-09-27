@@ -31,6 +31,12 @@ from swing_trading_assistant.ai_critique import (
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.learning_activity import collect_learning_activity
+from swing_trading_assistant.learning_health import assess_learning_health, collect_research_budget
+from swing_trading_assistant.model_usage import (
+    DurableModelUsage,
+    ModelUsageError,
+    summarize_model_usage,
+)
 from swing_trading_assistant.paper_performance import (
     PaperPerformanceError,
     PaperPerformanceFill,
@@ -52,8 +58,9 @@ from swing_trading_assistant.recommendations import (
     paper_holding_context,
     parse_recommendation_snapshot,
 )
+from swing_trading_assistant.research_attribution import collect_research_attribution
 
-PROMPT_VERSION = "daily-paper-evidence-v13"
+PROMPT_VERSION = "daily-paper-evidence-v14"
 REPORT_SCHEMA_VERSION = "1.1"
 MINIMUM_CLOSED_PAPER_TRADES = 30
 MAX_REJECTED_FOCUS_CANDIDATES = 6
@@ -284,6 +291,7 @@ class OpenAIAdvisorClient:
         base_url: str,
         transport: httpx.BaseTransport | None = None,
         input_budget: Any = None,
+        model_usage: DurableModelUsage | None = None,
     ) -> None:
         if base_url.rstrip("/") != "https://api.openai.com/v1":
             raise ValueError("OpenAIAdvisorClient only permits the official API endpoint.")
@@ -291,6 +299,7 @@ class OpenAIAdvisorClient:
         self._reasoning_effort = reasoning_effort
         self._max_output_tokens = max_output_tokens
         self._input_budget = input_budget
+        self._model_usage = model_usage
         self._client = httpx.Client(
             base_url="https://api.openai.com/v1",
             headers={"Authorization": f"Bearer {api_key}"},
@@ -322,6 +331,7 @@ class OpenAIAdvisorClient:
             base_url=settings.openai_base_url,
             transport=transport,
             input_budget=DurableInputBudget(build_session_factory(settings)),
+            model_usage=DurableModelUsage(build_session_factory(settings)),
         )
 
     def analyze(self, source: AdvisorInput) -> AdvisorReport:
@@ -334,6 +344,9 @@ class OpenAIAdvisorClient:
         events = isinstance(source.facts.get("event_context"), Mapping)
         input_limit = 10_000 if weekly else 16_000
         prompt_facts, validation_facts = compact_event_input(source.facts, weekly=weekly)
+        from swing_trading_assistant.research_input import compact_advisor_input
+
+        prompt_facts = compact_advisor_input(prompt_facts, weekly=weekly)
         if weekly:
             cadence = source.facts["weekly_review"].get("cadence", {})
             if cadence.get("status") == "UNAVAILABLE":
@@ -354,8 +367,11 @@ class OpenAIAdvisorClient:
         payload = {
             "model": self._model,
             "reasoning": {"effort": self._reasoning_effort},
-            "instructions": (BOUNDARY_INSTRUCTIONS + (WEEKLY_INSTRUCTIONS if weekly else "")
-                             + (EVENT_INSTRUCTIONS if events else "")),
+            "instructions": (
+                BOUNDARY_INSTRUCTIONS
+                + (WEEKLY_INSTRUCTIONS if weekly else "")
+                + (EVENT_INSTRUCTIONS if events else "")
+            ),
             "input": json.dumps(prompt_facts, sort_keys=True, separators=(",", ":")),
             "text": {
                 "format": {
@@ -372,23 +388,45 @@ class OpenAIAdvisorClient:
             "truncation": "disabled",
         }
         counted_tokens = None
-        if weekly or events:
+        if self._input_budget is not None or weekly or events:
             from swing_trading_assistant.token_budget import InputBudgetError
 
             if self._input_budget is None:
                 return _weekly_fallback_report(source, "COUNT_UNAVAILABLE")
             try:
                 counted_tokens = self._input_budget.require(
-                    logical_key=(f"{'weekly' if weekly else 'daily'}-advisor:"
-                                 f"{source.signal_session}:"
-                                 f"{source.strategy_id}:{source.strategy_version}"),
-                    payload=payload, limit=input_limit, client=self._client,
+                    logical_key=(
+                        f"{'weekly' if weekly else 'daily'}-advisor:"
+                        f"{source.signal_session}:"
+                        f"{source.strategy_id}:{source.strategy_version}"
+                    ),
+                    payload=payload,
+                    limit=input_limit,
+                    client=self._client,
                 )
             except InputBudgetError as error:
                 return _weekly_fallback_report(source, error.reason_code)
-        response = self._client.post("/responses", json=payload)
-        response.raise_for_status()
-        body = response.json()
+        if self._model_usage is not None:
+            try:
+                body = self._model_usage.request(
+                    logical_key=f"advisor:{source.signal_session}:{source.strategy_id}:{source.strategy_version}",
+                    purpose="advisor",
+                    model=self._model,
+                    payload=payload,
+                    client=self._client,
+                    input_token_upper_bound=counted_tokens,
+                )
+            except (ModelUsageError, httpx.HTTPError) as error:
+                usage_reason = (
+                    str(error)
+                    if isinstance(error, ModelUsageError)
+                    else "MODEL_NETWORK_USAGE_UNKNOWN"
+                )
+                return _weekly_fallback_report(source, usage_reason, generation_requests=None)
+        else:
+            response = self._client.post("/responses", json=payload)
+            response.raise_for_status()
+            body = response.json()
         if not isinstance(body, dict) or body.get("status") != "completed":
             details = body.get("incomplete_details") if isinstance(body, dict) else None
             reason = details.get("reason") if isinstance(details, dict) else None
@@ -409,14 +447,17 @@ class OpenAIAdvisorClient:
         if counted_tokens is not None:
             from dataclasses import replace
 
-            report = replace(report, input_budget={
-                "counted_input_tokens": counted_tokens,
-                "returned_input_tokens": report.input_tokens,
-                "usage_minus_count": report.input_tokens - counted_tokens,
-                "hard_limit": input_limit,
-                "count_request_cost": "UNKNOWN",
-                "event_compaction": prompt_facts.get("event_context", {}).get("compaction"),
-            })
+            report = replace(
+                report,
+                input_budget={
+                    "counted_input_tokens": counted_tokens,
+                    "returned_input_tokens": report.input_tokens,
+                    "usage_minus_count": report.input_tokens - counted_tokens,
+                    "hard_limit": input_limit,
+                    "count_request_cost": "UNKNOWN",
+                    "event_compaction": prompt_facts.get("event_context", {}).get("compaction"),
+                },
+            )
         return report
 
     def close(self) -> None:
@@ -425,7 +466,10 @@ class OpenAIAdvisorClient:
 
 class PostgresAdvisorRepository:
     def __init__(
-        self, factory: sessionmaker[Session], *, event_context_enabled: bool = False,
+        self,
+        factory: sessionmaker[Session],
+        *,
+        event_context_enabled: bool = False,
     ) -> None:
         self._factory = factory
         self._event_context_enabled = event_context_enabled
@@ -769,15 +813,36 @@ class PostgresAdvisorRepository:
                     .all()
                 )
 
+            research_attribution = collect_research_attribution(
+                session,
+                as_of=totals["snapshot_at"],
+                strategy_id=str(latest["strategy_id"]),
+                strategy_version=str(latest["strategy_version"]),
+            )
+            research_budget = collect_research_budget(
+                session,
+                as_of=totals["snapshot_at"],
+                signal_session=latest["signal_session"],
+                strategy_id=str(latest["strategy_id"]),
+                strategy_version=str(latest["strategy_version"]),
+            )
+            model_usage = summarize_model_usage(
+                session,
+                since=totals["snapshot_at"].replace(hour=0, minute=0, second=0, microsecond=0),
+                as_of=totals["snapshot_at"],
+            )
             learning_activity = collect_learning_activity(
-                session, as_of=totals["snapshot_at"],
+                session,
+                as_of=totals["snapshot_at"],
                 strategy_id=str(latest["strategy_id"]),
                 strategy_version=str(latest["strategy_version"]),
             )
             from swing_trading_assistant.weekly_review import collect_weekly_review
 
             weekly_review = collect_weekly_review(
-                session, signal_session=latest["signal_session"], as_of=totals["snapshot_at"],
+                session,
+                signal_session=latest["signal_session"],
+                as_of=totals["snapshot_at"],
                 strategy_id=str(latest["strategy_id"]),
                 strategy_version=str(latest["strategy_version"]),
             )
@@ -788,8 +853,10 @@ class PostgresAdvisorRepository:
                 try:
                     with session.begin_nested():
                         event_context = collect_event_context(
-                            session, signal_session=latest["signal_session"],
-                            signal_asof=latest["as_of"], context_asof=totals["snapshot_at"],
+                            session,
+                            signal_session=latest["signal_session"],
+                            signal_asof=latest["as_of"],
+                            context_asof=totals["snapshot_at"],
                             strategy_id=str(latest["strategy_id"]),
                             strategy_version=str(latest["strategy_version"]),
                         )
@@ -800,16 +867,18 @@ class PostgresAdvisorRepository:
                         "schema_version": "event-context-v1",
                         "signal_asof": latest["as_of"].isoformat(),
                         "context_asof": totals["snapshot_at"].isoformat(),
-                        "status": "UNKNOWN", "events": [], "coverage": [],
+                        "status": "UNKNOWN",
+                        "events": [],
+                        "coverage": [],
                         "provider_requests": None,
                         "limitations": ["EVENT_CONTEXT_UNAVAILABLE"],
                     }
                 # Planner publishes core facts first, then collects optional
                 # context. Give that bounded capture one poll, never an indefinite
                 # gate on the core brief or a paid regeneration of an old report.
-                if (event_context.get("status") == "UNKNOWN"
-                        and timedelta(0) <= totals["snapshot_at"] - latest["as_of"]
-                        < timedelta(seconds=60)):
+                if event_context.get("status") == "UNKNOWN" and timedelta(0) <= totals[
+                    "snapshot_at"
+                ] - latest["as_of"] < timedelta(seconds=60):
                     return None
 
         as_of = latest["as_of"]
@@ -915,6 +984,25 @@ class PostgresAdvisorRepository:
                 and int(performance["incomplete_executed_trade_count"]) == 0
             ),
         }
+        learning_health = assess_learning_health(
+            strategy_id=str(latest["strategy_id"]),
+            strategy_version=str(latest["strategy_version"]),
+            as_of=snapshot_at,
+            population_complete=(
+                release["complete"] is True
+                and candidate_status_counts.get("QUARANTINED", 0) == 0
+                and len(candidates) == release["target_size"]
+            ),
+            sample_sufficient=activity["sample_sufficient_for_strategy_change"],
+            incomplete_trades=int(performance["incomplete_executed_trade_count"]),
+            budget=research_budget,
+        )
+        learning_health["model_usage"] = model_usage
+        learning_health["last_trial_failure"] = learning_activity.get("last_trial_failure")
+        learning_health["last_saved_hypothesis"] = learning_activity.get("last_saved_hypothesis")
+        learning_health["recent_replay_dispositions"] = learning_activity.get(
+            "recent_replay_dispositions"
+        )
         recommendation_artifact = _build_owner_recommendation_artifact(
             candidates=candidates,
             plans=[dict(row) for row in plans],
@@ -963,6 +1051,8 @@ class PostgresAdvisorRepository:
             },
             "paper_activity": activity,
             "learning_activity": learning_activity,
+            "learning_health": learning_health,
+            "research_attribution": research_attribution,
             "candidate_population": {
                 "complete_count": len(candidates),
                 "discovery_coverage": release_coverage_facts(release),
@@ -1023,7 +1113,13 @@ class PostgresAdvisorRepository:
             notification_facts=notification_facts,
             strategy_trial_evidence=strategy_trial_evidence,
         )
-        for key in ("learning_activity", "weekly_review", "event_context"):
+        for key in (
+            "learning_activity",
+            "weekly_review",
+            "event_context",
+            "learning_health",
+            "research_attribution",
+        ):
             if key in source.facts:
                 report_value[key] = source.facts[key]
         if "event_context" in source.facts:
@@ -1043,15 +1139,27 @@ class PostgresAdvisorRepository:
         with self._factory.begin() as session:
             # Serialize append-only writes across model/prompt cutovers. Existing
             # reports remain immutable; a new model is not a new report session.
-            session.execute(text("SELECT pg_advisory_xact_lock(hashtext(:identity))"), {
-                "identity": f"advisor:{source.signal_session}:{source.strategy_id}:"
-                            f"{source.strategy_version}",
-            })
-            if session.execute(text("""
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtext(:identity))"),
+                {
+                    "identity": f"advisor:{source.signal_session}:{source.strategy_id}:"
+                    f"{source.strategy_version}",
+                },
+            )
+            if (
+                session.execute(
+                    text("""
                 SELECT 1 FROM advisor_reports WHERE signal_session=:signal_session
                   AND strategy_id=:strategy_id AND strategy_version=:strategy_version LIMIT 1
-            """), {"signal_session": source.signal_session, "strategy_id": source.strategy_id,
-                   "strategy_version": source.strategy_version}).first() is not None:
+            """),
+                    {
+                        "signal_session": source.signal_session,
+                        "strategy_id": source.strategy_id,
+                        "strategy_version": source.strategy_version,
+                    },
+                ).first()
+                is not None
+            ):
                 return False
             created_id = session.execute(
                 text(
@@ -1217,7 +1325,8 @@ def latest_advisor_report(settings: Settings) -> dict[str, Any] | None:
 def main() -> None:
     settings = Settings.from_env()
     repository = PostgresAdvisorRepository(
-        build_session_factory(settings), event_context_enabled=settings.event_context_enabled,
+        build_session_factory(settings),
+        event_context_enabled=settings.event_context_enabled,
     )
     client = OpenAIAdvisorClient.from_settings(settings)
     if settings.strategy_hypothesis_enabled:
@@ -1411,7 +1520,8 @@ def _build_owner_recommendation_artifact(
             plan_id=_optional_uuid(position.get("plan_id")),
             exit_event_id=_optional_uuid(position.get("exit_event_id")),
             holding_context=paper_holding_context(
-                position, checkpoint_verified=checkpoint_verified,
+                position,
+                checkpoint_verified=checkpoint_verified,
                 observed_at=checkpoint_observed_at,
             ),
         )
@@ -1977,7 +2087,9 @@ def _event_analysis_or_fallback(value: object, context: object) -> Mapping[str, 
         return fallback_event_analysis(context, "EVENT_ANALYSIS_UNAVAILABLE")
 
 
-def _weekly_fallback_report(source: AdvisorInput, reason: str) -> AdvisorReport:
+def _weekly_fallback_report(
+    source: AdvisorInput, reason: str, *, generation_requests: int | None = 0,
+) -> AdvisorReport:
     """Preserve dated deterministic facts without paying for unbounded input."""
     activity = source.facts.get("paper_activity", {})
     sufficient = bool(activity.get("sample_sufficient_for_strategy_change", False))
@@ -1987,20 +2099,35 @@ def _weekly_fallback_report(source: AdvisorInput, reason: str) -> AdvisorReport:
         as_of=source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z"),
         executive_summary=f"Deterministic Paper brief; AI unavailable: {reason}.",
         paper_activity_summary="See the dated deterministic Paper lifecycle and weekly evidence.",
-        candidate_notes=(), strategy_observations=(), risk_observations=(),
-        data_quality_observations=(reason,), next_review_actions=(
+        candidate_notes=(),
+        strategy_observations=(),
+        risk_observations=(),
+        data_quality_observations=(reason,),
+        next_review_actions=(
             "Review the input-budget diagnostic before the next naturally eligible report.",
-        ), sample_sufficient_for_strategy_change=sufficient,
+        ),
+        sample_sufficient_for_strategy_change=sufficient,
         strategy_change_rationale="No AI strategy verdict; execution gates are unchanged.",
-        response_id=f"deterministic:{source.source_set_hash}", model="deterministic-fallback",
-        input_tokens=0, output_tokens=0,
+        response_id=f"deterministic:{source.source_set_hash}",
+        model="deterministic-fallback",
+        input_tokens=0,
+        output_tokens=0,
         owner_recommendations=_validated_owner_recommendations(source.facts),
-        weekly_critique=(fallback_critique(reason, source.facts)
-                        if isinstance(source.facts.get("weekly_review"), Mapping) else None),
+        weekly_critique=(
+            fallback_critique(reason, source.facts)
+            if isinstance(source.facts.get("weekly_review"), Mapping)
+            else None
+        ),
         event_analysis=_event_analysis_or_fallback(None, source.facts.get("event_context")),
-        input_budget={"status": reason, "hard_limit": (
-            10_000 if isinstance(source.facts.get("weekly_review"), Mapping) else 16_000),
-                      "generation_requests": 0, "count_request_cost": "UNKNOWN"},
+        input_budget={
+            "status": reason,
+            "hard_limit": (
+                10_000 if isinstance(source.facts.get("weekly_review"), Mapping) else 16_000
+            ),
+            "generation_requests": generation_requests,
+            "generation_usage_status": "UNKNOWN" if generation_requests is None else "NOT_SENT",
+            "count_request_cost": "UNKNOWN",
+        },
     )
 
 

@@ -878,7 +878,7 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
             "reason_codes": [],
         },
         "governance": {
-            "schema_version": "paper-challenger-governance-v3",
+            "schema_version": "paper-challenger-governance-v4",
             "family": "trend_pullback_v1",
             "evidence_mode": "SIGNAL_STARVATION_REPLAY",
             "family_generation_id": family_generation_id,
@@ -1232,7 +1232,10 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
     os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
     reason="requires the migrated local PostgreSQL integration service",
 )
-def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority() -> None:
+@pytest.mark.parametrize("normal_activity", [False, True])
+def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
+    normal_activity: bool,
+) -> None:
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     connection = engine.connect()
     outer = connection.begin()
@@ -1418,6 +1421,7 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority() 
                         "id": uuid.uuid4(),
                         "instrument_id": instrument_ids[symbol],
                         "strategy_version_id": strategy_version_id,
+                        "status": "CAPACITY_SKIPPED" if normal_activity else "REJECTED",
                         "signal_session": session_date,
                         "decision_hash": hashlib.sha256(
                             f"evaluation:{session_date}:{symbol}".encode()
@@ -1433,7 +1437,7 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority() 
                decision_snapshot, created_at)
             VALUES
               (:id, :instrument_id, :strategy_version_id, :signal_session,
-               :decision_hash, :decision_hash, 'REJECTED', NULL, '[]'::jsonb,
+               :decision_hash, :decision_hash, :status, NULL, '[]'::jsonb,
                '{}'::jsonb, :created_at)
             """
         )
@@ -1474,6 +1478,7 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority() 
                 "instrument_id": instrument_ids[missing_symbol],
                 "strategy_version_id": strategy_version_id,
                 "signal_session": missing_session,
+                "status": "CAPACITY_SKIPPED" if normal_activity else "REJECTED",
                 "decision_hash": hashlib.sha256(
                     f"evaluation:{missing_session}:{missing_symbol}".encode()
                 ).hexdigest(),
@@ -1484,6 +1489,102 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority() 
         assert early_source is not None
         early_gate = early_source.evidence["deterministic_sample_gate"]
         assert isinstance(early_gate, dict)
+        if normal_activity:
+            from unittest.mock import Mock
+
+            import httpx
+
+            from swing_trading_assistant.config import Settings
+            from swing_trading_assistant.strategy.governance import (
+                build_hypothesis_runtime,
+                run_hypothesis_cycle,
+            )
+            from swing_trading_assistant.strategy.hypothesis import (
+                HYPOTHESIS_FAMILY,
+                OpenAIHypothesisClient,
+            )
+
+            assert early_gate["mode"] == "BOUNDED_RESEARCH_REPLAY"
+            assert early_gate["elapsed_sample_sufficient"] is False
+            assert early_gate["proposal_only"] is True
+            parameters = DEFAULT_PARAMETERS.as_json_value()
+            parameters["pullback_depth_max"] = "0.12"
+            proposal = {
+                "schema_version": "1.0", "family": HYPOTHESIS_FAMILY,
+                "base_strategy_id": early_source.base_strategy_id,
+                "base_strategy_version": early_source.base_strategy_version,
+                "base_parameter_hash": early_source.base_parameter_hash,
+                "thesis": "Test a bounded wider pullback window.",
+                "evidence_references": ["deterministic_sample_gate"],
+                "changes": [{"field": "pullback_depth_max", "from_value": "0.10",
+                             "to_value": "0.12", "rationale": "Replay rejected setups."}],
+                "parameters": parameters,
+                "expected_effect": "Compare opportunity frequency without execution.",
+                "falsification_criteria": ["No improvement in walk-forward average R."],
+                "known_risks": ["Additional weak trends."],
+            }
+            calls: list[object] = []
+
+            def response(request: httpx.Request) -> httpx.Response:
+                # Durable reservation must exist before any model request.
+                assert connection.execute(text("""
+                    SELECT count(*) FROM audit_events
+                    WHERE action = 'STRATEGY_RESEARCH_ATTEMPT_RESERVED'
+                      AND event_data->>'strategy_id' = 'signal_starvation_test'
+                """)).scalar_one() == 1
+                payload = json.loads(request.content)
+                assert payload["tools"] == []
+                calls.append(payload)
+                return httpx.Response(200, json={
+                    "id": "resp_normal_activity", "model": "gpt-5.6-sol",
+                    "status": "completed", "output_text": json.dumps(proposal),
+                    "usage": {"input_tokens": 100, "output_tokens": 100},
+                })
+
+            settings = Settings(
+                database_url=os.environ["DATABASE_URL"], openai_api_key="test-only",
+                strategy_hypothesis_enabled=True,
+            )
+            built_repository, built_client = build_hypothesis_runtime(settings)
+            try:
+                assert isinstance(built_repository, PostgresHypothesisRepository)
+                assert isinstance(built_client, OpenAIHypothesisClient)
+                with built_repository._factory() as smoke_session:
+                    assert smoke_session.execute(text("SELECT 1")).scalar_one() == 1
+            finally:
+                built_client.close()
+            client = OpenAIHypothesisClient(
+                "test-only", model="gpt-5.6-sol", reasoning_effort="medium",
+                max_output_tokens=4000, base_url="https://api.openai.com/v1",
+                input_budget=Mock(require=Mock(return_value=100)),
+                transport=httpx.MockTransport(response),
+            )
+            try:
+                result = run_hypothesis_cycle(
+                    settings=settings, repository=repository, client=client, now=recorded_at
+                )
+                assert result.hypothesis_created, result
+                assert result.status == "COMPLETE"
+                repeated = run_hypothesis_cycle(
+                    settings=settings, repository=repository, client=client, now=recorded_at
+                )
+                assert not repeated.hypothesis_created
+                assert len(calls) == 1
+                row = connection.execute(text("""
+                    SELECT complete, executable, hypothesis FROM strategy_hypotheses
+                    WHERE source_report_id = :id
+                """), {"id": report_id}).one()
+                assert row.complete is True
+                assert row.executable is False
+                event = connection.execute(text("""
+                    SELECT event_data FROM audit_events
+                    WHERE action = 'STRATEGY_HYPOTHESIS_STORED'
+                      AND event_data->>'base_strategy_id' = 'signal_starvation_test'
+                """)).scalar_one()
+                assert event["evidence_mode"] == "BOUNDED_RESEARCH_REPLAY"
+            finally:
+                client.close()
+            return
         assert early_gate["mode"] == "EARLY_DIAGNOSTIC_REPLAY"
         early_assessment = early_gate["early_diagnostic_assessment"]
         assert isinstance(early_assessment, dict)
@@ -1982,7 +2083,8 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                     "input_hash": input_hash,
                     "decision_hash": decision_hash,
                     "snapshot": json.dumps(snapshot),
-                    "created_at": now,
+                    # Bound correction was observed one minute after now.
+                    "created_at": now + timedelta(minutes=2),
                 }
             )
         connection.execute(
@@ -2090,7 +2192,7 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                 "entity_id": hypothesis_id,
                 "event_data": json.dumps(
                     {
-                        "evidence_mode": "SIGNAL_STARVATION_REPLAY",
+                        "evidence_mode": "BOUNDED_RESEARCH_REPLAY",
                         "deterministic_gate_hash": "4" * 64,
                         "executable": False,
                     }
@@ -2128,6 +2230,17 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
         assert source.symbol_buckets == dict(release.buckets)
         assert {"QQQ", "XLK"}.issubset(source.symbol_buckets)
         assert source.bars_by_symbol[corrected_symbol][-1].close == Decimal("200")
+        assert source.evidence_mode == "BOUNDED_RESEARCH_REPLAY"
+        recovery_savepoint = connection.begin_nested()
+        for attempt in range(3):
+            repository.record_evaluation_failure(
+                source=source, reason_code="STRATEGY_TRIAL_VALUEERROR", occurred_at=now
+            )
+            candidate = repository.next_input(evaluator_version=EVALUATOR_VERSION)
+            assert (candidate is not None) == (attempt < 2)
+        # Roll back only synthetic failures, restoring the immutable source for replay.
+        recovery_savepoint.rollback()
+        assert repository.next_input(evaluator_version=EVALUATOR_VERSION) is not None
         trial = evaluate_challenger(
             bars_by_symbol=source.bars_by_symbol,
             symbol_buckets=source.symbol_buckets,
@@ -2137,6 +2250,7 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
             base_parameter_hash=source.base_parameter_hash,
         )
         governed_trial = _govern_replay_verdict(source, trial)
+        assert "BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE" in governed_trial.reason_codes
         assert repository.persist(source=source, trial=governed_trial, created_at=now)
         assert not repository.persist(source=source, trial=governed_trial, created_at=now)
         duplicate_hypothesis_id = uuid.uuid4()

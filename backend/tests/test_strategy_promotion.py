@@ -371,7 +371,7 @@ def test_activation_cycle_is_explicitly_gated_and_sanitizes_failures() -> None:
     ("trend-pullback-daily-replay-v1", "trend-pullback-daily-replay-v2"),
 )
 def test_legacy_trial_verdicts_can_never_promote(legacy_evaluator: str) -> None:
-    assert EVALUATOR_VERSION.endswith("v4")
+    assert EVALUATOR_VERSION.endswith("v5")
     with pytest.raises(RuntimeError, match="evaluator identity is unsupported"):
         _promote(
             None,  # type: ignore[arg-type]

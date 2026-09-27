@@ -215,6 +215,11 @@ WITH reports AS (
   GROUP BY a.program_id
 )
 SELECT jsonb_build_object(
+ 'last_trial_failure', (SELECT jsonb_build_object(
+    'recorded_at',event.occurred_at,'evidence',event.event_data)
+    FROM audit_events event JOIN hypotheses h ON h.id=event.entity_id
+    WHERE event.action='STRATEGY_TRIAL_EVALUATION_FAILED' AND event.occurred_at<=:as_of
+    ORDER BY event.occurred_at DESC,event.id DESC LIMIT 1),
  'last_saved_daily_report', (SELECT jsonb_build_object(
     'id',id,'recorded_at',created_at,'evidence_as_of',as_of,
     'signal_session',signal_session,'model',model,'reasoning_effort',reasoning_effort)

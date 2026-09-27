@@ -30,6 +30,7 @@ from swing_trading_assistant.strategy.backtest import (
 )
 from swing_trading_assistant.strategy.backtest import (
     PORTFOLIO_REPLAY_CAPABILITY_REASONS,
+    STRATEGY_LOOKBACK_SESSIONS,
     ChallengerTrial,
     evaluate_challenger,
 )
@@ -44,8 +45,9 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
 )
 
 TRIAL_NAMESPACE = uuid.UUID("8d3f8080-604f-4bc6-b762-83cc9a330748")
-EVALUATOR_VERSION = "trend-pullback-governance-v4"
-TRIAL_GOVERNANCE_SCHEMA_VERSION = "paper-challenger-governance-v3"
+EVALUATOR_VERSION = "trend-pullback-governance-v5"
+TRIAL_GOVERNANCE_SCHEMA_VERSION = "paper-challenger-governance-v4"
+MAXIMUM_EVALUATION_FAILURES_PER_SOURCE = 3
 MAXIMUM_REPLAY_SESSIONS = 756
 MAXIMUM_VALID_TRIALS_PER_GENERATION = 8
 MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE = MAXIMUM_VALID_TRIALS_PER_GENERATION
@@ -110,6 +112,7 @@ class TrialInput:
         "EARLY_DIAGNOSTIC_REPLAY",
         "EXECUTION_DIAGNOSTIC_REPLAY",
         "SIGNAL_STARVATION_REPLAY",
+        "BOUNDED_RESEARCH_REPLAY",
     ] = "SIGNAL_STARVATION_REPLAY"
     valid_trial_ordinal: int = 1
     current_champion_calibration: Mapping[str, object] | None = None
@@ -125,6 +128,7 @@ class TrialInput:
             "EARLY_DIAGNOSTIC_REPLAY",
             "EXECUTION_DIAGNOSTIC_REPLAY",
             "SIGNAL_STARVATION_REPLAY",
+            "BOUNDED_RESEARCH_REPLAY",
         }:
             raise ValueError("Trial evidence mode is invalid.")
         _digest(self.source_set_hash, "source set hash")
@@ -246,7 +250,7 @@ class PostgresTrialRepository:
                         AND hypothesis_audit.event_data->>'evidence_mode' IN
                             ('ELAPSED_EVIDENCE', 'EARLY_DIAGNOSTIC_REPLAY',
                              'EXECUTION_DIAGNOSTIC_REPLAY',
-                             'SIGNAL_STARVATION_REPLAY')
+                             'SIGNAL_STARVATION_REPLAY', 'BOUNDED_RESEARCH_REPLAY')
                         AND (
                           NOT EXISTS (
                             SELECT 1
@@ -374,7 +378,7 @@ class PostgresTrialRepository:
                       AND hypothesis_audit.event_data->>'evidence_mode' IN
                           ('ELAPSED_EVIDENCE', 'EARLY_DIAGNOSTIC_REPLAY',
                            'EXECUTION_DIAGNOSTIC_REPLAY',
-                           'SIGNAL_STARVATION_REPLAY')
+                           'SIGNAL_STARVATION_REPLAY', 'BOUNDED_RESEARCH_REPLAY')
                       AND (
                         NOT EXISTS (
                           SELECT 1
@@ -450,6 +454,15 @@ class PostgresTrialRepository:
                           AND current_hypothesis.hypothesis->'parameters' =
                                 hypothesis.hypothesis->'parameters'
                       )
+                      AND (
+                        SELECT count(*) FROM audit_events failed
+                        WHERE failed.action = 'STRATEGY_TRIAL_EVALUATION_FAILED'
+                          AND failed.event_data->>'evaluator_version' = :evaluator_version
+                          AND failed.event_data->>'source_set_hash' = :source_set_hash
+                          AND failed.event_data->>'base_parameter_hash' =
+                                hypothesis.base_parameter_hash
+                          AND failed.event_data->'parameters' = hypothesis.hypothesis->'parameters'
+                      ) < :maximum_failures
                     ORDER BY
                       CASE WHEN EXISTS (
                         SELECT 1
@@ -473,6 +486,8 @@ class PostgresTrialRepository:
                     {
                         "evaluator_version": evaluator_version,
                         "data_cutoff": data_cutoff,
+                        "source_set_hash": source_set_hash,
+                        "maximum_failures": MAXIMUM_EVALUATION_FAILURES_PER_SOURCE,
                     },
                 )
                 .mappings()
@@ -531,6 +546,7 @@ class PostgresTrialRepository:
                     "EARLY_DIAGNOSTIC_REPLAY",
                     "EXECUTION_DIAGNOSTIC_REPLAY",
                     "SIGNAL_STARVATION_REPLAY",
+            "BOUNDED_RESEARCH_REPLAY",
                 ],
                 str(row["evidence_mode"]),
             ),
@@ -540,6 +556,52 @@ class PostgresTrialRepository:
         if frozen_holdout_id is not None and source.frozen_holdout_id != frozen_holdout_id:
             raise RuntimeError("Frozen Challenger holdout identity changed.")
         return source
+
+    def record_evaluation_failure(
+        self, *, source: TrialInput, reason_code: str, occurred_at: datetime
+    ) -> None:
+        """Retain bounded, sanitized recovery evidence without modifying trial history."""
+        key = _hash_json({
+            "evaluator_version": EVALUATOR_VERSION,
+            "source_set_hash": source.source_set_hash,
+            "base_parameter_hash": source.base_parameter_hash,
+            "parameters": source.challenger_parameters.as_json_value(),
+        })
+        with self._factory.begin() as session:
+            session.execute(text("SELECT pg_advisory_xact_lock(:key)"),
+                            {"key": int(key[:15], 16)})
+            attempts = session.execute(text("""
+                SELECT count(*) FROM audit_events
+                WHERE action = 'STRATEGY_TRIAL_EVALUATION_FAILED'
+                  AND event_data->>'recovery_key' = :key
+            """), {"key": key}).scalar_one()
+            if attempts >= MAXIMUM_EVALUATION_FAILURES_PER_SOURCE:
+                return
+            identity = f"trial-evaluation-failure:{key}:{attempts + 1}"
+            session.execute(text("""
+                INSERT INTO audit_events
+                  (id, actor, action, entity_type, entity_id, event_data,
+                   occurred_at, idempotency_key)
+                VALUES (:id, 'system:deterministic-governor',
+                  'STRATEGY_TRIAL_EVALUATION_FAILED', 'strategy_hypothesis',
+                  :entity_id, CAST(:event_data AS jsonb), :occurred_at, :key)
+                ON CONFLICT (idempotency_key) DO NOTHING
+            """), {
+                "id": uuid.uuid5(TRIAL_NAMESPACE, identity),
+                "entity_id": source.hypothesis_id,
+                "key": identity,
+                "occurred_at": occurred_at,
+                "event_data": _json({
+                    "recovery_key": key, "evaluator_version": EVALUATOR_VERSION,
+                    "source_set_hash": source.source_set_hash,
+                    "base_parameter_hash": source.base_parameter_hash,
+                    "parameters": source.challenger_parameters.as_json_value(),
+                    "reason_code": reason_code, "attempt": attempts + 1,
+                    "maximum_attempts": MAXIMUM_EVALUATION_FAILURES_PER_SOURCE,
+                    "next_condition": "NEW_REPLAY_SOURCE_OR_EVALUATOR_VERSION",
+                    "paper_authority": False, "live_authority": False,
+                }),
+            })
 
     def persist(
         self,
@@ -646,6 +708,8 @@ def run_trial_cycle(
 ) -> TrialCycleResult:
     if not settings.strategy_trial_enabled:
         return TrialCycleResult("IDLE", ("STRATEGY_TRIAL_DISABLED",))
+    source: TrialInput | None = None
+    evaluation_finished = False
     try:
         source = repository.next_input(evaluator_version=EVALUATOR_VERSION)
         if source is None:
@@ -661,6 +725,7 @@ def run_trial_cycle(
         if replay_trial.evaluator_version != REPLAY_EVALUATOR_VERSION:
             raise RuntimeError("Replay evaluator identity changed unexpectedly.")
         trial = _govern_replay_verdict(source, replay_trial)
+        evaluation_finished = True
         created = repository.persist(source=source, trial=trial, created_at=now)
         return TrialCycleResult(
             "COMPLETE" if created else "IDLE",
@@ -671,6 +736,15 @@ def run_trial_cycle(
             trials_created=1 if created else 0,
         )
     except Exception as error:
+        reason_code = f"STRATEGY_TRIAL_{type(error).__name__.upper()}"
+        recorder = getattr(repository, "record_evaluation_failure", None)
+        if source is not None and not evaluation_finished and callable(recorder):
+            try:
+                recorder(source=source, reason_code=reason_code, occurred_at=now)
+            except Exception:
+                return TrialCycleResult(
+                    "FAILED_CLOSED", (reason_code, "TRIAL_RECOVERY_AUDIT_UNAVAILABLE")
+                )
         return TrialCycleResult(
             "FAILED_CLOSED",
             (f"STRATEGY_TRIAL_{type(error).__name__.upper()}",),
@@ -783,7 +857,7 @@ def _trial_record_hash(source: TrialInput, trial: ChallengerTrial) -> str:
 
 
 def _govern_replay_verdict(source: TrialInput, replay_trial: ChallengerTrial) -> ChallengerTrial:
-    """Upgrade replay evidence into a v4 fail-closed governance verdict."""
+    """Upgrade replay evidence into a v5 fail-closed governance verdict."""
     reasons = set(replay_trial.reason_codes)
     for prefix, metrics in (
         ("WALK_FORWARD", replay_trial.challenger.walk_forward),
@@ -806,6 +880,9 @@ def _govern_replay_verdict(source: TrialInput, replay_trial: ChallengerTrial) ->
         and source.current_champion_calibration.get("complete") is True
     )
     evidence_incomplete = False
+    if source.evidence_mode == "BOUNDED_RESEARCH_REPLAY":
+        reasons.add("BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE")
+        evidence_incomplete = True
     if source.evidence_mode == "EARLY_DIAGNOSTIC_REPLAY":
         reasons.add("EARLY_DIAGNOSTIC_REPLAY_NON_PROMOTABLE")
         evidence_incomplete = True
@@ -847,6 +924,7 @@ def _govern_replay_verdict(source: TrialInput, replay_trial: ChallengerTrial) ->
 def _governed_metrics(source: TrialInput, trial: ChallengerTrial) -> dict[str, Any]:
     comparison = source.paper_shadow_comparison
     metrics = trial.metrics_value()
+    metrics["data_window"] = _data_window_metrics(source, trial)
     metrics["governance"] = {
         "schema_version": TRIAL_GOVERNANCE_SCHEMA_VERSION,
         "family": "trend_pullback_v1",
@@ -887,6 +965,36 @@ def _governed_metrics(source: TrialInput, trial: ChallengerTrial) -> dict[str, A
         "live_authority": False,
     }
     return metrics
+
+
+def _data_window_metrics(source: TrialInput, trial: ChallengerTrial) -> dict[str, object]:
+    """Report evaluator-produced effective windows, never count warmup as evidence."""
+    sessions = tuple(bar.session for bar in source.bars_by_symbol["SPY"])
+    cursor = STRATEGY_LOOKBACK_SESSIONS - 1
+    windows: dict[str, object] = {}
+    for name in ("development", "walk_forward", "holdout"):
+        count = getattr(trial.challenger, name).signal_sessions
+        dates = sessions[cursor:cursor + count]
+        windows[name] = {
+            "signal_sessions": count,
+            "first_signal_session": dates[0].isoformat() if dates else None,
+            "last_signal_session": dates[-1].isoformat() if dates else None,
+        }
+        cursor += count
+    return {
+        "schema_version": "trial-effective-window-v1",
+        "aligned_bar_sessions": len(sessions),
+        "first_bar_session": sessions[0].isoformat(),
+        "data_cutoff": source.data_cutoff.isoformat(),
+        "warmup_bar_sessions": STRATEGY_LOOKBACK_SESSIONS,
+        "pre_signal_bar_sessions": STRATEGY_LOOKBACK_SESSIONS - 1,
+        "effective_signal_sessions": trial.challenger.all_periods.signal_sessions,
+        "forward_outcome_bar_sessions": len(sessions) - cursor,
+        "windows": windows,
+        "frozen_holdout_id": source.frozen_holdout_id,
+        "point_in_time_membership_proven": False,
+        "limitations": ["CURRENT_RELEASE_MEMBERSHIP_APPLIED_RETROSPECTIVELY"],
+    }
 
 
 def _evaluation_trial_hash(source: TrialInput, trial: ChallengerTrial) -> str:
@@ -1201,6 +1309,13 @@ def _load_replay_bars(
     )
     if len(evaluation_rows) != PAPER_RESEARCH_UNIVERSE_SIZE:
         raise RuntimeError("Paper universe evaluation evidence is incomplete.")
+    observed_as_of = max(row["created_at"] for row in evaluation_rows)
+    if (
+        not isinstance(observed_as_of, datetime)
+        or observed_as_of.tzinfo is None
+        or observed_as_of.utcoffset() is None
+    ):
+        raise RuntimeError("Replay observation cutoff is invalid.")
     expected_universe_version = f"{release['policy_version']}:{release['decision_hash'][:12]}"
     symbol_buckets: dict[str, str] = {}
     evaluation_evidence: list[dict[str, object]] = []
@@ -1302,6 +1417,7 @@ def _load_replay_bars(
         [dict(row) for row in rows],
         symbols=symbols,
         evaluation_bar_hashes=evaluation_bar_hashes,
+        observed_as_of=observed_as_of,
     )
     if set(grouped) != set(symbols):
         raise RuntimeError("Replay bars are missing for one or more release symbols.")
@@ -1355,7 +1471,8 @@ def _load_replay_bars(
         symbol_buckets=symbol_buckets,
         source_set_hash=_hash_json(
             {
-                "schema_version": "trial-replay-source-v4",
+                "schema_version": "trial-replay-source-v5",
+                "observed_as_of": observed_as_of,
                 "strategy_id": active["strategy_id"],
                 "strategy_version": active["version"],
                 "paper_universe_release": {
@@ -1379,13 +1496,19 @@ def _resolve_replay_bar_versions(
     *,
     symbols: Sequence[str],
     evaluation_bar_hashes: Mapping[str, tuple[str, ...]],
+    observed_as_of: datetime | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Resolve one deterministic bar version per symbol/session.
 
     The evaluated 252-session window is immutable and therefore selects the
     exact base/revision hash bound by the evaluation. Earlier replay history and
-    the SPY regime sensor select the most recently observed valid complete fact.
+    the SPY regime sensor select the most recent fact available at the frozen
+    evaluation observation cutoff, never a correction learned afterward.
     """
+    if observed_as_of is not None and (
+        observed_as_of.tzinfo is None or observed_as_of.utcoffset() is None
+    ):
+        raise ValueError("Replay observation cutoff must be timezone-aware.")
     expected_symbols = set(symbols)
     versions: dict[str, dict[date, list[dict[str, Any]]]] = defaultdict(lambda: defaultdict(list))
     identities: set[tuple[str, date, str]] = set()
@@ -1403,6 +1526,8 @@ def _resolve_replay_bar_versions(
             or observed_at.utcoffset() is None
         ):
             raise RuntimeError("Stored replay bar revision evidence is invalid.")
+        if observed_as_of is not None and observed_at > observed_as_of:
+            continue
         raw_hash = _digest(row.get("raw_content_hash"), "bar content hash")
         identity = (symbol, session_date, raw_hash)
         if identity in identities:

@@ -93,7 +93,7 @@ def test_weekly_count_failure_is_deterministic_no_generation(reason):
     assert report.owner_recommendations is not None
 
 
-def test_daily_has_no_count_or_weekly_schema_dependency():
+def test_daily_requires_input_budget_without_weekly_schema_dependency():
     requests = []
     budget = Budget("COUNT_UNAVAILABLE")
     client = _client(budget, requests)
@@ -101,8 +101,10 @@ def test_daily_has_no_count_or_weekly_schema_dependency():
         report = client.analyze(_source())
     finally:
         client.close()
-    assert budget.calls == []
-    assert len(requests) == 1
+    assert len(budget.calls) == 1
+    assert budget.calls[0]["limit"] == 16000
+    assert requests == []
+    assert report.model == "deterministic-fallback"
     assert report.weekly_critique is None
 
 

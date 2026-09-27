@@ -15,17 +15,19 @@ from typing import Any
 
 import httpx
 
+from swing_trading_assistant.model_usage import DurableModelUsage
 from swing_trading_assistant.strategy.champion_v1 import (
     PARAMETER_SCHEMA_VERSION,
     TrendPullbackParameters,
 )
 from swing_trading_assistant.token_budget import DurableInputBudget, InputBudgetError
 
-HYPOTHESIS_PROMPT_VERSION = "bounded-trend-pullback-hypothesis-v2"
+HYPOTHESIS_PROMPT_VERSION = "bounded-trend-pullback-hypothesis-v3"
 HYPOTHESIS_FAMILY = "trend_pullback_v1"
 MAX_CHANGED_PARAMETERS = 3
 
 PARAMETER_PROPERTIES: dict[str, Any] = {
+    "exit_policy": {"type": "string", "enum": ["fixed-10-v1", "conditional-hold-v1"]},
     "pullback_depth_min": {
         "type": "string",
         "enum": ["0.02", "0.03", "0.04", "0.05"],
@@ -129,7 +131,10 @@ HYPOTHESIS_INSTRUCTIONS = """You propose one falsifiable parameter hypothesis fo
 a private Paper-only trend-pullback system. Use only the supplied immutable
 evidence. Copy the base strategy identity exactly. Change one to three fields and
 choose only values allowed by the output schema. Every unchanged field must be
-copied exactly. The changes array must exactly describe the changed fields using
+copied exactly. An exit_policy experiment must change only exit_policy, keeping
+all entry parameters identical to the base. Both policies require independent
+research validation; neither this proposal nor low-sample replay can activate it.
+The changes array must exactly describe the changed fields using
 canonical string values. Do not emit code, new indicators, position sizing,
 portfolio limits, broker actions, live-trading authority, or promotion decisions.
 Do not repeat any parameter set listed in deterministic_sample_gate prior trials;
@@ -224,6 +229,7 @@ class OpenAIHypothesisClient:
         max_output_tokens: int,
         base_url: str,
         input_budget: DurableInputBudget | None = None,
+        model_usage: DurableModelUsage | None = None,
         max_input_tokens: int = 16000,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
@@ -233,6 +239,7 @@ class OpenAIHypothesisClient:
         self._reasoning_effort = reasoning_effort
         self._max_output_tokens = max_output_tokens
         self._input_budget = input_budget
+        self._model_usage = model_usage
         self._max_input_tokens = max_input_tokens
         self._client = httpx.Client(
             base_url="https://api.openai.com/v1",
@@ -242,6 +249,14 @@ class OpenAIHypothesisClient:
         )
 
     def propose(self, source: HypothesisInput) -> StrategyHypothesis:
+        from swing_trading_assistant.research_input import compact_advisor_input
+
+        evidence = dict(source.evidence)
+        report = evidence.get("advisor_report")
+        if isinstance(report, Mapping):
+            # Structured trade evidence is bounded in the prompt, while the source
+            # report hash still binds the full immutable persisted evidence.
+            evidence["advisor_report"] = compact_advisor_input(report, weekly=False)
         payload = {
             "model": self._model,
             "reasoning": {"effort": self._reasoning_effort},
@@ -257,7 +272,7 @@ class OpenAIHypothesisClient:
                         "parameter_schema_version": PARAMETER_SCHEMA_VERSION,
                         "parameters": source.base_parameters.as_json_value(),
                     },
-                    "evidence": source.evidence,
+                    "evidence": evidence,
                 },
                 sort_keys=True,
                 separators=(",", ":"),
@@ -279,13 +294,25 @@ class OpenAIHypothesisClient:
         }
         if self._input_budget is None:
             raise InputBudgetError("COUNT_UNAVAILABLE")
-        self._input_budget.require(
+        counted_tokens = self._input_budget.require(
             logical_key=f"hypothesis:{source.source_report_id}:{source.base_parameter_hash}",
-            payload=payload, limit=self._max_input_tokens, client=self._client,
+            payload=payload,
+            limit=self._max_input_tokens,
+            client=self._client,
         )
-        response = self._client.post("/responses", json=payload)
-        response.raise_for_status()
-        body = response.json()
+        if self._model_usage is not None:
+            body = self._model_usage.request(
+                logical_key=f"hypothesis:{source.source_report_id}",
+                purpose="hypothesis",
+                model=self._model,
+                payload=payload,
+                client=self._client,
+                input_token_upper_bound=counted_tokens,
+            )
+        else:
+            response = self._client.post("/responses", json=payload)
+            response.raise_for_status()
+            body = response.json()
         if not isinstance(body, dict) or body.get("status") != "completed":
             raise HypothesisError("OpenAI hypothesis response was not completed.")
         try:
@@ -342,13 +369,15 @@ def validate_hypothesis(
     changed = parameters.changed_fields(source.base_parameters)
     if not 1 <= len(changed) <= MAX_CHANGED_PARAMETERS:
         raise HypothesisError("Hypothesis must change one to three parameters.")
+    if "exit_policy" in changed and len(changed) != 1:
+        raise HypothesisError("Exit-policy experiments must preserve identical entry parameters.")
     changes_value = value["changes"]
     if not isinstance(changes_value, list) or len(changes_value) != len(changed):
         raise HypothesisError("Hypothesis change records do not match its parameters.")
     changes: list[ParameterChange] = []
     seen: set[str] = set()
-    base_value = source.base_parameters.as_json_value()
-    proposed_value = parameters.as_json_value()
+    base_value = {"exit_policy": "fixed-10-v1", **source.base_parameters.as_json_value()}
+    proposed_value = {"exit_policy": "fixed-10-v1", **parameters.as_json_value()}
     for item in changes_value:
         if not isinstance(item, dict) or set(item) != {
             "field",

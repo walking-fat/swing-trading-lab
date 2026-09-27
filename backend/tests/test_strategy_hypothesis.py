@@ -94,7 +94,7 @@ def test_openai_hypothesis_is_no_tool_bounded_and_identity_checked() -> None:
     assert payload["tool_choice"] == "none"
     assert payload["store"] is False
     assert payload["text"]["format"]["strict"] is True
-    assert HYPOTHESIS_PROMPT_VERSION == "bounded-trend-pullback-hypothesis-v2"
+    assert HYPOTHESIS_PROMPT_VERSION == "bounded-trend-pullback-hypothesis-v3"
     assert hypothesis.parameters.pullback_depth_max.as_tuple().exponent == -2
     assert hypothesis.changes[0].field == "pullback_depth_max"
     assert hypothesis.hypothesis_hash == hypothesis.hypothesis_hash
@@ -136,3 +136,22 @@ def test_hypothesis_rejects_undeclared_or_out_of_envelope_changes() -> None:
                 raise AssertionError("An unbounded or inconsistent hypothesis was accepted")
         finally:
             client.close()
+
+
+def test_exit_policy_experiment_keeps_identical_entry_parameters():
+    from swing_trading_assistant.strategy.hypothesis import validate_hypothesis
+
+    proposal = _proposal()
+    proposal["parameters"] = {**DEFAULT_PARAMETERS.as_json_value(),
+                              "exit_policy": "conditional-hold-v1"}
+    proposal["changes"] = [{"field": "exit_policy", "from_value": "fixed-10-v1",
+                            "to_value": "conditional-hold-v1", "rationale": "Same entry replay"}]
+    response = {"id": "exit-test", "model": "test", "usage": {
+        "input_tokens": 10, "output_tokens": 10}}
+    hypothesis = validate_hypothesis(proposal, source=_source(), response_body=response)
+    assert hypothesis.parameters.changed_fields(DEFAULT_PARAMETERS) == ("exit_policy",)
+    assert "exit_policy" not in DEFAULT_PARAMETERS.as_json_value()
+    proposal["parameters"]["pullback_depth_max"] = "0.12"
+    import pytest
+    with pytest.raises(HypothesisError, match="identical entry"):
+        validate_hypothesis(proposal, source=_source(), response_body=response)
