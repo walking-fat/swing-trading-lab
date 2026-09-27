@@ -232,14 +232,14 @@ def run(bundle):
     except BaseException:
         # No backward DB restoration or incompatible old-code rollback. Restore an
         # untouched stopped old worker only before any candidate recreation began.
-        if worker_stopped and not changed:
+        if not changed:
             for name in spec['host_payload']:
                 source=backup/'original'/name
                 if source.exists():h.atomic(ROOT/name,source.read_bytes())
             current=h.inspect(h.WORKER)
             if current['Id']==before['worker']['Id'] and not current['State']['Running']:
                 h.run(['docker','start',current['Id']])
-        if advisor_stopped and 'advisor' not in changed:
+        if 'advisor' not in changed:
             current=h.inspect('swing-trading-assistant-advisor-1')
             if current['Id']==before['advisor']['Id'] and not current['State']['Running']:
                 h.run(['docker','start',current['Id']])
