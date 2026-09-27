@@ -259,9 +259,9 @@ def run(bundle):
     save(backup/'recovery-guard.json',{'previous':frozen['guard_path'],'installed':installed_guard})
     changed=[]; paused=False; migrated=False; stopped=[]
     try:
+        paused=True;h.stop_monitor()
         stopped.append('advisor');stop_role_idle(h,before['advisor'],'advisor')
         stopped.append('notifier');stop_role_idle(h,before['notifier'],'notifier')
-        paused=True;h.stop_monitor()
         stopped.append('worker')
         proof=h.stop_idle(bundle,before['worker']['Id'],frozen['roles']['worker']['diagnostic_revision'],backup,'prestop')
         h.run(['docker','exec','-i','swing-trading-assistant-postgres-1','psql','-X',
