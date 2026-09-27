@@ -29,6 +29,12 @@ from swing_trading_assistant.opportunities import (
     OpportunitySnapshot,
     PostgresOpportunityRepository,
 )
+from swing_trading_assistant.owner_opportunities import (
+    prepare_references,
+    render_reference_section,
+    render_withdrawal,
+    withdrawal_status,
+)
 from swing_trading_assistant.recommendations import (
     DailyNotificationFacts,
     RecommendationContractError,
@@ -185,6 +191,47 @@ class PostgresNotificationRepository:
                     },
                 ).scalar_one_or_none()
                 created += int(inserted is not None)
+        # Reuses the configured owner and the existing durable outbox. Research-only
+        # cohorts create no alert and no allocation, even if the Paper worker bought.
+        try:
+            snapshot = PostgresOpportunityRepository(self._factory).latest(now=now)
+        except (OpportunityError, SQLAlchemyError):
+            snapshot = None
+        with self._factory.begin() as session:
+            references, reason = prepare_references(session, snapshot, now=now)
+            for reference in references:
+                if reference["created_at"] < not_before:
+                    continue
+                created += self._insert_notification(
+                    session, dedupe_key=f"owner-reference:{reference['id']}:{recipient_hash}",
+                    source_type="OWNER_REFERENCE", source_id=reference["id"], priority="P2",
+                    recipient_hash=recipient_hash,
+                    subject=f"{EMAIL_SUBJECT_PREFIX} Qualified manual opportunity — "
+                            f"{reference['symbol']}",
+                    body=render_reference_section([reference], reason, now=now), now=now,
+                )
+            current_ids = {reference["id"] for reference in references}
+            prior = session.execute(text("""
+                SELECT allocation.* FROM owner_reference_allocations allocation
+                WHERE allocation.created_at>=:boundary AND EXISTS (
+                  SELECT 1 FROM notification_outbox n WHERE n.source_id=allocation.id
+                    AND n.source_type='OWNER_REFERENCE' AND n.state='SENT'
+                    AND n.recipient_hash=:recipient
+                )
+            """), {"boundary": not_before, "recipient": recipient_hash}).mappings()
+            for old in prior:
+                if old["id"] in current_ids:
+                    continue
+                status = withdrawal_status(old, now=now)
+                # Stable reason distinguishes later expiry from temporary evidence suppression.
+                created += self._insert_notification(
+                    session,
+                    dedupe_key=f"owner-update:{old['id']}:{status}:{recipient_hash}",
+                    source_type="OWNER_REFERENCE", source_id=old["id"], priority="P2",
+                    recipient_hash=recipient_hash,
+                    subject=f"{EMAIL_SUBJECT_PREFIX} Manual opportunity status changed",
+                    body=render_reference_section([], reason, now=now), now=now,
+                )
         return created
 
     def enqueue_paper_lifecycle_events(
@@ -537,10 +584,18 @@ class PostgresNotificationRepository:
                     )
                 except (OpportunityError, SQLAlchemyError):
                     opportunities = None
+                references, reference_reason = prepare_references(
+                    session, opportunities, now=observed_at
+                )
                 subject, body = render_advisor_email(
                     dict(advisor_row),
                     effective_recommendations=effective_snapshot,
                     signal_opportunities=opportunities,
+                    manual_reference_section=render_reference_section(
+                        references, reference_reason, now=observed_at,
+                        learning=(report.get("learning_health")
+                                  if isinstance(report, dict) else None),
+                    ),
                 )
                 updated = session.execute(
                     text(
@@ -562,6 +617,21 @@ class PostgresNotificationRepository:
                 ).scalar_one_or_none()
                 if updated is None:
                     raise RuntimeError("Notification claim no longer matches.")
+            if row["source_type"] == "OWNER_REFERENCE":
+                snapshot = PostgresOpportunityRepository(self._factory).latest(now=observed_at)
+                references, reason = prepare_references(session, snapshot, now=observed_at)
+                current = [item for item in references if item["id"] == row["source_id"]]
+                body = render_reference_section(current, reason, now=observed_at)
+                if not current:
+                    allocation = session.execute(text(
+                        "SELECT * FROM owner_reference_allocations WHERE id=:id"
+                    ), {"id": row["source_id"]}).mappings().one()
+                    body = render_withdrawal(allocation, reason, now=observed_at)
+                    subject = (f"{EMAIL_SUBJECT_PREFIX} Manual opportunity withdrawn "
+                               "— recheck required")
+                session.execute(text("UPDATE notification_outbox SET subject=:subject, body=:body "
+                                     "WHERE id=:id"),
+                                {"subject": subject, "body": body, "id": row["id"]})
             session.execute(
                 text(
                     """
@@ -715,6 +785,7 @@ def render_advisor_email(
     now: datetime | None = None,
     effective_recommendations: RecommendationSnapshot | None = None,
     signal_opportunities: OpportunitySnapshot | None = None,
+    manual_reference_section: str | None = None,
 ) -> tuple[str, str]:
     research = (
         _format_signal_opportunities(signal_opportunities)
@@ -724,7 +795,9 @@ def render_advisor_email(
         row, now=now, effective_recommendations=effective_recommendations,
         character_budget=MAX_ADVISOR_EMAIL_CHARACTERS - len(research) - (2 if research else 0),
     )
-    if research:
+    if manual_reference_section is not None:
+        body += "\n\n" + manual_reference_section
+    elif research:
         body += "\n\n" + research
     event_text = event_email_text(row["report"], budget=1498)
     if event_text:

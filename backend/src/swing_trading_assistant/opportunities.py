@@ -60,7 +60,7 @@ class Opportunity(_Model):
     initial_stop: str
     pullback_low: str
     fixed_signal_atr14: str
-    exit_policy: Literal["trend-pullback-v1-conditional-exits"] = (
+    exit_policy: Literal["trend-pullback-v1-conditional-exits", "conditional-hold-v1"] = (
         "trend-pullback-v1-conditional-exits"
     )
     exit_guidance: str = Field(max_length=1000)
@@ -199,6 +199,27 @@ def _priority(row: Mapping[str, Any]) -> tuple[Decimal, int, Decimal, Decimal, s
     )
 
 
+def opportunity_exit_guidance(policy: str) -> str:
+    if policy not in {"fixed-10-v1", "conditional-hold-v1"}:
+        raise OpportunityError("Unknown exit policy")
+    time_rule = (
+        "From session 10, extend only with completed-daily trend/progress evidence; "
+        "missing data cannot approve extension. Hard exit by session 15 under the bound plan. "
+        if policy == "conditional-hold-v1" else
+        "Time exit from 15:45 New York on holding session 10. "
+    )
+    return (
+        "Conditional strategy policy, not personalized SELL advice: do not enter after expiry, "
+        "a break of pullback low, or a completed daily close below SMA50. After an actual fill, "
+        "protect at initial stop. R = actual average entry minus initial stop; at +1.5R reduce "
+        "half the shares rounded down. Then ratchet runner stop to at least entry and prior stop, "
+        "using highest completed close minus 2 times fixed signal ATR14. " + time_rule +
+        "Event, emergency and protective exits take priority; never widen initial stop. "
+        "Actual fills, holdings, event data and fresh prices are required. Research policy is "
+        "not proof of profitability."
+    )
+
+
 class PostgresOpportunityRepository:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
@@ -230,8 +251,11 @@ class PostgresOpportunityRepository:
         members = _members(release)
         authority_row = session.execute(text("""
             SELECT strategy.*, activation.action, activation.paper_authority,
-                   activation.live_authority FROM paper_strategy_activation_events activation
+                   activation.live_authority, parameters.parameters AS strategy_parameters
+            FROM paper_strategy_activation_events activation
             JOIN strategy_versions strategy ON strategy.id=activation.strategy_version_id
+            LEFT JOIN strategy_parameter_sets parameters
+              ON parameters.strategy_version_id=strategy.id
             WHERE activation.occurred_at<=:now
             ORDER BY activation.occurred_at DESC, activation.id DESC LIMIT 1
         """), {"now": now}).mappings().one_or_none()
@@ -288,6 +312,10 @@ class PostgresOpportunityRepository:
             status = entry_status(windows, now)
             if current == "UNVERIFIED" and status != "EXPIRED":
                 status = "UNVERIFIED"
+            policy = (authority.get("strategy_parameters") or {}).get("exit_policy", "fixed-10-v1")
+            if policy not in {"fixed-10-v1", "conditional-hold-v1"}:
+                raise OpportunityError("Unsupported exit policy; no guidance asserted.")
+            conditional_hold = policy == "conditional-hold-v1"
             items.append(Opportunity(
                 rank=len(items) + 1, symbol=row["symbol"], evaluation_id=row["id"],
                 source_decision_hash=row["decision_hash"], source_input_hash=row["input_hash"],
@@ -295,16 +323,9 @@ class PostgresOpportunityRepository:
                 strategy_version=authority["version"], parameter_hash=authority["parameter_hash"],
                 signal_status=row["status"], entry_trigger=str(trigger), maximum_entry=str(maximum),
                 initial_stop=str(stop), pullback_low=str(low), fixed_signal_atr14=str(atr),
-                exit_guidance="Conditional strategy policy, not personalized SELL advice: "
-                "do not enter after expiry or setup invalidation (price breaks the pullback "
-                "low, or a completed daily close falls below SMA50). After an actual fill, "
-                "protect at the initial stop. Define R as actual average entry minus initial "
-                "stop; at +1.5R reduce half the shares, rounded down. After the reduction, "
-                "ratchet the runner stop to at least actual entry and the previous stop, "
-                "using highest completed daily close minus 2 times fixed signal ATR14. "
-                "Apply the time-exit rule from 15:45 New York time on the tenth holding "
-                "session, or exit when a mandatory event exit is due. Actual fills, "
-                "holdings, event data and fresh prices are required to apply these rules.",
+                exit_policy=("conditional-hold-v1" if conditional_hold
+                             else "trend-pullback-v1-conditional-exits"),
+                exit_guidance=opportunity_exit_guidance(policy),
                 valid_from=windows[0].opens_at if windows else None,
                 expires_at=windows[-1].closes_at if windows else None, entry_windows=windows,
                 entry_status=status,
