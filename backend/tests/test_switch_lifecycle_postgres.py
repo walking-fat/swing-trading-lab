@@ -78,8 +78,10 @@ def test_switch_lifecycle(case):
                     text(
                         'UPDATE trade_plans SET state=:state,decision_snapshot=CAST(:snap AS '
                         'jsonb),'
-                        'decision_hash=:hash,entry_trigger=:entry,maximum_entry=:maximum,initial_stop=:stop,'
-                        'quantity=:quantity,valid_from=:start,expires_at=:end,published_at=:start WHERE id=:id'
+                        'decision_hash=:hash,entry_trigger=:entry,maximum_ent'
+                        'ry=:maximum,initial_stop=:stop,'
+                        'quantity=:quantity,valid_from=:start,expires_at=:end'
+                        ',published_at=:start WHERE id=:id'
                     ),
                     {
                         "id": plan_id,
@@ -204,14 +206,19 @@ def test_switch_lifecycle(case):
                     s.execute(
                         text(
                             'UPDATE paper_exit_events SET '
-                            'exit_snapshot=jsonb_set(exit_snapshot,\'{pending_command_id}\',\'"pending"\') WHERE event_version=2'
+                            "exit_snapshot=jsonb_set(exit_snapshot,'{pending_comm"
+                            'and_id}\',\'"pending"\') WHERE event_version=2'
                         )
                     )
                 elif case == "open_snapshot":
                     s.execute(
                         text(
                             'INSERT INTO paper_position_snapshot_items '
-                            "(id,snapshot_id,instrument_id,quantity,average_entry,available_quantity) SELECT :id,snapshot.id,instrument.id,5,100,5 FROM paper_position_snapshots snapshot CROSS JOIN instruments instrument WHERE instrument.symbol='AAPL'"
+                            '(id,snapshot_id,instrument_id,quantity,average_entry'
+                            ',available_quantity) SELECT :id,snapshot.id,instrume'
+                            'nt.id,5,100,5 FROM paper_position_snapshots snapshot'
+                            ' CROSS JOIN instruments instrument WHERE instrument.'
+                            "symbol='AAPL'"
                         ),
                         {"id": uuid4()},
                     )
