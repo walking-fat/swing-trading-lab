@@ -1216,6 +1216,7 @@ def test_closed_proof_uses_per_holding_lifetime_and_current_local_state(
     expected_status = WorkerCycleStatus.IDLE if failure is None else WorkerCycleStatus.BLOCKED
     assert report.status == expected_status
 
+    assert events.count("exit-observe") == (2 if failure == "expired" else 1)
     expected_reason = {
         "legacy": "CLOSED_TIMING_MISSING",
         "slow": "CLOSED_COLLECTION_WALL_EXPIRED",
@@ -1235,7 +1236,7 @@ def test_closed_proof_uses_per_holding_lifetime_and_current_local_state(
     if expected_reason is None:
         assert failures == []
     else:
-        assert len(failures) == 1
+        assert len(failures) == (2 if failure == "expired" else 1)
         diagnostic = failures[0]
         assert diagnostic["reason"] == expected_reason
         assert diagnostic["symbol"] == work.plan.symbol
@@ -1947,3 +1948,86 @@ def test_closed_identity_failure_logs_predicate_without_identifiers(monkeypatch,
     failures = [r for line in lines if (r := json.loads(line)).get("reason") == reason]
     assert len(failures) == 1 and failures[0]["stage"] == "closed_pre_journal"
     assert "private-" not in "".join(lines)
+
+
+@pytest.mark.parametrize("outcome", [
+    "fresh", "expired_again", "unavailable", "reopened", "protection_changed",
+    "local_changed", "emergency", "journal_delay",
+])
+def test_closed_proof_recollects_once_after_consumption_expiry(monkeypatch, outcome):
+    events = []
+    work = _stable_exit_work(_plan())
+    current = [NOW + timedelta(seconds=4.6), 104.6]
+    initial = PaperExitClosedSessionFacts(
+        setup_key=work.plan.setup_key, plan_decision_hash=work.plan.decision_hash,
+        entry_client_order_id=work.exit.entry_client_order_id,
+        broker_snapshot=replace(_exit_facts(work).broker_snapshot,
+                                observed_at=current[0], regular_session_open=False),
+        clock_observed_at=current[0], next_open=NOW + timedelta(hours=20),
+        entry_fills=work.exit.frozen_entry_fills,
+        confirmed_protective_quantity=work.plan.quantity,
+        confirmed_stop=work.plan.initial_stop, emergency_exit_required=False,
+        collection_started_at=NOW, collection_started_monotonic=100,
+        collection_completed_monotonic=104.6,
+    )
+    runtime, _ = _runtime(events, exit_batch=PaperExitRecoveryBatch((work,)))
+    collected = []
+    journaled = []
+
+    def collect(**kwargs):
+        collected.append(kwargs)
+        if len(collected) == 1:
+            return initial
+        assert len(collected) == 2, "Refresh must be bounded to one attempt"
+        if outcome == "unavailable":
+            return None
+        if outcome == "reopened":
+            return _exit_facts(work)
+        if outcome == "expired_again":
+            return initial
+        current[:] = [NOW + timedelta(seconds=7), 107.0]
+        return replace(
+            initial, collection_started_at=NOW + timedelta(seconds=6.2),
+            collection_started_monotonic=106.2, collection_completed_monotonic=107,
+            clock_observed_at=current[0],
+            broker_snapshot=replace(initial.broker_snapshot, observed_at=current[0]),
+            confirmed_protective_quantity=(0 if outcome == "protection_changed"
+                                           else work.plan.quantity),
+        )
+
+    def current_work(**kwargs):
+        if len(collected) == 1:
+            # Incident: collection was valid, then local checks consumed 1.6 seconds.
+            current[:] = [NOW + timedelta(seconds=6.2), 106.2]
+        if len(collected) == 2 and outcome == "local_changed":
+            return None
+        return work
+
+    def emergency_clear(**kwargs):
+        return not (len(collected) == 2 and outcome == "emergency")
+
+    def journal(**kwargs):
+        journaled.append(kwargs["broker_snapshot"])
+        if outcome == "journal_delay":
+            current[:] = [NOW + timedelta(seconds=12), 112.0]
+        return ()
+
+    monkeypatch.setattr(runtime.exit_observations, "facts_for_exit", collect)
+    monkeypatch.setattr(runtime.exit_observations, "closed_emergency_clear", emergency_clear)
+    monkeypatch.setattr(runtime.exit_recovery, "current_exit_work", current_work, raising=False)
+    monkeypatch.setattr(runtime.exit_application_workflow, "record_broker_observations", journal)
+    monkeypatch.setattr(worker_module.time, "monotonic", lambda: current[1])
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True), factory=FakeFactory(paper=runtime),
+        now=NOW, clock=lambda: current[0],
+    )
+    assert len(collected) == 2
+    assert collected[1]["now"] == NOW + timedelta(seconds=6.2)
+    assert report.status == (WorkerCycleStatus.IDLE if outcome == "fresh"
+                             else WorkerCycleStatus.BLOCKED)
+    assert not report.submission_attempted
+    assert report.exit_broker_calls == 0
+    assert "exit-apply" not in events and "exit-recover" not in events
+    assert len(journaled) == (1 if outcome in {"fresh", "journal_delay"} else 0)
+    if journaled:
+        assert journaled[0].observed_at == NOW + timedelta(seconds=7)

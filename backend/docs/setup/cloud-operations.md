@@ -346,3 +346,25 @@ make existing versioned recovery chains readable by old workers. Keep compatible
 API/UI readers. Old-worker fallback requires a safely quiescent writer plus
 zero new-format history; otherwise use the reviewed compatible containment or
 forward-repair path. Never downgrade the database or delete evidence to roll back.
+
+
+## Closed-session consume-expiry repair
+
+A closed-session collection can pass its original five-second lifetime check,
+then expire during the local lifecycle/emergency recheck before journaling.
+The worker may make one complete read-only recollection per holding in that
+case. Both clocks must show elapsed expiry without skew; missing/malformed,
+slow-assembly, reopened-session and changed-local-state evidence does not select
+this retry. The original proof is discarded, and the replacement must pass the
+same lifecycle, emergency, identity, protection, freshness and post-journal checks.
+A non-closed replacement cannot enter the dynamic exit path in that cycle.
+A failed replacement remains blocked; post-journal expiry is not retried.
+
+Provider timeouts remain real degraded execution evidence. Do not retry broker
+mutations, relax the five-second limit, erase incident history, or restart solely
+to clear those alerts. Closed-session acceptance does not establish intraday
+market-data availability.
+
+The local Codex skill `swing-bugfix-release` standardizes incident diagnosis,
+regression, Go/No-Go, authorized release and post-deployment verification. It is
+installed at `~/.codex/skills/swing-bugfix-release/SKILL.md`.

@@ -1445,36 +1445,20 @@ def _run_exit_supervision(
                     protection_observations.append(reporting_proof)
             continue
         if isinstance(facts, PaperExitClosedSessionFacts):
-            # Recovery and emergency state can change while provider facts are collected.
-            current_lookup = getattr(recovery, "current_exit_work", None)
-            if callable(current_lookup):
-                unchanged = (
-                    current_lookup(
-                        decision_hash=work.plan.decision_hash,
-                        now=clock(),
-                    )
-                    == work
+            closed_codes = _closed_local_assessment(work, facts, recovery, observations, clock)
+            if closed_codes == ("CLOSED_SESSION_FACTS_INVALID",) and _closed_refresh_due(
+                facts, now=clock(), monotonic_now=time.monotonic(),
+            ):
+                # One new, complete collection; never freshen old timestamps. A session
+                # change or failed refresh cannot enter the dynamic exit path this cycle.
+                refreshed = observations.facts_for_exit(
+                    plan=work.plan, exit=work.exit, now=clock(),
                 )
-            else:
-                current = recovery.recoverable_exit_work(now=clock())
-                matches = tuple(
-                    item
-                    for item in current.work_items
-                    if item.plan.decision_hash == work.plan.decision_hash
-                )
-                unchanged = len(matches) == 1 and matches[0] == work
-            recheck = getattr(observations, "closed_emergency_clear", None)
-            emergency_clear = callable(recheck) and recheck(plan=work.plan, now=clock()) is True
-            closed_codes = _closed_exit_assessment_codes(work, facts, clock())
-            if not unchanged or not emergency_clear:
-                with diagnostics.collection(work.plan.symbol):
-                    diagnostics.stage("closed_pre_journal")
-                    diagnostics.event(
-                        "CLOSED_LOCAL_STATE_CHANGED"
-                        if not unchanged
-                        else "CLOSED_EMERGENCY_RECHECK_FAILED"
+                if isinstance(refreshed, PaperExitClosedSessionFacts):
+                    facts = refreshed
+                    closed_codes = _closed_local_assessment(
+                        work, facts, recovery, observations, clock,
                     )
-                closed_codes = ("CLOSED_SESSION_LOCAL_STATE_CHANGED",)
             if not closed_codes:
                 closed_codes = application.record_broker_observations(
                     broker_snapshot=facts.broker_snapshot,
@@ -1930,6 +1914,81 @@ def _degraded_exit_assessment_impl(
         diagnostics.event("DEGRADATION_EXPIRED")
         return None, ("PROTECTED_EXIT_DEGRADATION_EXPIRED",)
     return deadline, ()
+
+
+def _closed_local_assessment(
+    work: PaperExitRecoveryWork,
+    facts: PaperExitClosedSessionFacts,
+    recovery: PaperExitRecoverySource,
+    observations: PaperExitObservationSource,
+    clock: Callable[[], datetime],
+) -> tuple[str, ...]:
+    # Recovery and emergency state can change while provider facts are collected.
+    current_lookup = getattr(recovery, "current_exit_work", None)
+    if callable(current_lookup):
+        unchanged = (
+            current_lookup(
+                decision_hash=work.plan.decision_hash,
+                now=clock(),
+            )
+            == work
+        )
+    else:
+        current = recovery.recoverable_exit_work(now=clock())
+        matches = tuple(
+            item
+            for item in current.work_items
+            if item.plan.decision_hash == work.plan.decision_hash
+        )
+        unchanged = len(matches) == 1 and matches[0] == work
+    recheck = getattr(observations, "closed_emergency_clear", None)
+    emergency_clear = callable(recheck) and recheck(plan=work.plan, now=clock()) is True
+    closed_codes = _closed_exit_assessment_codes(work, facts, clock())
+    if not unchanged or not emergency_clear:
+        with diagnostics.collection(work.plan.symbol):
+            diagnostics.stage("closed_pre_journal")
+            diagnostics.event(
+                "CLOSED_LOCAL_STATE_CHANGED"
+                if not unchanged
+                else "CLOSED_EMERGENCY_RECHECK_FAILED"
+            )
+        closed_codes = ("CLOSED_SESSION_LOCAL_STATE_CHANGED",)
+    return closed_codes
+
+
+def _closed_refresh_due(
+    facts: PaperExitClosedSessionFacts, *, now: datetime, monotonic_now: float,
+) -> bool:
+    """Retry only a well-formed collection that expired before journaling.
+
+    This selects a read-only retry, never authorizes use of the expired proof.
+    Collection, local state, protection and post-journal checks run on the new proof.
+    """
+    start = facts.collection_started_at
+    mono_start = facts.collection_started_monotonic
+    mono_end = facts.collection_completed_monotonic
+    completed = facts.broker_snapshot.observed_at
+    if start is None or mono_start is None or mono_end is None:
+        return False
+    if any(t.tzinfo is None or t.utcoffset() is None
+           for t in (start, completed, now, facts.clock_observed_at, facts.next_open)):
+        return False
+    if not all(math.isfinite(t) for t in (mono_start, mono_end, monotonic_now)):
+        return False
+    wall_collection = (completed - start).total_seconds()
+    mono_collection = mono_end - mono_start
+    wall_age = (now - start).total_seconds()
+    mono_age = monotonic_now - mono_start
+    limit = MAX_EXIT_FACT_AGE.total_seconds()
+    return (
+        start <= completed <= now < facts.next_open
+        and 0 <= wall_collection < limit
+        and 0 <= mono_collection < limit
+        and abs(wall_collection - mono_collection) <= 0.1
+        and abs(wall_age - mono_age) <= 0.1
+        and 0 <= (completed - facts.clock_observed_at).total_seconds() < limit
+        and wall_age >= limit and mono_age >= limit
+    )
 
 
 def _closed_exit_assessment_codes(
