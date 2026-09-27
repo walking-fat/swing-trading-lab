@@ -303,3 +303,31 @@ def test_conditional_legacy_protection_path_uses_same_short_session_cutoff(day):
     assert proof is not None
     assert proof.monitoring_deadline == NOW + timedelta(seconds=30)
     assert "BOUND_SESSION_CLOSE" in proof.deadline_sources
+
+
+@pytest.mark.parametrize("context", ["missing", "later"])
+def test_legacy_reporting_cannot_extend_past_known_early_close_cutoff(context):
+    from test_exit_capability_producer import _limited
+    from test_worker import NOW
+
+    from swing_trading_assistant.exit_capabilities import protection_observation
+
+    work, facts = _limited()
+    work = replace(
+        work,
+        plan=replace(
+            work.plan,
+            exit_lifecycle=replace(work.plan.exit_lifecycle, exit_policy="conditional-hold-v1"),
+        ),
+    )
+    close = NOW + timedelta(minutes=15)
+    observation = replace(
+        facts.observation,
+        holding_day=15,
+        completed_closes=CLOSES,
+        completed_closes_at=NOW - timedelta(days=3),
+        completed_closes_expected_at=NOW - timedelta(days=3),
+        session_close_at=None if context == "missing" else close + timedelta(hours=1),
+    )
+    facts = replace(facts, observation=observation, session_close_at=close)
+    assert protection_observation(work, facts, limited=True) is None

@@ -254,6 +254,20 @@ def protection_observation(
 ) -> ProtectionObservation | None:
     """Verify protection at collection, without asserting unseen trade history."""
     o, snapshot, current = facts.observation, facts.broker_snapshot, work.exit
+    if work.plan.exit_lifecycle.exit_policy == "conditional-hold-v1":
+        # Legacy observations may omit the optional close. The enclosing facts
+        # still carry the verified session; never silently use a later cutoff.
+        closes = [o.session_close_at]
+        if o.action_evidence is not None:
+            closes.append(o.action_evidence.session_close_at)
+        if facts.broker_protection is not None:
+            closes.append(facts.broker_protection.session_close_at)
+        if (facts.session_close_at.tzinfo is None
+                or facts.session_close_at.utcoffset() is None
+                or any(value is not None and value != facts.session_close_at for value in closes)):
+            diagnostics.reporting_rejection("PROOF_TIME_INVALID", work.plan.symbol)
+            return None
+        o = replace(o, session_close_at=facts.session_close_at)
     if facts.broker_protection is not None:
         proof = broker_protection_observation(work, facts.broker_protection, now=o.observed_at)
         if proof is None:
