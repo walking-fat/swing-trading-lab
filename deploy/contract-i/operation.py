@@ -6,6 +6,7 @@ import runpy
 import shutil
 import subprocess
 import time
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -65,17 +66,27 @@ def validate_backup(h, backup, spec):
     assert result['status']=='complete' and result['expired_removed']==0
     dump=backup/'database'/result['backup']
     result['sha256']=h.digest(dump)
-    scratch='swing-contract-i-restore-'+spec['revision'][:12]
-    started=False
+    scratch='swing-contract-i-restore-'+uuid.uuid4().hex
+    volume=scratch+'-data'
+    assert shutil.disk_usage('/var/lib/docker').free>=3*1024**3,'Insufficient restore scratch disk'
+    started=False;created=False
     try:
-        h.run(['docker','run','-d','--name',scratch,'--network','none','--memory','768m',
-               '--cpus','1','--mount','type=tmpfs,destination=/var/lib/postgresql/data,tmpfs-size=2147483648',
-               '-e','POSTGRES_HOST_AUTH_METHOD=trust','-e','POSTGRES_USER=swing',
-               '-e','POSTGRES_DB=swing',spec['postgres_image']],timeout=30)
+        # Task-owned disk storage avoids charging restored DB pages to tmpfs RAM.
+        # Names are fresh UUIDs; only this fixture's volume is removed in finally.
+        created=True
+        h.run(['docker','volume','create','--label','swing.owner=contract-i',volume])
         started=True
+        h.run(['docker','run','-d','--name',scratch,'--network','none','--memory','384m',
+               '--memory-swap','384m','--cpus','0.5','--mount',
+               'type=volume,source='+volume+',destination=/var/lib/postgresql/data',
+               '-e','POSTGRES_HOST_AUTH_METHOD=trust','-e','POSTGRES_USER=swing',
+               '-e','POSTGRES_DB=swing',spec['postgres_image'],'postgres',
+               '-c','shared_buffers=32MB','-c','work_mem=4MB',
+               '-c','maintenance_work_mem=32MB','-c','max_connections=10'],timeout=30)
         end=time.monotonic()+45
         while True:
-            p=subprocess.run(['docker','exec',scratch,'pg_isready','-U','swing','-d','swing'],
+            p=subprocess.run(['docker','exec',scratch,'pg_isready','-h','127.0.0.1',
+                              '-U','swing','-d','swing'],
                              capture_output=True,timeout=5)
             if p.returncode==0:break
             if time.monotonic()>=end:raise RuntimeError('Isolated restore fixture not ready')
@@ -84,14 +95,20 @@ def validate_backup(h, backup, spec):
             p=subprocess.run(['docker','exec','-i',scratch,'pg_restore','-U','swing','-d','swing',
                               '--no-owner','--no-privileges','--exit-on-error'],stdin=source,
                              capture_output=True,timeout=300)
-        assert p.returncode==0,'Isolated restore failed'
+        (backup/'restore-stderr.txt').write_bytes(p.stderr)
+        assert p.returncode==0,'Isolated restore failed; retained target-side diagnostics'
         actual=h.run(['docker','exec',scratch,'psql','-X','-U','swing','-d','swing','-At','-c',
                       'BEGIN READ ONLY; SELECT version_num FROM alembic_version; COMMIT;'])
         assert SCHEMA in actual.splitlines()
         result['isolated_restore']='PASS'
         save(backup/'backup-receipt.json',result)
     finally:
-        if started:h.run(['docker','rm','-f',scratch],timeout=30)
+        if started:
+            result=subprocess.run(['docker','rm','-f',scratch],capture_output=True,timeout=30)
+            assert result.returncode==0 or b'No such container' in result.stderr
+        if created:
+            result=subprocess.run(['docker','volume','rm',volume],capture_output=True,timeout=30)
+            assert result.returncode==0 or b'no such volume' in result.stderr.lower()
     return result
 
 
