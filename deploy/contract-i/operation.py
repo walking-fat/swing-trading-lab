@@ -205,12 +205,14 @@ def run(bundle):
                                                      'protection_identity_unchanged':True})
         # Explicit owner-approved request; WAITING is a successful durable registration,
         # not activation. No scheduler, force-flat or model call is invoked.
-        args=['docker','exec',extra['name']('governor'),'python','-B',
-              'scripts/activate_conditional_hold_research.py',*spec['activation_arguments'],
-              '--execute-owner-approved-paper-research']
-        result=subprocess.run(args,capture_output=True,text=True,timeout=30,cwd=ROOT)
-        activation=json.loads(result.stdout)
-        assert result.returncode in (0,2) and activation['status'] in {'WAITING_SAFE_WINDOW','COMPLETE','IDLE'}
+        execute=runpy.run_path(str(bundle/'contained_exec.py'))['run']
+        supervision=execute(extra['name']('governor'),[
+            'python','-B','scripts/supervise_conditional_hold.py',
+            *spec['activation_arguments'],'--execute-owner-approved-paper-research'])
+        save(backup/'activation-containment.json',supervision)
+        activation=supervision['activation']
+        assert not supervision['timed_out'] and supervision['returncode'] in (0,2)
+        assert activation['status'] in {'WAITING_SAFE_WINDOW','COMPLETE','IDLE'}
         save(backup/'activation.json',activation)
         if activation['status']=='COMPLETE':
             healthy_window(h,backup,filename='post-activation-health.json')

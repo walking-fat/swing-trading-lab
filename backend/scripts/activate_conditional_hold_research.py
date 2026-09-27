@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import uuid
 from dataclasses import asdict
 from datetime import UTC, datetime
 
@@ -39,7 +40,16 @@ def main() -> int:
         return 1
     engine = None
     try:
-        engine = create_engine(os.environ["DATABASE_URL"])
+        application_name = os.environ.get(
+            "SWING_ACTIVATION_APPLICATION_NAME", "swing-i-activation-" + uuid.uuid4().hex
+        )
+        if not application_name.startswith("swing-i-activation-") or len(application_name) != 51:
+            raise ValueError("Invalid activation application identity")
+        engine = create_engine(os.environ["DATABASE_URL"], connect_args={
+            "connect_timeout": 5, "application_name": application_name,
+            "options": "-c lock_timeout=5000 -c statement_timeout=10000 "
+                       "-c idle_in_transaction_session_timeout=10000",
+        })
         result = activate_conditional_hold_research(
             sessionmaker(bind=engine),
             now=datetime.now(UTC),
