@@ -426,3 +426,17 @@ def test_exit_guidance_preserves_fixed_policy_and_labels_conditional_policy():
     assert len(fixed) <= 1000 and len(conditional) <= 1000
     with pytest.raises(ValueError):
         opportunity_exit_guidance("unknown")
+
+
+def test_learning_i_interface_and_declared_capital_are_visible():
+    body = render_reference_section([], "STRATEGY_NOT_QUALIFIED_RESEARCH_ONLY", now=NOW,
+        learning={"reason_codes": ["WAITING_EVIDENCE"],
+                  "next_condition": "Need more evidence",
+                  "next_conditions": ["Need more evidence"],
+                  "wait_reasons": ["NONTERMINAL_ENTRY"],
+                  "prerequisite_research_eligible": False,
+                  "authoritative_gate_status": "WAITING_SAFE_WINDOW"})
+    for expected in ("No qualified manual opportunity", "Owner-declared at least USD 100,000",
+                     "Not verified balance", "external manual activity are UNKNOWN",
+                     "WAITING_SAFE_WINDOW", "NONTERMINAL_ENTRY", "Need more evidence"):
+        assert expected in body

@@ -352,7 +352,8 @@ def render_reference_section(
 ) -> str:
     lines = [
         "OWNER MANUAL OPPORTUNITIES — reference sizing, no account connection",
-        "Assumed new-position cash USD 100,000; not verified equity/buying power. "
+        "Owner-declared at least USD 100,000 cash for new positions; "
+        "sizing uses USD 100,000. Not verified balance, equity or buying power. "
         "Default caps: $5,000/$100 planned risk each; $15,000/$300 total; 3 slots. "
         "Unknown execution keeps its allocation, including after expiry.",
     ]
@@ -378,9 +379,12 @@ def render_reference_section(
             f"Entry {item.entry_trigger}–{item.maximum_entry} USD, never above maximum; "
             f"stop {item.initial_stop}; up to {source['quantity']} shares / "
             f"${row['reserved_cash']} at maximum, planned risk ${row['reserved_risk']}. "
-            f"Sessions (UTC): {windows}. Evidence {source['qualification_hash']}; "
+            f"Sessions (UTC): {windows}; expires {item.expires_at.isoformat()}. "
+            f"Qualification: current PROMOTED strategy with linked QUALIFIED trial. "
+            f"Evidence {source['qualification_hash']}; "
             f"reference ID {row['id']} (same ID retains its allocation). "
             f"Invalid if price breaks pullback low {item.pullback_low}. "
+            f"Exit guidance: {item.exit_guidance}. "
             "Price change since signal: UNKNOWN; latest quote not verified."
         )
     lines.append(
@@ -389,12 +393,15 @@ def render_reference_section(
         "above maximum, break of pullback low, daily close below SMA50, changed "
         "events or expired window: do not enter; wait for reassessment. Delayed entry "
         "requires all checks again, same maximum and expiry; never chase or widen stop. "
-        "No balance/concentration guarantee; stop gaps can exceed planned risk. "
+        "Actual holdings and external manual activity are UNKNOWN unless user reported; "
+        "no balance/concentration guarantee; stop gaps can exceed planned risk. "
         "Advice is not a fill; report incremental actual fills or confirmed unfilled."
     )
     if isinstance(learning, dict):
         reasons = learning.get("reason_codes", [])
         conditions = learning.get("next_conditions", [])
+        if not conditions and isinstance(learning.get("next_condition"), str):
+            conditions = [learning["next_condition"]]
         if isinstance(reasons, list) and isinstance(conditions, list):
             lines.append(
                 "Learning wait: "
@@ -402,6 +409,12 @@ def render_reference_section(
                 + ". Next: "
                 + "; ".join(str(x) for x in conditions[:2])[:240]
             )
+        lines.append(
+            "Learning gate: " + str(learning.get("authoritative_gate_status", "UNKNOWN"))[:100]
+            + "; prerequisite research eligible: "
+            + str(learning.get("prerequisite_research_eligible", "UNKNOWN"))[:20]
+            + "; wait reasons: " + str(learning.get("wait_reasons", []))[:240]
+        )
     return "\n".join(lines)
 
 

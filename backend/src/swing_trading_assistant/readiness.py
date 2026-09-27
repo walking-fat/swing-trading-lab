@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0035_exit_unsent_abandonment"
+ALEMBIC_HEAD = "0036_owner_opportunities"
 
 
 @dataclass(frozen=True, slots=True)
