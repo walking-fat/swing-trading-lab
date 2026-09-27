@@ -162,7 +162,8 @@ def test_switch_lifecycle(case):
                 ):
                     s.execute(
                         text(
-                            f"CREATE TEMP TABLE {table} ON COMMIT DROP AS SELECT * FROM public.{table}"
+                            f"CREATE TEMP TABLE {table} ON COMMIT DROP "
+                            f"AS SELECT * FROM public.{table}"
                         )
                     )
                 if case == "stale":
@@ -190,7 +191,8 @@ def test_switch_lifecycle(case):
                 elif case == "expected_positions":
                     s.execute(
                         text(
-                            'UPDATE paper_broker_checkpoints SET expected_positions=\'{"AAPL":"5"}\''
+                            'UPDATE paper_broker_checkpoints SET '
+                            'expected_positions=\'{"AAPL":"5"}\''
                         )
                     )
                 elif case == "bad_hash":
@@ -239,7 +241,8 @@ def test_switch_lifecycle(case):
                     ):
                         s.execute(
                             text(
-                                f"CREATE TEMP TABLE {table} ON COMMIT DROP AS SELECT * FROM public.{table}"
+                                f"CREATE TEMP TABLE {table} ON COMMIT DROP "
+                                f"AS SELECT * FROM public.{table}"
                             )
                         )
                     attempt, outbox, command, action = (uuid4() for _ in range(4))
