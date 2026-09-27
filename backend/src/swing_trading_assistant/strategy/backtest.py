@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import date
 from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Any
@@ -33,8 +33,12 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_down_cent,
     round_up_cent,
 )
+from swing_trading_assistant.strategy.exit_policy import (
+    extension_conditions_met,
+    max_holding_sessions,
+)
 
-EVALUATOR_VERSION = "trend-pullback-daily-replay-v4"
+EVALUATOR_VERSION = "trend-pullback-daily-replay-v5"
 MINIMUM_HISTORY_SESSIONS = 252
 STRATEGY_LOOKBACK_SESSIONS = 210
 ENTRY_WINDOW_SESSIONS = 2
@@ -82,6 +86,9 @@ class ReplayTrade:
     maximum_notional: Decimal = Decimal("0")
     realized_pnl: Decimal = Decimal("0")
     mark_to_market_pnl: tuple[tuple[date, Decimal], ...] = ()
+    exit_policy: str = "fixed-10-v1"
+    fixed_baseline_realized_r: Decimal | None = None
+    fixed_baseline_exit_session: date | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -148,11 +155,13 @@ class ChallengerTrial:
     challenger: StrategyReplay
     symbol_bucket_hash: str | None
     portfolio_constraints_complete: bool
+    exit_policy_evidence: dict[str, Any] = field(default_factory=dict)
 
     def metrics_value(self) -> dict[str, Any]:
         return {
             "evaluator_version": self.evaluator_version,
             "data_cutoff": self.data_cutoff.isoformat(),
+            "exit_policy_evidence": _json_safe(self.exit_policy_evidence),
             "cost_model": {
                 "side_slippage_fraction": str(ROUND_TRIP_SIDE_SLIPPAGE),
                 "same_bar_ambiguity": "ADVERSE_PATH_FIRST",
@@ -283,10 +292,14 @@ def evaluate_challenger(
         )
     )
     sessions = tuple(bar.session for bar in normalized["SPY"])
+    forward_sessions = ENTRY_WINDOW_SESSIONS + max(
+        max_holding_sessions(base_parameters.exit_policy),
+        max_holding_sessions(challenger_parameters.exit_policy),
+    ) - 1
     signal_indexes = tuple(
         range(
             STRATEGY_LOOKBACK_SESSIONS - 1,
-            len(sessions) - REPLAY_FORWARD_SESSIONS,
+            len(sessions) - forward_sessions,
         )
     )
     if len(signal_indexes) < 12:
@@ -325,6 +338,10 @@ def evaluate_challenger(
         if portfolio_constraints_complete
         else list(PORTFOLIO_REPLAY_CAPABILITY_REASONS)
     )
+    if "conditional-hold-v1" in {
+        base_parameters.exit_policy, challenger_parameters.exit_policy
+    }:
+        incomplete.append("CONDITIONAL_EXIT_RESEARCH_ONLY_INTRADAY_EVENT_VALIDATION_REQUIRED")
     rejected: list[str] = []
     if challenger.all_periods.trades < MINIMUM_TOTAL_TRADES:
         incomplete.append("INSUFFICIENT_TOTAL_REPLAY_TRADES")
@@ -398,6 +415,32 @@ def evaluate_challenger(
         challenger=challenger,
         symbol_bucket_hash=symbol_bucket_hash,
         portfolio_constraints_complete=portfolio_constraints_complete,
+        exit_policy_evidence={
+            "base_policy": base_parameters.exit_policy,
+            "challenger_policy": challenger_parameters.exit_policy,
+            "common_forward_sessions": forward_sessions,
+            "extension_evidence": "PREVIOUS_SIX_COMPLETE_SESSION_CLOSES_ONLY",
+            "conditional_time_exit_ambiguity": "LOWER_PNL_PATH_ON_EACH_REQUIRED_TIME_EXIT",
+            "paired_comparator": "FIXED_10_SAME_ENTRY_STOP_QUANTITY_ON_SELECTED_CHALLENGER_TRADES",
+            "paired_portfolio_claim": False,
+            "pairs": [
+                {
+                    "symbol": trade.symbol,
+                    "signal_session": trade.signal_session,
+                    "entry_session": trade.entry_session,
+                    "entry_price": trade.entry_price,
+                    "initial_stop": trade.initial_stop,
+                    "quantity": trade.quantity,
+                    "conditional_exit_session": trade.exit_session,
+                    "fixed_exit_session": trade.fixed_baseline_exit_session,
+                    "conditional_realized_r": trade.realized_r,
+                    "fixed_realized_r": trade.fixed_baseline_realized_r,
+                    "delta_r": trade.realized_r - trade.fixed_baseline_realized_r,
+                }
+                for trade in challenger_trades
+                if trade.fixed_baseline_realized_r is not None
+            ],
+        },
     )
 
 
@@ -514,6 +557,7 @@ def _replay(
                 maximum_entry=result.candidate.maximum_entry,
                 initial_stop=result.candidate.initial_stop,
                 atr14=result.candidate.atr14,
+                exit_policy=parameters.exit_policy,
             )
             values = priority_values(
                 symbol=symbol,
@@ -702,6 +746,7 @@ def _simulate_trade(
     maximum_entry: Decimal,
     initial_stop: Decimal,
     atr14: Decimal,
+    exit_policy: str = "fixed-10-v1",
 ) -> ReplayTrade | None:
     """Replay the production lifecycle from complete daily bars.
 
@@ -713,6 +758,7 @@ def _simulate_trade(
     A close can raise the runner stop only for the following session because it
     is not complete evidence until the current session has ended.
     """
+    holding_limit = max_holding_sessions(exit_policy)
     entry_index: int | None = None
     entry_price: Decimal | None = None
     for index in range(signal_index + 1, signal_index + ENTRY_WINDOW_SESSIONS + 1):
@@ -748,7 +794,9 @@ def _simulate_trade(
     realized_pnl = Decimal(0)
     remaining = Decimal(1)
     mark_to_market_pnl: list[tuple[date, Decimal]] = []
-    exit_index = entry_index + HOLDING_WINDOW_SESSIONS - 1
+    exit_index = entry_index + holding_limit - 1
+    if exit_index >= len(bars):
+        raise ValueError("Replay requires the full policy forward horizon.")
     exit_reason = "TIME_EXIT"
     for index in range(entry_index, exit_index + 1):
         bar = bars[index]
@@ -762,7 +810,16 @@ def _simulate_trade(
             mark_to_market_pnl.append((bar.session, realized_pnl))
             break
         holding_day = index - entry_index + 1
-        if holding_day == HOLDING_WINDOW_SESSIONS:
+        required_time_exit = holding_day >= HOLDING_WINDOW_SESSIONS and (
+            exit_policy == "fixed-10-v1"
+            or holding_day >= holding_limit
+            or not extension_conditions_met(
+                tuple(previous.close for previous in bars[max(0, index - 6):index]),
+                entry_price,
+                initial_risk,
+            )
+        )
+        if required_time_exit:
             time_exit = _price(
                 bar.close * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE)
             )
@@ -781,6 +838,7 @@ def _simulate_trade(
             else:
                 realized_pnl += full_time_pnl
             remaining = Decimal(0)
+            exit_index = index
             exit_reason = "TIME_EXIT"
             mark_to_market_pnl.append((bar.session, realized_pnl))
             break
@@ -828,6 +886,14 @@ def _simulate_trade(
             mark_to_market_pnl[-1] = terminal
         else:
             mark_to_market_pnl.append(terminal)
+    baseline = (
+        _simulate_trade(
+            symbol=symbol, bars=bars, signal_index=signal_index, regime=regime,
+            entry_trigger=entry_trigger, maximum_entry=maximum_entry,
+            initial_stop=initial_stop, atr14=atr14, exit_policy="fixed-10-v1",
+        )
+        if exit_policy == "conditional-hold-v1" else None
+    )
     return ReplayTrade(
         symbol=symbol,
         signal_session=bars[signal_index].session,
@@ -841,6 +907,9 @@ def _simulate_trade(
         exit_reason=exit_reason,
         realized_pnl=realized_pnl,
         mark_to_market_pnl=tuple(mark_to_market_pnl),
+        exit_policy=exit_policy,
+        fixed_baseline_realized_r=None if baseline is None else baseline.realized_r,
+        fixed_baseline_exit_session=None if baseline is None else baseline.exit_session,
     )
 
 

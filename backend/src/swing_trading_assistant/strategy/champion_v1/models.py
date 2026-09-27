@@ -27,7 +27,13 @@ class TrendPullbackParameters:
     stop_atr_multiple: Decimal = Decimal("0.25")
     maximum_risk_fraction: Decimal = Decimal("0.08")
 
+    exit_policy: str = "fixed-10-v1"
+
     def __post_init__(self) -> None:
+        from swing_trading_assistant.strategy.exit_policy import EXIT_POLICIES
+
+        if self.exit_policy not in EXIT_POLICIES:
+            raise ValueError("Unsupported exit policy")
         allowed: dict[str, frozenset[object]] = {
             "pullback_depth_min": frozenset(
                 Decimal(value) for value in ("0.02", "0.03", "0.04", "0.05")
@@ -58,14 +64,15 @@ class TrendPullbackParameters:
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, object]) -> TrendPullbackParameters:
-        expected = tuple(asdict(cls()).keys())
-        if set(value) != set(expected):
+        expected = set(asdict(cls())) - {"exit_policy"}
+        if set(value) not in (expected, expected | {"exit_policy"}):
             raise ValueError("Strategy parameters must contain the exact bounded field set.")
         confirmation = value["confirmation_minimum"]
         if not isinstance(confirmation, int) or isinstance(confirmation, bool):
             raise ValueError("confirmation_minimum must be an integer.")
         try:
             return cls(
+                exit_policy=str(value.get("exit_policy", "fixed-10-v1")),
                 pullback_depth_min=Decimal(str(value["pullback_depth_min"])),
                 pullback_depth_max=Decimal(str(value["pullback_depth_max"])),
                 confirmation_minimum=confirmation,
@@ -82,6 +89,7 @@ class TrendPullbackParameters:
         return {
             key: str(value) if isinstance(value, Decimal) else value
             for key, value in asdict(self).items()
+            if key != "exit_policy" or value != "fixed-10-v1"
         }
 
     @property
@@ -96,7 +104,7 @@ class TrendPullbackParameters:
 
     def changed_fields(self, other: TrendPullbackParameters) -> tuple[str, ...]:
         return tuple(
-            name for name in self.as_json_value() if getattr(self, name) != getattr(other, name)
+            name for name in asdict(self) if getattr(self, name) != getattr(other, name)
         )
 
 
