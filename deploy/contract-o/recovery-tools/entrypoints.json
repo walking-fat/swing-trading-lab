@@ -1,0 +1,281 @@
+{
+  "discovered_files": {
+    "/opt/swing-trading-assistant.rollback-7abff08/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-7abff08/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-a652f57/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-a652f57/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-d379a83/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-d379a83/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-da7ddee/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-da7ddee/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-edc56f6/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-edc56f6/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-f1b654d/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant.rollback-f1b654d/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backend/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backend/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-sip-336751c-20260914T172804Z/deploy.py": {
+      "sha256": "83e2fbf0c52029fa55a074ae36736d6be2dabfc32346bb6822e17d69d4bfcbac",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-cache-0a6742b-20260914T232216Z/candidate/deploy.py": {
+      "sha256": "19962d88dca29bdc9054a76f206eb4055c149b97f5c12d54e91ebb081884a6f3",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-cache-0a6742b-20260914T232216Z/deploy.py": {
+      "sha256": "19962d88dca29bdc9054a76f206eb4055c149b97f5c12d54e91ebb081884a6f3",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-capability-diagnostic-116e6141a31f-20260923T170626Z/bundle/deploy_reliability.py": {
+      "sha256": "50f5d5b10ea2956f9da582fb2e6a4062a5d8f9e50090b598359999658f26beec",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-capability-diagnostic-116e6141a31f-20260923T170913Z/bundle/deploy_reliability.py": {
+      "sha256": "0eff0aa83ef088bc013b0fd56e0174e714e279850fe5821b4b8f58e393188648",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-capability-diagnostic-116e6141a31f-20260923T171431Z/bundle/deploy_reliability.py": {
+      "sha256": "0248aeda2712de11de1d5fa4d586bdd5080a4fe4fce65dbda0dbca69df969a4e",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-cohort-0e7ab9842cff-20260923T045229Z/bundle/deploy_cohort.py": {
+      "sha256": "fc8dc2a670ebde87304bacfa5369d961cf79c1a45f7d66353a8b48c30d34fa99",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-event-context-fbca139c6ab4-20260921T080414Z/bundle/deploy_event_context.py": {
+      "sha256": "0d3b4f4873596dd69bbe94a0328faf154af689d12bfac73d2c8e36e71eabca33",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-health-cd9dc21-20260914T181022Z/candidate/deploy.py": {
+      "sha256": "3e83af011a47d204d66589cc0688a6ca5451e9fcf1964e959b509dfe3ba2dafd",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-health-cd9dc21-20260914T181022Z/deploy.py": {
+      "sha256": "3e83af011a47d204d66589cc0688a6ca5451e9fcf1964e959b509dfe3ba2dafd",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-planner-f98fe7a-20260915T040943Z/candidate/deploy.py": {
+      "sha256": "0e268948e6a48ca977192d59bb34f16dc6223cc5dcf980895ffb157ed29b2b86",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-planner-f98fe7a-20260915T040943Z/candidate/rollback_canary.py": {
+      "sha256": "c1fec716cf5ad727877a3ffb56b828d40431c61068ad8eac8c5c8bbf882a5a99",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-planner-f98fe7a-20260915T040943Z/deploy.py": {
+      "sha256": "0e268948e6a48ca977192d59bb34f16dc6223cc5dcf980895ffb157ed29b2b86",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-planner-f98fe7a-20260915T040943Z/rollback_canary.py": {
+      "sha256": "c1fec716cf5ad727877a3ffb56b828d40431c61068ad8eac8c5c8bbf882a5a99",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-readiness-c7c82af3516e-20260923T055549Z/bundle/deploy_reliability.py": {
+      "sha256": "1e06fa281aa30333d9f57a4cb72e4268caaf8d8ad9ea0f13880fcc1f74a20e16",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-reliability-7030283-20260921T041924Z/bundle/deploy_reliability.py": {
+      "sha256": "9f25d3080c3983bf53db9b8b8a44797dbb21509c28113b031b3105abde237818",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-reporting-78ef036-20260915T071056Z/candidate/deploy.py": {
+      "sha256": "1a5b1109c1c073b0d3d899df7fae9433ab65a5742dcc4cadaa37ff746e2bca72",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-reporting-78ef036-20260915T071056Z/candidate/rollback_canary.py": {
+      "sha256": "aa5ab31c8dba38b982e978f813d62d203f0856990ea7f84c1ac1c49ea29886b8",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-reporting-78ef036-20260915T071056Z/deploy.py": {
+      "sha256": "1a5b1109c1c073b0d3d899df7fae9433ab65a5742dcc4cadaa37ff746e2bca72",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-reporting-78ef036-20260915T071056Z/rollback_canary.py": {
+      "sha256": "aa5ab31c8dba38b982e978f813d62d203f0856990ea7f84c1ac1c49ea29886b8",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-smtp-de9e90833d05-20260923T043916Z/bundle/deploy_smtp.py": {
+      "sha256": "033e49cefe5cec7f8501e97dbe2dc0f089c9ef65030e121200c45caea4601c3b",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-smtp-de9e90833d05-20260923T044512Z/bundle/deploy_smtp.py": {
+      "sha256": "41aa9a3f89bfea14565e1b0ac5a3844f11d79c1e12e334a239eb689edec0df42",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-study-01819174599f-20260921T051117Z/bundle/deploy_study.py": {
+      "sha256": "719a9a4334c548fec87c4aca8e72019d2e4452631a7a6db67c84106cafc8027f",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task03-study-01819174599f-20260921T051809Z/bundle/deploy_study.py": {
+      "sha256": "c6a81df140021e6218d272fd9060f40c09b8e8cf5c2ad48c430d7dfd464bd297",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-12ef83b-20260911T174001Z/deploy.py": {
+      "sha256": "1a870f39223d6fbde0f5720495d820605db1ae37d30616f86fb85b3c87fb6c45",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-26affba-20260914T165029Z/deploy.py": {
+      "sha256": "374242f29eed282324ecbb8a674f0d3d0f5383586f475fbb5660f1df4264083d",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-55e9085-20260911T182716Z/deploy.py": {
+      "sha256": "db23792534f3b898624fee24b279905d7e3d2687d167eb7d7783deb9c2c3b2a9",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-b2-3bc797b86435-20260923T203459Z/bundle/deploy.py": {
+      "sha256": "2aeaf884bc7821d4f29cec37447aef45f0575f32b6d8929418ccbac094f2d4ff",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-c2-0060846c3f38-20260923T200041Z/bundle/deploy_reliability.py": {
+      "sha256": "0a9c3b12dfde6771f01c3ad9326c287a8a67f4bb2b74730084ccdb7155853713",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-commitment-bff7496aa2fa-20260924T165317Z/bundle/deploy.py": {
+      "sha256": "94b66a09af78309c3c96d606ea0a1a84e3a24f8559668637427d23c1dbce63bd",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-diagnostics-ca2caeacbd10-20260921T063841Z/bundle/deploy_diagnostics.py": {
+      "sha256": "67d7984c64a86411c6546578d05827f0c6ad1e2eecdc83fd1886004ee211cca4",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-fa8dc17-20260911T185427Z/deploy.py": {
+      "sha256": "ce7e8471ee249cc3e53ce3378ea9586523291aa7c9e078863642232a4b0dd454",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-health-history-c4a6d10d9846-20260923T185545Z/bundle/deploy.py": {
+      "sha256": "52b9b1eaa10c4fcc76a501d7327141417274572ad6416ba543b0764956ac7224",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-lifecycle-proof-ea23da12a6cf-20260924T170216Z/bundle/deploy.py": {
+      "sha256": "84cca3468e104a4db710998ff4d021e96c5af920fd8b47268d99d84e85e20049",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-protection-context-54626a8953a1-20260923T174406Z/bundle/deploy_reliability.py": {
+      "sha256": "0836e16be77e44b553e160e3078cc42b80d0ba77c52406b9e13daa2cbe6ad006",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-reliability-4023ec32ef0f-20260921T193516Z/bundle/deploy_reliability.py": {
+      "sha256": "9d79049c724c0c26cf87cc547d9604317a7155808368c8e7fa3ded7c7c4d501d",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-reliability-b237bbb239db-20260921T163154Z/bundle/deploy_reliability.py": {
+      "sha256": "b23b8ef92284a194e7ab431250399f69389db92a9d3a7a9f3b77c3a56e61e4b1",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-reliability-fae75cee214f-20260921T164813Z/bundle/deploy_reliability.py": {
+      "sha256": "041b36d59dcc088a4d5e5de204cc1b0d1d185139f59ce8c681016996d8a95594",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-report-status-74cccd222610-20260924T173339Z/bundle/deploy.py": {
+      "sha256": "5946b555afc3cc2bc5f4b1b0e38e9314fd588736f133387751e8074f8567cddc",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-task08-wording-26200f1f109c-20260921T194330Z/bundle/deploy_wording.py": {
+      "sha256": "4220c60ec6b0c71bbb333a1588092a047eb6023b3f051c57d740593d8b47992f",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-unhealthy-refresh-22fc6879f2ee-20260927T063544Z/bundle/deploy.py": {
+      "sha256": "77858a4cac2aae15cbe107512d6bfbabf76a377932cd0e3628008b58eade0ff9",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/before-unhealthy-refresh-22fc6879f2ee-20260927T064030Z/bundle/deploy.py": {
+      "sha256": "0fa58f5de2f3d11e14e005a9d30d50bc4a1337b7ef5b7ac3e34c7cee4dffab69",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task03-capability-diagnostic-116e6141a31f/deploy_reliability.py": {
+      "sha256": "0248aeda2712de11de1d5fa4d586bdd5080a4fe4fce65dbda0dbca69df969a4e",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task08-b2-3bc797b86435/deploy.py": {
+      "sha256": "2aeaf884bc7821d4f29cec37447aef45f0575f32b6d8929418ccbac094f2d4ff",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task08-c2-0060846c3f38/deploy_reliability.py": {
+      "sha256": "0a9c3b12dfde6771f01c3ad9326c287a8a67f4bb2b74730084ccdb7155853713",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task08-commitment-bff7496aa2fa/deploy.py": {
+      "sha256": "94b66a09af78309c3c96d606ea0a1a84e3a24f8559668637427d23c1dbce63bd",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task08-health-history-c4a6d10d9846/deploy.py": {
+      "sha256": "52b9b1eaa10c4fcc76a501d7327141417274572ad6416ba543b0764956ac7224",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task08-lifecycle-proof-ea23da12a6cf/deploy.py": {
+      "sha256": "84cca3468e104a4db710998ff4d021e96c5af920fd8b47268d99d84e85e20049",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task08-protection-context-54626a8953a1/deploy_reliability.py": {
+      "sha256": "0836e16be77e44b553e160e3078cc42b80d0ba77c52406b9e13daa2cbe6ad006",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/backups/candidate-task08-report-status-74cccd222610/deploy.py": {
+      "sha256": "5946b555afc3cc2bc5f4b1b0e38e9314fd588736f133387751e8074f8567cddc",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/rollback/source-d379a83-before-670b2f4/migrations/versions/0004_m2_worker_recovery.py": {
+      "sha256": "b1ee4d43936b24146eb84d7501e9e13174a2c90f238b9db97012c3f353a822ea",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/opt/swing-trading-assistant/rollback/source-d379a83-before-670b2f4/src/swing_trading_assistant/strategy/release.py": {
+      "sha256": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    },
+    "/tmp/swing-unhealthy-release/deploy.py": {
+      "sha256": "0fa58f5de2f3d11e14e005a9d30d50bc4a1337b7ef5b7ac3e34c7cee4dffab69",
+      "support": "UNSUPPORTED_DIRECT_EXECUTION_HISTORICAL_EVIDENCE_ONLY"
+    }
+  },
+  "known_manual_paths": [
+    "docker compose application up/stop/restart/run migrate",
+    "docker compose swing-notes-ssh up/down",
+    "host monitor source replacement and systemctl timer control",
+    "direct Python historical deploy/recovery helpers",
+    "raw Docker image tagging and source/config replacement"
+  ],
+  "policy": "Only reviewed operation.py via /opt/swing-release-tools/current/release_guard.py is supported for future deployment and recovery. Direct listed/manual commands unsupported; historical evidence preserved. Root can bypass advisory locking. No multi-host guarantee.",
+  "scope": "/opt /tmp /usr/local/bin /usr/local/sbin recursive named Python/shell entrypoints; not exhaustive arbitrary root command discovery"
+}

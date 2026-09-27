@@ -47,7 +47,12 @@ def prepare(bundle):
         module={'ui':'ui_api.app','api':'api','planner':'worker'}.get(role,role)
         run(['docker','run','--rm','--network','none','--read-only','--tmpfs','/tmp',
              candidate,'python','-B','-c','import swing_trading_assistant.'+module])
-        results[role]={'image':candidate,'inventory':after,'base':base}
+        container=helper['inspect']('swing-notes-ssh-ui-web-1' if role=='ui' else 'swing-trading-assistant-'+role+'-1')
+        runtime_env=helper['env'](container)
+        if role=='worker':runtime_env['EXECUTION_DIAGNOSTICS_REVISION']=spec['revision']
+        results[role]={'image':candidate,'inventory':after,'base':base,
+          'environment_sha256':hashlib.sha256(json.dumps(sorted(runtime_env.items())).encode()).hexdigest(),
+          'runtime_sha256':hashlib.sha256(json.dumps(helper['runtime_config'](container),sort_keys=True).encode()).hexdigest()}
         print(json.dumps({'role':role,'image':candidate,'inventory':'PASS'}),flush=True)
     (bundle.parent/'candidate-images.json').write_text(json.dumps(results,sort_keys=True,indent=2))
 

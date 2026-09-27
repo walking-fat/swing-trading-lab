@@ -185,6 +185,32 @@ def accept_readers(h,bundle):
     return values
 
 
+
+def install_recovery_guard(bundle, frozen, revision, tools_root=None):
+    # The original C main holds its permanent mutex while installing the tested
+    # extension, before any role can be stopped. Old versions are immutable.
+    root=Path('/opt/swing-release-tools') if tools_root is None else tools_root
+    current=root/'current'
+    assert str(current.resolve())==frozen['guard_path']
+    destination=root/('o-recovery-'+revision)
+    assert not destination.exists()
+    shutil.copytree(bundle/'recovery-tools',destination)
+    for p in destination.rglob('*'):
+        os.chmod(p,0o755 if p.is_dir() else 0o644)
+        if p.is_file():
+            with p.open('rb') as f:os.fsync(f.fileno())
+    descriptor=os.open(destination,os.O_RDONLY)
+    try:os.fsync(descriptor)
+    finally:os.close(descriptor)
+    temporary=root/('.o-recovery-'+revision)
+    temporary.symlink_to(destination.name)
+    os.replace(temporary,current)
+    descriptor=os.open(root,os.O_RDONLY)
+    try:os.fsync(descriptor)
+    finally:os.close(descriptor)
+    return str(destination)
+
+
 def run(bundle):
     assert os.geteuid()==0
     h=SimpleNamespace(**runpy.run_path(str(bundle/'safety_helpers.py')))
@@ -229,6 +255,8 @@ def run(bundle):
     guard=json.loads(h.run(['docker','exec','-i',h.WORKER,'python','-B','-',json.dumps(proof)],
                           stdin=(bundle/'exposure_check.py').read_text(),timeout=8))
     assert guard['status']=='PASS'
+    installed_guard=install_recovery_guard(bundle,frozen,spec['revision'])
+    save(backup/'recovery-guard.json',{'previous':frozen['guard_path'],'installed':installed_guard})
     changed=[]; paused=False; migrated=False; stopped=[]
     try:
         stopped.append('advisor');stop_role_idle(h,before['advisor'],'advisor')
@@ -288,6 +316,7 @@ def run(bundle):
         assert all(h.run(['systemctl','is-active',t])=='active' for t in baseline['timers'])
         receipt={'status':'ACCEPTED','revision':spec['revision'],'schema':SCHEMA,
                  'images':{r:d['image'] for r,d in spec['roles'].items()},'backup':backup_receipt,
+                 'recovery_guard':installed_guard,
                  'acceptance':acceptance,'retained':str(backup),'closed_session_only':True,
                  'conditional_request':'WAITING_SAFE_WINDOW_NONTERMINAL_ENTRY_PRESERVED','five_minute_natural_health':True}
         save(backup/'receipt.json',receipt)

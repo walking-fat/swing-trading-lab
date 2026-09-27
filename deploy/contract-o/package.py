@@ -1,9 +1,10 @@
 """Prepare minimal image overlays from measured I inventories; no runtime mutation."""
 import hashlib,json,pathlib,shutil,subprocess,tarfile
-root=pathlib.Path.cwd();ev=root/'backups/contract-o';bundle=ev/'bundle';bundle.mkdir(exist_ok=True)
+root=pathlib.Path.cwd();ev=root/'backups/contract-o';bundle=ev/'bundle-v2';bundle.mkdir(exist_ok=True)
 rev=subprocess.check_output(['git','rev-parse','HEAD'],text=True).strip()
 b=json.loads((ev/'baseline-intake.json').read_text());extra=json.loads((ev/'extra-baseline.json').read_text())
 for p in (root/'deploy/contract-o').glob('*.py'):shutil.copy2(p,bundle/p.name)
+shutil.copytree(root/'deploy/contract-o/recovery-tools',bundle/'recovery-tools',dirs_exist_ok=True)
 for name in ('Dockerfile','alembic.ini'):
  p=root/'backend'/name;dest=bundle/'consumed-inputs'/name;dest.parent.mkdir(exist_ok=True);shutil.copy2(p,dest)
 shutil.copy2(root/'backend/scripts/check_component_inventory.py',bundle/'check_component_inventory.py')
