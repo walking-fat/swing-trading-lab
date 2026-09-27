@@ -134,6 +134,7 @@ def run(bundle):
     baseline=json.loads((bundle/'baseline.json').read_text())
     for role,d in spec['roles'].items():
         assert before[role]['Image']==d['base_image']
+        assert h.run(['docker','image','inspect','--format','{{.Id}}',frozen['roles'][role]['tag']])==d['base_image']
         expected=(dict(frozen['ui_inventory']) if role=='ui' else
                   baseline['containers'][extra['name'](role)]['installed'])
         expected.pop('static',None)
@@ -156,6 +157,7 @@ def run(bundle):
             shutil.copy2(original,target)
     for marker in ['.'+r+'-revision' for r in ORDER if r!='ui']:
         if (ROOT/marker).exists():shutil.copy2(ROOT/marker,backup/marker)
+    shutil.copy2('/opt/swing-notes-ssh/.ui-reader-revision',backup/'original-ui-reader-revision')
     backup_receipt=validate_backup(h,backup,spec)
     proof=h.broker(bundle)
     assert proof['regular_session_closed'],'Closed-session release window required'
@@ -184,6 +186,7 @@ def run(bundle):
             assert h.env(current)==expected_env
             assert h.runtime_config(current)==h.runtime_config(before[role])
             if role!='ui':h.atomic(ROOT/('.'+role+'-revision'),(spec['revision']+'\n').encode())
+            else:h.atomic(Path('/opt/swing-notes-ssh/.ui-reader-revision'),(spec['revision']+'\n').encode())
             save(backup/'stages.json',{'changed':changed})
         report=h.wait_worker(h.inspect(h.WORKER)['Id'],spec['revision'])
         save(backup/'first-worker-report.json',report)
