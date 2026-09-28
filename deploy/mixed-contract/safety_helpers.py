@@ -216,8 +216,20 @@ def _stop_idle(stage, container_id, revision, backup, label, verify):
                 'assert DEFAULT_POLL_SECONDS==30;'
                 'assert run_worker_loop.__kwdefaults__["poll_seconds"]==30;'
                 'import signal;assert signal.getsignal(signal.SIGINT)==signal.default_int_handler'])==''
-    cycle,at,wall,mono=wait_idle(container_id,revision)
-    proof=broker(stage)
+    # Fetch GET evidence before the narrow completed-cycle window. Database
+    # verification still runs afterward and enforces the unchanged5s freshness.
+    # No stop can occur unless this same cycle and all original bounds pass.
+    end=time.monotonic()+90
+    while True:
+        proof=broker(stage)
+        try:
+            cycle,at=latest_idle(container_id,revision,1)
+            wall=datetime.now(timezone.utc);mono=time.monotonic()
+            break
+        except (AssertionError,KeyError):
+            if time.monotonic()>=end:
+                raise RuntimeError('No fresh idle cycle; worker unchanged') from None
+            time.sleep(.2)
     guard=verify(proof)
     assert guard['status']=='PASS'
     # Recheck exact container/cycle after GET and database evidence, before SIGINT.
