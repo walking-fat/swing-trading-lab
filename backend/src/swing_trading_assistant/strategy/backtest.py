@@ -36,6 +36,12 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_up_cent,
 )
 from swing_trading_assistant.strategy.exit_policy import (
+    DEAD_MONEY_CHECK_DAY,
+    DEAD_MONEY_SMA_SESSIONS,
+    EXECUTABLE_EXIT_POLICIES,
+    TRAILING_DEAD_MONEY_POLICY,
+    chandelier_stop,
+    dead_money_exit_due,
     extension_conditions_met,
     max_holding_sessions,
 )
@@ -346,6 +352,13 @@ def evaluate_challenger(
         base_parameters.exit_policy, challenger_parameters.exit_policy
     }:
         incomplete.append("CONDITIONAL_EXIT_RESEARCH_ONLY_INTRADAY_EVENT_VALIDATION_REQUIRED")
+    if any(
+        policy not in EXECUTABLE_EXIT_POLICIES
+        for policy in (base_parameters.exit_policy, challenger_parameters.exit_policy)
+    ):
+        # Design-only policy: replay evidence is recorded, but the Paper exit
+        # engine cannot run it, so it is neither promotable nor Shadow-nominable.
+        incomplete.append("EXIT_POLICY_DESIGN_ONLY_EXECUTION_NOT_IMPLEMENTED")
     rejected: list[str] = []
     if challenger.all_periods.trades < MINIMUM_TOTAL_TRADES:
         incomplete.append("INSUFFICIENT_TOTAL_REPLAY_TRADES")
@@ -802,18 +815,65 @@ def _simulate_trade(
     if exit_index >= len(bars):
         raise ValueError("Replay requires the full policy forward horizon.")
     exit_reason = "TIME_EXIT"
+    trailing = exit_policy == TRAILING_DEAD_MONEY_POLICY
     for index in range(entry_index, exit_index + 1):
         bar = bars[index]
+        holding_day = index - entry_index + 1
+        if (
+            trailing
+            and holding_day == DEAD_MONEY_CHECK_DAY + 1
+            and index >= DEAD_MONEY_SMA_SESSIONS
+            and dead_money_exit_due(
+                tuple(previous.close for previous in bars[index - DEAD_MONEY_SMA_SESSIONS:index]),
+                entry_price,
+                initial_risk,
+            )
+        ):
+            # Day-7 close is complete evidence only after the session; the
+            # exit happens at the first day-8 observation (open proxy).
+            dead_exit = _price(bar.open * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
+            realized_pnl += remaining * (dead_exit - entry_price)
+            remaining = Decimal(0)
+            exit_index = index
+            exit_reason = "DEAD_MONEY_EXIT"
+            mark_to_market_pnl.append((bar.session, realized_pnl))
+            break
         if bar.low <= active_stop:
             raw_exit = min(bar.open, active_stop)
             exit_price = _price(raw_exit * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
             realized_pnl += remaining * (exit_price - entry_price)
             remaining = Decimal(0)
             exit_index = index
-            exit_reason = "RUNNER_STOP" if target_hit else "INITIAL_STOP"
+            exit_reason = (
+                "TRAILING_STOP" if trailing and active_stop > initial_stop
+                else "RUNNER_STOP" if target_hit else "INITIAL_STOP"
+            )
             mark_to_market_pnl.append((bar.session, realized_pnl))
             break
-        holding_day = index - entry_index + 1
+        if trailing:
+            if holding_day >= holding_limit:
+                time_exit = _price(bar.close * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
+                realized_pnl += remaining * (time_exit - entry_price)
+                remaining = Decimal(0)
+                exit_index = index
+                exit_reason = "TIME_EXIT"
+                mark_to_market_pnl.append((bar.session, realized_pnl))
+                break
+            highest_complete_close = (
+                bar.close if highest_complete_close is None
+                else max(highest_complete_close, bar.close)
+            )
+            # A complete close can raise the stop only for the following session.
+            active_stop = round_down_cent(chandelier_stop(
+                initial_stop=initial_stop, previous_stop=active_stop,
+                highest_close=highest_complete_close, entry=entry_price,
+                initial_risk=initial_risk, atr14=atr14,
+            ))
+            mark_exit = _price(bar.close * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
+            mark_to_market_pnl.append(
+                (bar.session, realized_pnl + remaining * (mark_exit - entry_price))
+            )
+            continue
         required_time_exit = holding_day >= HOLDING_WINDOW_SESSIONS and (
             exit_policy == "fixed-10-v1"
             or holding_day >= holding_limit
@@ -896,7 +956,7 @@ def _simulate_trade(
             entry_trigger=entry_trigger, maximum_entry=maximum_entry,
             initial_stop=initial_stop, atr14=atr14, exit_policy="fixed-10-v1",
         )
-        if exit_policy == "conditional-hold-v1" else None
+        if exit_policy != "fixed-10-v1" else None
     )
     return ReplayTrade(
         symbol=symbol,

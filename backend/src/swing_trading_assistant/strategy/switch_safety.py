@@ -32,7 +32,7 @@ from swing_trading_assistant.persistence.paper_exit import (
     _latest_exit_event,
     _verify_exit_event_chain,
 )
-from swing_trading_assistant.strategy.exit_policy import EXIT_POLICIES
+from swing_trading_assistant.strategy.exit_policy import EXECUTABLE_EXIT_POLICIES
 
 
 def complete_switch_checkpoint(checkpoint: Mapping[Any, Any]) -> bool:
@@ -221,7 +221,7 @@ def protected_open_contracts(
         quantity = exit.frozen_entry_quantity - exit.first_reduction_filled_quantity
         stops = [o for o in known.identities if o.symbol == plan.symbol]
         if (
-            plan.exit_lifecycle.exit_policy not in EXIT_POLICIES
+            plan.exit_lifecycle.exit_policy not in EXECUTABLE_EXIT_POLICIES
             or row["state"] != "ACTIVE"
             or exit.phase.value not in {"INITIAL_PROTECTION", "RUNNER"}
             or exit.frozen_entry_quantity != plan.quantity

@@ -120,6 +120,7 @@ from swing_trading_assistant.strategy.champion_v1.models import (
     PARAMETER_SCHEMA_VERSION,
     TrendPullbackParameters,
 )
+from swing_trading_assistant.strategy.exit_policy import EXECUTABLE_EXIT_POLICIES
 from swing_trading_assistant.strategy.shadow_challenger import ShadowObservationPlan
 from swing_trading_assistant.strategy.shadow_repository import (
     PostgresShadowChallengerRepository,
@@ -2560,6 +2561,7 @@ def _evaluation_identity_is_verified(
         or row["parameter_family"] != "trend_pullback_v1"
         or row["stored_parameter_hash"] != row["parameter_hash"]
         or parameters.parameter_hash != row["parameter_hash"]
+        or parameters.exit_policy not in EXECUTABLE_EXIT_POLICIES
         or row["authority_action"] not in {"BASELINE", "PROMOTED", "EXPERIMENTAL", "ROLLED_BACK"}
         or not plan_contract_authority_is_valid(row)
         or plan_snapshot["strategy_id"] != row["strategy_id"]

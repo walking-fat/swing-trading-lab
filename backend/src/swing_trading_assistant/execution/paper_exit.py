@@ -19,7 +19,10 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_down_cent,
     round_up_cent,
 )
-from swing_trading_assistant.strategy.exit_policy import EXIT_POLICIES, time_exit_due
+from swing_trading_assistant.strategy.exit_policy import (
+    EXECUTABLE_EXIT_POLICIES,
+    time_exit_due,
+)
 
 _NEW_YORK = ZoneInfo("America/New_York")
 _BROKER_FACT_MAX_AGE = timedelta(seconds=5)
@@ -1268,7 +1271,7 @@ def _validate_plan_lifecycle(plan: PaperTradePlan) -> None:
         and lifecycle.runner_floor == "ACTUAL_ENTRY"
         and lifecycle.runner_trailing_atr_multiple == "2.00"
         and lifecycle.time_exit_holding_day == 10
-        and lifecycle.exit_policy in EXIT_POLICIES
+        and lifecycle.exit_policy in EXECUTABLE_EXIT_POLICIES
         and lifecycle.after_hours_disabled
     )
     fixed_atr = Decimal(lifecycle.fixed_atr14)

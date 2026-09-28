@@ -22,12 +22,16 @@ from swing_trading_assistant.strategy.champion_v1 import (
 )
 from swing_trading_assistant.token_budget import DurableInputBudget, InputBudgetError
 
-HYPOTHESIS_PROMPT_VERSION = "bounded-trend-pullback-hypothesis-v3"
+HYPOTHESIS_PROMPT_VERSION = "bounded-trend-pullback-hypothesis-v4"
 HYPOTHESIS_FAMILY = "trend_pullback_v1"
 MAX_CHANGED_PARAMETERS = 3
 
 PARAMETER_PROPERTIES: dict[str, Any] = {
-    "exit_policy": {"type": "string", "enum": ["fixed-10-v1", "conditional-hold-v1"]},
+    "exit_policy": {
+        "type": "string",
+        # trailing-dead-money-v1 is design-only (T6): replay research, never activatable.
+        "enum": ["fixed-10-v1", "conditional-hold-v1", "trailing-dead-money-v1"],
+    },
     "pullback_depth_min": {
         "type": "string",
         "enum": ["0.02", "0.03", "0.04", "0.05"],
@@ -132,8 +136,11 @@ a private Paper-only trend-pullback system. Use only the supplied immutable
 evidence. Copy the base strategy identity exactly. Change one to three fields and
 choose only values allowed by the output schema. Every unchanged field must be
 copied exactly. An exit_policy experiment must change only exit_policy, keeping
-all entry parameters identical to the base. Both policies require independent
-research validation; neither this proposal nor low-sample replay can activate it.
+all entry parameters identical to the base. trailing-dead-money-v1 (hard max 20
+sessions; exit after day 7 if close < entry + 0.5R and < SMA10; after +1R a
+highest-close minus 3 ATR14 trailing stop) is replay research only. Every policy
+requires independent research validation; neither this proposal nor low-sample
+replay can activate it.
 The changes array must exactly describe the changed fields using
 canonical string values. Do not emit code, new indicators, position sizing,
 portfolio limits, broker actions, live-trading authority, or promotion decisions.
