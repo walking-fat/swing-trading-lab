@@ -10,9 +10,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 MIN_HISTORY_SYMBOLS = 50
-RESEARCH_SESSION_GAP = 5
-RESEARCH_WINDOW_SESSIONS = 20
-RESEARCH_WINDOW_ATTEMPTS = 3
+# Weekly research cycle (docs/18 T5): up to 3 hypothesis attempts per
+# America/New_York ISO week, independent of the Paper closed-trade count.
+RESEARCH_WEEKLY_ATTEMPTS = 3
+RESEARCH_CYCLE_TIMEZONE = "America/New_York"
 
 
 COHORT_COMPLETENESS_SQL = """
@@ -110,7 +111,11 @@ def collect_research_budget(
         (SELECT count(*) FROM market_sessions WHERE session_date<=:signal_session
           AND close_at<=:as_of AND session_date>(SELECT max(signal_session) FROM attempts))
       END AS sessions_since_attempt,
-      (SELECT max(occurred_at) FROM attempts) AS last_attempt_at
+      (SELECT max(occurred_at) FROM attempts) AS last_attempt_at,
+      (SELECT count(*) FROM attempts WHERE
+         date_trunc('week', occurred_at AT TIME ZONE 'America/New_York') =
+         date_trunc('week', CAST(:as_of AS timestamptz) AT TIME ZONE 'America/New_York'))
+        AS attempts_this_week
     """),
             dict(
                 strategy_id=strategy_id,
@@ -146,12 +151,9 @@ def assess_learning_health(
     if int(budget["history_symbols"]) < MIN_HISTORY_SYMBOLS:
         reasons.append("REPLAY_HISTORY_INSUFFICIENT")
         conditions.append("At least 50 core symbols with 252 completed bars known at cutoff.")
-    if int(budget["recent_attempts"]) >= RESEARCH_WINDOW_ATTEMPTS:
-        reasons.append("RESEARCH_WINDOW_BUDGET_EXHAUSTED")
-        conditions.append("Fewer than 3 reserved attempts in the last 20 closed sessions.")
-    if int(budget["sessions_since_attempt"]) < RESEARCH_SESSION_GAP:
-        reasons.append("RESEARCH_NEW_EVIDENCE_WAIT")
-        conditions.append("At least 5 new closed sessions after the previous research attempt.")
+    if int(budget.get("attempts_this_week", 0)) >= RESEARCH_WEEKLY_ATTEMPTS:
+        reasons.append("RESEARCH_WEEKLY_CYCLE_COMPLETE")
+        conditions.append("Next weekly research cycle (Monday, America/New_York).")
     eligible = not reasons
     return {
         "schema_version": "learning-health-v1",
@@ -160,6 +162,11 @@ def assess_learning_health(
         "as_of": as_of.isoformat(),
         "status": "PREREQUISITES_READY" if eligible else "WAITING",
         "eligibility_scope": "BOUNDED_RESEARCH_PREREQUISITES_ONLY",
+        "research_cadence": {
+            "cycle": "WEEKLY_AMERICA_NEW_YORK",
+            "attempts_per_cycle": RESEARCH_WEEKLY_ATTEMPTS,
+            "closed_trade_gate": "PROMOTION_ONLY",
+        },
         "prerequisite_research_eligible": eligible,
         "authoritative_gate_status": "REQUIRES_GOVERNOR_AND_ATOMIC_ATTEMPT_RESERVATION",
         "incomplete_executed_trades": incomplete_trades,
@@ -191,4 +198,39 @@ def assess_learning_health(
             "Historical universe membership and revised bars are not point-in-time proof.",
             "Sample eligibility alone cannot authorize promotion.",
         ],
+    }
+
+
+LEARNING_STAGE_KEYS = (
+    "last_analysis_at", "last_hypothesis_at", "last_trial_at",
+    "last_shadow_program_at", "last_shadow_assessment_at", "last_promotion_at",
+    "last_rollback_or_freeze_at",
+)
+
+
+def collect_learning_stages(session: Session, *, as_of: datetime) -> dict[str, str | None]:
+    """Timestamps of the last completed learning-loop stage (digest-readable)."""
+    row = session.execute(
+        text("""
+    SELECT
+      (SELECT max(created_at) FROM advisor_reports WHERE created_at<=:as_of)
+        AS last_analysis_at,
+      (SELECT max(created_at) FROM strategy_hypotheses WHERE created_at<=:as_of)
+        AS last_hypothesis_at,
+      (SELECT max(created_at) FROM strategy_trials WHERE created_at<=:as_of)
+        AS last_trial_at,
+      (SELECT max(created_at) FROM paper_shadow_challenger_programs WHERE created_at<=:as_of)
+        AS last_shadow_program_at,
+      (SELECT max(created_at) FROM paper_shadow_challenger_assessments
+        WHERE created_at<=:as_of) AS last_shadow_assessment_at,
+      (SELECT max(occurred_at) FROM paper_strategy_activation_events
+        WHERE action='PROMOTED' AND occurred_at<=:as_of) AS last_promotion_at,
+      (SELECT max(occurred_at) FROM paper_strategy_activation_events
+        WHERE action IN ('ROLLED_BACK','FROZEN') AND occurred_at<=:as_of)
+        AS last_rollback_or_freeze_at
+    """),
+        {"as_of": as_of},
+    ).mappings().one()
+    return {
+        key: (None if row[key] is None else row[key].isoformat()) for key in LEARNING_STAGE_KEYS
     }

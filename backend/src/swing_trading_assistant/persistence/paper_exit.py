@@ -2797,7 +2797,7 @@ def _close_filled_entry_intents(
     Appends one CLOSED event (never rewrites history) in the exit transaction so
     a naturally closed trade no longer looks like an unresolved entry.
     """
-    rows = (
+    rows: list[uuid.UUID] = list(
         session.execute(
             text(
                 "SELECT id FROM order_intents WHERE trade_plan_id = :plan_id "

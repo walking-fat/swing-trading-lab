@@ -204,3 +204,141 @@ def _json_value(value: Any) -> Any:
     if isinstance(value, (date, datetime)):
         return value.isoformat()
     return str(value)
+
+
+CLOSED_TRADE_LIMIT = 40
+CLOSED_TRADE_COLUMNS = (
+    "symbol", "strategy_version", "signal_session", "regime", "sector",
+    "holding_days", "realized_r", "mfe_r", "mae_r", "exit_reason",
+)
+_CLOSED_PLANS = """
+SELECT p.id, i.id AS instrument_id, i.symbol, v.version AS strategy_version,
+       s.signal_session, p.initial_stop,
+       p.decision_snapshot->>'effective_regime' AS regime,
+       s.decision_snapshot->'portfolio_selection'->>'bucket' AS sector,
+       closed.closed_at
+FROM trade_plans p JOIN signals s ON s.id=p.signal_id
+JOIN instruments i ON i.id=s.instrument_id
+JOIN strategy_versions v ON v.id=s.strategy_version_id
+JOIN LATERAL (
+  SELECT min(e.occurred_at) AS closed_at FROM paper_exit_events e
+  WHERE e.trade_plan_id=p.id AND e.phase='CLOSED' AND e.occurred_at<=:as_of
+) closed ON closed.closed_at IS NOT NULL
+WHERE p.portfolio='CHAMPION_PAPER' AND v.strategy_id=:strategy_id
+ORDER BY closed.closed_at DESC, p.id DESC LIMIT :limit
+"""
+_PLAN_FILLS = """
+SELECT f.id, f.quantity, f.price, f.executed_at, i.purpose
+FROM paper_fill_observations f JOIN order_intents i ON i.id=f.order_intent_id
+WHERE i.trade_plan_id=:plan_id AND f.broker='ALPACA_PAPER'
+  AND f.executed_at<=:as_of AND f.observed_at<=:as_of
+ORDER BY f.executed_at, f.id
+"""
+_PLAN_COMMAND_KINDS = """
+SELECT DISTINCT c.kind FROM paper_exit_commands c
+WHERE c.trade_plan_id=:plan_id AND c.created_at<=:as_of
+"""
+_EXCURSION = """
+SELECT max(b.high) AS high, min(b.low) AS low
+FROM daily_bars b
+WHERE b.instrument_id=:instrument_id AND b.quality_status='VALID' AND b.is_complete
+  AND b.session_date BETWEEN :entered AND :closed AND b.ingested_at<=:as_of
+"""
+
+
+def _exit_reason(kinds: set[str], realized_r: Decimal) -> str:
+    """Deterministic label from exit intents; commands are intents, not fill causes."""
+    for kind in ("EMERGENCY_EXIT", "EVENT_EXIT", "TIME_EXIT"):
+        if kind in kinds:
+            return kind
+    if "RAISE_RUNNER_STOP" in kinds or "FIRST_REDUCTION" in kinds:
+        return "RUNNER_STOP" if realized_r > 0 else "STOP_AFTER_REDUCTION"
+    return "INITIAL_STOP" if realized_r < 0 else "STOP_OR_UNLABELED"
+
+
+def collect_closed_trade_attribution(
+    session: Session, *, as_of: datetime, strategy_id: str, limit: int = CLOSED_TRADE_LIMIT,
+) -> dict[str, Any]:
+    """Structured per-closed-trade attribution for the research LLM input.
+
+    Compact rows (see `columns`): realized R, MFE/MAE in R from daily highs/lows
+    between entry and close, exit reason, holding days, regime and sector bucket.
+    Research input only; grants no promotion authority.
+    """
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("as_of must be timezone-aware")
+    cutoff = as_of.astimezone(UTC)
+    plans = session.execute(
+        text(_CLOSED_PLANS),
+        {"as_of": cutoff, "strategy_id": strategy_id, "limit": limit + 1},
+    ).mappings().all()
+    rows: list[list[object]] = []
+    incomplete = 0
+    for plan in plans[:limit]:
+        fills = session.execute(
+            text(_PLAN_FILLS), {"plan_id": plan["id"], "as_of": cutoff}
+        ).mappings().all()
+        try:
+            result = calculate_closed_paper_trade(
+                entry_fills=tuple(
+                    PaperPerformanceFill(Decimal(f["quantity"]), Decimal(f["price"]),
+                                         f["executed_at"])
+                    for f in fills if f["purpose"] == "ENTRY"
+                ),
+                exit_fills=tuple(
+                    PaperPerformanceFill(Decimal(f["quantity"]), Decimal(f["price"]),
+                                         f["executed_at"])
+                    for f in fills if f["purpose"] in _EXIT_PURPOSES
+                ),
+                initial_stop=Decimal(plan["initial_stop"]),
+            )
+        except (PaperPerformanceError, ArithmeticError, TypeError, ValueError):
+            incomplete += 1
+            continue
+        risk = result.average_entry_price - Decimal(plan["initial_stop"])
+        excursion = session.execute(
+            text(_EXCURSION),
+            {
+                "instrument_id": plan["instrument_id"],
+                "entered": result.entered_at.date(),
+                "closed": result.closed_at.date(),
+                "as_of": cutoff,
+            },
+        ).mappings().one()
+        mfe = mae = None
+        if risk > 0 and excursion["high"] is not None and excursion["low"] is not None:
+            mfe = (Decimal(excursion["high"]) - result.average_entry_price) / risk
+            mae = (Decimal(excursion["low"]) - result.average_entry_price) / risk
+        kind_rows: list[object] = list(
+            session.execute(
+                text(_PLAN_COMMAND_KINDS), {"plan_id": plan["id"], "as_of": cutoff}
+            ).scalars()
+        )
+        kinds = {str(kind) for kind in kind_rows}
+        rows.append([
+            plan["symbol"],
+            plan["strategy_version"],
+            _json_value(plan["signal_session"]),
+            plan["regime"],
+            plan["sector"],
+            (result.closed_at.date() - result.entered_at.date()).days,
+            f"{result.realized_r_multiple:.3f}",
+            None if mfe is None else f"{mfe:.2f}",
+            None if mae is None else f"{mae:.2f}",
+            _exit_reason(kinds, result.realized_r_multiple),
+        ])
+    return {
+        "schema_version": "closed-trade-attribution-v1",
+        "as_of": cutoff.isoformat(),
+        "strategy_id": strategy_id,
+        "columns": list(CLOSED_TRADE_COLUMNS),
+        "rows": rows,
+        "truncated": len(plans) > limit,
+        "incomplete_trades_excluded": incomplete,
+        "limitations": [
+            "MFE_MAE_FROM_DAILY_BARS_NOT_INTRADAY",
+            "EXIT_REASON_FROM_EXIT_INTENTS_NOT_CONFIRMED_FILL_CAUSE",
+            "HOLDING_DAYS_ARE_CALENDAR_DAYS",
+        ],
+        "promotion_eligible": False,
+    }

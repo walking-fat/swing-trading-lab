@@ -31,7 +31,11 @@ from swing_trading_assistant.ai_critique import (
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.learning_activity import collect_learning_activity
-from swing_trading_assistant.learning_health import assess_learning_health, collect_research_budget
+from swing_trading_assistant.learning_health import (
+    assess_learning_health,
+    collect_learning_stages,
+    collect_research_budget,
+)
 from swing_trading_assistant.model_usage import (
     DurableModelUsage,
     ModelUsageError,
@@ -826,6 +830,7 @@ class PostgresAdvisorRepository:
                 strategy_id=str(latest["strategy_id"]),
                 strategy_version=str(latest["strategy_version"]),
             )
+            learning_stages = collect_learning_stages(session, as_of=totals["snapshot_at"])
             model_usage = summarize_model_usage(
                 session,
                 since=totals["snapshot_at"].replace(hour=0, minute=0, second=0, microsecond=0),
@@ -998,6 +1003,7 @@ class PostgresAdvisorRepository:
             budget=research_budget,
         )
         learning_health["model_usage"] = model_usage
+        learning_health["stages"] = learning_stages
         learning_health["last_trial_failure"] = learning_activity.get("last_trial_failure")
         learning_health["last_saved_hypothesis"] = learning_activity.get("last_saved_hypothesis")
         learning_health["recent_replay_dispositions"] = learning_activity.get(

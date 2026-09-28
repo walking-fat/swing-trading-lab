@@ -55,22 +55,10 @@ def test_small_normal_trade_sample_can_research_but_never_promote():
                 "budget": dict(
                     complete_recent_sessions=5,
                     history_symbols=50,
-                    recent_attempts=3,
-                    sessions_since_attempt=5,
+                    attempts_this_week=3,
                 )
             },
-            "RESEARCH_WINDOW_BUDGET_EXHAUSTED",
-        ),
-        (
-            {
-                "budget": dict(
-                    complete_recent_sessions=5,
-                    history_symbols=50,
-                    recent_attempts=1,
-                    sessions_since_attempt=4,
-                )
-            },
-            "RESEARCH_NEW_EVIDENCE_WAIT",
+            "RESEARCH_WEEKLY_CYCLE_COMPLETE",
         ),
     ],
 )
@@ -89,3 +77,15 @@ def test_incomplete_trades_remain_diagnostic_without_blocking_nonexecuting_resea
     assert result["promotion_sample_eligible"] is False
     assert result["data_quality_warnings"] == ["EXECUTED_TRADE_EVIDENCE_INCOMPLETE"]
     assert "reserve shared model budget" in result["next_condition"]
+
+
+def test_weekly_cycle_allows_three_attempts_regardless_of_closed_trades():
+    # Two attempts already this week and only one session since the last one:
+    # the weekly cycle still has budget; the closed-trade gate is promotion-only.
+    result = health(budget=dict(
+        complete_recent_sessions=5, history_symbols=50, recent_attempts=2,
+        sessions_since_attempt=1, attempts_this_week=2,
+    ))
+    assert result["prerequisite_research_eligible"] is True
+    assert result["research_cadence"]["attempts_per_cycle"] == 3
+    assert result["research_cadence"]["closed_trade_gate"] == "PROMOTION_ONLY"

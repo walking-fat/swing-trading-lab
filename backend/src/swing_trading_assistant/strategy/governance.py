@@ -18,10 +18,12 @@ from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.learning_health import (
     COHORT_COMPLETENESS_SQL,
+    RESEARCH_WEEKLY_ATTEMPTS,
     assess_learning_health,
     collect_research_budget,
 )
 from swing_trading_assistant.model_usage import DurableModelUsage
+from swing_trading_assistant.research_attribution import collect_closed_trade_attribution
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.champion_v1.identity import (
     STRATEGY_ID,
@@ -171,6 +173,7 @@ class PostgresHypothesisRepository:
                                SELECT jsonb_agg(
                                  jsonb_build_object(
                                    'parameters', prior.hypothesis->'parameters',
+                                   'thesis', left(prior.hypothesis->>'thesis', 160),
                                    'trial_attempted', trial.id IS NOT NULL,
                                    'trial_status', trial.status,
                                    'trial_reason_codes', trial.reason_codes,
@@ -401,6 +404,9 @@ class PostgresHypothesisRepository:
                 as_of=datetime.now(UTC),
                 evidence_as_of=row["report_as_of"],
             )
+            closed_trade_attribution = collect_closed_trade_attribution(
+                session, as_of=row["report_as_of"], strategy_id=str(row["strategy_id"]),
+            )
         health = assess_learning_health(
             strategy_id=str(row["strategy_id"]),
             strategy_version=str(row["strategy_version"]),
@@ -459,6 +465,9 @@ class PostgresHypothesisRepository:
             evidence={
                 "advisor_report": report_value,
                 "learning_health": health,
+                # Structured per-closed-trade attribution (R, MFE/MAE, exit
+                # reason, holding days, regime, sector) for the weekly cycle.
+                "closed_trade_attribution": closed_trade_attribution,
                 "source_signal_session": row["signal_session"].isoformat(),
                 "deterministic_sample_gate": {
                     "mode": evidence_mode,
@@ -504,8 +513,8 @@ class PostgresHypothesisRepository:
                 signal_session=signal_session,
                 as_of=created_at,
             )
-            # All paid hypothesis paths obey the same rolling cost ceiling.
-            if budget["recent_attempts"] >= 3 or budget["sessions_since_attempt"] < 5:
+            # All paid hypothesis paths obey one weekly research-cycle ceiling.
+            if int(budget["attempts_this_week"]) >= RESEARCH_WEEKLY_ATTEMPTS:
                 return False
             result = session.execute(
                 text("""
@@ -990,6 +999,10 @@ def _prior_parameter_trial_evidence(
                     "prior_generation_reason_codes": reasons,
                 }
             )
+            # Research memory: why an earlier idea was rejected, not its holdout.
+            thesis = item.get("thesis")
+            if isinstance(thesis, str) and thesis:
+                trial_evidence["prior_thesis"] = thesis[:160]
         # Same-generation holdout status, reasons, metrics, and cutoff never
         # cross the OpenAI parameter-selection boundary.
         evidence.append(trial_evidence)

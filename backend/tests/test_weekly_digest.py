@@ -130,6 +130,13 @@ def _prod_shaped_runner(**overrides: Any) -> Any:
                 "status": "WAITING", "wait_reasons": ["RESEARCH_COHORT_WINDOW_INCOMPLETE"],
                 "next_condition": "Five complete recent current-strategy cohorts.",
                 "as_of": "2026-09-25T21:04:19+00:00",
+                "stages": {
+                    "last_analysis_at": "2026-09-25T21:04:19+00:00",
+                    "last_hypothesis_at": "2026-09-24T21:05:00+00:00",
+                    "last_trial_at": "2026-09-24T22:00:00+00:00",
+                    "last_shadow_program_at": None,
+                    "last_promotion_at": None,
+                },
             }),
         }],
         wd.DIAGNOSTICS_SQL: [
@@ -213,6 +220,8 @@ def test_render_from_prod_shaped_fixture(tmp_path: Path) -> None:
         "Shadow programs: none; assessments this week: none.",
         "Learning status: WAITING as of 2026-09-25T21:04:19+00:00; "
         "waiting on: RESEARCH_COHORT_WINDOW_INCOMPLETE.",
+        "Last stages: analysis 2026-09-25T21:04; hypothesis 2026-09-24T21:05; trial "
+        "2026-09-24T22:00; shadow never; promotion never; rollback/freeze never.",
         "Incidents opened: 2 (critical/P1 1); resolved: 1.",
         "  resolved liveness:notifier [critical]: 2026-09-22T13:38:00Z → 2026-09-23T05:05:00Z",
         "Open at digest time: worker_execution.",

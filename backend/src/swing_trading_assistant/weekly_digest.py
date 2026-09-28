@@ -552,6 +552,7 @@ def _learning(run: QueryRunner, window: Mapping[str, datetime]) -> dict[str, Any
                 "wait_reasons": _codes(raw.get("wait_reasons")),
                 "next_condition": raw.get("next_condition"),
                 "as_of": raw.get("as_of") or health_rows[0]["created_at"],
+                "stages": raw.get("stages") if isinstance(raw.get("stages"), Mapping) else None,
             }
     return {
         "hypotheses": (
@@ -855,6 +856,20 @@ def _render_learning(learning: Mapping[str, Any]) -> list[str]:
         )
         if health["next_condition"]:
             lines.append(f"Next condition: {str(health['next_condition'])[:240]}")
+        stages = health.get("stages")
+        if isinstance(stages, Mapping):
+            labels = (
+                ("analysis", "last_analysis_at"), ("hypothesis", "last_hypothesis_at"),
+                ("trial", "last_trial_at"), ("shadow", "last_shadow_program_at"),
+                ("promotion", "last_promotion_at"),
+                ("rollback/freeze", "last_rollback_or_freeze_at"),
+            )
+            lines.append(
+                "Last stages: "
+                + "; ".join(f"{label} {str(stages.get(key) or 'never')[:16]}"
+                            for label, key in labels)
+                + "."
+            )
     return [*lines, ""]
 
 
