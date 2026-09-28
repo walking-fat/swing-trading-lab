@@ -904,3 +904,33 @@ def test_strategy_activation_email_is_paper_only_and_freeze_is_urgent() -> None:
 
     with pytest.raises(ValueError, match="Unsupported Paper strategy"):
         render_strategy_activation_email({"action": "BASELINE"})
+
+
+def test_promotion_email_carries_hypothesis_evidence_and_parameter_diff() -> None:
+    subject, body, priority = render_strategy_activation_email(
+        {
+            "action": "PROMOTED",
+            "version": "paper-abc",
+            "prior_version": "1.3.0",
+            "reason_codes": ["PAPER_AUTOPILOT_REPLAY_QUALIFIED"],
+            "occurred_at": datetime(2042, 1, 3, tzinfo=UTC),
+            "trial_hash": "a" * 64,
+            "paper_authority": True,
+            "live_authority": False,
+            "hypothesis_thesis": "Shallower pullbacks add trades   without worse R.",
+            "trial_status": "INCOMPLETE",
+            "trial_reason_codes": ["BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE"],
+            "trial_all_periods": {"trades": 34, "average_r": "0.2", "maximum_drawdown": "0.03"},
+            "trial_base_all_periods": {"trades": 30, "average_r": "0.1"},
+            "parameters": {"pullback_depth_min": "0.02", "exit_policy": "fixed-10-v1"},
+            "prior_parameters": {"pullback_depth_min": "0.03", "exit_policy": "fixed-10-v1"},
+        }
+    )
+    assert subject == "[Swing Paper] Strategy promoted — paper-abc"
+    assert priority == "P2"
+    assert "Hypothesis: Shallower pullbacks add trades without worse R." in body
+    assert "Trial status: INCOMPLETE (BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE)" in body
+    assert "- Replay challenger: trades 34, avg R 0.200, max DD 0.030" in body
+    assert "- pullback_depth_min: 0.03 -> 0.02" in body
+    assert "exit_policy:" not in body
+    assert "Real-account authority: DISABLED" in body

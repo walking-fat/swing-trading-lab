@@ -11,6 +11,7 @@ import ssl
 import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
+from decimal import Decimal
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
@@ -394,13 +395,28 @@ class PostgresNotificationRepository:
                            activation.live_authority, activation.occurred_at,
                            strategy.strategy_id, strategy.version,
                            prior.version AS prior_version, trial.trial_hash,
-                           shadow_assessment.evidence_hash AS shadow_evidence_hash
+                           shadow_assessment.evidence_hash AS shadow_evidence_hash,
+                           hypothesis.hypothesis->>'thesis' AS hypothesis_thesis,
+                           trial.status AS trial_status,
+                           trial.reason_codes AS trial_reason_codes,
+                           trial.metrics->'challenger'->'all_periods' AS trial_all_periods,
+                           trial.metrics->'base'->'all_periods' AS trial_base_all_periods,
+                           shadow_assessment.metrics->'challenger' AS shadow_challenger,
+                           shadow_assessment.metrics->'base' AS shadow_base,
+                           parameters.parameters AS parameters,
+                           prior_parameters.parameters AS prior_parameters
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
                       ON strategy.id = activation.strategy_version_id
                     LEFT JOIN strategy_versions prior
                       ON prior.id = activation.prior_strategy_version_id
+                    LEFT JOIN strategy_parameter_sets parameters
+                      ON parameters.strategy_version_id = strategy.id
+                    LEFT JOIN strategy_parameter_sets prior_parameters
+                      ON prior_parameters.strategy_version_id = prior.id
                     LEFT JOIN strategy_trials trial ON trial.id = activation.trial_id
+                    LEFT JOIN strategy_hypotheses hypothesis
+                      ON hypothesis.id = trial.hypothesis_id
                     LEFT JOIN paper_shadow_challenger_promotions shadow_link
                       ON shadow_link.activated_strategy_version_id = strategy.id
                     LEFT JOIN paper_shadow_challenger_assessments shadow_assessment
@@ -1317,6 +1333,7 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         f"Reason: {reason_text or 'None'}",
         f"Observed at: {row['occurred_at']}",
         evidence_line,
+        *_activation_detail_lines(row),
         "",
         "Paper authority: " + ("ENABLED" if bool(row["paper_authority"]) else "FROZEN"),
         "Real-account authority: DISABLED",
@@ -1326,6 +1343,62 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         "\n".join(lines),
         priority,
     )
+
+
+def _short_decimal(value: object) -> str:
+    try:
+        return f"{Decimal(str(value)):.3f}"
+    except (ArithmeticError, ValueError):
+        return "n/a"
+
+
+def _cohort_summary(label: str, value: object) -> str | None:
+    if not isinstance(value, Mapping):
+        return None
+    drawdown = value.get("maximum_drawdown", value.get("portfolio_drawdown_fraction"))
+    return (
+        f"{label}: trades {value.get('trades', 'n/a')}, "
+        f"avg R {_short_decimal(value.get('average_r'))}, "
+        f"max DD {_short_decimal(drawdown)}"
+    )
+
+
+def _activation_detail_lines(row: Mapping[str, Any]) -> tuple[str, ...]:
+    """Hypothesis, evidence summary and parameter diff (docs/18 decision 3)."""
+    lines: list[str] = []
+    thesis = row.get("hypothesis_thesis")
+    if isinstance(thesis, str) and thesis.strip():
+        lines += ["", "Hypothesis: " + " ".join(thesis.split())[:600]]
+    evidence = [
+        item
+        for item in (
+            _cohort_summary("Replay challenger", row.get("trial_all_periods")),
+            _cohort_summary("Replay base", row.get("trial_base_all_periods")),
+            _cohort_summary("Shadow challenger", row.get("shadow_challenger")),
+            _cohort_summary("Shadow base", row.get("shadow_base")),
+        )
+        if item is not None
+    ]
+    if row.get("trial_status"):
+        codes = row.get("trial_reason_codes")
+        code_text = (
+            ", ".join(str(code) for code in codes)
+            if isinstance(codes, Sequence) and not isinstance(codes, (str, bytes)) and codes
+            else "none"
+        )
+        evidence.insert(0, f"Trial status: {row['trial_status']} ({code_text})")
+    if evidence:
+        lines += ["", "Evidence summary:", *("- " + item for item in evidence)]
+    current = row.get("parameters")
+    prior = row.get("prior_parameters")
+    if isinstance(current, Mapping) and isinstance(prior, Mapping):
+        diff = [
+            f"- {key}: {prior.get(key)} -> {current.get(key)}"
+            for key in sorted(set(current) | set(prior))
+            if current.get(key) != prior.get(key)
+        ]
+        lines += ["", "Parameter diff (prior -> active):", *(diff or ["- none"])]
+    return tuple(lines)
 
 
 def render_evidence_failure_email(
