@@ -24,8 +24,10 @@ KEYWORDS = ("protect", "reconcil")
 
 
 def fetch_samples(since_epoch: int) -> list[tuple[float, dict]]:
+    # --all: journalctl -o json encodes fields > 4096 bytes as null without it, and the
+    # health payload is 7-19 KB, so every sample would silently be dropped.
     raw = _common.ssh(f"sudo journalctl -u {HEALTH_UNIT} --since @{since_epoch} "
-                      "--no-pager -o json --output-fields=MESSAGE")
+                      "--no-pager -o json --all --output-fields=MESSAGE")
     samples = []
     for line in raw.splitlines():
         try:
