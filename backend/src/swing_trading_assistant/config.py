@@ -8,6 +8,12 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime
 
+from swing_trading_assistant.notification_policy import (
+    NotificationPolicy,
+    NotificationPolicyError,
+    parse_overrides,
+)
+
 
 class ConfigurationError(ValueError):
     """Raised when configuration could permit an unsafe or invalid runtime."""
@@ -78,6 +84,12 @@ class Settings:
     notification_email_from: str | None = None
     notification_email_to: str | None = None
     notification_email_not_before: str | None = None
+    # NOTIFICATION_POLICY_<KEY>=IMMEDIATE|DIGEST|OFF overrides (docs/18 decision 3).
+    notification_policy_overrides: tuple[tuple[str, str], ...] = ()
+    # Host health incidents, mirrored read-only into the notifier for the digest.
+    notification_health_incident_log: str = (
+        "/var/lib/swing-trading-assistant/digest-share/health-incidents.jsonl"
+    )
     universe_discovery_enabled: bool = False
     cancellation_study_enabled: bool = False
     event_context_enabled: bool = False
@@ -90,6 +102,10 @@ class Settings:
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
         source = os.environ if env is None else env
+        try:
+            policy_overrides = parse_overrides(source)
+        except NotificationPolicyError as error:
+            raise ConfigurationError(str(error)) from error
         settings = cls(
             app_env=source.get("APP_ENV", "development"),
             log_level=source.get("LOG_LEVEL", "INFO"),
@@ -167,6 +183,11 @@ class Settings:
             notification_email_from=source.get("NOTIFICATION_EMAIL_FROM") or None,
             notification_email_to=source.get("NOTIFICATION_EMAIL_TO") or None,
             notification_email_not_before=(source.get("NOTIFICATION_EMAIL_NOT_BEFORE") or None),
+            notification_policy_overrides=policy_overrides,
+            notification_health_incident_log=source.get(
+                "NOTIFICATION_HEALTH_INCIDENT_LOG",
+                "/var/lib/swing-trading-assistant/digest-share/health-incidents.jsonl",
+            ),
             universe_discovery_enabled=_as_bool(source.get("UNIVERSE_DISCOVERY_ENABLED")),
             cancellation_study_enabled=_as_bool(source.get("CANCELLATION_STUDY_ENABLED")),
             event_context_enabled=_as_bool(source.get("EVENT_CONTEXT_ENABLED")),
@@ -182,6 +203,10 @@ class Settings:
         return settings
 
     @property
+    def notification_policy(self) -> NotificationPolicy:
+        return NotificationPolicy.from_overrides(self.notification_policy_overrides)
+
+    @property
     def effective_advisor_reasoning_effort(self) -> str:
         return self.openai_advisor_reasoning_effort or self.openai_reasoning_effort
 
@@ -190,6 +215,10 @@ class Settings:
         return self.openai_strategy_reasoning_effort or self.openai_reasoning_effort
 
     def validate(self) -> None:
+        try:
+            self.notification_policy.validate()
+        except NotificationPolicyError as error:
+            raise ConfigurationError(str(error)) from error
         for name, model_value in (
             ("OPENAI_ADVISOR_MODEL", self.openai_advisor_model),
             ("OPENAI_STRATEGY_MODEL", self.openai_strategy_model),

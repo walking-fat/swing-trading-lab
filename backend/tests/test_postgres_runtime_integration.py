@@ -28,6 +28,7 @@ from swing_trading_assistant.execution_starvation import (
     PostgresExecutionStarvationAssessor,
 )
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.notification_policy import NotificationPolicy
 from swing_trading_assistant.notifier import PostgresNotificationRepository
 from swing_trading_assistant.paper_universe import (
     EligibleDynamicCandidate,
@@ -1670,7 +1671,17 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
             .one()
         )
         assert diagnostic["event_data"]["promotable"] is False
-        notifications = PostgresNotificationRepository(factory)
+        assert (
+            PostgresNotificationRepository(factory).enqueue_strategy_diagnostics(
+                recipient_hash="f" * 64,
+                not_before=datetime(2099, 1, 1, tzinfo=UTC),
+                now=recorded_at,
+            )
+            == 0
+        )  # DIGEST by default (owner decision 3)
+        notifications = PostgresNotificationRepository(
+            factory, policy=NotificationPolicy.all_immediate()
+        )
         assert (
             notifications.enqueue_strategy_diagnostics(
                 recipient_hash="f" * 64,
@@ -3884,7 +3895,10 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
         expire_on_commit=False,
         join_transaction_mode="create_savepoint",
     )
-    repository = PostgresNotificationRepository(factory)
+    # Exercises per-event rendering/dedupe; T3 default-policy suppression is asserted below.
+    repository = PostgresNotificationRepository(
+        factory, policy=NotificationPolicy.all_immediate()
+    )
     report_id = uuid.uuid4()
     instrument_id = uuid.uuid4()
     strategy_version_id = uuid.uuid4()
@@ -4359,6 +4373,16 @@ def test_notification_outbox_is_durable_idempotent_and_audited() -> None:
                 "idempotency_key": f"notification-exit-event:{exit_event_id}",
                 "occurred_at": lifecycle_at,
             },
+        )
+        # Owner decision 3: a routine FILLED intent and INITIAL_PROTECTION phase are
+        # digest-only by default and never reach the outbox.
+        assert (
+            PostgresNotificationRepository(factory).enqueue_paper_lifecycle_events(
+                recipient_hash="a" * 64,
+                not_before=observed_at,
+                now=lifecycle_at,
+            )
+            == 0
         )
         assert (
             repository.enqueue_paper_lifecycle_events(

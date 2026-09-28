@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution_starvation import PostgresExecutionDiagnosticFailureSink
+from swing_trading_assistant.notification_policy import NotificationPolicy
 from swing_trading_assistant.notifier import (
     EMAIL_SUBJECT_PREFIX,
     PendingNotification,
@@ -72,7 +73,12 @@ def test_evidence_failure_audit_enqueues_once_per_code_per_utc_day() -> None:
                 code = f"SHADOW_TEST_{uuid.uuid4().hex.upper()}".ljust(96, "X")
                 for elapsed in (0, 1, 25):
                     sink.record(failure_code=code, observed_at=start + timedelta(hours=elapsed))
-                repository = PostgresNotificationRepository(factory)
+                repository = PostgresNotificationRepository(
+                    factory,
+                    policy=NotificationPolicy.from_overrides(
+                        [("DIAGNOSTIC_EVIDENCE_FAILURE", "IMMEDIATE")]
+                    ),
+                )
                 args = {
                     "recipient_hash": "d" * 64,
                     "not_before": start,
@@ -122,6 +128,7 @@ class _Repository:
         self.paper_enqueued = False
         self.diagnostics_enqueued = False
         self.execution_starvation_enqueued = False
+        self.digest_checked = False
         self.sent = False
         self.failed: str | None = None
 
@@ -171,6 +178,13 @@ class _Repository:
         assert not_before.tzinfo is not None
         assert now.tzinfo is not None
         self.execution_starvation_enqueued = True
+        return 0
+
+    def enqueue_weekly_digest(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        assert len(recipient_hash) == 64
+        self.digest_checked = True
         return 0
 
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None:

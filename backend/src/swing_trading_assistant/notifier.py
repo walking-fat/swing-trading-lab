@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
+from pathlib import Path
 from typing import Any, Protocol
 
 from sqlalchemy import text
@@ -24,6 +25,20 @@ from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.event_analysis import event_email_text
 from swing_trading_assistant.learning_activity import cancellation_study_lines
+from swing_trading_assistant.notification_policy import (
+    DAILY_BRIEF,
+    DAILY_BRIEF_ACTIONABLE,
+    DIAGNOSTIC_EARLY_REPLAY,
+    DIAGNOSTIC_EVIDENCE_FAILURE,
+    DIAGNOSTIC_EXECUTION_STARVATION,
+    OWNER_OPPORTUNITY,
+    OWNER_OPPORTUNITY_UPDATE,
+    WEEKLY_DIGEST,
+    NotificationPolicy,
+    activation_key,
+    exit_key,
+    intent_key,
+)
 from swing_trading_assistant.opportunities import (
     OpportunityError,
     OpportunitySnapshot,
@@ -44,8 +59,16 @@ from swing_trading_assistant.recommendations import (
     parse_recommendation_snapshot,
     recommendation_snapshot_is_current,
 )
+from swing_trading_assistant.weekly_digest import (
+    collect_digest_facts,
+    due_slot,
+    render_weekly_digest,
+)
 
 CLAIM_TTL = timedelta(minutes=10)
+# A qualified opportunity only makes the most recent brief actionable, and only
+# while that brief is fresh; older briefs never resurface for a later reference.
+ACTIONABLE_BRIEF_MAX_AGE = timedelta(hours=24)
 MAX_BODY_CHARACTERS = 24_000
 MAX_ADVISOR_EMAIL_CHARACTERS = 4_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
@@ -120,6 +143,10 @@ class NotificationRepository(Protocol):
         self, *, recipient_hash: str, not_before: datetime, now: datetime
     ) -> int: ...
 
+    def enqueue_weekly_digest(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
     def claim(self, *, now: datetime) -> PendingNotification | None: ...
 
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None: ...
@@ -138,59 +165,25 @@ class EmailSender(Protocol):
 
 
 class PostgresNotificationRepository:
-    def __init__(self, factory: sessionmaker[Session]) -> None:
+    """Outbox writer. Every enqueue path consults the per-source delivery policy:
+    only IMMEDIATE sources are inserted; DIGEST/OFF sources leave their audit or
+    journal rows untouched and add nothing to the outbox."""
+
+    def __init__(
+        self,
+        factory: sessionmaker[Session],
+        *,
+        policy: NotificationPolicy | None = None,
+        health_incident_log: Path | None = None,
+    ) -> None:
         self._factory = factory
+        self._policy = policy or NotificationPolicy.default()
+        self._health_incident_log = health_incident_log
 
     def enqueue_advisor_reports(
         self, *, recipient_hash: str, not_before: datetime, now: datetime
     ) -> int:
         created = 0
-        with self._factory.begin() as session:
-            rows = session.execute(
-                text(
-                    """
-                    SELECT id, signal_session, strategy_id, strategy_version, model,
-                           prompt_version, report_hash, report, input_tokens,
-                           output_tokens, created_at
-                    FROM advisor_reports
-                    WHERE created_at >= :not_before
-                    ORDER BY signal_session DESC, created_at DESC
-                    """
-                ),
-                {"not_before": not_before.astimezone(UTC)},
-            ).mappings()
-            for row in rows:
-                report = row["report"]
-                if not isinstance(report, dict):
-                    continue
-                subject, body = render_advisor_email(dict(row))
-                dedupe_key = f"advisor:{row['report_hash']}:email:{recipient_hash}"
-                inserted = session.execute(
-                    text(
-                        """
-                        INSERT INTO notification_outbox
-                          (id, dedupe_key, source_type, source_id, priority, channel,
-                           recipient_hash, subject, body, state, attempt_count,
-                           next_attempt_at, created_at, updated_at)
-                        VALUES
-                          (:id, :dedupe_key, 'ADVISOR_REPORT', :source_id, 'P3',
-                           'EMAIL', :recipient_hash, :subject, :body, 'PENDING', 0,
-                           :now, :now, :now)
-                        ON CONFLICT (dedupe_key) DO NOTHING
-                        RETURNING id
-                        """
-                    ),
-                    {
-                        "id": uuid.uuid4(),
-                        "dedupe_key": dedupe_key,
-                        "source_id": row["id"],
-                        "recipient_hash": recipient_hash,
-                        "subject": subject,
-                        "body": body,
-                        "now": now.astimezone(UTC),
-                    },
-                ).scalar_one_or_none()
-                created += int(inserted is not None)
         # Reuses the configured owner and the existing durable outbox. Research-only
         # cohorts create no alert and no allocation, even if the Paper worker bought.
         try:
@@ -199,17 +192,19 @@ class PostgresNotificationRepository:
             snapshot = None
         with self._factory.begin() as session:
             references, reason = prepare_references(session, snapshot, now=now)
-            for reference in references:
-                if reference["created_at"] < not_before:
-                    continue
-                created += self._insert_notification(
-                    session, dedupe_key=f"owner-reference:{reference['id']}:{recipient_hash}",
-                    source_type="OWNER_REFERENCE", source_id=reference["id"], priority="P2",
-                    recipient_hash=recipient_hash,
-                    subject=f"{EMAIL_SUBJECT_PREFIX} Qualified manual opportunity — "
-                            f"{reference['symbol']}",
-                    body=render_reference_section([reference], reason, now=now), now=now,
-                )
+            if self._policy.immediate(OWNER_OPPORTUNITY):
+                for reference in references:
+                    if reference["created_at"] < not_before:
+                        continue
+                    created += self._insert_notification(
+                        session,
+                        dedupe_key=f"owner-reference:{reference['id']}:{recipient_hash}",
+                        source_type="OWNER_REFERENCE", source_id=reference["id"],
+                        priority="P2", recipient_hash=recipient_hash,
+                        subject=f"{EMAIL_SUBJECT_PREFIX} Qualified manual opportunity — "
+                                f"{reference['symbol']}",
+                        body=render_reference_section([reference], reason, now=now), now=now,
+                    )
             current_ids = {reference["id"] for reference in references}
             prior = session.execute(text("""
                 SELECT allocation.* FROM owner_reference_allocations allocation
@@ -219,7 +214,7 @@ class PostgresNotificationRepository:
                     AND n.recipient_hash=:recipient
                 )
             """), {"boundary": not_before, "recipient": recipient_hash}).mappings()
-            for old in prior:
+            for old in prior if self._policy.immediate(OWNER_OPPORTUNITY_UPDATE) else ():
                 if old["id"] in current_ids:
                     continue
                 status = withdrawal_status(old, now=now)
@@ -231,6 +226,59 @@ class PostgresNotificationRepository:
                     recipient_hash=recipient_hash,
                     subject=f"{EMAIL_SUBJECT_PREFIX} Manual opportunity status changed",
                     body=render_reference_section([], reason, now=now), now=now,
+                )
+        with self._factory.begin() as session:
+            rows = [dict(row) for row in session.execute(
+                text(
+                    """
+                    SELECT id, signal_session, strategy_id, strategy_version, model,
+                           prompt_version, report_hash, report, input_tokens,
+                           output_tokens, created_at
+                    FROM advisor_reports
+                    WHERE created_at >= :not_before
+                    ORDER BY signal_session DESC, created_at DESC
+                    """
+                ),
+                {"not_before": not_before.astimezone(UTC)},
+            ).mappings()]
+            changes: list[datetime] = list(
+                session.execute(text(
+                    """
+                    SELECT occurred_at FROM paper_strategy_activation_events
+                    WHERE occurred_at >= :boundary
+                      AND action IN ('EXPERIMENTAL', 'PROMOTED', 'FROZEN', 'ROLLED_BACK')
+                    """
+                ), {"boundary": not_before.astimezone(UTC) - timedelta(days=7)}).scalars()
+            )
+            by_time = sorted(rows, key=lambda item: (item["created_at"], str(item["id"])))
+            latest = by_time[-1]["id"] if by_time else None
+            for index, row in enumerate(by_time):
+                report = row["report"]
+                if not isinstance(report, dict):
+                    continue
+                previous_at = (
+                    by_time[index - 1]["created_at"] if index
+                    else row["created_at"] - timedelta(days=1)
+                )
+                strategy_changed = any(
+                    previous_at < changed_at <= row["created_at"] for changed_at in changes
+                )
+                qualified = (
+                    row["id"] == latest and bool(references)
+                    and now - row["created_at"] <= ACTIONABLE_BRIEF_MAX_AGE
+                )
+                actionable = strategy_changed or qualified
+                if not self._policy.immediate(
+                    DAILY_BRIEF_ACTIONABLE if actionable else DAILY_BRIEF
+                ):
+                    continue
+                subject, body = render_advisor_email(row)
+                dedupe_key = f"advisor:{row['report_hash']}:email:{recipient_hash}"
+                created += self._insert_notification(
+                    session, dedupe_key=dedupe_key, source_type="ADVISOR_REPORT",
+                    source_id=row["id"], priority="P2" if actionable else "P3",
+                    recipient_hash=recipient_hash, subject=subject, body=body,
+                    now=now.astimezone(UTC),
                 )
         return created
 
@@ -266,6 +314,8 @@ class PostgresNotificationRepository:
                 {"not_before": boundary},
             ).mappings()
             for row in intent_rows:
+                if not self._policy.immediate(intent_key(str(row["state"]))):
+                    continue  # Journal row stays; the weekly digest aggregates it.
                 subject, body, priority = render_paper_intent_email(dict(row))
                 created += self._insert_notification(
                     session,
@@ -312,6 +362,10 @@ class PostgresNotificationRepository:
                 {"not_before": boundary},
             ).mappings()
             for row in exit_rows:
+                if not self._policy.immediate(
+                    exit_key(str(row["phase"]), row["discrepancy_codes"])
+                ):
+                    continue
                 subject, body, priority = render_paper_exit_email(dict(row))
                 created += self._insert_notification(
                     session,
@@ -359,6 +413,8 @@ class PostgresNotificationRepository:
                 {"not_before": not_before.astimezone(UTC)},
             ).mappings()
             for row in rows:
+                if not self._policy.immediate(activation_key(str(row["action"]))):
+                    continue
                 subject, body, priority = render_strategy_activation_email(dict(row))
                 created += self._insert_notification(
                     session,
@@ -394,6 +450,13 @@ class PostgresNotificationRepository:
                 {"not_before": not_before.astimezone(UTC)},
             ).mappings()
             for row in rows:
+                key = (
+                    DIAGNOSTIC_EVIDENCE_FAILURE
+                    if row["action"] == "EXECUTION_DIAGNOSTIC_FAILED_CLOSED"
+                    else DIAGNOSTIC_EARLY_REPLAY
+                )
+                if not self._policy.immediate(key):
+                    continue
                 try:
                     if row["action"] == "EXECUTION_DIAGNOSTIC_FAILED_CLOSED":
                         subject, body, priority = render_evidence_failure_email(dict(row))
@@ -422,6 +485,8 @@ class PostgresNotificationRepository:
     def enqueue_execution_starvation_assessments(
         self, *, recipient_hash: str, not_before: datetime, now: datetime
     ) -> int:
+        if not self._policy.immediate(DIAGNOSTIC_EXECUTION_STARVATION):
+            return 0
         created = 0
         observed_at = now.astimezone(UTC)
         with self._factory.begin() as session:
@@ -456,6 +521,38 @@ class PostgresNotificationRepository:
                     now=observed_at,
                 )
         return created
+
+    def enqueue_weekly_digest(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        """Enqueue this ISO week's digest once, from Saturday 08:00 PT."""
+        slot = due_slot(now)
+        if (
+            slot is None or not self._policy.immediate(WEEKLY_DIGEST)
+            or slot.scheduled_at < not_before.astimezone(UTC)
+        ):
+            return 0
+        with self._factory.begin() as session:
+            exists = session.execute(
+                text("SELECT 1 FROM notification_outbox WHERE dedupe_key = :key"),
+                {"key": slot.dedupe_key},
+            ).first()
+            if exists is not None:
+                return 0
+
+            def run(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+                return [dict(row) for row in session.execute(text(sql), dict(params)).mappings()]
+
+            facts = collect_digest_facts(
+                run, slot=slot, policy=self._policy,
+                incident_log=self._health_incident_log, generated_at=now,
+            )
+            subject, body = render_weekly_digest(facts)
+            return self._insert_notification(
+                session, dedupe_key=slot.dedupe_key, source_type="WEEKLY_DIGEST",
+                source_id=slot.source_id, priority="P2", recipient_hash=recipient_hash,
+                subject=subject, body=body[:MAX_BODY_CHARACTERS], now=now.astimezone(UTC),
+            )
 
     @staticmethod
     def _insert_notification(
@@ -1439,9 +1536,21 @@ def run_notification_cycle(
             not_before=not_before,
             now=now,
         )
+        digest_codes: tuple[str, ...] = ()
+        try:
+            enqueued += repository.enqueue_weekly_digest(
+                recipient_hash=recipient_hash,
+                not_before=not_before,
+                now=now,
+            )
+        except Exception:
+            # A digest defect must not block IMMEDIATE safety mail; retried next cycle.
+            digest_codes = ("WEEKLY_DIGEST_FAILED",)
         notification = repository.claim(now=now)
         if notification is None:
-            return NotificationCycleResult("IDLE", ("NO_PENDING_NOTIFICATION",), enqueued)
+            return NotificationCycleResult(
+                "IDLE", ("NO_PENDING_NOTIFICATION", *digest_codes), enqueued
+            )
         try:
             sender.send(subject=notification.subject, body=notification.body)
         except (OSError, smtplib.SMTPException) as error:
@@ -1452,13 +1561,15 @@ def run_notification_cycle(
             )
             return NotificationCycleResult(
                 "FAILED_CLOSED",
-                ("SMTP_DELIVERY_FAILED",),
+                ("SMTP_DELIVERY_FAILED", *digest_codes),
                 enqueued,
                 str(notification.id),
                 smtp_failure_diagnostic(error),
             )
         repository.mark_sent(notification=notification, now=now)
-        return NotificationCycleResult("COMPLETE", (), enqueued, str(notification.id))
+        return NotificationCycleResult(
+            "COMPLETE", digest_codes, enqueued, str(notification.id)
+        )
     except Exception:
         return NotificationCycleResult("FAILED_CLOSED", ("NOTIFICATION_CYCLE_FAILED",))
 
@@ -1489,7 +1600,11 @@ def run_notification_loop(
 
 def main() -> None:
     settings = Settings.from_env()
-    repository = PostgresNotificationRepository(build_session_factory(settings))
+    repository = PostgresNotificationRepository(
+        build_session_factory(settings),
+        policy=settings.notification_policy,
+        health_incident_log=Path(settings.notification_health_incident_log),
+    )
     sender = SmtpEmailSender(settings) if settings.notification_email_enabled else None
     run_notification_loop(settings=settings, repository=repository, sender=sender)
 
