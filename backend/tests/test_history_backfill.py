@@ -1,0 +1,301 @@
+"""History backfill selection, idempotency, shortfall tolerance and per-cycle cap."""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Sequence
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any
+from zoneinfo import ZoneInfo
+
+import pytest
+
+from swing_trading_assistant.history_backfill import (
+    BackfillCandidate,
+    BackfillStoreOutcome,
+    HistoryBackfillConfig,
+    HistoryBackfillRunner,
+    run_history_backfill,
+)
+from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+
+NY = ZoneInfo("America/New_York")
+# Saturday: outside market hours.
+NOW = datetime(2026, 9, 26, 16, 0, tzinfo=UTC)
+TARGET = 30
+
+
+def _weekdays(end: date, count: int) -> list[date]:
+    days: list[date] = []
+    cursor = end
+    while len(days) < count:
+        if cursor.weekday() < 5:
+            days.append(cursor)
+        cursor -= timedelta(days=1)
+    return sorted(days)
+
+
+class Calendar:
+    def __init__(self, count: int = 60) -> None:
+        self.days = _weekdays(date(2026, 9, 25), count)
+        self.calls: list[tuple[date, date]] = []
+
+    def calendar(self, start: date, end: date) -> list[dict[str, Any]]:
+        self.calls.append((start, end))
+        return [
+            {"date": day.isoformat(), "open": "09:30", "close": "16:00"}
+            for day in self.days
+            if start <= day <= end
+        ]
+
+    def close(self) -> None:
+        pass
+
+
+def _raw(day: date, close: float = 10.0) -> dict[str, Any]:
+    stamp = datetime.combine(day, time(0, 0), NY).astimezone(UTC)
+    return {"t": int(stamp.timestamp() * 1000), "o": close, "h": close + 1,
+            "l": close - 1, "c": close, "v": 1000}
+
+
+class Massive:
+    def __init__(self, listed: dict[str, date] | None = None,
+                 failing: set[str] | None = None) -> None:
+        self.listed = listed or {}
+        self.failing = failing or set()
+        self.requests: list[tuple[str, date, date]] = []
+        self.closed = 0
+
+    def daily_bars_response(self, symbol: str, start: date, end: date) -> MassiveDailyBarsResponse:
+        self.requests.append((symbol, start, end))
+        if symbol in self.failing:
+            raise RuntimeError("provider down")
+        first = self.listed.get(symbol, date.min)
+        results = tuple(
+            _raw(day) for day in Calendar(200).days if start <= day <= end and day >= first
+        )
+        return MassiveDailyBarsResponse(symbol, "OK", results, {"status": "OK"})
+
+    def close(self) -> None:
+        self.closed += 1
+
+
+class Repository:
+    def __init__(self, stored: dict[str, set[date]], universe: Sequence[str] = ()) -> None:
+        self.stored = stored
+        self.universe = tuple(universe)
+        self.fetches: dict[str, date] = {}
+        self.failures: set[tuple[str, date]] = set()
+        self.store_calls = 0
+
+    def universe_symbols(self) -> tuple[str, ...]:
+        return self.universe
+
+    def candidates(self, *, symbols: Sequence[str], window_start: date,
+                   window_end: date) -> tuple[BackfillCandidate, ...]:
+        return tuple(
+            BackfillCandidate(
+                symbol=symbol,
+                earliest_stored=min(
+                    (d for d in self.stored[symbol] if d <= window_end), default=None
+                ),
+                exhausted=symbol in self.fetches and self.fetches[symbol] <= window_start,
+                failed_for_window_end=(symbol, window_end) in self.failures,
+            )
+            for symbol in symbols
+            if symbol in self.stored
+        )
+
+    def store(self, *, symbol: str, sessions: tuple[MarketSession, ...],
+              bars: tuple[NormalizedDailyBar, ...], provider_response: MassiveDailyBarsResponse,
+              requested_start: date, requested_end: date,
+              recorded_at: datetime) -> BackfillStoreOutcome:
+        self.store_calls += 1
+        before = len(self.stored[symbol])
+        self.stored[symbol].update(bar.bar.session for bar in bars)
+        return BackfillStoreOutcome(len(self.stored[symbol]) - before)
+
+    def record_fetch(self, *, symbol: str, requested_start: date, requested_end: date,
+                     first_stored: date | None, shortfall_sessions: int, status: str,
+                     recorded_at: datetime) -> None:
+        self.fetches[symbol] = requested_start
+
+    def record_failure(self, *, symbol: str, window_end: date, reason: str,
+                       recorded_at: datetime) -> None:
+        self.failures.add((symbol, window_end))
+
+
+def _recent(count: int) -> set[date]:
+    return set(_weekdays(date(2026, 9, 25), count))
+
+
+def _run(repository: Repository, massive: Massive, *, per_cycle: int = 15,
+         calendar: Calendar | None = None, now: datetime = NOW) -> Any:
+    return run_history_backfill(
+        calendar_source=calendar or Calendar(),
+        massive_factory=lambda: massive,
+        repository=repository,
+        now=now,
+        config=HistoryBackfillConfig(symbols_per_cycle=per_cycle, target_sessions=TARGET),
+    )
+
+
+def test_selects_short_symbols_fetches_only_missing_range_and_is_idempotent() -> None:
+    repository = Repository(
+        {"AAA": _recent(10), "BBB": _recent(TARGET), "SPY": _recent(10)}, universe=("AAA", "BBB")
+    )
+    massive = Massive()
+    result = _run(repository, massive)
+    assert result.status == "COMPLETE"
+    assert result.symbols_attempted == 2
+    assert result.bars_inserted == 40
+    assert result.remaining == 0 and result.shortfalls == ()
+    window = _weekdays(date(2026, 9, 25), TARGET)
+    assert massive.requests == [
+        ("AAA", window[0], window[-11]),
+        ("SPY", window[0], window[-11]),
+    ]
+    assert repository.stored["AAA"] == set(window)
+
+    again = _run(repository, massive)
+    assert again.symbols_attempted == 0 and again.bars_inserted == 0
+    assert len(massive.requests) == 2
+
+
+def test_listing_after_window_start_records_shortfall_without_failing_or_retrying() -> None:
+    window = _weekdays(date(2026, 9, 25), TARGET)
+    repository = Repository({"NEW": _recent(5), "OLD": _recent(5), "SPY": _recent(TARGET)},
+                            universe=("NEW", "OLD"))
+    massive = Massive(listed={"NEW": window[10]})
+    result = _run(repository, massive)
+    assert result.failures == ()
+    assert result.shortfalls == ("NEW:10",)
+    assert result.remaining == 0
+    assert min(repository.stored["NEW"]) == window[10]
+    assert repository.stored["OLD"] == set(window)
+    again = _run(repository, massive)
+    assert again.symbols_attempted == 0
+    assert len(massive.requests) == 2
+
+
+def test_per_cycle_cap_and_zero_disables() -> None:
+    symbols = [f"S{index:02d}" for index in range(20)]
+    repository = Repository({**{s: _recent(3) for s in symbols}, "SPY": _recent(TARGET)},
+                            universe=symbols)
+    massive = Massive()
+    disabled = _run(repository, massive, per_cycle=0)
+    assert disabled.status == "DISABLED" and massive.requests == []
+    first = _run(repository, massive, per_cycle=15)
+    assert first.symbols_attempted == 15 and first.remaining == 5
+    assert first.status == "PARTIAL"
+    second = _run(repository, massive, per_cycle=15)
+    assert second.symbols_attempted == 5 and second.remaining == 0
+    assert len(massive.requests) == 20
+
+
+def test_one_symbol_failure_does_not_abort_others_and_backs_off_until_next_session() -> None:
+    repository = Repository({"BAD": _recent(3), "GOOD": _recent(3), "SPY": _recent(TARGET)},
+                            universe=("BAD", "GOOD"))
+    massive = Massive(failing={"BAD"})
+    result = _run(repository, massive)
+    assert result.failures == ("BAD",)
+    assert result.bars_inserted == TARGET - 3
+    assert result.remaining == 1
+    again = _run(repository, massive)
+    assert again.symbols_attempted == 0 and again.remaining == 1
+
+
+def test_skips_during_market_hours() -> None:
+    calendar = Calendar()
+    calendar.days.append(date(2026, 9, 28))
+    during = datetime(2026, 9, 28, 15, 0, tzinfo=UTC)  # 11:00 New York
+    repository = Repository({"AAA": _recent(3), "SPY": _recent(3)}, universe=("AAA",))
+    massive = Massive()
+    result = _run(repository, massive, calendar=calendar, now=during)
+    assert result.status == "SKIPPED_MARKET_HOURS" and massive.requests == []
+
+
+def test_runner_never_raises_and_closes_built_client() -> None:
+    massive = Massive()
+
+    def broken_repository() -> Repository:
+        raise RuntimeError("db down")
+
+    runner = HistoryBackfillRunner(repository_factory=broken_repository,
+                                   config=HistoryBackfillConfig(target_sessions=TARGET))
+    result = runner.run(calendar_source=Calendar(), massive=None,
+                        massive_builder=lambda: massive, now=NOW)
+    assert result.status == "FAILED"
+
+    repository = Repository({"AAA": _recent(3), "SPY": _recent(TARGET)}, universe=("AAA",))
+    runner = HistoryBackfillRunner(repository_factory=lambda: repository,
+                                   config=HistoryBackfillConfig(target_sessions=TARGET))
+    result = runner.run(calendar_source=Calendar(), massive=None,
+                        massive_builder=lambda: massive, now=NOW)
+    assert result.status == "COMPLETE" and massive.closed == 1
+
+
+def test_config_from_env() -> None:
+    assert HistoryBackfillConfig.from_env({}).symbols_per_cycle == 15
+    assert not HistoryBackfillConfig.from_env(
+        {"HISTORY_BACKFILL_SYMBOLS_PER_CYCLE": "0"}
+    ).enabled
+    assert HistoryBackfillConfig.from_env(
+        {"HISTORY_BACKFILL_SYMBOLS_PER_CYCLE": "bogus"}
+    ).symbols_per_cycle == 15
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires migrated isolated PostgreSQL integration database",
+)
+def test_postgres_backfill_stores_bars_and_second_run_is_noop() -> None:
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from swing_trading_assistant.history_backfill import PostgresHistoryBackfillRepository
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            factory = sessionmaker(bind=connection, class_=Session,
+                                   join_transaction_mode="create_savepoint")
+            try:
+                for symbol in ("HBFA", "HBFL", "SPY"):
+                    connection.execute(text(
+                        "INSERT INTO instruments (id, symbol, asset_type, exchange, currency,"
+                        " is_active, created_at) VALUES (gen_random_uuid(), :s, 'EQUITY_OR_ETF',"
+                        " 'US', 'USD', true, now()) ON CONFLICT (symbol) DO NOTHING"
+                    ), {"s": symbol})
+                window = _weekdays(date(2026, 9, 25), TARGET)
+                repository = PostgresHistoryBackfillRepository(factory)
+                massive = Massive(listed={"HBFL": window[20]})
+                config = HistoryBackfillConfig(target_sessions=TARGET)
+
+                def run() -> Any:
+                    return run_history_backfill(
+                        calendar_source=Calendar(), massive_factory=lambda: massive,
+                        repository=repository, now=NOW, config=config,
+                        extra_symbols=("HBFA", "HBFL"),
+                    )
+
+                first = run()
+                assert first.failures == ()
+                assert first.bars_inserted >= TARGET + 10
+                assert "HBFL:20" in first.shortfalls
+                counts = dict(connection.execute(text(
+                    "SELECT i.symbol, count(*) FROM daily_bars b JOIN instruments i"
+                    " ON i.id = b.instrument_id WHERE i.symbol IN ('HBFA','HBFL')"
+                    " AND b.session_date >= :start GROUP BY i.symbol"
+                ), {"start": window[0]}).all())
+                assert counts == {"HBFA": TARGET, "HBFL": 10}
+                requests = len(massive.requests)
+                second = run()
+                assert second.symbols_attempted == 0 and second.bars_inserted == 0
+                assert len(massive.requests) == requests
+            finally:
+                transaction.rollback()
+    finally:
+        engine.dispose()

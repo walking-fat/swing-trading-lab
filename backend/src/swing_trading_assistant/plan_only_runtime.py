@@ -27,6 +27,11 @@ from swing_trading_assistant.event_context_repository import (
     EventContextPlanner,
     PostgresEventContextRepository,
 )
+from swing_trading_assistant.history_backfill import (
+    HistoryBackfillConfig,
+    HistoryBackfillRunner,
+    PostgresHistoryBackfillRepository,
+)
 from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
 from swing_trading_assistant.paper_universe import (
     PAPER_RESEARCH_UNIVERSE_SIZE,
@@ -420,7 +425,9 @@ class ChampionPlanOnlyRunner:
         shadow_coordinator: ShadowCloseCoordinator | None = None,
         cancellation_study: CancellationStudyPlanner | None = None,
         event_context: EventContextPlanner | None = None,
+        history_backfill: HistoryBackfillRunner | None = None,
     ) -> None:
+        self._history_backfill = history_backfill
         self._settings = settings
         self._inputs = inputs
         self._massive_builder = massive_builder
@@ -515,6 +522,7 @@ class ChampionPlanOnlyRunner:
                     nomination_coverage_complete=coverage_complete,
                 )
                 self._collect_event_context(signal_session, release)
+                self._run_history_backfill(alpaca, None, now)
                 return PlanOnlyCycleResult(
                     already_processed=True, nomination_coverage_complete=coverage_complete,
                 )
@@ -531,6 +539,7 @@ class ChampionPlanOnlyRunner:
                     ))
                     self._cadence.record_success(signal_session, now, release=release)
                     self._collect_event_context(signal_session, release)
+                    self._run_history_backfill(alpaca, None, now)
                     return PlanOnlyCycleResult(already_processed=True)
             massive = self._massive_builder(
                 self._settings.massive_api_key, self._settings.massive_base_url
@@ -725,6 +734,7 @@ class ChampionPlanOnlyRunner:
                 signal_session, now, release=release,
                 nomination_coverage_complete=coverage_complete,
             )
+            self._run_history_backfill(alpaca, massive, now)
             return PlanOnlyCycleResult(
                 nomination_coverage_complete=coverage_complete,
                 evaluated=evaluated,
@@ -756,6 +766,17 @@ class ChampionPlanOnlyRunner:
                     finally:
                         if self._event_context is not None:
                             self._event_context.close()
+
+    def _run_history_backfill(self, alpaca: ReadOnlyCalendarSource | None,
+                              massive: ClosableDailyBarsSource | None, now: datetime) -> None:
+        # Runs only after durable planner SUCCESS; bounded and never raises.
+        if self._history_backfill is not None and alpaca is not None:
+            self._history_backfill.run(
+                calendar_source=alpaca, massive=massive, now=now,
+                extra_symbols=self._inputs.symbols,
+                massive_builder=lambda: self._massive_builder(
+                    self._settings.massive_api_key or "", self._settings.massive_base_url),
+            )
 
     def _collect_event_context(self, signal_session: date, release: StrategyRelease) -> None:
         if self._event_context is not None and self._settings.event_context_enabled:
@@ -809,6 +830,7 @@ class DefaultWorkerRuntimeFactory:
         self._massive_builder = massive_builder
         self._alpaca_builder = alpaca_builder
         self._repository_builder = repository_builder or _postgres_repository
+        self._default_repository = repository_builder is None
         self._workflow_builder = workflow_builder
         self._authority_builder = authority_builder or _postgres_strategy_authority
         self._cadence = cadence or ProcessLocalPlanOnlyCadence()
@@ -854,6 +876,13 @@ class DefaultWorkerRuntimeFactory:
                 if settings.cancellation_study_enabled else None
             ),
             event_context=event_context,
+            history_backfill=(
+                HistoryBackfillRunner(
+                    repository_factory=lambda: PostgresHistoryBackfillRepository(
+                        build_session_factory(settings)),
+                    config=HistoryBackfillConfig.from_env(self._env),
+                ) if self._default_repository else None
+            ),
         )
 
     def create_paper(
