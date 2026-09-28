@@ -32,6 +32,9 @@ CASES = [
      "EXECUTION_DIAGNOSTIC_REPLAY", True),
     (V5, ("EARLY_DIAGNOSTIC_REPLAY_NON_PROMOTABLE", "INSUFFICIENT_HOLDOUT_TRADES"),
      "EARLY_DIAGNOSTIC_REPLAY", True),
+    # Exit-policy (conditional-hold) Challenger: replay cannot score it; Shadow can.
+    (V5, (*PROD_V5, "CONDITIONAL_EXIT_RESEARCH_ONLY_INTRADAY_EVENT_VALIDATION_REQUIRED"),
+     "BOUNDED_RESEARCH_REPLAY", True),
     # Mode mismatch, performance failure, no mode code, unknown evaluator: rejected.
     (V5, PROD_V5, "EXECUTION_DIAGNOSTIC_REPLAY", False),
     (V5, (*PROD_V5, "NEGATIVE_HOLDOUT_EXPECTANCY"), "BOUNDED_RESEARCH_REPLAY", False),
@@ -46,9 +49,9 @@ def test_nominable_reason_policy(evaluator, codes, mode, expected):
     assert shadow_nominable_reasons(evaluator, codes, mode) is expected
 
 
-def _nomination(codes, mode, evaluator=V5):
+def _nomination(codes, mode, evaluator=V5, challenger=None):
     base = BASELINE_RELEASE.parameters
-    challenger = replace(base, pullback_depth_min=Decimal("0.02"))
+    challenger = challenger or replace(base, pullback_depth_min=Decimal("0.02"))
     return ShadowNomination(
         hypothesis_id=uuid4(),
         source_trial_id=uuid4(),
@@ -86,6 +89,16 @@ def _nomination(codes, mode, evaluator=V5):
 def test_prod_shaped_v5_trial_freezes_a_shadow_program():
     program = nominate_shadow_program(_nomination(PROD_V5, "BOUNDED_RESEARCH_REPLAY"))
     assert program.source_trial_id is not None
+
+
+def test_exit_policy_challenger_is_nominated_for_prospective_scoring():
+    challenger = replace(BASELINE_RELEASE.parameters, exit_policy="conditional-hold-v1")
+    codes = (*PROD_V5, "CONDITIONAL_EXIT_RESEARCH_ONLY_INTRADAY_EVENT_VALIDATION_REQUIRED")
+    program = nominate_shadow_program(
+        _nomination(codes, "BOUNDED_RESEARCH_REPLAY", challenger=challenger)
+    )
+    assert program.challenger_parameter_hash == challenger.parameter_hash
+    assert program.challenger_parameters["exit_policy"] == "conditional-hold-v1"
 
 
 def test_quality_failure_is_never_nominated():

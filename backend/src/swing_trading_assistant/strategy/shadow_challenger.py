@@ -51,19 +51,20 @@ from swing_trading_assistant.portfolio_policy import (
     PortfolioPolicyEvidence,
 )
 from swing_trading_assistant.strategy.champion_v1.models import TrendPullbackParameters
+from swing_trading_assistant.strategy.paper_autopilot import (
+    ShadowComparison,
+    maximum_drawdown_fraction,
+    shadow_rejection_reasons,
+)
 
 SHADOW_SCHEMA_VERSION = "prospective-shadow-challenger-v1"
-SHADOW_EVALUATOR_VERSION = "trend-pullback-prospective-shadow-v2"
+SHADOW_EVALUATOR_VERSION = "trend-pullback-prospective-shadow-v3"
 SHADOW_NAMESPACE = uuid.UUID("ea762b3d-dc18-4f36-beb8-ab8505e6d2bb")
 MAX_OBSERVATION_GAP = timedelta(minutes=6)
 MAX_CHECKPOINT_AGE = timedelta(minutes=10)
 MINIMUM_CHALLENGER_TRADES = 12
 MINIMUM_CHALLENGER_EXIT_SESSIONS = 5
 FIXED_HOLDOUT_SESSIONS = 15
-MINIMUM_PROFIT_FACTOR = Decimal("1.05")
-MINIMUM_ACTIVITY_IMPROVEMENT = Decimal("0.10")
-MAXIMUM_DRAWDOWN_R = Decimal("4.00")
-MAXIMUM_DRAWDOWN_NONINFERIORITY_R = Decimal("1.00")
 RESEARCH_STARTING_CAPITAL = Decimal("100000")
 PRODUCTION_RISK_ENVELOPE = {
     "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
@@ -305,13 +306,22 @@ _NON_PROMOTABLE_REPLAY_MODES = {
 }
 
 
+# Daily replay cannot score conditional-hold exits (intraday event facts);
+# prospective Shadow runs the Challenger's own exit policy, so these trials
+# are nominated for prospective scoring instead of being dead-ended.
+PROSPECTIVE_VALIDATION_CODES = frozenset(
+    {"CONDITIONAL_EXIT_RESEARCH_ONLY_INTRADAY_EVENT_VALIDATION_REQUIRED"}
+)
+
+
 def shadow_nominable_reasons(
     evaluator_version: str, reason_codes: tuple[str, ...], evidence_mode: object
 ) -> bool:
     """A trial may seed Shadow only when evidence volume, not quality, blocked it.
 
-    Allowed blockers: INSUFFICIENT_* sample/coverage codes and the one
-    non-promotable diagnostic/research replay code matching its evidence mode.
+    Allowed blockers: INSUFFICIENT_* sample/coverage codes, the one
+    non-promotable diagnostic/research replay code matching its evidence mode,
+    and exit-policy codes that only prospective Shadow can validate.
     Any performance or integrity failure (anything else) keeps it out of Shadow.
     """
     if evaluator_version not in SHADOW_NOMINATION_EVALUATORS or not reason_codes:
@@ -321,7 +331,9 @@ def shadow_nominable_reasons(
     if len(modes) != 1 or modes[0] != evidence_mode:
         return False
     return all(
-        code.startswith("INSUFFICIENT_") or code in _NON_PROMOTABLE_REPLAY_MODES
+        code.startswith("INSUFFICIENT_")
+        or code in _NON_PROMOTABLE_REPLAY_MODES
+        or code in PROSPECTIVE_VALIDATION_CODES
         for code in reason_codes
     )
 
@@ -1863,38 +1875,28 @@ def assess_shadow_promotion(
     if context.circuit_breaker_open:
         promotion_blocked.append("SHADOW_PROMOTION_BLOCKED_BY_CIRCUIT_BREAKER")
 
+    # Paper autopilot envelope (docs/18 T5): >= 12 trades (above), average R
+    # not below Base over the same window, drawdown not worse by > 2pp.
     challenger_average = challenger["average_r"]
-    if challenger_average is not None and Decimal(str(challenger_average)) <= 0:
-        rejected.append("SHADOW_CHALLENGER_AVERAGE_R_NOT_POSITIVE")
-    challenger_pf = challenger["profit_factor"]
-    if challenger_pf is not None and Decimal(str(challenger_pf)) < MINIMUM_PROFIT_FACTOR:
-        rejected.append("SHADOW_CHALLENGER_PROFIT_FACTOR_TOO_LOW")
-    if challenger_pf is None and not bool(challenger["profit_factor_unbounded"]):
-        # A fully observed window with no gains or losses cannot become a valid
-        # sample by waiting longer. Missing evidence still takes precedence below.
-        (rejected if session_window_complete else incomplete).append(
-            "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE"
+    base_average = base["average_r"]
+    envelope = shadow_rejection_reasons(
+        ShadowComparison(
+            challenger_trades=challenger_trades,
+            challenger_average_r=(
+                None if challenger_average is None else Decimal(str(challenger_average))
+            ),
+            base_average_r=None if base_average is None else Decimal(str(base_average)),
+            challenger_drawdown=Decimal(str(challenger["portfolio_drawdown_fraction"])),
+            base_drawdown=Decimal(str(base["portfolio_drawdown_fraction"])),
         )
-    challenger_dd = Decimal(str(challenger["portfolio_drawdown_r"]))
-    base_dd = Decimal(str(base["portfolio_drawdown_r"]))
-    if challenger_dd > MAXIMUM_DRAWDOWN_R:
-        rejected.append("SHADOW_CHALLENGER_DRAWDOWN_LIMIT_BREACHED")
-    if challenger_dd > base_dd + MAXIMUM_DRAWDOWN_NONINFERIORITY_R:
-        rejected.append("SHADOW_CHALLENGER_DRAWDOWN_DEGRADED")
-    base_return = base["portfolio_return"]
-    challenger_return = challenger["portfolio_return"]
-    if (
-        base_return is not None
-        and challenger_return is not None
-        and Decimal(str(challenger_return)) < Decimal(str(base_return))
-    ):
-        rejected.append("SHADOW_CHALLENGER_RETURN_DEGRADED")
-    base_trades = _integer_metric(base, "trades")
-    required_activity = base_trades + max(
-        1, int((Decimal(base_trades) * MINIMUM_ACTIVITY_IMPROVEMENT).to_integral_value())
     )
-    if challenger_trades < required_activity:
-        rejected.append("SHADOW_CHALLENGER_ACTIVITY_NOT_IMPROVED")
+    for reason in envelope:
+        if reason == "SHADOW_CHALLENGER_TRADES_INSUFFICIENT":
+            continue  # Classified above (incomplete until the window completes).
+        if reason == "SHADOW_CHALLENGER_AVERAGE_R_UNAVAILABLE":
+            (rejected if session_window_complete else incomplete).append(reason)
+        else:
+            rejected.append(reason)
 
     if incomplete:
         status = "INCOMPLETE"
@@ -1962,6 +1964,10 @@ def _cohort_metrics(
         str(PRODUCTION_RISK_ENVELOPE["per_trade_risk_fraction"])
     )
     portfolio_drawdown = shadow_portfolio_drawdown_r(equity_curve, risk_unit=risk_unit)
+    drawdown_fraction = (
+        maximum_drawdown_fraction(point.equity for point in equity_curve)
+        if equity_curve else Decimal("0")
+    )
     portfolio_return = (
         None
         if len(equity_curve) < 2
@@ -1975,6 +1981,7 @@ def _cohort_metrics(
         "profit_factor_unbounded": bool(wins > 0 and losses == 0),
         "maximum_trade_drawdown_r": str(maximum_trade_drawdown),
         "portfolio_drawdown_r": str(portfolio_drawdown),
+        "portfolio_drawdown_fraction": str(drawdown_fraction),
         "portfolio_return": None if portfolio_return is None else str(portfolio_return),
         "portfolio_risk_unit": str(risk_unit),
         "equity_curve_hash": _hash(tuple(asdict(point) for point in equity_curve)),

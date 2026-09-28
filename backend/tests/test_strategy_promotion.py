@@ -146,6 +146,14 @@ def test_shadow_activation_rejects_changed_identity_before_any_write(invalid: st
         )
 
 
+def _patch_autopilot_reads(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Mocked sessions have no account/calendar facts: no freeze, no cooldown."""
+    monkeypatch.setattr(strategy_promotion, "_account_drawdown", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        strategy_promotion, "_sessions_since_last_promotion", lambda *_a, **_k: None
+    )
+
+
 @pytest.mark.parametrize("safe", [False, True])
 def test_governor_routes_independent_shadow_evidence_through_current_safety_gate(
     monkeypatch: pytest.MonkeyPatch, safe: bool,
@@ -156,6 +164,7 @@ def test_governor_routes_independent_shadow_evidence_through_current_safety_gate
     shadow = _verified_shadow()
     source.qualified_for_promotion.return_value = shadow
     active = {"action": "BASELINE", "version": "1.3.0"}
+    _patch_autopilot_reads(monkeypatch)
     monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
     monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
     monkeypatch.setattr(
@@ -510,6 +519,11 @@ def test_insufficient_promoted_sample_does_not_deadlock_qualified_challenger(
         "trial_id": "active-trial",
         "trial_hash": "a" * 64,
     }
+    _patch_autopilot_reads(monkeypatch)
+    monkeypatch.setattr(
+        strategy_promotion, "_apply_autopilot_rollback",
+        lambda _session, *, active, assessment, now: assessment,
+    )
     assessment = RuntimeAssessment(
         status="INSUFFICIENT",
         reason_codes=("PROMOTED_RUNTIME_SAMPLE_INSUFFICIENT",),

@@ -21,6 +21,7 @@ from swing_trading_assistant.paper_performance import (
     PaperPerformanceFill,
     calculate_closed_paper_trade,
 )
+from swing_trading_assistant.strategy import paper_autopilot
 from swing_trading_assistant.strategy.champion_v1.identity import CODE_HASH, STRATEGY_ID
 from swing_trading_assistant.strategy.champion_v1.models import (
     PARAMETER_SCHEMA_VERSION,
@@ -208,11 +209,30 @@ class PostgresPaperStrategyGovernor:
             _validate_active_identity(active)
 
             if active["action"] == "FROZEN":
+                if paper_autopilot.HARD_FREEZE_REASON in (active.get("reason_codes") or ()):
+                    # Account-level hard freeze never auto-unfreezes (owner action).
+                    return StrategyActivationCycleResult(
+                        "FROZEN_HOLD",
+                        (paper_autopilot.HARD_FREEZE_REASON,),
+                        action="FROZEN",
+                        strategy_version=str(active["version"]),
+                    )
                 return _rollback_if_safe(session, active=active, now=occurred_at)
+            account_drawdown = _account_drawdown(session, since=None)
+            if paper_autopilot.hard_freeze_required(account_drawdown):
+                return _freeze(
+                    session, active=active, now=occurred_at,
+                    reason_codes=(paper_autopilot.HARD_FREEZE_REASON,),
+                    identity_suffix=f"hard-freeze:{active['activation_event_id']}",
+                    assessment_status="ACCOUNT_DRAWDOWN",
+                )
 
             assessment: RuntimeAssessment | None = None
             if active["action"] in {"PROMOTED", "EXPERIMENTAL"}:
                 assessment = _assess_promoted_release(session, active=active, now=occurred_at)
+                assessment = _apply_autopilot_rollback(
+                    session, active=active, assessment=assessment, now=occurred_at
+                )
                 _persist_assessment(session, active=active, assessment=assessment, now=occurred_at)
                 if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
                     _retire_unsubmitted_plans(
@@ -263,6 +283,17 @@ class PostgresPaperStrategyGovernor:
                 return StrategyActivationCycleResult(
                     "IDLE",
                     reasons,
+                    strategy_version=str(active["version"]),
+                    assessment_status=(assessment.status if assessment else None),
+                )
+            # One promotion at a time: >= 10 closed sessions since the last one.
+            cooldown = paper_autopilot.promotion_cooldown_reasons(
+                _sessions_since_last_promotion(session, now=occurred_at)
+            )
+            if cooldown:
+                return StrategyActivationCycleResult(
+                    "DEFERRED",
+                    cooldown,
                     strategy_version=str(active["version"]),
                     assessment_status=(assessment.status if assessment else None),
                 )
@@ -320,6 +351,7 @@ def _latest_activation(session: Session) -> dict[str, Any] | None:
                        activation.prior_strategy_version_id,
                        activation.trial_id, activation.paper_authority,
                        activation.live_authority, activation.occurred_at,
+                       activation.reason_codes,
                        strategy.strategy_id, strategy.version,
                        strategy.parameter_hash, strategy.code_hash,
                        parameters.schema_version, parameters.family,
@@ -388,8 +420,11 @@ def _next_qualified_challenger(
                 FROM strategy_trials trial
                 JOIN strategy_hypotheses hypothesis
                   ON hypothesis.id = trial.hypothesis_id
-                WHERE trial.status = 'QUALIFIED'
-                  AND trial.promotable = true
+                WHERE (
+                    (trial.status = 'QUALIFIED' AND trial.promotable = true)
+                    OR (trial.status = 'INCOMPLETE' AND trial.promotable = false
+                        AND trial.reason_codes = CAST(:replay_only_gap AS jsonb))
+                  )
                   AND trial.complete = true
                   AND trial.evaluator_version = :evaluator_version
                   AND hypothesis.complete = true
@@ -438,6 +473,7 @@ def _next_qualified_challenger(
                 "strategy_version": active["version"],
                 "parameter_hash": active["parameter_hash"],
                 "evaluator_version": EVALUATOR_VERSION,
+                "replay_only_gap": _json([paper_autopilot.REPLAY_ONLY_GAP]),
             },
         )
         .mappings()
@@ -470,6 +506,8 @@ def _promote(
     ):
         raise RuntimeError("Qualified Challenger evidence is incomplete.")
     evidence_mode = governance.get("evidence_mode")
+    # Paper autopilot envelope: bounded research replay that passed every replay gate.
+    envelope = challenger["status"] != "QUALIFIED"
     comparison = governance.get("challenger_paper_shadow_comparison")
     calibration = governance.get("current_champion_calibration")
     parameters = TrendPullbackParameters.from_mapping(proposed)
@@ -513,12 +551,17 @@ def _promote(
         or metrics.get("evaluator_version") != EVALUATOR_VERSION
         or metrics.get("base_parameter_hash") != active["parameter_hash"]
         or metrics.get("challenger_parameter_hash") != parameters.parameter_hash
-        or decision.get("status") != "QUALIFIED"
-        or decision.get("promotable") is not True
-        or decision.get("reason_codes") != []
+        or not paper_autopilot.replay_qualified(
+            str(decision.get("status")), tuple(decision.get("reason_codes") or ())
+        )
+        or decision.get("promotable") is not (not envelope)
         or governance.get("schema_version") != TRIAL_GOVERNANCE_SCHEMA_VERSION
         or governance.get("family") != "trend_pullback_v1"
-        or not _promotion_evidence_mode_is_valid(evidence_mode)
+        or not (
+            evidence_mode == paper_autopilot.REPLAY_ONLY_MODE
+            if envelope
+            else _promotion_evidence_mode_is_valid(evidence_mode)
+        )
         or (
             evidence_mode == "ELAPSED_EVIDENCE"
             and not _current_champion_calibration_is_valid(calibration)
@@ -531,8 +574,8 @@ def _promote(
         or governance.get("paper_authority") is not False
         or governance.get("live_authority") is not False
         or not _optional_challenger_comparison_is_valid(comparison)
-        or challenger["status"] != "QUALIFIED"
-        or challenger["promotable"] is not True
+        or challenger["status"] != ("INCOMPLETE" if envelope else "QUALIFIED")
+        or challenger["promotable"] is not (not envelope)
         or challenger["complete"] is not True
         or challenger["hypothesis_complete"] is not True
         or challenger["hypothesis_executable"] is not False
@@ -546,7 +589,10 @@ def _promote(
         hypothesis_id=challenger["hypothesis_id"],
         source_trial_id=challenger["trial_id"],
         evidence_hash=str(challenger["trial_hash"]),
-        reason_code="DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED",
+        reason_code=(
+            "PAPER_AUTOPILOT_REPLAY_QUALIFIED" if envelope
+            else "DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED"
+        ),
         now=now,
         assessment=assessment,
     )
@@ -1423,4 +1469,162 @@ def _current_champion_calibration_is_valid(value: object) -> bool:
         and value.get("matched_horizon_sessions") == 10
         and _comparison_returns_are_valid(value, require_positive=False)
         and _is_digest(value.get("evidence_hash"))
+    )
+
+
+def _account_drawdown(session: Session, *, since: datetime | None) -> Decimal | None:
+    """Paper account peak-to-latest drawdown from complete broker observations.
+
+    `since=None` measures from the all-time Paper peak (hard freeze); otherwise
+    the maximum peak-to-trough drawdown observed since `since` (rollback).
+    """
+    row = session.execute(
+        text(
+            """
+            WITH series AS (
+              SELECT observation.equity,
+                     max(observation.equity) OVER (
+                       ORDER BY observation.broker_observed_at, observation.id
+                     ) AS running_peak,
+                     row_number() OVER (
+                       ORDER BY observation.broker_observed_at DESC, observation.id DESC
+                     ) AS recency
+              FROM paper_account_observations observation
+              JOIN portfolios portfolio ON portfolio.id = observation.portfolio_id
+              WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
+                AND observation.broker = 'ALPACA_PAPER'
+                AND observation.is_complete = true
+                AND observation.equity > 0
+                AND (CAST(:since AS timestamptz) IS NULL
+                     OR observation.broker_observed_at >= CAST(:since AS timestamptz))
+            )
+            SELECT
+              (SELECT (running_peak - equity) / running_peak FROM series
+               WHERE recency = 1) AS latest_drawdown,
+              (SELECT max((running_peak - equity) / running_peak) FROM series)
+                AS maximum_drawdown
+            """
+        ),
+        {"since": since},
+    ).mappings().one()
+    value = row["latest_drawdown"] if since is None else row["maximum_drawdown"]
+    return None if value is None else Decimal(str(value))
+
+
+def _sessions_since_last_promotion(session: Session, *, now: datetime) -> int | None:
+    return cast_optional_int(
+        session.execute(
+            text(
+                """
+                WITH last_promotion AS (
+                  SELECT max(occurred_at) AS occurred_at
+                  FROM paper_strategy_activation_events
+                  WHERE action IN ('PROMOTED', 'EXPERIMENTAL')
+                )
+                SELECT CASE WHEN last_promotion.occurred_at IS NULL THEN NULL ELSE (
+                  SELECT count(*) FROM market_sessions market
+                  WHERE market.close_at > last_promotion.occurred_at
+                    AND market.close_at <= :now
+                ) END
+                FROM last_promotion
+                """
+            ),
+            {"now": now},
+        ).scalar_one()
+    )
+
+
+def cast_optional_int(value: object) -> int | None:
+    return None if value is None else int(str(value))
+
+
+def _apply_autopilot_rollback(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    assessment: RuntimeAssessment,
+    now: datetime,
+) -> RuntimeAssessment:
+    """Add the envelope rollback rules (docs/18 T5) on top of the runtime gates."""
+    if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
+        return assessment
+    base_average: Decimal | None = None
+    if active["prior_strategy_version_id"] is not None:
+        base = _assess_promoted_release(
+            session,
+            active={
+                "activation_event_id": active["activation_event_id"],
+                "strategy_version_id": active["prior_strategy_version_id"],
+                "occurred_at": active["occurred_at"],
+            },
+            now=now,
+        )
+        raw = base.metrics.get("average_realized_r")
+        base_average = None if raw is None else Decimal(str(raw))
+    raw_average = assessment.metrics.get("average_realized_r")
+    closed = assessment.metrics.get("closed_trades")
+    reasons = paper_autopilot.rollback_reasons(
+        closed_trades=closed if isinstance(closed, int) else 0,
+        average_r=None if raw_average is None else Decimal(str(raw_average)),
+        base_average_r=base_average,
+        equity_drawdown_since_promotion=_account_drawdown(
+            session, since=active["occurred_at"]
+        ),
+    )
+    metrics = {
+        **assessment.metrics,
+        "autopilot_policy_version": paper_autopilot.AUTOPILOT_POLICY_VERSION,
+        "base_average_realized_r": None if base_average is None else str(base_average),
+    }
+    if not reasons:
+        return replace(assessment, metrics=metrics)
+    return replace(
+        assessment,
+        status="DEGRADED",
+        reason_codes=reasons,
+        evidence_hash=_hash_json(
+            {"runtime": assessment.evidence_hash, "autopilot": list(reasons), "metrics": metrics}
+        ),
+        metrics=metrics,
+    )
+
+
+def _freeze(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    now: datetime,
+    reason_codes: tuple[str, ...],
+    identity_suffix: str,
+    assessment_status: str,
+) -> StrategyActivationCycleResult:
+    """Stop new entries: retire unsubmitted plans and append FROZEN (IMMEDIATE mail).
+
+    Open positions keep their broker GTC stops and exit lifecycle.
+    """
+    _retire_unsubmitted_plans(
+        session,
+        strategy_version_id=active["strategy_version_id"],
+        action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_FREEZE",
+        reason_codes=reason_codes,
+        now=now,
+    )
+    _append_activation(
+        session,
+        strategy_version_id=active["strategy_version_id"],
+        prior_strategy_version_id=active["prior_strategy_version_id"],
+        trial_id=active["trial_id"],
+        action="FROZEN",
+        reason_codes=reason_codes,
+        paper_authority=False,
+        now=now,
+        identity_suffix=identity_suffix,
+    )
+    return StrategyActivationCycleResult(
+        "COMPLETE",
+        reason_codes,
+        action="FROZEN",
+        strategy_version=str(active["version"]),
+        trial_hash=_optional_string(active["trial_hash"]),
+        assessment_status=assessment_status,
     )

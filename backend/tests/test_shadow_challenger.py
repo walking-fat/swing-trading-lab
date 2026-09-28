@@ -655,20 +655,25 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
     assert mature_insufficient.complete
     assert "SHADOW_CHALLENGER_TRADES_INSUFFICIENT" in mature_insufficient.reason_codes
 
-    return_degraded = assess_shadow_promotion(
+    # Envelope: portfolio return alone no longer rejects; average R below Base does.
+    weaker_outcomes = (
+        *_outcomes(ShadowCohort.BASE, 10, "0.8"),
+        *_outcomes(ShadowCohort.CHALLENGER, 12, "0.6"),
+    )
+    below_base = assess_shadow_promotion(
         program=_program(),
-        outcomes=outcomes,
+        outcomes=weaker_outcomes,
         context=replace(
             context,
-            base_equity_curve=_equity_curve(ShadowCohort.BASE, ending_equity="101000"),
-            challenger_equity_curve=_equity_curve(
-                ShadowCohort.CHALLENGER, ending_equity="100100"
-            ),
+            expected_base_plan_ids=tuple(item.plan_id for item in weaker_outcomes[:10]),
+            expected_challenger_plan_ids=tuple(item.plan_id for item in weaker_outcomes[10:]),
+            expected_outcome_plan_ids=tuple(item.plan_id for item in weaker_outcomes),
+            terminal_plan_ids=tuple(item.plan_id for item in weaker_outcomes),
         ),
         now=NOW,
     )
-    assert return_degraded.status == "REJECTED"
-    assert "SHADOW_CHALLENGER_RETURN_DEGRADED" in return_degraded.reason_codes
+    assert below_base.status == "REJECTED"
+    assert below_base.reason_codes == ("SHADOW_CHALLENGER_AVERAGE_R_BELOW_BASE",)
 
     synchronized_times = (
         _program().frozen_at,
@@ -712,8 +717,9 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
     assert stressed.status == "REJECTED"
     # 6,000 USD drawdown / (100,000 * 0.5% per-trade risk) = 12R.
     assert stressed.metrics["challenger"]["portfolio_drawdown_r"] == "12"
-    assert "SHADOW_CHALLENGER_DRAWDOWN_LIMIT_BREACHED" in stressed.reason_codes
-    assert "SHADOW_CHALLENGER_DRAWDOWN_DEGRADED" in stressed.reason_codes
+    # 103,000 -> 97,000 is a 5.8% drawdown vs a flat Base: worse by > 2pp.
+    assert stressed.metrics["challenger"]["portfolio_drawdown_fraction"].startswith("0.0582")
+    assert stressed.reason_codes == ("SHADOW_CHALLENGER_DRAWDOWN_DEGRADED",)
 
 
 def test_missing_or_ambiguous_prospective_evidence_is_incomplete() -> None:
@@ -808,7 +814,7 @@ def test_complete_zero_trade_window_rejects_and_can_end_generation(
     assert result.status == "REJECTED"
     assert result.complete and not result.promotable
     assert "SHADOW_CHALLENGER_TRADES_INSUFFICIENT" in result.reason_codes
-    assert "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE" in result.reason_codes
+    assert "SHADOW_CHALLENGER_AVERAGE_R_UNAVAILABLE" in result.reason_codes
 
 
 @pytest.mark.parametrize("sessions", (1, 10))
@@ -881,7 +887,7 @@ def test_switch_safety_blocks_promotion_but_not_completed_rejected_generation(
     assert not result.promotable
 
 
-def test_complete_all_breakeven_window_rejects_undefined_profit_factor() -> None:
+def test_complete_all_breakeven_window_without_base_rejects_non_positive_r() -> None:
     context = _zero_trade_promotion_context()
     outcomes = _outcomes(ShadowCohort.CHALLENGER, 12, "0")
     context = replace(
@@ -894,7 +900,7 @@ def test_complete_all_breakeven_window_rejects_undefined_profit_factor() -> None
         program=_program(), outcomes=outcomes, context=context, now=NOW + timedelta(days=30)
     )
     assert result.status == "REJECTED" and result.complete
-    assert "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE" in result.reason_codes
+    assert "SHADOW_CHALLENGER_AVERAGE_R_NOT_POSITIVE" in result.reason_codes
 
 
 def test_shadow_program_and_plan_cannot_receive_execution_authority() -> None:

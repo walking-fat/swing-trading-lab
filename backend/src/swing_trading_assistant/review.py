@@ -37,6 +37,8 @@ _RUNTIME_METRIC_FIELDS = (
     "maximum_consecutive_losses",
     "incomplete_executed_trades",
 )
+# Optional Paper autopilot rollback context (strategy/paper_autopilot.py).
+_AUTOPILOT_METRIC_FIELDS = ("autopilot_policy_version", "base_average_realized_r")
 _MAX_REASON_CODES = 12
 _MAX_REASON_CODE_LENGTH = 128
 _SUPPRESSED_RECOMMENDATION_SUMMARY = (
@@ -226,10 +228,13 @@ def _runtime_assessment(row: Mapping[str, Any]) -> dict[str, object]:
     if assessment_paper_authority != expected_paper_authority:
         raise StrategyReviewError("Strategy runtime assessment authority is inconsistent.")
     metrics = row.get("assessment_metrics")
-    if not isinstance(metrics, dict) or set(metrics) != set(_RUNTIME_METRIC_FIELDS):
+    if not isinstance(metrics, dict) or set(metrics) not in (
+        set(_RUNTIME_METRIC_FIELDS),
+        set(_RUNTIME_METRIC_FIELDS) | set(_AUTOPILOT_METRIC_FIELDS),
+    ):
         raise StrategyReviewError("Strategy runtime metrics are unavailable.")
     bounded_metrics: dict[str, object] = {}
-    for field in _RUNTIME_METRIC_FIELDS:
+    for field in (*_RUNTIME_METRIC_FIELDS, *_AUTOPILOT_METRIC_FIELDS):
         if field in metrics:
             bounded_metrics[field] = _metric_value(field, metrics[field])
     reasons, reasons_truncated = _bounded_reason_codes(
@@ -341,7 +346,7 @@ def _nonnegative_integer(row: Mapping[str, Any], key: str) -> int:
 
 
 def _metric_value(field: str, value: object) -> object:
-    if field == "policy_version":
+    if field in {"policy_version", "autopilot_policy_version"}:
         if isinstance(value, str) and 0 < len(value) <= 64:
             return value
         raise StrategyReviewError("Strategy runtime policy version is invalid.")
@@ -354,7 +359,7 @@ def _metric_value(field: str, value: object) -> object:
         if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
             return value
         raise StrategyReviewError("Strategy runtime count metric is invalid.")
-    if value is None and field == "average_realized_r":
+    if value is None and field in {"average_realized_r", "base_average_realized_r"}:
         return value
     if isinstance(value, str) and 0 < len(value) <= 64:
         try:

@@ -310,7 +310,7 @@ def test_shadow_generation_is_base_locked_and_retries_only_after_terminal() -> N
             assert repository.nominate_program(nomination(source_ids[loser_index])) is None
         else:
             assert "SHADOW_CHALLENGER_TRADES_INSUFFICIENT" in assessment.reason_codes
-            assert "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE" in assessment.reason_codes
+            assert "SHADOW_CHALLENGER_AVERAGE_R_UNAVAILABLE" in assessment.reason_codes
     assert repository.nominate_program(nomination(source_ids[loser_index])) is not None
     engine.dispose()
 
