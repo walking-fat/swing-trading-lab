@@ -270,6 +270,12 @@ SELECT plan.id AS trade_plan_id, plan.state AS plan_state,
        authority.action AS authority_action,
        authority.strategy_version_id AS authority_strategy_version_id,
        authority.paper_authority, authority.live_authority,
+       authority.prior_strategy_version_id AS authority_prior_strategy_version_id,
+       authority.occurred_at AS authority_occurred_at,
+       authority.idempotency_key AS authority_idempotency_key,
+       authority.target_version AS authority_target_version,
+       authority.target_parameter_hash AS authority_target_parameter_hash,
+       authority.contract_provenance AS authority_contract_provenance,
        instrument.id AS instrument_id, instrument.symbol,
        instrument.asset_type, instrument.currency, instrument.is_active,
        portfolio.id AS portfolio_id, portfolio.portfolio_key,
@@ -290,8 +296,15 @@ JOIN strategy_parameter_sets parameters
   ON parameters.strategy_version_id = strategy.id
 JOIN LATERAL (
   SELECT activation.action, activation.strategy_version_id,
-         activation.paper_authority, activation.live_authority
+         activation.paper_authority, activation.live_authority,
+         activation.prior_strategy_version_id, activation.occurred_at, activation.idempotency_key,
+         target.version AS target_version, target.parameter_hash AS target_parameter_hash,
+         (SELECT audit.event_data FROM audit_events audit
+          WHERE audit.entity_id=activation.id
+            AND audit.action='CONDITIONAL_HOLD_RESEARCH_AUTHORIZED'
+          ORDER BY audit.occurred_at DESC,audit.id DESC LIMIT 1) AS contract_provenance
   FROM paper_strategy_activation_events activation
+  JOIN strategy_versions target ON target.id=activation.strategy_version_id
   ORDER BY activation.occurred_at DESC, activation.id DESC
   LIMIT 1
 ) authority ON true
@@ -2473,6 +2486,56 @@ def _plan_identity_is_verified(
     )
 
 
+def _preserved_mixed_contract_authority(row: Mapping[Any, Any]) -> bool:
+    """Only pre-cutover shallow plans retain entry authority under this exact transition."""
+    from dataclasses import replace
+
+    from swing_trading_assistant.strategy import promotion
+    from swing_trading_assistant.strategy.conditional_hold_activation import VERSION
+
+    provenance = row.get("authority_contract_provenance")
+    if not isinstance(provenance, dict):
+        return False
+    expected_parameters = replace(promotion.RESEARCH_PARAMETERS, exit_policy="conditional-hold-v1")
+    request = dict(provenance)
+    request_hash = request.pop("request_hash", None)
+    if request.pop("status", None) != "COMPLETE":
+        return False
+    # Request was hashed before the authorization event granted Paper authority.
+    if request.get("paper_authority") is not True:
+        return False
+    request["paper_authority"] = False
+    published_at = row.get("published_at")
+    activated_at = row.get("authority_occurred_at")
+    return bool(
+        isinstance(request_hash, str)
+        and _valid_hash(request_hash)
+        and promotion._hash_json(request) == request_hash
+        and row.get("authority_idempotency_key") == "paper-strategy-experimental:" + request_hash
+        and row.get("authority_action") == "EXPERIMENTAL"
+        and row.get("paper_authority") is True
+        and row.get("live_authority") is False
+        and row.get("strategy_version_id") == row.get("authority_prior_strategy_version_id")
+        and row.get("strategy_version") == promotion.RESEARCH_VERSION
+        and row.get("parameter_hash") == promotion.RESEARCH_PARAMETERS.parameter_hash
+        and row.get("authority_target_version") == VERSION
+        and row.get("authority_target_parameter_hash") == expected_parameters.parameter_hash
+        and request.get("transition_contract") == "paper-exit-policy-only-mixed-v1"
+        and request.get("existing_contracts") == "PRESERVE_IMMUTABLE"
+        and request.get("base_strategy_version") == promotion.RESEARCH_VERSION
+        and request.get("base_parameter_hash") == promotion.RESEARCH_PARAMETERS.parameter_hash
+        and request.get("target_strategy_version") == VERSION
+        and request.get("target_parameter_hash") == expected_parameters.parameter_hash
+        and request.get("parameters") == expected_parameters.as_json_value()
+        and request.get("live_authority") is False
+        and isinstance(published_at, datetime)
+        and isinstance(activated_at, datetime)
+        and published_at.tzinfo is not None
+        and activated_at.tzinfo is not None
+        and published_at <= activated_at
+    )
+
+
 def _evaluation_identity_is_verified(
     row: RowMapping,
     plan_snapshot: Mapping[str, object],
@@ -2506,7 +2569,10 @@ def _evaluation_identity_is_verified(
         or row["stored_parameter_hash"] != row["parameter_hash"]
         or parameters.parameter_hash != row["parameter_hash"]
         or row["authority_action"] not in {"BASELINE", "PROMOTED", "EXPERIMENTAL", "ROLLED_BACK"}
-        or row["authority_strategy_version_id"] != row["strategy_version_id"]
+        or (
+            row["authority_strategy_version_id"] != row["strategy_version_id"]
+            and not _preserved_mixed_contract_authority(row)
+        )
         or row["paper_authority"] is not True
         or row["live_authority"] is not False
         or plan_snapshot["strategy_id"] != row["strategy_id"]
