@@ -1,6 +1,5 @@
 .PHONY: check-env config docker-up docker-down env health migrate test test-host test-integration
 .PHONY: lint lint-host smoke plan verify-host
-.PHONY: ui-contract ui-test ui-build
 .PHONY: release-classify release-test
 
 export PYTHONDONTWRITEBYTECODE := 1
@@ -54,16 +53,6 @@ smoke:
 
 plan:
 	docker compose run --rm worker python scripts/run_champion_v1.py
-
-ui-contract:
-	docker compose run --rm --no-deps -T test python scripts/export_ui_contract.py > frontend/src/shared/api/openapi.json
-	npm --prefix frontend run api:generate
-
-ui-test:
-	npm --prefix frontend test
-
-ui-build:
-	npm --prefix frontend run build
 
 BASE ?= HEAD~1
 release-classify:

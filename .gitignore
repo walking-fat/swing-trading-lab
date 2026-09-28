@@ -13,10 +13,6 @@ __pycache__/
 .venv/
 *.egg-info/
 
-# Frontend
-node_modules/
-.next/
-out/
 coverage/
 
 # Runtime data and logs
@@ -35,11 +31,6 @@ backups/
 # Local database state
 postgres-data/
 
-# Frontend build and test artifacts
-frontend/dist/
-frontend/test-results/
-frontend/playwright-report/
-*.tsbuildinfo
 
 # Release tooling scratch (tools/release)
 .release/

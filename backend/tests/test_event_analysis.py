@@ -202,24 +202,43 @@ def test_event_email_appendix_has_independent_bound_and_keeps_source_metadata():
     assert "2026-09-21T21:00:00Z" in appendix and "no geopolitical risk" in appendix
 
 
-def test_email_preserves_existing_core_and_ui_uses_existing_section():
-    from test_ui_reports import NOW, _hash_json, report_row
+def _report_row():
+    from datetime import UTC, date, datetime, timedelta
+    from uuid import uuid4
 
+    from swing_trading_assistant.advisor import _hash_json
+
+    created = datetime(2065, 1, 3, 18, tzinfo=UTC)
+    body = dict(
+        signal_session=date(2065, 1, 2).isoformat(),
+        as_of=(created - timedelta(hours=1)).isoformat(),
+        executive_summary="Summary.",
+        paper_activity_summary="No paper fills.",
+        strategy_observations=["Research only."],
+        risk_observations=[],
+        data_quality_observations=[],
+        next_review_actions=[],
+        strategy_change_rationale="Insufficient sample.",
+        candidate_notes=[],
+    )
+    return dict(
+        id=uuid4(), signal_session=date(2065, 1, 2), as_of=created - timedelta(hours=1),
+        strategy_id="champion_trend_pullback", strategy_version="test",
+        source_set_hash="a" * 64, report_hash=_hash_json(body), report=body,
+        created_at=created, model="test", prompt_version=uuid4().hex,
+        reasoning_effort="high", response_id=uuid4().hex, input_tokens=0, output_tokens=0,
+    )
+
+
+def test_email_preserves_existing_core_and_appends_event_context():
     from swing_trading_assistant.notifier import render_advisor_email
-    from swing_trading_assistant.ui_api.reports import project_report
 
-    row = report_row()
+    row = _report_row()
     _, original = render_advisor_email(row)
     row["report"].update(event_context=_context(), event_analysis=_analysis())
     _, updated = render_advisor_email(row)
     assert updated.startswith(original + "\n\nEVENT CONTEXT")
     assert len(updated) <= len(original) + 1500
-    row["report_hash"] = _hash_json(row["report"])
-    view = project_report(row, now=NOW, detail=True)
-    assert len(view.sections) == 7
-    strategy = next(section for section in view.sections if section.kind == "strategy_observations")
-    assert any("EVENT CONTEXT" in paragraph for paragraph in strategy.paragraphs)
-    assert any("example.com/company-update" in paragraph for paragraph in strategy.paragraphs)
 
 
 def test_followup_remains_incomplete_until_five_observed_sessions():

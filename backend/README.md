@@ -67,8 +67,8 @@ requirements for every strategy or execution change.
 - [Architecture Decision Records](docs/decisions/README.md)
 
 The current accepted release and verification baseline is maintained in the
-[release evidence index](docs/11-offline-verification-report.md). The private UI is developed separately in `../frontend/`; its design is in
-[the shared product document](../docs/12-ui-product-and-technical-design.md).
+[release evidence index](docs/11-offline-verification-report.md). The private UI was
+removed on 2026-09-28 (tag `archive/ui-dashboard-e546ae0`).
 
 ## Offline account-review foundation
 

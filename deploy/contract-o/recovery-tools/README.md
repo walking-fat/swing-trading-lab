@@ -1,7 +1,15 @@
 # Single-Lightsail release guard — contract C
 
-The deployment unit is this host's Paper application, PostgreSQL schema, host
-monitor and private UI. This is cooperative target-side `flock`, not distributed
+> 2026-09-28 (T4): the private UI is removed. `release_baseline.py` no longer
+> collects the `swing-notes-ssh` UI project; the host copy under
+> `/opt/swing-release-tools/current/` must be refreshed from this directory in T7
+> after the UI container is removed. The contract-O one-shot cutover/recovery
+> scripts (`operation.py`, `recover_operation.py`, `package*.py`) were deleted;
+> see git history (tag `archive/ui-dashboard-e546ae0` or before T4) if needed. The
+> unit id `swing-paper-and-private-ui` is kept unchanged as an opaque identifier.
+
+The deployment unit is this host's Paper application, PostgreSQL schema and host
+monitor. This is cooperative target-side `flock`, not distributed
 fencing or protection against root running raw Docker/Python. It adds no service.
 
 ## Supported interface for contract I / O
@@ -27,7 +35,7 @@ Freeze `baseline.json` from the installed `release_baseline.py` output. It hashe
 host source/scripts/migrations/config, frontend sources/manifests, deployment
 files, revision markers, secret files (never their values), complete resolved
 Compose configs, all running role container IDs/image IDs/config/mounts, installed
-Python source/dependency inventories, UI config/marker, actual schema and timers.
+Python source/dependency inventories, actual schema and timers.
 It also retains the known exited-successfully migration container. Unknown roles,
 active/failed migrations, missing required components or collection failure refuse.
 Recollect before review if configuration/schema/components drift. During run the

@@ -13,8 +13,7 @@ from pathlib import Path
 import subprocess
 
 ROOT = Path('/opt/swing-trading-assistant')
-UI = Path('/opt/swing-notes-ssh')
-PROJECTS = {'swing-trading-assistant', 'swing-notes-ssh'}
+PROJECTS = {'swing-trading-assistant'}
 
 
 def sha(data):
@@ -87,7 +86,7 @@ def stopped_inventory(container):
 
 def collect(*, recovery=False):
     host_paths = ['backend/src', 'backend/scripts', 'backend/migrations', 'backend/config',
-                  'frontend/src', 'frontend/package.json', 'frontend/package-lock.json', 'deploy',
+                  'deploy',
                   'backend/pyproject.toml', 'compose.yaml', 'compose.cloud-paper.yaml',
                   '.env', '.env.notification']
     host_paths += [p.name for p in ROOT.glob('.*revision')]
@@ -118,7 +117,6 @@ def collect(*, recovery=False):
         containers[name] = record
     required = {'swing-trading-assistant-' + role + '-1' for role in
                 ('planner', 'worker', 'advisor', 'governor', 'notifier', 'api', 'postgres')}
-    required.add('swing-notes-ssh-ui-web-1')
     if recovery:
         for name in required-set(containers):
             if name=='swing-trading-assistant-postgres-1':raise RuntimeError('Database unavailable')
@@ -132,8 +130,6 @@ def collect(*, recovery=False):
         raise RuntimeError('Missing schema')
     compose = command(['docker', 'compose', '-p', 'swing-trading-assistant',
                        '-f', 'compose.yaml', '-f', 'compose.cloud-paper.yaml', 'config', '--format', 'json'], ROOT)
-    ui_compose = command(['docker', 'compose', '-p', 'swing-notes-ssh', '--env-file', str(UI/'compose.env'),
-                          '-f', str(UI/'compose.ui-ssh.yaml'), 'config', '--format', 'json'])
     timers={}
     for name in ('swing-healthcheck.timer','swing-backup.timer'):
         if recovery:
@@ -144,12 +140,11 @@ def collect(*, recovery=False):
     return {'version': 1, 'unit': 'swing-paper-and-private-ui',
             'host': sha(Path('/etc/machine-id').read_bytes()), 'schema': schema,
             'host_files': files(ROOT, host_paths),
-            'ui_files': files(UI, ['compose.env', 'compose.ui-ssh.yaml', 'database.env', '.ui-reader-revision']),
             'systemd_files': files(Path('/etc/systemd/system'),
                                   ['swing-healthcheck.service', 'swing-healthcheck.timer',
                                    'swing-backup.service', 'swing-backup.timer']),
             'containers': containers, 'resolved_compose': canonical(json.loads(compose)),
-            'resolved_ui_compose': canonical(json.loads(ui_compose)), 'timers': timers}
+            'timers': timers}
 
 
 if __name__ == '__main__':
