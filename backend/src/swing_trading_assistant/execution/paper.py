@@ -377,9 +377,13 @@ def check_plan_eligibility(
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("OUTSIDE_REGULAR_SESSION",), gate_checks
         )
+    # Owner decision 2: quote age <= 5s is the only order-time freshness gate.
+    # A sparse (stale) last trade no longer defers entry when the quote is fresh;
+    # the quote midpoint is the reference price instead. A future-dated trade
+    # print remains invalid evidence.
     trade_age = (now - observation.last_trade_at).total_seconds()
     quote_age = (now - observation.quote_at).total_seconds()
-    if not 0 <= trade_age <= 5 or not 0 <= quote_age <= 5:
+    if trade_age < 0 or not 0 <= quote_age <= 5:
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("STALE_OR_FUTURE_OBSERVATION",), gate_checks
         )
@@ -387,25 +391,34 @@ def check_plan_eligibility(
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("INVALID_OR_LOCKED_QUOTE",), gate_checks
         )
-    if observation.last_trade <= 0:
+    trade_fresh = trade_age <= 5
+    if trade_fresh and observation.last_trade <= 0:
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("INVALID_LAST_TRADE",), gate_checks
         )
-    if observation.last_trade > plan.maximum_entry:
+    spread = (observation.ask - observation.bid) / (
+        (observation.ask + observation.bid) / Decimal(2)
+    )
+    if not trade_fresh and spread > Decimal("0.0025"):
+        # A quote-derived reference price needs an executable-quality spread
+        # before it may retire a setup or trigger an entry.
+        return EligibilityReview(EligibilityOutcome.WAIT, ("SPREAD_TOO_WIDE",), gate_checks)
+    reference = (
+        observation.last_trade if trade_fresh
+        else (observation.bid + observation.ask) / Decimal(2)
+    )
+    if reference > plan.maximum_entry:
         return EligibilityReview(
             EligibilityOutcome.CANCEL_PERMANENTLY,
             ("MAXIMUM_ENTRY_EXCEEDED",),
             gate_checks,
         )
-    if observation.last_trade <= plan.pullback_low or observation.last_trade <= plan.initial_stop:
+    if reference <= plan.pullback_low or reference <= plan.initial_stop:
         return EligibilityReview(
             EligibilityOutcome.CANCEL_PERMANENTLY,
             ("SETUP_PRICE_FLOOR_BREACHED",),
             gate_checks,
         )
-    spread = (observation.ask - observation.bid) / (
-        (observation.ask + observation.bid) / Decimal(2)
-    )
     # A wide venue quote can prohibit entry without invalidating the setup.
     # Actual trade-price breaches above remain terminal; an ask-only breach
     # requires an executable-quality spread before it can retire the plan.
@@ -424,7 +437,7 @@ def check_plan_eligibility(
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("OUTSIDE_DAILY_ENTRY_WINDOW",), gate_checks
         )
-    if observation.last_trade < plan.entry_trigger:
+    if reference < plan.entry_trigger:
         return EligibilityReview(
             EligibilityOutcome.WAIT, ("ENTRY_TRIGGER_NOT_REACHED",), gate_checks
         )

@@ -21,6 +21,7 @@ from sqlalchemy.engine import RowMapping
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant import stale_data
 from swing_trading_assistant.brokers import (
     AlpacaPaperAccount,
     AlpacaPaperClient,
@@ -1989,6 +1990,16 @@ class PostgresTriggeredClaimAdapter:
             observation=observation,
             now=received_at,
         )
+        if (
+            eligibility.reasons == ("STALE_OR_FUTURE_OBSERVATION",)
+            and not stale_data.quote_is_fresh(
+                bid=snapshot.bid, ask=snapshot.ask, quote_at=snapshot.quote_at, now=received_at,
+            )
+        ):
+            # Skip this cycle and retry next poll; counted for the 2-week review.
+            stale_data.record_skip("ENTRY", candidate_plan.symbol, "QUOTE_STALE", received_at)
+        else:
+            stale_data.record_fresh("ENTRY", candidate_plan.symbol, received_at)
         if self._evidence is not None:
             self._evidence.replace_with_authoritative(
                 plan_decision_hash=candidate_plan.decision_hash,

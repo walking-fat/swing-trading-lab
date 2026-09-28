@@ -11,7 +11,7 @@ from swing_trading_assistant.worker import PaperExitRequiredBlockedFacts
 
 
 @pytest.mark.parametrize("action", ["EMERGENCY_EXIT", "EVENT_EXIT", "TIME_EXIT"])
-@pytest.mark.parametrize("market_failure", ["old_quote", "old_trade", "unavailable"])
+@pytest.mark.parametrize("market_failure", ["old_quote", "unavailable"])
 def test_required_exit_is_detected_before_market_rejection(monkeypatch, action, market_failure):
     plan = _plan()
     at = NOW.replace(hour=19, minute=45)
@@ -19,8 +19,6 @@ def test_required_exit_is_detected_before_market_rejection(monkeypatch, action, 
     market.snapshot = replace(market.snapshot, quote_at=at, trade_at=at)
     if market_failure == "old_quote":
         market.snapshot = replace(market.snapshot, quote_at=at - timedelta(seconds=11))
-    elif market_failure == "old_trade":
-        market.snapshot = replace(market.snapshot, trade_at=at - timedelta(seconds=11))
     else:
         def unavailable(*args, **kwargs):
             raise RuntimeError("provider unavailable")
@@ -42,6 +40,33 @@ def test_required_exit_is_detected_before_market_rejection(monkeypatch, action, 
     assert isinstance(result, PaperExitRequiredBlockedFacts)
     assert result.required_action == action and result.detected_at == at
     assert not hasattr(result, "observation")  # Cannot enter the execution state machine.
+
+
+@pytest.mark.parametrize("action", ["EMERGENCY_EXIT", "EVENT_EXIT", "TIME_EXIT"])
+def test_required_exit_with_sparse_trade_uses_fresh_quote(monkeypatch, action):
+    """Owner decision 2: a stale last trade no longer blocks a required exit."""
+    plan = _plan()
+    at = NOW.replace(hour=19, minute=45)
+    market = Market()
+    market.snapshot = replace(market.snapshot, quote_at=at, trade_at=at - timedelta(seconds=11))
+    source = _source(Broker(plan), market, Events(), Emergency(action == "EMERGENCY_EXIT"),
+                     clock=lambda: at)
+    original = source._slow_facts
+
+    def slow(**kwargs):
+        value = original(**kwargs)
+        assert value is not None
+        return replace(value, mandatory_event_exit=action == "EVENT_EXIT")
+
+    monkeypatch.setattr(source, "_slow_facts", slow)
+    if action == "TIME_EXIT":
+        monkeypatch.setattr("swing_trading_assistant.paper_exit_observation._holding_day",
+                            lambda *_args: 10)
+    result = source.facts_for_exit(plan=plan, exit=new_paper_exit(plan), now=at)
+    assert result is not None
+    assert not isinstance(result, PaperExitRequiredBlockedFacts)
+    assert result.observation.market_snapshot_current
+    assert result.observation.last_trade_at == at
 
 
 @pytest.mark.parametrize("future", [False, True])

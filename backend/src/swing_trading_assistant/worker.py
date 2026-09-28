@@ -19,6 +19,7 @@ from typing import Protocol
 from uuid import UUID
 
 from swing_trading_assistant import execution_diagnostics as diagnostics
+from swing_trading_assistant import stale_data
 from swing_trading_assistant.brokers import AlpacaPaperAccount, client_order_id_for
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution import (
@@ -551,6 +552,9 @@ class WorkerCycleReport:
     capability_assessment: ExitCapabilityAssessment | None = None
     planner_task_status: str | None = None
     planner_nomination_coverage_complete: bool | None = None
+    # Owner decision 2: stale order-time data is a skipped cycle, not a failure.
+    cycle_outcome: str | None = None
+    stale_data: dict[str, object] | None = None
 
 
 class PlanOnlyRunner(Protocol):
@@ -2272,12 +2276,16 @@ def run_worker_loop(
     try:
         while max_cycles is None or completed < max_cycles:
             with diagnostics.cycle(emit) as context:
+                stale_data.LEDGER.begin_cycle()
+                cycle_now = clock()
                 report = run_worker_cycle(
                     settings=settings,
                     factory=factory,
-                    now=clock(),
+                    now=cycle_now,
                     clock=clock,
                 )
+                if report.mode == WorkerMode.PAPER:
+                    report = _with_stale_data(report, cycle_now)
                 if report.mode == WorkerMode.PAPER and report.protected_exit_assessment is not None:
                     report = _completed_protected_assessment(report, clock())
                 if report.mode == WorkerMode.PAPER and report.capability_assessment is not None:
@@ -2295,6 +2303,23 @@ def run_worker_loop(
         close = getattr(factory, "close", None)
         if callable(close):
             close()
+
+
+def _with_stale_data(report: WorkerCycleReport, completed_at: datetime) -> WorkerCycleReport:
+    """Attach the 2-week-review counters; a stale skip is recorded, never escalated."""
+    try:
+        skips = stale_data.LEDGER.cycle_skips()
+        counters = {**stale_data.LEDGER.snapshot(completed_at), "cycle_skips": list(skips)}
+    except Exception:
+        return report
+    if not skips:
+        return replace(report, cycle_outcome=report.status, stale_data=counters)
+    return replace(
+        report,
+        cycle_outcome=stale_data.SKIPPED_STALE_DATA,
+        reason_codes=tuple(dict.fromkeys((*report.reason_codes, stale_data.SKIPPED_STALE_DATA))),
+        stale_data=counters,
+    )
 
 
 def _completed_protected_assessment(

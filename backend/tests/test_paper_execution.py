@@ -443,10 +443,37 @@ def test_quote_and_window_rules_fail_closed() -> None:
     stale = _review(
         plan,
         execution,
-        observation=_observation(last_trade_at=NOW - timedelta(seconds=6)),
+        observation=_observation(quote_at=NOW - timedelta(seconds=6)),
     )
     assert stale.outcome is EligibilityOutcome.WAIT
     assert stale.reasons == ("STALE_OR_FUTURE_OBSERVATION",)
+
+    future_trade = _review(
+        plan,
+        execution,
+        observation=_observation(last_trade_at=NOW + timedelta(seconds=1)),
+    )
+    assert future_trade.reasons == ("STALE_OR_FUTURE_OBSERVATION",)
+
+    # Owner decision 2: a sparse last trade no longer defers entry when the quote
+    # is fresh; the quote midpoint is the reference price.
+    sparse_trade = _review(
+        plan,
+        execution,
+        observation=_observation(last_trade_at=NOW - timedelta(minutes=10)),
+    )
+    assert sparse_trade.reasons != ("STALE_OR_FUTURE_OBSERVATION",)
+    assert sparse_trade.outcome == _review(plan, execution).outcome
+
+    sparse_wide = _review(
+        plan,
+        execution,
+        observation=_observation(
+            last_trade_at=NOW - timedelta(minutes=10), bid=Decimal("99.00"),
+        ),
+    )
+    assert sparse_wide.outcome is EligibilityOutcome.WAIT
+    assert sparse_wide.reasons == ("SPREAD_TOO_WIDE",)
 
     gap = _review(
         plan,

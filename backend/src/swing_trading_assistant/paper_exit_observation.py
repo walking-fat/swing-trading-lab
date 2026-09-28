@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import OrderedDict, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from threading import Lock
@@ -16,6 +16,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant import execution_diagnostics as diagnostics
+from swing_trading_assistant import stale_data
 from swing_trading_assistant.brokers import (
     AlpacaOrderStatusClass,
     AlpacaPaperClient,
@@ -274,7 +275,7 @@ class PostgresPaperExitObservationSource:
                     or not timedelta(0) <= completed - received <= _MARKET_MAX_AGE
                     or not _exit_quote_is_current(market, plan.symbol, completed)):
                 return snapshot, None
-            return snapshot, market
+            return snapshot, _quote_priced(market, completed)
         except (ArithmeticError, KeyError, RuntimeError, TypeError, ValueError):
             return snapshot, None
 
@@ -368,6 +369,8 @@ class PostgresPaperExitObservationSource:
                     diagnostics.reject("CLOSED_SESSION_INVALID",
                         cycle_age_ms=diagnostics.age_ms(received_at, now),
                         assembly_limit_ms=5000)
+                    stale_data.record_skip(
+                        "EXIT", plan.symbol, "CLOSED_SESSION_FACTS_STALE", received_at)
                     return None
                 diagnostics.stage("calendar")
                 sessions = normalize_market_calendar(
@@ -398,6 +401,8 @@ class PostgresPaperExitObservationSource:
                         cycle_age_ms=diagnostics.age_ms(completed_at, now),
                         collection_ms=diagnostics.age_ms(completed_at, facts_started_at),
                         assembly_limit_ms=5000)
+                    stale_data.record_skip(
+                        "EXIT", plan.symbol, "CLOSED_SESSION_FACTS_STALE", completed_at)
                     return None
                 diagnostics.stage("broker_validation")
                 broker_facts = _broker_facts(plan, exit, orders, fills, positions, completed_at)
@@ -433,7 +438,10 @@ class PostgresPaperExitObservationSource:
                 )
                 if not closed_facts.timing_is_current(now=self._clock(), monotonic_now=monotonic()):
                     diagnostics.reject("ASSEMBLY_EXPIRED")
+                    stale_data.record_skip(
+                        "EXIT", plan.symbol, "CLOSED_SESSION_FACTS_STALE", self._clock())
                     return None
+                stale_data.record_fresh("EXIT", plan.symbol, completed_at)
                 return closed_facts
             diagnostics.stage("broker_validation")
             broker_received_at = self._clock()
@@ -504,6 +512,9 @@ class PostgresPaperExitObservationSource:
             )
             diagnostics.stage("market_validation")
             diagnostics.market_ages(market, received_at, exit.last_observed_at)
+            # Owner decision 2: a fresh quote supplies the reference price when the
+            # last trade is sparse/stale; quote age remains the only market gate.
+            market = _quote_priced(market, received_at)
             clock_elapsed = received_at - broker_received_at
             if (
                 not timedelta(0)
@@ -521,6 +532,13 @@ class PostgresPaperExitObservationSource:
                     collection_ms=diagnostics.age_ms(received_at, facts_started_at),
                     cycle_age_ms=diagnostics.age_ms(received_at, now),
                     assembly_limit_ms=5000)
+                if not _exit_quote_is_current(market, plan.symbol, received_at):
+                    stale_data.record_skip("EXIT", plan.symbol, "QUOTE_STALE", received_at)
+                elif not timedelta(0) <= clock_elapsed <= timedelta(
+                    seconds=_SNAPSHOT_ASSEMBLY_MAX_SECONDS
+                ):
+                    stale_data.record_skip(
+                        "EXIT", plan.symbol, "BROKER_SNAPSHOT_STALE", received_at)
                 return limited_facts()
             regular_session_open = _regular_session_open(slow.sessions, received_at)
             holding_day = _holding_day(slow.sessions, broker_facts.entry_fills, received_at)
@@ -541,6 +559,7 @@ class PostgresPaperExitObservationSource:
             diagnostics.reject("ASSEMBLY_EXPIRED",
                 collection_ms=diagnostics.age_ms(received_at, facts_started_at),
                 assembly_limit_ms=5000)
+            stale_data.record_skip("EXIT", plan.symbol, "BROKER_SNAPSHOT_STALE", received_at)
             return limited_facts()
 
         diagnostics.stage("exit_validation")
@@ -646,6 +665,7 @@ class PostgresPaperExitObservationSource:
                     facts_started_at, slow.expires_at, close_at,
                     protection,
                 )
+            stale_data.record_fresh("EXIT", plan.symbol, received_at)
             if close_at is not None:
                 return PaperExitMarketEvidenceFacts(
                     observation, snapshot, market.quote_at, market.bid, market.ask,
@@ -1385,6 +1405,27 @@ def _exit_quote_is_current(
         and all(isinstance(v, str) and bool(v) and v.isascii() for v in snapshot.quote_conditions)
         and _aware(snapshot.quote_at)
         and timedelta(0) <= now - snapshot.quote_at <= _MARKET_MAX_AGE
+    )
+
+
+def _quote_priced[S: (AlpacaActivationSnapshot, AlpacaExitSnapshot)](market: S, now: datetime) -> S:
+    """Use the fresh quote midpoint as the reference price for a sparse last trade.
+
+    Owner decision 2 (2026-09-27): quote age <= 5s is the only order-time market
+    freshness gate. A stale or missing IEX/SIP last trade no longer makes exit
+    facts incomplete when the quote is fresh. The substituted print carries the
+    quote's own source timestamp, never a receipt time, and no trade conditions.
+    """
+    if (
+        _exit_trade_is_current(market, now)
+        or not _exit_quote_is_current(market, market.symbol, now)
+    ):
+        return market
+    return replace(
+        market,
+        last_trade=stale_data.quote_midpoint(market.bid, market.ask),
+        trade_at=market.quote_at,
+        trade_conditions=(),
     )
 
 

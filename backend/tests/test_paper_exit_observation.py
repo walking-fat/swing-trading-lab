@@ -425,9 +425,10 @@ def test_typed_exit_source_builds_coherent_entry_protection_market_and_calendar_
 
 @pytest.mark.parametrize("age", [None, 8, 24, 120])
 @pytest.mark.parametrize("existing_versioned", [False, True])
-def test_action_specific_source_keeps_trade_unavailable_for_mandatory_exit(
+def test_action_specific_source_prices_sparse_trade_from_fresh_quote_for_mandatory_exit(
     age, existing_versioned,
 ) -> None:
+    """Owner decision 2: a fresh quote replaces a missing/stale last trade."""
     from swing_trading_assistant.execution.exit_evidence import ExitEvidenceAction
     from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
 
@@ -451,9 +452,10 @@ def test_action_specific_source_keeps_trade_unavailable_for_mandatory_exit(
     assert facts is not None
     evidence = facts.observation.action_evidence
     assert evidence.action is ExitEvidenceAction.MANDATORY_EXIT
-    assert evidence.trade_at == (None if age is None else NOW - timedelta(seconds=age))
+    assert evidence.trade_at == market.snapshot.quote_at
+    assert evidence.last_trade == (market.snapshot.bid + market.snapshot.ask) / 2
     assert evidence.validation_codes(NOW) == ()
-    assert not evidence.trade_current(NOW)
+    assert evidence.trade_current(NOW)
     assert market.calls == 1
 
 
@@ -986,11 +988,20 @@ def test_exit_source_fails_closed_on_saturation_fractional_or_stale_facts() -> N
     )
 
     stale_market = Market()
-    stale_market.snapshot = replace(stale_market.snapshot, trade_at=NOW - timedelta(seconds=6))
+    stale_market.snapshot = replace(stale_market.snapshot, quote_at=NOW - timedelta(seconds=6))
     assert (
         _source(Broker(plan), stale_market, Events()).facts_for_exit(plan=plan, exit=exit, now=NOW)
         is None
     )
+
+    # Owner decision 2: only the quote gates; a sparse last trade is quote-priced.
+    sparse_trade = Market()
+    sparse_trade.snapshot = replace(sparse_trade.snapshot, trade_at=NOW - timedelta(seconds=6))
+    priced = _source(Broker(plan), sparse_trade, Events()).facts_for_exit(
+        plan=plan, exit=exit, now=NOW,
+    )
+    assert priced is not None
+    assert priced.observation.last_trade_at == sparse_trade.snapshot.quote_at
 
 
 def test_exit_source_uses_receive_time_after_market_read() -> None:
@@ -1442,7 +1453,12 @@ def test_ps_066_cold_slow_fact_refresh_precedes_market_read_without_relaxing_fre
 
 @pytest.mark.parametrize('failure', [None, 'quote_stale', 'bad_conditions', 'unknown_feed',
                                     'trade_future', 'trade_too_old', 'event_unknown'])
-def test_ps_069_collector_preserves_stale_trade_without_fabricating_freshness(failure):
+def test_ps_069_collector_prices_sparse_trade_from_fresh_quote(failure):
+    """Owner decision 2 (2026-09-27) supersedes the ADR0027 stale-trade path.
+
+    A fresh quote's midpoint and source timestamp replace a stale, future-dated or
+    malformed last trade; quote staleness, feed and event failures still fail closed.
+    """
     from swing_trading_assistant.execution import apply_exit_observation
     from swing_trading_assistant.worker import PaperExitDegradedFacts
 
@@ -1472,18 +1488,15 @@ def test_ps_069_collector_preserves_stale_trade_without_fabricating_freshness(fa
     facts = _source(broker, market, events, clock=lambda: at).facts_for_exit(
         plan=plan, exit=exit, now=at,
     )
-    if failure == 'trade_too_old':
-        # Kept only for the independent protection report; the unchanged ADR0027
-        # admission predicate still rejects this >60s trade.
-        assert isinstance(facts, PaperExitDegradedFacts)
-        assert not facts.observation.market_snapshot_current
-        assert facts.observation.last_trade_at == at - timedelta(seconds=61)
-    elif failure:
+    if failure in {'quote_stale', 'unknown_feed', 'event_unknown'}:
         assert facts is None
     else:
-        assert isinstance(facts, PaperExitDegradedFacts)
-        assert facts.observation.last_trade_at == trade_at
-        assert not facts.observation.market_snapshot_current
+        assert facts is not None
+        assert not isinstance(facts, PaperExitDegradedFacts)
+        assert facts.observation.market_snapshot_current
+        assert facts.observation.last_trade_at == at
+        assert facts.observation.last_trade == (
+            market.snapshot.bid + market.snapshot.ask) / 2
         assert facts.observation.confirmed_protective_quantity == 4
         assert facts.observation.confirmed_stop == Decimal('94')
         assert exit.last_observed_at == NOW
