@@ -24,6 +24,7 @@ def activate_conditional_hold_research(
     expected_base_version: str,
     expected_base_parameter_hash: str,
     execute: bool = False,
+    preserve_existing_contracts: bool = False,
 ) -> promotion.StrategyActivationCycleResult:
     """Preflight is read-only; execution records waiting or safely activates.
 
@@ -56,6 +57,9 @@ def activate_conditional_hold_research(
         "paper_authority": False,
         "live_authority": False,
     }
+    if preserve_existing_contracts:
+        provenance["transition_contract"] = "paper-exit-policy-only-mixed-v1"
+        provenance["existing_contracts"] = "PRESERVE_IMMUTABLE"
     request_hash = promotion._hash_json(provenance)
     provenance["request_hash"] = request_hash
     with factory.begin() as session:
@@ -100,7 +104,12 @@ def activate_conditional_hold_research(
             {"strategy": STRATEGY_ID, "version": VERSION},
         ).scalar_one():
             raise RuntimeError("This research version already ran; cannot restart it.")
-        reasons = promotion._switch_safety_reasons(session, now=occurred_at)
+        if preserve_existing_contracts:
+            from swing_trading_assistant.strategy.mixed_contract_switch import safety_reasons
+
+            reasons = safety_reasons(session, now=occurred_at)
+        else:
+            reasons = promotion._switch_safety_reasons(session, now=occurred_at)
         if reasons:
             if execute:
                 waiting = {
@@ -137,6 +146,7 @@ def activate_conditional_hold_research(
             assessment=None,
             version=VERSION,
             activation_action="EXPERIMENTAL",
+            retire_unsubmitted=not preserve_existing_contracts,
         )
         promotion._append_audit(
             session,

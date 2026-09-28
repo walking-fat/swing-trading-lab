@@ -985,6 +985,10 @@ class PostgresChampionRepository:
         payload_id = _id(f"raw:massive:{payload_hash}")
         now = recorded_at.astimezone(UTC)
         with self._factory.begin() as session:
+            # Publish and latest-authority validation share the activation boundary.
+            session.execute(text(
+                "SELECT pg_advisory_xact_lock(hashtextextended('paper-strategy-activation', 0))"
+            ))
             _store_sessions(session, sessions, now)
             session.execute(
                 text(
@@ -1108,6 +1112,10 @@ class PostgresChampionRepository:
         now = recorded_at.astimezone(UTC)
 
         with self._factory.begin() as session:
+            # Publish and latest-authority validation share the activation boundary.
+            session.execute(text(
+                "SELECT pg_advisory_xact_lock(hashtextextended('paper-strategy-activation', 0))"
+            ))
             _store_sessions(session, sessions, now)
             session.execute(
                 text(

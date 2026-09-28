@@ -27,6 +27,7 @@ def main() -> int:
     parser.add_argument("--expected-base-version", required=True)
     parser.add_argument("--expected-base-parameter-hash", required=True)
     parser.add_argument("--execute-owner-approved-paper-research", action="store_true")
+    parser.add_argument("--preserve-existing-contracts", action="store_true")
     args = parser.parse_args()
     # The operator uses a non-execution role; configuration is never overridden.
     if any(
@@ -57,6 +58,7 @@ def main() -> int:
             expected_base_version=args.expected_base_version,
             expected_base_parameter_hash=args.expected_base_parameter_hash,
             execute=args.execute_owner_approved_paper_research,
+            preserve_existing_contracts=args.preserve_existing_contracts,
         )
         print(json.dumps(asdict(result)))
         return 0 if result.status in {"COMPLETE", "READY", "IDLE"} else 2

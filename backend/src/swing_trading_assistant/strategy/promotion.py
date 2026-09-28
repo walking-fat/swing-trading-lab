@@ -654,7 +654,7 @@ def _activate_parameters(
     session: Session, *, active: Mapping[str, Any], parameters: TrendPullbackParameters,
     hypothesis_id: object, source_trial_id: object, evidence_hash: str,
     reason_code: str, now: datetime, assessment: RuntimeAssessment | None,
-    version: str, activation_action: str,
+    version: str, activation_action: str, retire_unsubmitted: bool = True,
 ) -> tuple[StrategyActivationCycleResult, uuid.UUID]:
     """Common atomic persistence; callers establish their distinct authority."""
     if not _is_digest(evidence_hash):
@@ -664,15 +664,16 @@ def _activate_parameters(
     strategy_version_id = uuid.uuid5(
         ACTIVATION_NAMESPACE, f"strategy-version:{STRATEGY_ID}:{version}"
     )
-    _retire_unsubmitted_plans(
-        session,
-        strategy_version_id=active["strategy_version_id"],
-        action=("PAPER_TRADE_PLAN_CANCELED_FOR_RESEARCH_ACTIVATION"
-                if activation_action == "EXPERIMENTAL"
-                else "PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_PROMOTION"),
-        reason_codes=(reason_code,),
-        now=now,
-    )
+    if retire_unsubmitted:
+        _retire_unsubmitted_plans(
+            session,
+            strategy_version_id=active["strategy_version_id"],
+            action=("PAPER_TRADE_PLAN_CANCELED_FOR_RESEARCH_ACTIVATION"
+                    if activation_action == "EXPERIMENTAL"
+                    else "PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_PROMOTION"),
+            reason_codes=(reason_code,),
+            now=now,
+        )
     session.execute(
         text(
             """

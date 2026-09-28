@@ -46,7 +46,10 @@ def complete_switch_checkpoint(checkpoint: Mapping[Any, Any]) -> bool:
     )
 
 
-def unresolved_entries(session: Session, *, checkpoint: Mapping[Any, Any] | None) -> bool:
+def unresolved_entries(
+    session: Session, *, checkpoint: Mapping[Any, Any] | None,
+    protected_plan_hashes: frozenset[str] = frozenset(),
+) -> bool:
     # Reuse the journals' outstanding-dispatch definitions across all Paper
     # plans, including terminal intents/plans; neither label clears queued work.
     for query, key in ((OUTSTANDING_DISPATCHES_SQL, "dispatch"),
@@ -74,9 +77,14 @@ def unresolved_entries(session: Session, *, checkpoint: Mapping[Any, Any] | None
     """)).mappings().all()
     # Broker-open orders always veto a flat switch, even if local intent state
     # claims terminality. Unknown/queued/partial local entries also always veto.
-    if checkpoint is None or checkpoint["open_order_client_ids"] != []:
+    if checkpoint is None or (
+        not protected_plan_hashes and checkpoint["open_order_client_ids"] != []
+    ):
         return True
     for row in rows:
+        if (row["plan_state"] == "ACTIVE" and row["state"] in {"FILLED", "PROTECTED"}
+                and row["decision_hash"] in protected_plan_hashes):
+            continue
         if row["state"] not in {"FILLED", "PROTECTED"} or row["plan_state"] != "CLOSED":
             return True
         try:
@@ -114,5 +122,6 @@ def unresolved_entries(session: Session, *, checkpoint: Mapping[Any, Any] | None
         SELECT EXISTS (
           SELECT 1 FROM trade_plans plan
           WHERE plan.portfolio = 'CHAMPION_PAPER' AND plan.state = 'ACTIVE'
+            AND NOT (plan.decision_hash = ANY(CAST(:protected AS text[])))
         )
-    """)).scalar_one())
+    """), {"protected": sorted(protected_plan_hashes)}).scalar_one())
