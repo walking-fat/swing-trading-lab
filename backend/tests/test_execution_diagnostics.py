@@ -36,7 +36,8 @@ def diagnostics(lines: list[str]) -> list[dict]:
         (httpx.ConnectError, "TRANSPORT_ERROR"),
     ],
 )
-def test_broker_transport_failure_is_classified_once_without_retry(error, reason) -> None:
+def test_broker_transport_failure_is_classified_per_bounded_read_attempt(error, reason) -> None:
+    """Read-only GETs get two bounded retries (T2 decision D); each attempt is classified."""
     calls = []
 
     def fail(request):
@@ -50,7 +51,8 @@ def test_broker_transport_failure_is_classified_once_without_retry(error, reason
         with pytest.raises(AlpacaPaperError):
             client.list_positions()
         assert len(lines) == 1  # start only; diagnostics buffered until decisions finish
-    assert calls == ["GET"]
+    assert calls == ["GET", "GET", "GET"]
+    assert sum(e["reason"] == reason for e in diagnostics(lines)) == 3
     event = next(e for e in diagnostics(lines) if e["reason"] == reason)
     assert event["symbol"] == "WFC" and event["stage"] == "positions"
     assert event["provider"] == "alpaca_paper"

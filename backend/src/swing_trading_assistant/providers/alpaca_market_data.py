@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 
 from swing_trading_assistant import execution_diagnostics as diagnostics
+from swing_trading_assistant.http_retry import read_with_retry
 
 _SYMBOL = re.compile(r"^[A-Z][A-Z0-9.\-]{0,14}$")
 
@@ -473,8 +474,11 @@ class AlpacaMarketDataClient:
 
     def _request_payload(self, path: str, *, params: dict[str, str]) -> dict[str, Any]:
         try:
-            with diagnostics.request("alpaca_market_data"):
-                response = self._client.get(path, params=params)
+            def send() -> httpx.Response:
+                with diagnostics.request("alpaca_market_data"):
+                    return self._client.get(path, params=params)
+
+            response = read_with_retry("GET", send)
         except httpx.HTTPError:
             raise AlpacaMarketDataError("Alpaca market-data request failed.") from None
         if response.is_error:

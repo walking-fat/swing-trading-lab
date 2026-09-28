@@ -19,6 +19,7 @@ from uuid import UUID
 import httpx
 
 from swing_trading_assistant import execution_diagnostics as diagnostics
+from swing_trading_assistant.http_retry import read_with_retry
 
 
 class AlpacaPaperError(RuntimeError):
@@ -459,8 +460,12 @@ class AlpacaPaperClient:
         order_not_found: bool = False,
     ) -> Any:
         try:
-            with diagnostics.request("alpaca_paper"):
-                response = self._client.request(method, path, params=params)
+            # Read-only GETs get a bounded, jittered retry; mutations never do.
+            def send() -> httpx.Response:
+                with diagnostics.request("alpaca_paper"):
+                    return self._client.request(method, path, params=params)
+
+            response = read_with_retry(method, send)
         except httpx.HTTPError:
             raise AlpacaPaperError(f"Alpaca Paper {action} request failed.") from None
         if order_not_found and response.status_code == 404:
