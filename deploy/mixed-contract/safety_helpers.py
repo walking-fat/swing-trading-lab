@@ -173,7 +173,8 @@ def latest_idle(container_id, revision, max_age):
     assert report['exit_broker_calls']==0 and not report['required_exit_actions']
     assert report['status'] in {'BLOCKED','IDLE','PAPER_CYCLE_COMPLETE','RECOVERY_COMPLETE'}
     assert set(report['reason_codes']) <= {'PROTECTED_DATA_LIMITED','PROTECTED_EXIT_TRADE_STALE',
-                                         'MARKET_SESSION_CLOSED','NO_TRIGGERED_PLAN','NO_PENDING_PLAN'}
+                                         'MARKET_SESSION_CLOSED','NO_TRIGGERED_PLAN','NO_PENDING_PLAN',
+                                         'PLAN_CONTEXT_UNAVAILABLE'}
     assert set(report['exit_application_statuses']) <= {'APPLIED','DEGRADED','DATA_LIMITED'}
     at=datetime.fromisoformat(completed[0]['observed_at'].replace('Z','+00:00'))
     assert at.tzinfo is not None

@@ -18,15 +18,15 @@
     ".api-revision": "8657398bfad277d48d9d60de2f212855eba04d2e",
     ".compatibility-revision": "0032_input_token_budget",
     ".documentation-revision": "56e8a9e176f80fde8d94cc67f6e77e3e3fb63d91",
-    ".governor-revision": "95147c9097fd2af63307f48849f1249fdaa9810f",
+    ".governor-revision": "e95d0924e0441fb9064030fefa934d8354bce38d",
     ".host-monitor-revision": "0060846c3f38820ed5dbe59314c54d12d2cf84a0",
     ".market-data-revision": "336751c04165a28c9ed80a9ba5b17081817ee251",
     ".notifier-revision": "8657398bfad277d48d9d60de2f212855eba04d2e",
-    ".planner-revision": "8657398bfad277d48d9d60de2f212855eba04d2e",
+    ".planner-revision": "e95d0924e0441fb9064030fefa934d8354bce38d",
     ".release-base-revision": "0bb055c66fbeac9da4a2de1a0737ef39051450e8",
     ".release-revision": "fbca139c6ab4ee788b8bd62ee4c3980e2161d957",
     ".tooling-revision": "0cc15dcb46bbfc44a38cf0d0840167c720f6e962",
-    ".worker-revision": "95147c9097fd2af63307f48849f1249fdaa9810f"
+    ".worker-revision": "e95d0924e0441fb9064030fefa934d8354bce38d"
   },
   "mutex_inode": 304405,
   "roles": {
@@ -65,7 +65,7 @@
       ],
       "diagnostic_revision": "fbca139c6ab4ee788b8bd62ee4c3980e2161d957",
       "environment_sha256": "48c4a2dc3db17e7359af0baa5f059764831b5af7ef6872b82b641ffc50bea5f3",
-      "image": "sha256:f01eb607fb11c24e6c3bc15dcf01296ecec73002eb9940b143f4d2ca5b4b644f",
+      "image": "sha256:89e387b2400ee66a110ae6689593e1e23a1ea95250ef7e016ccca8a5dd6f02ef",
       "live": "false",
       "tag": "swing-trading-assistant-governor"
     },
@@ -89,7 +89,7 @@
       ],
       "diagnostic_revision": "fbca139c6ab4ee788b8bd62ee4c3980e2161d957",
       "environment_sha256": "4e94f6734cf808c0de29b959d2ff30769e404b092bebc7479a766269ce7095dc",
-      "image": "sha256:f0e3f1d4ad595f9a72406c997a9775fa7176d09a02d75f4ccefefc8d2b0e1f65",
+      "image": "sha256:9ce55ea6d59bc839ef467bcf7ef03bc9c0aab5f97907d04f766d608bd5fbaa1a",
       "live": "false",
       "tag": "swing-trading-assistant-planner"
     },
@@ -115,9 +115,9 @@
         "-m",
         "swing_trading_assistant.worker"
       ],
-      "diagnostic_revision": "95147c9097fd2af63307f48849f1249fdaa9810f",
-      "environment_sha256": "f0145465bec07471d1aa52b1cb61744f4f4c17a1f0ece661f8020cc15a99193c",
-      "image": "sha256:f6c0a36a30894033fda25c486af662d1d9908bd799d25e4833f3caff47b52294",
+      "diagnostic_revision": "e95d0924e0441fb9064030fefa934d8354bce38d",
+      "environment_sha256": "e7b2ececee76047c0aef81a2d1459c0285cb6dcf4065a1514326b8375aa4682b",
+      "image": "sha256:fd9d178a0c0681cee53be844021e62c8ca6543a00e780fda4d3d784a5f463563",
       "live": "false",
       "tag": "swing-trading-assistant-worker"
     }

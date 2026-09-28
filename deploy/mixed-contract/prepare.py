@@ -7,10 +7,10 @@ h=SimpleNamespace(**runpy.run_path(str(b/'safety_helpers.py')))
 s=json.loads((b/'release.json').read_text());baseline=json.loads((b/'baseline.json').read_text())
 extra=runpy.run_path(str(b/'extra_baseline.py'))['collect']()
 (b/'extra-baseline.json').write_text(json.dumps(extra,sort_keys=True,indent=2))
-for role in ('worker','governor','planner'):
+for role in ('worker',):
  d=s['roles'][role];base=d['base_image'];context=b/'images'/role
- tag='swing-mixed-contract-'+role+':'+s['revision'][:12]
- base_tag='swing-mixed-contract-base-'+role+':'+s['revision'][:12]
+ tag='swing-mixed-context-'+role+':'+s['revision'][:12]
+ base_tag='swing-mixed-context-base-'+role+':'+s['revision'][:12]
  h.run(['docker','tag',base,base_tag])
  assert h.run(['docker','image','inspect','--format','{{.Id}}',base_tag])==base
  # Build FROM a pinned immutable local image; network disabled.
@@ -18,10 +18,7 @@ for role in ('worker','governor','planner'):
  d['image']=h.run(['docker','image','inspect','--format','{{.Id}}',tag])
  before=baseline['containers']['swing-trading-assistant-'+role+'-1']['installed']
  after=h.inventory(d['image']);expected=json.loads(json.dumps(before))
- for module in ('strategy/promotion.py', 'strategy/switch_safety.py', 'strategy/mixed_contract_switch.py', 'strategy/conditional_hold_activation.py', 'persistence/champion.py'):
-  digest=h.digest(context/module)
-  for section in ('source','modules'):expected[section][module]=digest
- expected['scripts']['activate_conditional_hold_research.py']=h.digest(context/'activate_conditional_hold_research.py')
+ for section in ('source','modules'):expected[section]['paper_worker_runtime.py']=h.digest(context/'paper_worker_runtime.py')
  assert after==expected,(role,'inventory mismatch')
  old=h.inspect(base);new=h.inspect(d['image'])
  a=dict(old['Config']);c=dict(new['Config']);a.pop('Env');c.pop('Env');assert a==c
@@ -37,4 +34,4 @@ for role in ('worker','governor','planner'):
  h.run(['docker','run','--rm','--network','none','--read-only','--tmpfs','/tmp',d['image'],
         'python','-B','-c','import swing_trading_assistant.strategy.mixed_contract_switch'])
 (b/'release.json').write_text(json.dumps(s,sort_keys=True,indent=2))
-print(json.dumps({'status':'PREPARED','images':{r:s['roles'][r]['image'] for r in ('worker','governor','planner')}}))
+print(json.dumps({'status':'PREPARED','images':{r:s['roles'][r]['image'] for r in ('worker',)}}))

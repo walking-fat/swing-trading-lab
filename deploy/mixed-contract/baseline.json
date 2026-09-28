@@ -6,6 +6,13 @@
       "id": "aac2c7dc2502cde7d614186159dd6c17795324b39812dd42941148c91ed6aa01",
       "image": "sha256:9f8178910e994ff2ccd70704ffa1ff32d83ce8966e9046e4f7a3637ec6582c3d",
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "OOMKilled": false,
+        "Pid": 1901810,
+        "Running": true
+      },
       "started_at": "2026-09-27T22:51:15.19560124Z"
     },
     "swing-trading-assistant-advisor-1": {
@@ -426,6 +433,13 @@
         }
       },
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "OOMKilled": false,
+        "Pid": 1902373,
+        "Running": true
+      },
       "started_at": "2026-09-27T22:51:33.210115398Z"
     },
     "swing-trading-assistant-api-1": {
@@ -847,13 +861,20 @@
         }
       },
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "OOMKilled": false,
+        "Pid": 1901626,
+        "Running": true
+      },
       "started_at": "2026-09-27T22:51:13.31361002Z"
     },
     "swing-trading-assistant-governor-1": {
-      "config": "0b7e2e36eb504fdc03bb62e0c0fd3aa657e5080609f8d84d059319e1950bbd20",
+      "config": "bcac4bc30058e857c3820ea53ffd784cfebcb9f71841c2604f1fc0b730587aaa",
       "host_config": "78f2cc45ee93da51fb8695b68dabec8356dc008556e1457ce10720522b21e4b9",
-      "id": "743d2cff1fbbec5793979cc71dec6ba997819c01d8938bb82211b1b900c9f6db",
-      "image": "sha256:f01eb607fb11c24e6c3bc15dcf01296ecec73002eb9940b143f4d2ca5b4b644f",
+      "id": "42e349922db85694ca85cd5135cd753d76d20c96ff43b71bced441f1e8a4b3f4",
+      "image": "sha256:89e387b2400ee66a110ae6689593e1e23a1ea95250ef7e016ccca8a5dd6f02ef",
       "installed": {
         "dependencies": [
           [
@@ -1075,7 +1096,7 @@
           "paper_universe_coverage.py": "720631dab5eaf5b58d8bad11137c3caa61b968f3fd3f0e04d3e8ba7c5b37a525",
           "paper_worker_runtime.py": "a167fb1ba906674d9a3772ae9617fd2541f3689f06b3cf7a1a1c73d42bd081ad",
           "persistence/__init__.py": "2cec8505b5483257f4a83fa51884b89758cba6d7ed633fa56155530ff2fd201c",
-          "persistence/champion.py": "e818da47d9ac9e1f1bdf87e86bf517f4b24ef7c39ccf5cf97654f169d9be0555",
+          "persistence/champion.py": "5d06247ebe12fcefe4db3840af7ce06865af3235b9187b127a8a9c44f9dbf99b",
           "persistence/paper_execution.py": "bb1a283db0bb9b64f033b21c2c22b8b895bda678df01c198109b6f0cbf718be6",
           "persistence/paper_exit.py": "f9d8b8f526e0c16540cd054f4a45e2d348067bb5a78403bb585c4bc991ce6281",
           "persistence/paper_workflow.py": "878b065529f61b828bbde5409024466c50b438d940ae92f6c99d76ea01158ff3",
@@ -1107,11 +1128,12 @@
           "strategy/champion_v1/models.py": "202556960a4b12b4ae32f4b84e89ebea8e80cd307e42d06cf27a15d9788386ba",
           "strategy/champion_v1/pricing.py": "ebfb7a058ca65aafd7699d8b5bdeb573fd2c467b11d6c1c2752f45a35a88a969",
           "strategy/champion_v1/ranking.py": "c71c00403e55dfe862d6605661b94ec67d27db661962ac8f521dc10d462bb4fc",
-          "strategy/conditional_hold_activation.py": "d46d779dadc6500f0fcd5cb10f91ad50ba51610fc4bba0dcec0ad6f695976a3a",
+          "strategy/conditional_hold_activation.py": "2bf2f532b4be587f5eeb2cff8aee0c1e22355e05af95fe8877692ba045406c6d",
           "strategy/exit_policy.py": "5a8e29eeecfb827a4011789aa46012dea45fb0cb4d6c66d2538227dd24c04e73",
           "strategy/governance.py": "eddc4ba1427b73a4fd94f359366f5bc849fb8f54f358f6ee25cac010a4cbdb80",
           "strategy/hypothesis.py": "905c264189d54d4ef2fa3b6812a1b4ad9323fdb37cdc8fdeb4af6affc7989e5f",
-          "strategy/promotion.py": "f29abf58de16afc1e5e3a295d8e63a06fe66f1ab779643e573df0e03caf08a4f",
+          "strategy/mixed_contract_switch.py": "917622356fce4d7a5b3925c03b3505149b57961a623194d7b2b52308b7b71bbf",
+          "strategy/promotion.py": "6f446cf3886744959a1f4f4ac3562737b50c9720062a82b065dd11afe6b47b6c",
           "strategy/release.py": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
           "strategy/shadow_challenger.py": "5ce28fa3d682650a260d9ae8bf05fd43137f7ac61f23aa90f8b3dc41c0b5ade9",
           "strategy/shadow_planning_replay.py": "11b0856166cd3595ea3357dab4e8997112c9049c4d948e92138a15abd362221f",
@@ -1120,7 +1142,7 @@
           "strategy/shadow_runtime.py": "e42ee45a5fea649cc61bcb901bafa8896ee672009a7204307c0a600bcc36feaf",
           "strategy/signal_starvation.py": "14c799c7d65a8be3fe32b5ada138fc3a0a3104d5f390f389b72eab224a23528c",
           "strategy/stop_reentry_research.py": "b2fb8e19ff63fd306094b17900d59d99cbd59bad9ac21c216a8938f4f84e97ff",
-          "strategy/switch_safety.py": "33575962cfc7238e05dbb6d5974d1abfb0cb9f90f84874a354dc76f7e80fd9ab",
+          "strategy/switch_safety.py": "c065622f9353ee3747afb53649e98dbfac719cabb297790ac493150c4ec3be6b",
           "strategy/trials.py": "0851212dd0675ee9fa382f703c7d646fea9121675e0840320acbbf3dd32547df",
           "token_budget.py": "af1eee375e93bc8268da1b0472ee9e5157f6182c687b898a9e0451a7935f8d31",
           "ui_api/__init__.py": "96f45cf94086f0a6db48ebb45bc6f37d4b33fc9c98128cab74f06bcd6f917102",
@@ -1145,7 +1167,7 @@
         },
         "scripts": {
           "__init__.py": "594b4136c2ab5b08a3a7ee520600c3cce443fcacc711cf392149559ec3aa1e96",
-          "activate_conditional_hold_research.py": "9e9a2c76e3504068a376ea23682daa80da2e1fc60e9119a8647521cc822363f6",
+          "activate_conditional_hold_research.py": "a9ac61838336be225522b2cb8f16a9347ee622d1812b9fd6a2c682bf6031867e",
           "activate_paper_research.py": "8febfe94432fcc9ea52d6730dc075e09ca1821f858543b8527dbf6b9db631673",
           "check_local_env.py": "112d13e0ee09a5964505094ddbd1b2da62f91cf7a15f7a562f1b666e38edf8d0",
           "check_ui_read_models.py": "c315b19084025fe36ef9678f7f4596b062088a6143b6e308e94f978ca1796b78",
@@ -1201,7 +1223,7 @@
           "paper_universe_coverage.py": "720631dab5eaf5b58d8bad11137c3caa61b968f3fd3f0e04d3e8ba7c5b37a525",
           "paper_worker_runtime.py": "a167fb1ba906674d9a3772ae9617fd2541f3689f06b3cf7a1a1c73d42bd081ad",
           "persistence/__init__.py": "2cec8505b5483257f4a83fa51884b89758cba6d7ed633fa56155530ff2fd201c",
-          "persistence/champion.py": "e818da47d9ac9e1f1bdf87e86bf517f4b24ef7c39ccf5cf97654f169d9be0555",
+          "persistence/champion.py": "5d06247ebe12fcefe4db3840af7ce06865af3235b9187b127a8a9c44f9dbf99b",
           "persistence/paper_execution.py": "bb1a283db0bb9b64f033b21c2c22b8b895bda678df01c198109b6f0cbf718be6",
           "persistence/paper_exit.py": "f9d8b8f526e0c16540cd054f4a45e2d348067bb5a78403bb585c4bc991ce6281",
           "persistence/paper_workflow.py": "878b065529f61b828bbde5409024466c50b438d940ae92f6c99d76ea01158ff3",
@@ -1233,11 +1255,12 @@
           "strategy/champion_v1/models.py": "202556960a4b12b4ae32f4b84e89ebea8e80cd307e42d06cf27a15d9788386ba",
           "strategy/champion_v1/pricing.py": "ebfb7a058ca65aafd7699d8b5bdeb573fd2c467b11d6c1c2752f45a35a88a969",
           "strategy/champion_v1/ranking.py": "c71c00403e55dfe862d6605661b94ec67d27db661962ac8f521dc10d462bb4fc",
-          "strategy/conditional_hold_activation.py": "d46d779dadc6500f0fcd5cb10f91ad50ba51610fc4bba0dcec0ad6f695976a3a",
+          "strategy/conditional_hold_activation.py": "2bf2f532b4be587f5eeb2cff8aee0c1e22355e05af95fe8877692ba045406c6d",
           "strategy/exit_policy.py": "5a8e29eeecfb827a4011789aa46012dea45fb0cb4d6c66d2538227dd24c04e73",
           "strategy/governance.py": "eddc4ba1427b73a4fd94f359366f5bc849fb8f54f358f6ee25cac010a4cbdb80",
           "strategy/hypothesis.py": "905c264189d54d4ef2fa3b6812a1b4ad9323fdb37cdc8fdeb4af6affc7989e5f",
-          "strategy/promotion.py": "f29abf58de16afc1e5e3a295d8e63a06fe66f1ab779643e573df0e03caf08a4f",
+          "strategy/mixed_contract_switch.py": "917622356fce4d7a5b3925c03b3505149b57961a623194d7b2b52308b7b71bbf",
+          "strategy/promotion.py": "6f446cf3886744959a1f4f4ac3562737b50c9720062a82b065dd11afe6b47b6c",
           "strategy/release.py": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
           "strategy/shadow_challenger.py": "5ce28fa3d682650a260d9ae8bf05fd43137f7ac61f23aa90f8b3dc41c0b5ade9",
           "strategy/shadow_planning_replay.py": "11b0856166cd3595ea3357dab4e8997112c9049c4d948e92138a15abd362221f",
@@ -1246,7 +1269,7 @@
           "strategy/shadow_runtime.py": "e42ee45a5fea649cc61bcb901bafa8896ee672009a7204307c0a600bcc36feaf",
           "strategy/signal_starvation.py": "14c799c7d65a8be3fe32b5ada138fc3a0a3104d5f390f389b72eab224a23528c",
           "strategy/stop_reentry_research.py": "b2fb8e19ff63fd306094b17900d59d99cbd59bad9ac21c216a8938f4f84e97ff",
-          "strategy/switch_safety.py": "33575962cfc7238e05dbb6d5974d1abfb0cb9f90f84874a354dc76f7e80fd9ab",
+          "strategy/switch_safety.py": "c065622f9353ee3747afb53649e98dbfac719cabb297790ac493150c4ec3be6b",
           "strategy/trials.py": "0851212dd0675ee9fa382f703c7d646fea9121675e0840320acbbf3dd32547df",
           "token_budget.py": "af1eee375e93bc8268da1b0472ee9e5157f6182c687b898a9e0451a7935f8d31",
           "ui_api/__init__.py": "96f45cf94086f0a6db48ebb45bc6f37d4b33fc9c98128cab74f06bcd6f917102",
@@ -1271,7 +1294,14 @@
         }
       },
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "started_at": "2026-09-28T00:01:28.128232086Z"
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "OOMKilled": false,
+        "Pid": 1993102,
+        "Running": true
+      },
+      "started_at": "2026-09-28T01:03:50.35120266Z"
     },
     "swing-trading-assistant-migrate-1": {
       "config": "c40f13f7d2e51d472a9a60d56a4325de579bedf7829f3f0e1786ecb60074ca51",
@@ -1279,6 +1309,13 @@
       "id": "cf7b9df8f73e88dab9706b4b7987af8ac9bd7b05e8e3bd1ed29735061bbcf623",
       "image": "sha256:24335b7be51c0e4fa222ae02bda617bec58704e72d3031ac1e5854733cdf5615",
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "2026-09-08T18:11:40.29232617Z",
+        "OOMKilled": false,
+        "Pid": 0,
+        "Running": false
+      },
       "started_at": "2026-09-08T18:11:38.90625608Z"
     },
     "swing-trading-assistant-notifier-1": {
@@ -1699,13 +1736,20 @@
         }
       },
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "OOMKilled": false,
+        "Pid": 1901931,
+        "Running": true
+      },
       "started_at": "2026-09-27T22:51:17.809650866Z"
     },
     "swing-trading-assistant-planner-1": {
-      "config": "5e5a5d02b885b6ca46da6b21bedc1c353052bfee3ca8219bc74dafdcdaac7aba",
+      "config": "f1449c7806a599e5d4449a2f2efb909966156d62eeedc202fd3ea3eddefba2e4",
       "host_config": "78f2cc45ee93da51fb8695b68dabec8356dc008556e1457ce10720522b21e4b9",
-      "id": "47f24b55033c41dd0ec0295d4c20ce8116069b0ec1027e3d616418172d2da076",
-      "image": "sha256:f0e3f1d4ad595f9a72406c997a9775fa7176d09a02d75f4ccefefc8d2b0e1f65",
+      "id": "89068ba82d3746ed0457cd9e1e2fd57079f4def718387d731a00d59606238aa1",
+      "image": "sha256:9ce55ea6d59bc839ef467bcf7ef03bc9c0aab5f97907d04f766d608bd5fbaa1a",
       "installed": {
         "dependencies": [
           [
@@ -1927,7 +1971,7 @@
           "paper_universe_coverage.py": "720631dab5eaf5b58d8bad11137c3caa61b968f3fd3f0e04d3e8ba7c5b37a525",
           "paper_worker_runtime.py": "a167fb1ba906674d9a3772ae9617fd2541f3689f06b3cf7a1a1c73d42bd081ad",
           "persistence/__init__.py": "2cec8505b5483257f4a83fa51884b89758cba6d7ed633fa56155530ff2fd201c",
-          "persistence/champion.py": "e818da47d9ac9e1f1bdf87e86bf517f4b24ef7c39ccf5cf97654f169d9be0555",
+          "persistence/champion.py": "5d06247ebe12fcefe4db3840af7ce06865af3235b9187b127a8a9c44f9dbf99b",
           "persistence/paper_execution.py": "bb1a283db0bb9b64f033b21c2c22b8b895bda678df01c198109b6f0cbf718be6",
           "persistence/paper_exit.py": "f9d8b8f526e0c16540cd054f4a45e2d348067bb5a78403bb585c4bc991ce6281",
           "persistence/paper_workflow.py": "878b065529f61b828bbde5409024466c50b438d940ae92f6c99d76ea01158ff3",
@@ -1959,11 +2003,12 @@
           "strategy/champion_v1/models.py": "202556960a4b12b4ae32f4b84e89ebea8e80cd307e42d06cf27a15d9788386ba",
           "strategy/champion_v1/pricing.py": "ebfb7a058ca65aafd7699d8b5bdeb573fd2c467b11d6c1c2752f45a35a88a969",
           "strategy/champion_v1/ranking.py": "c71c00403e55dfe862d6605661b94ec67d27db661962ac8f521dc10d462bb4fc",
-          "strategy/conditional_hold_activation.py": "d46d779dadc6500f0fcd5cb10f91ad50ba51610fc4bba0dcec0ad6f695976a3a",
+          "strategy/conditional_hold_activation.py": "2bf2f532b4be587f5eeb2cff8aee0c1e22355e05af95fe8877692ba045406c6d",
           "strategy/exit_policy.py": "5a8e29eeecfb827a4011789aa46012dea45fb0cb4d6c66d2538227dd24c04e73",
           "strategy/governance.py": "eddc4ba1427b73a4fd94f359366f5bc849fb8f54f358f6ee25cac010a4cbdb80",
           "strategy/hypothesis.py": "905c264189d54d4ef2fa3b6812a1b4ad9323fdb37cdc8fdeb4af6affc7989e5f",
-          "strategy/promotion.py": "fc09815f41df1374ac92e99f352da1300eb935c40943d8219db0fe77bd9478ad",
+          "strategy/mixed_contract_switch.py": "917622356fce4d7a5b3925c03b3505149b57961a623194d7b2b52308b7b71bbf",
+          "strategy/promotion.py": "6f446cf3886744959a1f4f4ac3562737b50c9720062a82b065dd11afe6b47b6c",
           "strategy/release.py": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
           "strategy/shadow_challenger.py": "5ce28fa3d682650a260d9ae8bf05fd43137f7ac61f23aa90f8b3dc41c0b5ade9",
           "strategy/shadow_planning_replay.py": "11b0856166cd3595ea3357dab4e8997112c9049c4d948e92138a15abd362221f",
@@ -1972,6 +2017,7 @@
           "strategy/shadow_runtime.py": "e42ee45a5fea649cc61bcb901bafa8896ee672009a7204307c0a600bcc36feaf",
           "strategy/signal_starvation.py": "14c799c7d65a8be3fe32b5ada138fc3a0a3104d5f390f389b72eab224a23528c",
           "strategy/stop_reentry_research.py": "b2fb8e19ff63fd306094b17900d59d99cbd59bad9ac21c216a8938f4f84e97ff",
+          "strategy/switch_safety.py": "c065622f9353ee3747afb53649e98dbfac719cabb297790ac493150c4ec3be6b",
           "strategy/trials.py": "0851212dd0675ee9fa382f703c7d646fea9121675e0840320acbbf3dd32547df",
           "token_budget.py": "af1eee375e93bc8268da1b0472ee9e5157f6182c687b898a9e0451a7935f8d31",
           "ui_api/__init__.py": "96f45cf94086f0a6db48ebb45bc6f37d4b33fc9c98128cab74f06bcd6f917102",
@@ -1996,6 +2042,7 @@
         },
         "scripts": {
           "__init__.py": "594b4136c2ab5b08a3a7ee520600c3cce443fcacc711cf392149559ec3aa1e96",
+          "activate_conditional_hold_research.py": "a9ac61838336be225522b2cb8f16a9347ee622d1812b9fd6a2c682bf6031867e",
           "activate_paper_research.py": "8febfe94432fcc9ea52d6730dc075e09ca1821f858543b8527dbf6b9db631673",
           "check_local_env.py": "112d13e0ee09a5964505094ddbd1b2da62f91cf7a15f7a562f1b666e38edf8d0",
           "check_ui_read_models.py": "c315b19084025fe36ef9678f7f4596b062088a6143b6e308e94f978ca1796b78",
@@ -2050,7 +2097,7 @@
           "paper_universe_coverage.py": "720631dab5eaf5b58d8bad11137c3caa61b968f3fd3f0e04d3e8ba7c5b37a525",
           "paper_worker_runtime.py": "a167fb1ba906674d9a3772ae9617fd2541f3689f06b3cf7a1a1c73d42bd081ad",
           "persistence/__init__.py": "2cec8505b5483257f4a83fa51884b89758cba6d7ed633fa56155530ff2fd201c",
-          "persistence/champion.py": "e818da47d9ac9e1f1bdf87e86bf517f4b24ef7c39ccf5cf97654f169d9be0555",
+          "persistence/champion.py": "5d06247ebe12fcefe4db3840af7ce06865af3235b9187b127a8a9c44f9dbf99b",
           "persistence/paper_execution.py": "bb1a283db0bb9b64f033b21c2c22b8b895bda678df01c198109b6f0cbf718be6",
           "persistence/paper_exit.py": "f9d8b8f526e0c16540cd054f4a45e2d348067bb5a78403bb585c4bc991ce6281",
           "persistence/paper_workflow.py": "878b065529f61b828bbde5409024466c50b438d940ae92f6c99d76ea01158ff3",
@@ -2082,11 +2129,12 @@
           "strategy/champion_v1/models.py": "202556960a4b12b4ae32f4b84e89ebea8e80cd307e42d06cf27a15d9788386ba",
           "strategy/champion_v1/pricing.py": "ebfb7a058ca65aafd7699d8b5bdeb573fd2c467b11d6c1c2752f45a35a88a969",
           "strategy/champion_v1/ranking.py": "c71c00403e55dfe862d6605661b94ec67d27db661962ac8f521dc10d462bb4fc",
-          "strategy/conditional_hold_activation.py": "d46d779dadc6500f0fcd5cb10f91ad50ba51610fc4bba0dcec0ad6f695976a3a",
+          "strategy/conditional_hold_activation.py": "2bf2f532b4be587f5eeb2cff8aee0c1e22355e05af95fe8877692ba045406c6d",
           "strategy/exit_policy.py": "5a8e29eeecfb827a4011789aa46012dea45fb0cb4d6c66d2538227dd24c04e73",
           "strategy/governance.py": "eddc4ba1427b73a4fd94f359366f5bc849fb8f54f358f6ee25cac010a4cbdb80",
           "strategy/hypothesis.py": "905c264189d54d4ef2fa3b6812a1b4ad9323fdb37cdc8fdeb4af6affc7989e5f",
-          "strategy/promotion.py": "fc09815f41df1374ac92e99f352da1300eb935c40943d8219db0fe77bd9478ad",
+          "strategy/mixed_contract_switch.py": "917622356fce4d7a5b3925c03b3505149b57961a623194d7b2b52308b7b71bbf",
+          "strategy/promotion.py": "6f446cf3886744959a1f4f4ac3562737b50c9720062a82b065dd11afe6b47b6c",
           "strategy/release.py": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
           "strategy/shadow_challenger.py": "5ce28fa3d682650a260d9ae8bf05fd43137f7ac61f23aa90f8b3dc41c0b5ade9",
           "strategy/shadow_planning_replay.py": "11b0856166cd3595ea3357dab4e8997112c9049c4d948e92138a15abd362221f",
@@ -2095,6 +2143,7 @@
           "strategy/shadow_runtime.py": "e42ee45a5fea649cc61bcb901bafa8896ee672009a7204307c0a600bcc36feaf",
           "strategy/signal_starvation.py": "14c799c7d65a8be3fe32b5ada138fc3a0a3104d5f390f389b72eab224a23528c",
           "strategy/stop_reentry_research.py": "b2fb8e19ff63fd306094b17900d59d99cbd59bad9ac21c216a8938f4f84e97ff",
+          "strategy/switch_safety.py": "c065622f9353ee3747afb53649e98dbfac719cabb297790ac493150c4ec3be6b",
           "strategy/trials.py": "0851212dd0675ee9fa382f703c7d646fea9121675e0840320acbbf3dd32547df",
           "token_budget.py": "af1eee375e93bc8268da1b0472ee9e5157f6182c687b898a9e0451a7935f8d31",
           "ui_api/__init__.py": "96f45cf94086f0a6db48ebb45bc6f37d4b33fc9c98128cab74f06bcd6f917102",
@@ -2119,7 +2168,14 @@
         }
       },
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "started_at": "2026-09-27T22:51:45.761672152Z"
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "OOMKilled": false,
+        "Pid": 1993001,
+        "Running": true
+      },
+      "started_at": "2026-09-28T01:03:47.625028146Z"
     },
     "swing-trading-assistant-postgres-1": {
       "config": "fbb18373c6b8f86a0d079ddf603856f4884407276e4d628906cbe1d292597625",
@@ -2127,13 +2183,20 @@
       "id": "672bcce60cfb8e4191db0a1b81b34878023ecb206e91999bce76307992d9e729",
       "image": "sha256:bb3e1a57e5407e0a5280b4211980a5e537f4abd234a87014ac979849a78dd825",
       "mounts": "e11121ae530de98bbc74ba85053b4083f30603b1da893664bd84f9ee89e9fe60",
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "2026-09-09T17:18:22.355778391Z",
+        "OOMKilled": true,
+        "Pid": 1351,
+        "Running": true
+      },
       "started_at": "2026-09-09T17:18:45.347121383Z"
     },
     "swing-trading-assistant-worker-1": {
-      "config": "c51da9f48427f1f5ba9dbfc1d561db3550b2c0e1f2ff560aabae396ed96f3811",
+      "config": "378a460cb13cc9daf5d6e8907611eb429e911c7b85693cabc7a57bd14111f42f",
       "host_config": "78f2cc45ee93da51fb8695b68dabec8356dc008556e1457ce10720522b21e4b9",
-      "id": "7ce1a2a9e09626ab710c741d39fd854b16c3914f4486521fb260fb90afd6be93",
-      "image": "sha256:f6c0a36a30894033fda25c486af662d1d9908bd799d25e4833f3caff47b52294",
+      "id": "6ab9e945a431641c7821675b7ddb075ec0defa54b3ef79443aac9e15f9f332fe",
+      "image": "sha256:fd9d178a0c0681cee53be844021e62c8ca6543a00e780fda4d3d784a5f463563",
       "installed": {
         "dependencies": [
           [
@@ -2356,7 +2419,7 @@
           "paper_universe_coverage.py": "720631dab5eaf5b58d8bad11137c3caa61b968f3fd3f0e04d3e8ba7c5b37a525",
           "paper_worker_runtime.py": "a167fb1ba906674d9a3772ae9617fd2541f3689f06b3cf7a1a1c73d42bd081ad",
           "persistence/__init__.py": "2cec8505b5483257f4a83fa51884b89758cba6d7ed633fa56155530ff2fd201c",
-          "persistence/champion.py": "e818da47d9ac9e1f1bdf87e86bf517f4b24ef7c39ccf5cf97654f169d9be0555",
+          "persistence/champion.py": "5d06247ebe12fcefe4db3840af7ce06865af3235b9187b127a8a9c44f9dbf99b",
           "persistence/paper_execution.py": "bb1a283db0bb9b64f033b21c2c22b8b895bda678df01c198109b6f0cbf718be6",
           "persistence/paper_exit.py": "f9d8b8f526e0c16540cd054f4a45e2d348067bb5a78403bb585c4bc991ce6281",
           "persistence/paper_workflow.py": "878b065529f61b828bbde5409024466c50b438d940ae92f6c99d76ea01158ff3",
@@ -2388,11 +2451,12 @@
           "strategy/champion_v1/models.py": "202556960a4b12b4ae32f4b84e89ebea8e80cd307e42d06cf27a15d9788386ba",
           "strategy/champion_v1/pricing.py": "ebfb7a058ca65aafd7699d8b5bdeb573fd2c467b11d6c1c2752f45a35a88a969",
           "strategy/champion_v1/ranking.py": "c71c00403e55dfe862d6605661b94ec67d27db661962ac8f521dc10d462bb4fc",
-          "strategy/conditional_hold_activation.py": "d46d779dadc6500f0fcd5cb10f91ad50ba51610fc4bba0dcec0ad6f695976a3a",
+          "strategy/conditional_hold_activation.py": "2bf2f532b4be587f5eeb2cff8aee0c1e22355e05af95fe8877692ba045406c6d",
           "strategy/exit_policy.py": "5a8e29eeecfb827a4011789aa46012dea45fb0cb4d6c66d2538227dd24c04e73",
           "strategy/governance.py": "eddc4ba1427b73a4fd94f359366f5bc849fb8f54f358f6ee25cac010a4cbdb80",
           "strategy/hypothesis.py": "905c264189d54d4ef2fa3b6812a1b4ad9323fdb37cdc8fdeb4af6affc7989e5f",
-          "strategy/promotion.py": "f29abf58de16afc1e5e3a295d8e63a06fe66f1ab779643e573df0e03caf08a4f",
+          "strategy/mixed_contract_switch.py": "917622356fce4d7a5b3925c03b3505149b57961a623194d7b2b52308b7b71bbf",
+          "strategy/promotion.py": "6f446cf3886744959a1f4f4ac3562737b50c9720062a82b065dd11afe6b47b6c",
           "strategy/release.py": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
           "strategy/shadow_challenger.py": "5ce28fa3d682650a260d9ae8bf05fd43137f7ac61f23aa90f8b3dc41c0b5ade9",
           "strategy/shadow_planning_replay.py": "11b0856166cd3595ea3357dab4e8997112c9049c4d948e92138a15abd362221f",
@@ -2401,7 +2465,7 @@
           "strategy/shadow_runtime.py": "e42ee45a5fea649cc61bcb901bafa8896ee672009a7204307c0a600bcc36feaf",
           "strategy/signal_starvation.py": "14c799c7d65a8be3fe32b5ada138fc3a0a3104d5f390f389b72eab224a23528c",
           "strategy/stop_reentry_research.py": "b2fb8e19ff63fd306094b17900d59d99cbd59bad9ac21c216a8938f4f84e97ff",
-          "strategy/switch_safety.py": "33575962cfc7238e05dbb6d5974d1abfb0cb9f90f84874a354dc76f7e80fd9ab",
+          "strategy/switch_safety.py": "c065622f9353ee3747afb53649e98dbfac719cabb297790ac493150c4ec3be6b",
           "strategy/trials.py": "0851212dd0675ee9fa382f703c7d646fea9121675e0840320acbbf3dd32547df",
           "token_budget.py": "af1eee375e93bc8268da1b0472ee9e5157f6182c687b898a9e0451a7935f8d31",
           "ui_api/__init__.py": "96f45cf94086f0a6db48ebb45bc6f37d4b33fc9c98128cab74f06bcd6f917102",
@@ -2426,6 +2490,7 @@
         },
         "scripts": {
           "__init__.py": "594b4136c2ab5b08a3a7ee520600c3cce443fcacc711cf392149559ec3aa1e96",
+          "activate_conditional_hold_research.py": "a9ac61838336be225522b2cb8f16a9347ee622d1812b9fd6a2c682bf6031867e",
           "activate_paper_research.py": "8febfe94432fcc9ea52d6730dc075e09ca1821f858543b8527dbf6b9db631673",
           "check_local_env.py": "112d13e0ee09a5964505094ddbd1b2da62f91cf7a15f7a562f1b666e38edf8d0",
           "check_ui_read_models.py": "c315b19084025fe36ef9678f7f4596b062088a6143b6e308e94f978ca1796b78",
@@ -2480,7 +2545,7 @@
           "paper_universe_coverage.py": "720631dab5eaf5b58d8bad11137c3caa61b968f3fd3f0e04d3e8ba7c5b37a525",
           "paper_worker_runtime.py": "a167fb1ba906674d9a3772ae9617fd2541f3689f06b3cf7a1a1c73d42bd081ad",
           "persistence/__init__.py": "2cec8505b5483257f4a83fa51884b89758cba6d7ed633fa56155530ff2fd201c",
-          "persistence/champion.py": "e818da47d9ac9e1f1bdf87e86bf517f4b24ef7c39ccf5cf97654f169d9be0555",
+          "persistence/champion.py": "5d06247ebe12fcefe4db3840af7ce06865af3235b9187b127a8a9c44f9dbf99b",
           "persistence/paper_execution.py": "bb1a283db0bb9b64f033b21c2c22b8b895bda678df01c198109b6f0cbf718be6",
           "persistence/paper_exit.py": "f9d8b8f526e0c16540cd054f4a45e2d348067bb5a78403bb585c4bc991ce6281",
           "persistence/paper_workflow.py": "878b065529f61b828bbde5409024466c50b438d940ae92f6c99d76ea01158ff3",
@@ -2512,11 +2577,12 @@
           "strategy/champion_v1/models.py": "202556960a4b12b4ae32f4b84e89ebea8e80cd307e42d06cf27a15d9788386ba",
           "strategy/champion_v1/pricing.py": "ebfb7a058ca65aafd7699d8b5bdeb573fd2c467b11d6c1c2752f45a35a88a969",
           "strategy/champion_v1/ranking.py": "c71c00403e55dfe862d6605661b94ec67d27db661962ac8f521dc10d462bb4fc",
-          "strategy/conditional_hold_activation.py": "d46d779dadc6500f0fcd5cb10f91ad50ba51610fc4bba0dcec0ad6f695976a3a",
+          "strategy/conditional_hold_activation.py": "2bf2f532b4be587f5eeb2cff8aee0c1e22355e05af95fe8877692ba045406c6d",
           "strategy/exit_policy.py": "5a8e29eeecfb827a4011789aa46012dea45fb0cb4d6c66d2538227dd24c04e73",
           "strategy/governance.py": "eddc4ba1427b73a4fd94f359366f5bc849fb8f54f358f6ee25cac010a4cbdb80",
           "strategy/hypothesis.py": "905c264189d54d4ef2fa3b6812a1b4ad9323fdb37cdc8fdeb4af6affc7989e5f",
-          "strategy/promotion.py": "f29abf58de16afc1e5e3a295d8e63a06fe66f1ab779643e573df0e03caf08a4f",
+          "strategy/mixed_contract_switch.py": "917622356fce4d7a5b3925c03b3505149b57961a623194d7b2b52308b7b71bbf",
+          "strategy/promotion.py": "6f446cf3886744959a1f4f4ac3562737b50c9720062a82b065dd11afe6b47b6c",
           "strategy/release.py": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
           "strategy/shadow_challenger.py": "5ce28fa3d682650a260d9ae8bf05fd43137f7ac61f23aa90f8b3dc41c0b5ade9",
           "strategy/shadow_planning_replay.py": "11b0856166cd3595ea3357dab4e8997112c9049c4d948e92138a15abd362221f",
@@ -2525,7 +2591,7 @@
           "strategy/shadow_runtime.py": "e42ee45a5fea649cc61bcb901bafa8896ee672009a7204307c0a600bcc36feaf",
           "strategy/signal_starvation.py": "14c799c7d65a8be3fe32b5ada138fc3a0a3104d5f390f389b72eab224a23528c",
           "strategy/stop_reentry_research.py": "b2fb8e19ff63fd306094b17900d59d99cbd59bad9ac21c216a8938f4f84e97ff",
-          "strategy/switch_safety.py": "33575962cfc7238e05dbb6d5974d1abfb0cb9f90f84874a354dc76f7e80fd9ab",
+          "strategy/switch_safety.py": "c065622f9353ee3747afb53649e98dbfac719cabb297790ac493150c4ec3be6b",
           "strategy/trials.py": "0851212dd0675ee9fa382f703c7d646fea9121675e0840320acbbf3dd32547df",
           "token_budget.py": "af1eee375e93bc8268da1b0472ee9e5157f6182c687b898a9e0451a7935f8d31",
           "ui_api/__init__.py": "96f45cf94086f0a6db48ebb45bc6f37d4b33fc9c98128cab74f06bcd6f917102",
@@ -2550,7 +2616,14 @@
         }
       },
       "mounts": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
-      "started_at": "2026-09-28T00:01:30.786159674Z"
+      "observed_state": {
+        "ExitCode": 0,
+        "FinishedAt": "0001-01-01T00:00:00Z",
+        "OOMKilled": false,
+        "Pid": 1993232,
+        "Running": true
+      },
+      "started_at": "2026-09-28T01:03:53.366620267Z"
     }
   },
   "host": "70a0cfedf70ebd6bbf2933d9007de38a0f467dde848eb528161e65b90ab7ecea",
@@ -2561,15 +2634,15 @@
     ".documentation-revision": "8134a190be7990c79e4e466f6aceb17229e66c1211cb389febd1f119a659a02e",
     ".env": "65bb40cbea7a6b7b0300a831dbf1164cc110e7fac462145cb65f18ca9b385ad8",
     ".env.notification": "f602a789d976e88c6f964421cdf704f216fbf02b61257cbbf2a74bf31501c30a",
-    ".governor-revision": "dc05755065e4be7a311f83f569d22b02a6575f27a664b5ce94c34f3535ba3c5f",
+    ".governor-revision": "2e20ba9316f00292685e196ef7d41d411abc4e08838a5705a32fef3b846ec846",
     ".host-monitor-revision": "5c862f235df36decb8e15c74f18ad2c2a37436004b2a06e979faa43b296b100e",
     ".market-data-revision": "c94d4f497a2e8e1b96ef849e61977087028ce94a5f7451036e2d72061c3f10af",
     ".notifier-revision": "827e2d498a34f0ffb10fcaf34e2d16756e4cae3562ae57f20b2f05a737236fbf",
-    ".planner-revision": "827e2d498a34f0ffb10fcaf34e2d16756e4cae3562ae57f20b2f05a737236fbf",
+    ".planner-revision": "2e20ba9316f00292685e196ef7d41d411abc4e08838a5705a32fef3b846ec846",
     ".release-base-revision": "26d7ee9f5147a871bcf09a1863c0df823ae553c36c6d50b4cd6d5a063a7a8e1a",
     ".release-revision": "112c2df874a104c5973acff6af94366f3125859e8392a6fb4664bfc6624a1eb4",
     ".tooling-revision": "8c47f0c36224140588cd0450acc13bc66c53e3f0483780d7bc7b2d0754311c1a",
-    ".worker-revision": "dc05755065e4be7a311f83f569d22b02a6575f27a664b5ce94c34f3535ba3c5f",
+    ".worker-revision": "2e20ba9316f00292685e196ef7d41d411abc4e08838a5705a32fef3b846ec846",
     "backend/config/core-universe-tech-v1.json": "550e2b1d171c2af87224ddb2a528fc18be41a72a64e57226c817d9ff34a8e4dc",
     "backend/migrations/env.py": "636d36b0948c0f3bc44ab47696e03c05c5fbbdad716984b87535b11582535803",
     "backend/migrations/script.py.mako": "114d2c8daf1106848ce42d0c5f13a4d0056ec4205dfc568999d988c131bb8c54",
@@ -2611,7 +2684,7 @@
     "backend/migrations/versions/0036_owner_opportunities.py": "31b98b1eea16ddd0e90a4dda054af16a3fe9393bd1d9024c8a51a7f2f01d82a7",
     "backend/pyproject.toml": "e5e279e313e297d7f8d032d8f3f3533c0e5f63977adab98c583385deade9087e",
     "backend/scripts/__init__.py": "594b4136c2ab5b08a3a7ee520600c3cce443fcacc711cf392149559ec3aa1e96",
-    "backend/scripts/activate_conditional_hold_research.py": "9e9a2c76e3504068a376ea23682daa80da2e1fc60e9119a8647521cc822363f6",
+    "backend/scripts/activate_conditional_hold_research.py": "a9ac61838336be225522b2cb8f16a9347ee622d1812b9fd6a2c682bf6031867e",
     "backend/scripts/activate_paper_research.py": "8febfe94432fcc9ea52d6730dc075e09ca1821f858543b8527dbf6b9db631673",
     "backend/scripts/check_local_env.py": "112d13e0ee09a5964505094ddbd1b2da62f91cf7a15f7a562f1b666e38edf8d0",
     "backend/scripts/check_ui_read_models.py": "c315b19084025fe36ef9678f7f4596b062088a6143b6e308e94f978ca1796b78",
@@ -2666,7 +2739,7 @@
     "backend/src/swing_trading_assistant/paper_universe_coverage.py": "720631dab5eaf5b58d8bad11137c3caa61b968f3fd3f0e04d3e8ba7c5b37a525",
     "backend/src/swing_trading_assistant/paper_worker_runtime.py": "a167fb1ba906674d9a3772ae9617fd2541f3689f06b3cf7a1a1c73d42bd081ad",
     "backend/src/swing_trading_assistant/persistence/__init__.py": "2cec8505b5483257f4a83fa51884b89758cba6d7ed633fa56155530ff2fd201c",
-    "backend/src/swing_trading_assistant/persistence/champion.py": "e818da47d9ac9e1f1bdf87e86bf517f4b24ef7c39ccf5cf97654f169d9be0555",
+    "backend/src/swing_trading_assistant/persistence/champion.py": "5d06247ebe12fcefe4db3840af7ce06865af3235b9187b127a8a9c44f9dbf99b",
     "backend/src/swing_trading_assistant/persistence/paper_execution.py": "bb1a283db0bb9b64f033b21c2c22b8b895bda678df01c198109b6f0cbf718be6",
     "backend/src/swing_trading_assistant/persistence/paper_exit.py": "f9d8b8f526e0c16540cd054f4a45e2d348067bb5a78403bb585c4bc991ce6281",
     "backend/src/swing_trading_assistant/persistence/paper_workflow.py": "878b065529f61b828bbde5409024466c50b438d940ae92f6c99d76ea01158ff3",
@@ -2699,11 +2772,12 @@
     "backend/src/swing_trading_assistant/strategy/champion_v1/models.py": "202556960a4b12b4ae32f4b84e89ebea8e80cd307e42d06cf27a15d9788386ba",
     "backend/src/swing_trading_assistant/strategy/champion_v1/pricing.py": "ebfb7a058ca65aafd7699d8b5bdeb573fd2c467b11d6c1c2752f45a35a88a969",
     "backend/src/swing_trading_assistant/strategy/champion_v1/ranking.py": "c71c00403e55dfe862d6605661b94ec67d27db661962ac8f521dc10d462bb4fc",
-    "backend/src/swing_trading_assistant/strategy/conditional_hold_activation.py": "d46d779dadc6500f0fcd5cb10f91ad50ba51610fc4bba0dcec0ad6f695976a3a",
+    "backend/src/swing_trading_assistant/strategy/conditional_hold_activation.py": "2bf2f532b4be587f5eeb2cff8aee0c1e22355e05af95fe8877692ba045406c6d",
     "backend/src/swing_trading_assistant/strategy/exit_policy.py": "5a8e29eeecfb827a4011789aa46012dea45fb0cb4d6c66d2538227dd24c04e73",
     "backend/src/swing_trading_assistant/strategy/governance.py": "eddc4ba1427b73a4fd94f359366f5bc849fb8f54f358f6ee25cac010a4cbdb80",
     "backend/src/swing_trading_assistant/strategy/hypothesis.py": "905c264189d54d4ef2fa3b6812a1b4ad9323fdb37cdc8fdeb4af6affc7989e5f",
-    "backend/src/swing_trading_assistant/strategy/promotion.py": "f29abf58de16afc1e5e3a295d8e63a06fe66f1ab779643e573df0e03caf08a4f",
+    "backend/src/swing_trading_assistant/strategy/mixed_contract_switch.py": "917622356fce4d7a5b3925c03b3505149b57961a623194d7b2b52308b7b71bbf",
+    "backend/src/swing_trading_assistant/strategy/promotion.py": "6f446cf3886744959a1f4f4ac3562737b50c9720062a82b065dd11afe6b47b6c",
     "backend/src/swing_trading_assistant/strategy/release.py": "ae99062f9e8bad5c0fdb696a5b3bd49f05996e21afb35b7be8cfe1b430c350fa",
     "backend/src/swing_trading_assistant/strategy/shadow_challenger.py": "5ce28fa3d682650a260d9ae8bf05fd43137f7ac61f23aa90f8b3dc41c0b5ade9",
     "backend/src/swing_trading_assistant/strategy/shadow_planning_replay.py": "11b0856166cd3595ea3357dab4e8997112c9049c4d948e92138a15abd362221f",
@@ -2712,7 +2786,7 @@
     "backend/src/swing_trading_assistant/strategy/shadow_runtime.py": "e42ee45a5fea649cc61bcb901bafa8896ee672009a7204307c0a600bcc36feaf",
     "backend/src/swing_trading_assistant/strategy/signal_starvation.py": "14c799c7d65a8be3fe32b5ada138fc3a0a3104d5f390f389b72eab224a23528c",
     "backend/src/swing_trading_assistant/strategy/stop_reentry_research.py": "b2fb8e19ff63fd306094b17900d59d99cbd59bad9ac21c216a8938f4f84e97ff",
-    "backend/src/swing_trading_assistant/strategy/switch_safety.py": "33575962cfc7238e05dbb6d5974d1abfb0cb9f90f84874a354dc76f7e80fd9ab",
+    "backend/src/swing_trading_assistant/strategy/switch_safety.py": "c065622f9353ee3747afb53649e98dbfac719cabb297790ac493150c4ec3be6b",
     "backend/src/swing_trading_assistant/strategy/trials.py": "0851212dd0675ee9fa382f703c7d646fea9121675e0840320acbbf3dd32547df",
     "backend/src/swing_trading_assistant/token_budget.py": "af1eee375e93bc8268da1b0472ee9e5157f6182c687b898a9e0451a7935f8d31",
     "backend/src/swing_trading_assistant/ui_api/__init__.py": "96f45cf94086f0a6db48ebb45bc6f37d4b33fc9c98128cab74f06bcd6f917102",
