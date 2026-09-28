@@ -19,11 +19,19 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+from scripts.research_replay import (
+    CORE_CHURN_COST,
+    ETF_UNIVERSE,
+    core_satellite,
+    log,
+    row_session,
+    series_metrics,
+)
+
 HOLDOUT_CUTOFF = date(2026, 9, 25)
 BASE_DATE = date(2022, 9, 30)
 HALF_DATE = date(2024, 9, 30)
 SIDE_COST = 0.001
-CORE_CHURN_COST = 0.0002
 
 # docs/20 section 3 parameters (fixed; sensitivity rows are report-only)
 VM_TARGET_VOL = 0.20
@@ -41,11 +49,6 @@ XSM_TOP = 20
 XSM_MIN_PRICE = 5.0
 XSM_DV_SESSIONS = 5
 
-
-def log(*parts: object) -> None:
-    import sys
-
-    print(time.strftime("%H:%M:%S"), *parts, file=sys.stderr, flush=True)
 
 
 # ---------------------------------------------------------------------------
@@ -150,7 +153,6 @@ def trend_following(
                        "r": (price * (1 - cost) - p.entry) / (TF_INITIAL_ATR * p.atr)})
         del held[p.symbol]
 
-    # Signals evaluated at the base close can trade at base + 1.
     def signals(i: int) -> list[str]:
         out = []
         for s, d in data.items():
@@ -161,7 +163,7 @@ def trend_following(
                 out.append(s)
         return sorted(out, key=lambda s: -(data[s].close[i] / data[s].close[i - 126]))
 
-    pending_entries = signals(base)
+    pending_entries = signals(base)  # the base close signals trade at base + 1
     for i in range(base + 1, end + 1):
         if cash_earns_bil:
             cash *= bil[i] / bil[i - 1]
@@ -348,8 +350,6 @@ def fetch_daily(client: Any, cache: Path, ticker: str, start: date) -> list[dict
 
 
 def _sessions(bars_dir: Path) -> list[date]:
-    from scripts.research_replay import row_session
-
     rows = json.loads((bars_dir / "SPY.json").read_text())
     return [d for d in (row_session(r) for r in rows) if d <= HOLDOUT_CUTOFF]
 
@@ -412,8 +412,6 @@ def gate(design: Mapping[str, Any], bench: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def run_a2(bars_dir: Path, cache: Path) -> dict[str, Any]:
-    from scripts.research_replay import ETF_UNIVERSE, core_satellite, row_session, series_metrics
-
     sessions = _sessions(bars_dir)
     base, end = sessions.index(BASE_DATE), len(sessions) - 1
     half = sessions.index(HALF_DATE)
@@ -464,6 +462,9 @@ def run_a2(bars_dir: Path, cache: Path) -> dict[str, Any]:
     etfs = {s: load(s) for s in ETF_UNIVERSE if s != "BIL"}
     qqq_px = close["QQQ"]
 
+    def level_eq(values: Sequence[float]) -> list[float]:
+        return [v / values[0] for v in values]
+
     def tf_blocks(prefix: str, **kw: Any) -> dict[str, Any]:
         standalone = trend_following(etfs, bil, base, end, **kw)
         zero_cash = trend_following(etfs, bil, base, end, cash_earns_bil=False, **kw)
@@ -481,8 +482,6 @@ def run_a2(bars_dir: Path, cache: Path) -> dict[str, Any]:
         return {f"{prefix}s standalone": metrics(level_eq(standalone["equity"])) | stats,
                 f"{prefix}c QQQ core": metrics(level_eq(cs))}
 
-    def level_eq(values: Sequence[float]) -> list[float]:
-        return [v / values[0] for v in values]
 
     designs.update(tf_blocks("A2-2"))
     report_only.update({f"{k} (20/10)": v for k, v in

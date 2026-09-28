@@ -29,7 +29,7 @@ import sys
 import time
 from collections import defaultdict
 from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -324,18 +324,12 @@ def trade_stats(trades: Sequence[bt.ReplayTrade]) -> dict[str, Any]:
 
 @dataclass(frozen=True)
 class Variant:
-    """One exit policy plus optional research-only constant overrides.
-
-    Overrides reproduce Phase A monkeypatches (``holding_cap`` and
-    ``chandelier_multiple`` apply to trailing-dead-money-v1 only).
-    """
+    """One exit policy plus optional Phase A overrides for trailing-dead-money-v1."""
 
     label: str
     exit_policy: str
     holding_cap: int | None = None
     chandelier_multiple: str | None = None
-    no_dead_money: bool = False
-    parameters: Mapping[str, object] = field(default_factory=dict)
 
 
 VARIANTS: dict[str, Variant] = {
@@ -344,17 +338,14 @@ VARIANTS: dict[str, Variant] = {
         Variant("cond-hold-15", ep.CONDITIONAL_EXIT_POLICY),
         Variant("v1 cap-60 4xATR (Phase A)", ep.TRAILING_DEAD_MONEY_POLICY,
                 holding_cap=60, chandelier_multiple="4"),
+        Variant("trailing-dead-money-v2", ep.TRAILING_V2_POLICY),
     )
 }
-if hasattr(ep, "TRAILING_V2_POLICY"):
-    VARIANTS["trailing-dead-money-v2"] = Variant(
-        "trailing-dead-money-v2", ep.TRAILING_V2_POLICY)
 
 
 @contextlib.contextmanager
 def _overrides(variant: Variant) -> Iterator[None]:
     saved_cap = bt.max_holding_sessions
-    saved_dead = bt.dead_money_exit_due
     saved_mult = ep.CHANDELIER_ATR_MULTIPLE
     try:
         if variant.holding_cap is not None:
@@ -364,14 +355,11 @@ def _overrides(variant: Variant) -> Iterator[None]:
                 return cap if policy == ep.TRAILING_DEAD_MONEY_POLICY else saved_cap(policy)
 
             bt.max_holding_sessions = patched  # type: ignore[assignment]
-        if variant.no_dead_money:
-            bt.dead_money_exit_due = lambda *a, **k: False  # type: ignore[assignment]
         if variant.chandelier_multiple is not None:
             ep.CHANDELIER_ATR_MULTIPLE = Decimal(variant.chandelier_multiple)
         yield
     finally:
         bt.max_holding_sessions = saved_cap  # type: ignore[assignment]
-        bt.dead_money_exit_due = saved_dead  # type: ignore[assignment]
         ep.CHANDELIER_ATR_MULTIPLE = saved_mult
 
 
@@ -379,7 +367,7 @@ def run_variant(
     loaded: LoadedBars, variant: Variant, *, signal_range: tuple[int, int] | None = None,
 ) -> tuple[bt.ReplayTrade, ...]:
     """Replay through the production evaluator; signals end where the horizon is full."""
-    params = TrendPullbackParameters(exit_policy=variant.exit_policy, **variant.parameters)
+    params = TrendPullbackParameters(exit_policy=variant.exit_policy)
     with _overrides(variant):
         cap = bt.max_holding_sessions(variant.exit_policy)
         n = len(loaded.sessions)

@@ -74,15 +74,14 @@ def test_universes_are_fixed_and_meta_excluded() -> None:
 
 
 def test_variant_overrides_are_restored_even_on_error() -> None:
-    before = (bt.max_holding_sessions, bt.dead_money_exit_due, ep.CHANDELIER_ATR_MULTIPLE)
+    before = (bt.max_holding_sessions, ep.CHANDELIER_ATR_MULTIPLE)
     variant = rr.Variant("x", ep.TRAILING_DEAD_MONEY_POLICY, holding_cap=60,
-                         chandelier_multiple="4", no_dead_money=True)
+                         chandelier_multiple="4")
     with pytest.raises(RuntimeError), rr._overrides(variant):
         assert bt.max_holding_sessions(ep.TRAILING_DEAD_MONEY_POLICY) == 60
         assert ep.chandelier_atr_multiple(ep.TRAILING_DEAD_MONEY_POLICY) == Decimal(4)
         raise RuntimeError
-    assert (bt.max_holding_sessions, bt.dead_money_exit_due,
-            ep.CHANDELIER_ATR_MULTIPLE) == before
+    assert (bt.max_holding_sessions, ep.CHANDELIER_ATR_MULTIPLE) == before
     assert "trailing-dead-money-v2" in rr.VARIANTS
 
 
