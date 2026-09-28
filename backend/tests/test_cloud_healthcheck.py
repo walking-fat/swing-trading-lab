@@ -43,6 +43,21 @@ def _planner_report(*, coverage=True, task="COMPLETE", status="PLAN_ONLY_COMPLET
     }
 
 
+_IDLE_ROLE = {"mode": "PLAN_ONLY", "status": "IDLE"}
+
+
+def _route(worker_reports, **role_reports):
+    """Fake per-container report history: worker cycles vs other role reports."""
+    def recent(name, **kwargs):
+        for role, reports in role_reports.items():
+            if name == cloud_healthcheck.CONTAINERS[role]:
+                return tuple(reports)
+        if name == cloud_healthcheck.CONTAINERS["worker"]:
+            return tuple(worker_reports)
+        return (_IDLE_ROLE,)
+    return recent
+
+
 def test_planner_failed_backoff_is_not_healthy_or_coverage_warning():
     failed = _planner_report(
         task="FAILED", status="FAILED_CLOSED", reasons=["PLAN_ONLY_UNRESOLVED_FAILURE"],
@@ -73,25 +88,25 @@ def test_planner_degraded_completion_is_distinct_from_full_and_failure(monkeypat
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
-    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: (
-        _planner_report(coverage=False) if "planner" in name else {}
-    ))
     full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
                    "reason_codes": ["NO_PENDING_PLAN"]}
-    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", lambda name, **kwargs: [full_worker])
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", _route(
+        [full_worker], planner=[_planner_report(coverage=False)],
+    ))
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         _runtime_report_healthy(role, value) if role in {"worker", "planner"} else True
     ))
     report = cloud_healthcheck.collect_health()
     assert report["status"] == "degraded"
     assert report["failed"] == ["planner_coverage"]
+    assert report["warnings"] == ["planner_coverage"]
     assert report["checks"]["planner_heartbeat"] is True
-    assert report["worker_execution_status"] == "FULL"
-    assert cloud_healthcheck.validate_degraded_health_report(report)
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: False)
     critical = cloud_healthcheck.collect_health()
     assert critical["status"] == "unhealthy"
-    assert not cloud_healthcheck.validate_degraded_health_report(critical)
+    # Readiness must stay down for its 10-minute sustain window before paging.
+    assert [(c["key"], c["sustain_seconds"]) for c in critical["conditions"]
+            if c["severity"] == "critical"] == [("api_unready", 600)]
 
 
 def test_planner_completed_idle_and_progress_are_not_unresolved_failure():
@@ -159,8 +174,7 @@ def _collect_worker_reports(monkeypatch, reports, *, failed_gate=False):
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: (
         not failed_gate or role != "worker"
     ))
-    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: {})
-    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", lambda name, **kwargs: reports)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", _route(reports))
     original = _runtime_report_healthy
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         original(role, value) if role == "worker" else True
@@ -174,12 +188,12 @@ def test_mixed_full_degraded_overlap_never_fully_healthy(monkeypatch):
     report = _collect_worker_reports(monkeypatch, [full, _accepted_degradation(), full])
     assert report["status"] == "degraded"
     assert report["checks"]["worker_execution_health"] is False
-    assert report["worker_execution_status"] == "DEGRADED"
-    assert cloud_healthcheck.validate_degraded_health_report(report)
+    assert report["warnings"] == ["worker_execution"]
 
 
 @pytest.mark.parametrize("failure", ["cycle", "gate", "unknown"])
-def test_critical_always_wins_over_simultaneous_accepted_degradation(monkeypatch, failure):
+def test_worker_failures_and_gate_drift_are_warnings_not_pages(monkeypatch, failure):
+    """T2-B: only typed safety/liveness root causes are critical."""
     reports = [_accepted_degradation()]
     if failure == "cycle":
         reports.insert(0, {"mode": "PAPER", "status": "FAILED_CLOSED",
@@ -187,16 +201,65 @@ def test_critical_always_wins_over_simultaneous_accepted_degradation(monkeypatch
     elif failure == "unknown":
         reports.insert(0, {"malformed": True})
     report = _collect_worker_reports(monkeypatch, reports, failed_gate=failure == "gate")
+    assert report["status"] == "degraded"
+    assert "worker_execution" in report["warnings"]
+    assert ("gates:worker" in report["warnings"]) is (failure == "gate")
+
+
+@pytest.mark.parametrize("reason,key", [
+    ("RECONCILIATION_NOT_CLEAR", "reconciliation_mismatch"),
+    ("UNPROTECTED_POSITION", "unprotected_position"),
+    ("INITIAL_PROTECTION_PENDING", "unprotected_position"),
+])
+def test_safety_root_causes_are_critical(monkeypatch, reason, key):
+    cycle = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": [reason]}
+    report = _collect_worker_reports(monkeypatch, [cycle])
     assert report["status"] == "unhealthy"
-    assert not cloud_healthcheck.validate_degraded_health_report(report)
+    assert key in {c["key"] for c in report["conditions"] if c["severity"] == "critical"}
 
 
-def test_warning_exit_code_is_success_without_changing_full_readiness(monkeypatch, capsys):
+def test_provider_auth_failure_diagnostic_is_critical():
+    report = {"checks": {}, "failed": [], "execution_diagnostics": [
+        _diagnostic(reason="HTTP_ERROR", http_status=401, provider="alpaca_paper"),
+        _diagnostic(reason="HTTP_ERROR", http_status=503, provider="alpaca_market_data"),
+    ]}
+    keys = {c["key"]: c["severity"] for c in cloud_healthcheck.classify(
+        report, now=datetime(2042, 1, 2, 3, tzinfo=UTC))}
+    assert keys == {"auth_failure:alpaca_paper": "critical"}
+
+
+def test_notifier_smtp_auth_failure_is_critical_but_other_delivery_failure_is_not():
+    failed = {"status": "FAILED_CLOSED", "reason_codes": ["SMTP_DELIVERY_FAILED"],
+              "enqueued": 0, "delivery_diagnostic": {"exception_class": "SMTPAuthenticationError"}}
+    assert cloud_healthcheck._notifier_auth_failed(failed)
+    assert not cloud_healthcheck._notifier_auth_failed(
+        {**failed, "delivery_diagnostic": {"exception_class": "TimeoutError"}})
+
+
+def test_heartbeat_windows_cover_poll_plus_worst_cycle_and_are_at_least_ten_minutes():
+    windows = cloud_healthcheck.ROLE_HEARTBEAT_WINDOWS
+    assert min(windows.values()).total_seconds() >= 600
+    assert windows["governor"].total_seconds() > 900 + 600  # 900s poll + cycle + margin
+    assert windows["advisor"].total_seconds() > 300 + 300
+    assert cloud_healthcheck.API_READY_TIMEOUT_SECONDS == 10
+
+
+def test_regular_session_clock_uses_new_york_hours_and_holidays():
+    session = cloud_healthcheck.regular_session_clock_open
+    assert session(datetime(2026, 9, 29, 13, 30, tzinfo=UTC))       # Tue 09:30 NY
+    assert not session(datetime(2026, 9, 29, 13, 29, tzinfo=UTC))
+    assert not session(datetime(2026, 9, 29, 20, 0, tzinfo=UTC))     # 16:00 NY
+    assert not session(datetime(2026, 9, 26, 15, 0, tzinfo=UTC))     # Saturday
+    assert not session(datetime(2026, 11, 26, 15, 0, tzinfo=UTC))    # Thanksgiving
+
+
+def test_warning_exit_code_is_success_and_unhealthy_is_failure(monkeypatch, capsys):
     report = _collect_worker_reports(monkeypatch, [_accepted_degradation()])
     monkeypatch.setattr(cloud_healthcheck, "collect_health", lambda: report)
     assert cloud_healthcheck.main() == 0
     assert '"worker_execution_health": false' in capsys.readouterr().out
-    report["worker_degradation"] = None
+    report["status"] = "unhealthy"
     assert cloud_healthcheck.main() == 1
 
 
@@ -221,8 +284,8 @@ def test_future_or_replayed_old_proof_cannot_make_host_warning(monkeypatch, obse
     cycle = _accepted_degradation()
     cycle["protected_exit_assessment"].update(observed_at=observed, valid_until=deadline)
     report = _collect_worker_reports(monkeypatch, [cycle])
-    assert report["status"] == "unhealthy"
-    assert report["worker_execution_status"] == "FAILED"
+    assert report["status"] == "degraded"
+    assert report["warnings"] == ["worker_execution"]
 
 
 def test_diagnostic_wire_tokens_match_application():
@@ -325,6 +388,10 @@ def test_missing_or_malformed_cycle_is_not_a_heartbeat(report):
         "mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
         "reason_codes": ["EXIT_FACTS_UNAVAILABLE"],
     }, ["worker_execution_health"]),
+    (True, {
+        "mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+        "reason_codes": ["EXIT_FACTS_UNAVAILABLE", "SKIPPED_STALE_DATA"],
+    }, ["worker_execution_health"]),
     (True, None, ["worker_execution_health", "worker_heartbeat"]),
     (False, {
         "mode": "PAPER", "status": "IDLE", "submission_attempted": False,
@@ -348,17 +415,19 @@ def test_collect_health_separates_liveness_without_clearing_data_failure(
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
-    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: report)
     monkeypatch.setattr(
-        cloud_healthcheck, "_recent_reports",
-        lambda name, **kwargs: () if report is None else (report,),
+        cloud_healthcheck, "_recent_reports", _route(() if report is None else (report,)),
     )
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         original_runtime_check(role, value) if role == "worker" else True
     ))
     result = cloud_healthcheck.collect_health()
     assert result["failed"] == expected_failed
-    assert result["status"] == ("unhealthy" if expected_failed else "healthy")
+    stale_only = report is not None and "SKIPPED_STALE_DATA" in report["reason_codes"]
+    assert result["status"] == (
+        "unhealthy" if "worker_heartbeat" in expected_failed
+        else "healthy" if not expected_failed or stale_only else "degraded"
+    )
 
 
 @pytest.mark.parametrize("middle", (
@@ -379,9 +448,14 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
 
     def run(*args):
         calls.append(args)
-        if args[:2] == ("docker", "logs"):
-            assert args == ("docker", "logs", "--since", "2042-01-02T02:58:00+00:00", worker)
+        if args[:2] == ("docker", "logs") and args[-1] == worker:
+            assert args in (
+                ("docker", "logs", "--since", "2042-01-02T02:58:00+00:00", worker),
+                ("docker", "logs", "--since", "2042-01-02T02:50:00+00:00", worker),
+            )
             return "\n".join(json.dumps(report) for report in reports)
+        if args[:2] == ("docker", "logs"):
+            return json.dumps(_IDLE_ROLE)
         return "healthy"
 
     monkeypatch.setattr(cloud_healthcheck, "_run", run)
@@ -390,7 +464,6 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
-    monkeypatch.setattr(cloud_healthcheck, "_latest_report", lambda name, **kwargs: healthy)
     original_check = _runtime_report_healthy
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         original_check(role, value) if role == "worker" else True
@@ -399,8 +472,8 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
     result = cloud_healthcheck.collect_health(now=at)
     assert result["checks"]["worker_heartbeat"] is True
     assert result["failed"] == ["worker_execution_health"]
-    assert result["status"] == "unhealthy"
-    assert sum(args[:2] == ("docker", "logs") for args in calls) == 1
+    assert result["status"] == "degraded"
+    assert sum(args[:2] == ("docker", "logs") and args[-1] == worker for args in calls) == 1
     # Recovery is possible only after the failed cycle leaves the overlap window.
     reports[:] = [healthy, healthy]
     assert cloud_healthcheck.collect_health(now=at)["status"] == "healthy"
@@ -628,7 +701,7 @@ def test_failed_cycle_summary_survives_later_healthy_cycle(monkeypatch):
     healthy = {**failed, "reason_codes": ["MARKET_SESSION_CLOSED"],
                "exit_application_statuses": ["APPLIED", "APPLIED"]}
     result = _collect_worker_reports(monkeypatch, [failed]*10 + [healthy])
-    assert result["status"] == "unhealthy"
+    assert result["status"] == "degraded"
     assert result["worker_failure_report_count"] == 10
     assert len(result["worker_failure_reports"]) == 8
     summary = result["worker_failure_reports"][-1]

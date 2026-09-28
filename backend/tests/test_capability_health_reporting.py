@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from scripts import cloud_healthcheck as health
-from scripts.cloud_health_alert import HealthAlertState, decide_alert
+from scripts.cloud_health_alert import HealthAlertState, build_decision, step
 
 NOW = datetime(2042, 1, 2, 3, tzinfo=UTC)
 
@@ -60,7 +60,10 @@ def collect(monkeypatch, reports, *, now=NOW):
     monkeypatch.setattr(health, "_container_environment", lambda name: {})
     monkeypatch.setattr(health, "_gates_match", lambda role, env: True)
     monkeypatch.setattr(health, "_latest_report", lambda name, **kwargs: {})
-    monkeypatch.setattr(health, "_recent_reports", lambda name, **kwargs: tuple(reports))
+    monkeypatch.setattr(health, "_recent_reports", lambda name, **kwargs: (
+        tuple(reports) if name == health.CONTAINERS["worker"]
+        else ({"mode": "PLAN_ONLY", "status": "IDLE"},)
+    ))
     original = health._runtime_report_healthy
     monkeypatch.setattr(
         health,
@@ -70,70 +73,72 @@ def collect(monkeypatch, reports, *, now=NOW):
     return health.collect_health(now=now)
 
 
-@pytest.mark.parametrize("failure", [None, "critical", "malformed", "expired", "future"])
-def test_collection_delay_does_not_age_history_but_latest_must_be_current(monkeypatch, failure):
-    old = worker_report()
-    # Shift every original evidence timestamp together; preserve proof integrity.
-    def shift(value, seconds):
-        if isinstance(value, dict):
-            return {key: shift(item, seconds) for key, item in value.items()}
-        if isinstance(value, list):
-            return [shift(item, seconds) for item in value]
-        if isinstance(value, str) and value.startswith("2042-"):
-            return (datetime.fromisoformat(value) + timedelta(seconds=seconds)).isoformat()
-        return value
 
-    old = shift(old, -119)
-    latest = worker_report()
-    if failure == "critical":
-        old["reason_codes"] = ["EXIT_REQUIRED_BLOCKED"]
-    elif failure == "malformed":
-        old["capability_assessment"]["holdings"] = []
-    elif failure == "expired":
-        latest["capability_assessment"]["reporting_valid_until"] = (
-            NOW + timedelta(seconds=3)
-        ).isoformat()
-    elif failure == "future":
-        old = shift(worker_report(), 10)
-
-    class CollectionClock(datetime):
-        calls = 0
-
-        @classmethod
-        def now(cls, tz=None):
-            cls.calls += 1
-            return NOW + timedelta(seconds=0 if cls.calls == 1 else 5)
-
-    monkeypatch.setattr(health, "datetime", CollectionClock)
-    result = collect(monkeypatch, [old, latest], now=None)
-    assert result["worker_execution_status"] == (
-        "PROTECTED_DATA_LIMITED" if failure is None else "FAILED"
-    )
-    assert old["capability_assessment"]["classification_as_of"] == (
-        NOW + timedelta(seconds=10 if failure == "future" else -119)
-    ).isoformat()
+def _critical(result):
+    return {c["key"]: c for c in result["conditions"] if c["severity"] == "critical"}
 
 
-def test_long_cycle_and_old_last_full_are_reporting_only(monkeypatch):
+def test_protected_data_limited_is_a_warning_not_an_incident(monkeypatch):
     worker = worker_report()
     original = deepcopy(worker)
     report = collect(monkeypatch, [worker])
     assert report["status"] == "degraded"
-    assert report["worker_execution_status"] == "PROTECTED_DATA_LIMITED"
-    assert health.validate_degraded_health_report(report, now=NOW)
-    assert not health._runtime_report_healthy("worker", worker)
-    assert health._worker_degradation(worker) is None
+    assert report["warnings"] == ["worker_execution"]
+    assert not _critical(report)
     assert worker == original
-    decision, _ = decide_alert(report, HealthAlertState(), now=NOW)
-    assert decision.priority == "P2"
-    assert "New Paper entries remain blocked" in decision.body
-    assert "144" not in decision.body  # Historical lastFULL is not protection age.
-    assert "8.0s" in decision.body
-    assert "TARGET_EVALUATION" in decision.body
-    assert "Broker protection:" in decision.body
-    assert "Price-action readiness:" in decision.body
-    assert "Notification:" in decision.body
-    assert "does not guarantee execution" in decision.body
+    state, events, page = step(report, HealthAlertState(), now=NOW)
+    for minute in range(1, 10):
+        state, more, page = step(report, state, now=NOW + timedelta(minutes=minute))
+        events.extend(more)
+        assert page == ()
+    assert [event["event"] for event in events] == ["INCIDENT_OPENED"]
+    assert events[0]["severity"] == "degraded"
+
+
+def test_stale_data_skip_is_removed_from_host_health(monkeypatch):
+    worker = worker_report()
+    worker.update(reason_codes=["PROTECTED_DATA_LIMITED", "SKIPPED_STALE_DATA"],
+                  capability_assessment=None)
+    worker["stale_data"] = {"schema_version": 1, "day": "2042-01-01", "entries_deferred": 1,
+                            "exits_deferred": 2, "max_exit_deferral_seconds": 61.5,
+                            "by_reason": {"QUOTE_STALE": 3, "PRIVATE": 9}}
+    report = collect(monkeypatch, [worker, full_worker_report()])
+    assert report["status"] == "healthy"
+    assert report["stale_data"] is None  # Latest cycle carries no counters.
+    report = collect(monkeypatch, [full_worker_report(), worker])
+    assert report["status"] == "healthy"
+    assert report["stale_data"]["by_reason"] == {"QUOTE_STALE": 3}
+
+
+@pytest.mark.parametrize("session_open", [True, False])
+def test_required_exit_is_critical_only_in_session_and_after_sustain(monkeypatch, session_open):
+    worker = worker_report()
+    worker.update(reason_codes=["EXIT_REQUIRED_BLOCKED"], capability_assessment=None)
+    action = {
+        "symbol": "JNJ",
+        "required_action": "TIME_EXIT",
+        "detected_at": NOW.isoformat(),
+        "dispatch_status": "EXIT_REQUIRED_BLOCKED",
+    }
+    worker["required_exit_actions"] = [action, dict(action, required_action="PRIVATE ERROR")]
+    at = datetime(2042, 1, 2, 15, tzinfo=UTC) if session_open else NOW  # Thu 10:00 NY
+    result = collect(monkeypatch, [worker], now=at)
+    assert result["worker_failure_reports"][0]["required_exit_actions"] == [action]
+    if not session_open:
+        assert result["status"] == "degraded"
+        assert "required_exit_blocked_closed" in result["warnings"]
+        return
+    assert _critical(result)["required_exit_blocked"]["sustain_seconds"] == 900
+    state, pages = HealthAlertState(), []
+    for minute in range(0, 16):
+        state, _events, page = step(result, state, now=at + timedelta(minutes=minute))
+        pages.append(page)
+    assert pages[:15] == [()] * 15
+    assert pages[15] == ("required_exit_blocked",)
+    decision = build_decision(result, state, pages[15], now=at + timedelta(minutes=15))
+    assert decision is not None and decision.priority == "P1"
+    assert "JNJ:TIME_EXIT" in decision.body
+    assert "PRIVATE" not in decision.body
 
 
 def test_expiry_cannot_be_extended_from_cycle_completion():
@@ -178,7 +183,7 @@ def test_full_price_observation_can_follow_original_broker_observation():
         "healthy_conflict",
     ],
 )
-def test_malformed_or_contradictory_proof_remains_critical(monkeypatch, case):
+def test_malformed_or_contradictory_proof_is_rejected_but_not_paged(monkeypatch, case):
     worker = worker_report()
     proof = worker["capability_assessment"]
     holding = proof["holdings"][0]
@@ -229,26 +234,11 @@ def test_malformed_or_contradictory_proof_remains_critical(monkeypatch, case):
             reason_codes=["NO_PENDING_PLAN"], exit_application_statuses=["APPLIED", "APPLIED"]
         )
     assert health._worker_capability(worker, now=NOW) is None
-    assert collect(monkeypatch, [worker])["status"] == "unhealthy"
-
-
-def test_expiry_never_renews_on_poll_or_alert(monkeypatch):
-    worker = worker_report()
-    report = collect(monkeypatch, [worker])
-    assert health.validate_degraded_health_report(report, now=NOW + timedelta(seconds=111))
-    assert not health.validate_degraded_health_report(report, now=NOW + timedelta(seconds=120))
-    with pytest.raises(ValueError):
-        decide_alert(report, HealthAlertState(), now=NOW + timedelta(seconds=120))
-
-
-def test_overlap_critical_wins_and_newer_failure_cannot_reuse_protection(monkeypatch):
-    good = worker_report()
-    failed = deepcopy(good)
-    failed.update(reason_codes=["EXIT_REQUIRED_BLOCKED"], capability_assessment=None)
-    for reports in ([failed, good], [good, failed]):
-        result = collect(monkeypatch, reports)
-        assert result["status"] == "unhealthy"
-        assert result["capability_assessment"] is None
+    # T2: an invalid reporting proof is a worker-execution warning, never a page;
+    # only the typed root causes in cloud_healthcheck.classify are critical.
+    result = collect(monkeypatch, [worker])
+    assert result["status"] == "degraded"
+    assert not [c for c in result["conditions"] if c["severity"] == "critical"]
 
 
 def full_worker_report():
@@ -266,127 +256,3 @@ def full_worker_report():
     }
 
 
-def test_limited_to_full_uses_new_cycle_without_borrowing_old_protection(monkeypatch):
-    limited = worker_report()
-    proof = limited["capability_assessment"]
-    proof["classification_as_of"] = (NOW - timedelta(seconds=1)).isoformat()
-    proof["holdings"][1]["protection_verified_at"] = (NOW - timedelta(seconds=1)).isoformat()
-    proof["reporting_valid_until"] = NOW.isoformat()  # Valid historically, expired now.
-    result = collect(monkeypatch, [limited, full_worker_report()])
-    assert result["status"] == "healthy"
-    assert result["worker_execution_status"] == "FULL"
-    assert result["capability_assessment"] is None
-    assert result["worker_capability_history"] == [
-        {
-            "classification": "PROTECTED_DATA_LIMITED",
-            "classification_as_of": proof["classification_as_of"],
-        }
-    ]
-    previous = HealthAlertState(
-        status="degraded", updated_at=(NOW - timedelta(seconds=30)).isoformat()
-    )
-    decision, state = decide_alert(result, previous, now=NOW)
-    assert decision is None
-    assert state.status == "degraded"
-    assert state.recovery_started_at is not None
-    for seconds in (60, 120, 180, 240):
-        decision, state = decide_alert(result, state, now=NOW + timedelta(seconds=seconds))
-        assert decision is None
-    decision, state = decide_alert(result, state, now=NOW + timedelta(seconds=300))
-    assert decision is not None
-    assert state.status == "healthy"
-
-
-def test_full_does_not_erase_critical_history_or_accept_conflicting_proof(monkeypatch):
-    broken = worker_report()
-    broken["reason_codes"] = ["EXIT_REQUIRED_BLOCKED"]
-    assert collect(monkeypatch, [broken, full_worker_report()])["status"] == "unhealthy"
-    full = full_worker_report()
-    full["capability_assessment"] = worker_report()["capability_assessment"]
-    assert collect(monkeypatch, [full])["status"] == "unhealthy"
-
-
-def test_new_limitation_resets_full_recovery(monkeypatch):
-    previous = HealthAlertState(
-        status="degraded",
-        updated_at=(NOW - timedelta(seconds=30)).isoformat(),
-        recovery_started_at=(NOW - timedelta(seconds=240)).isoformat(),
-    )
-    decision, state = decide_alert(collect(monkeypatch, [worker_report()]), previous, now=NOW)
-    assert decision is None
-    assert state.recovery_started_at is None
-
-
-def test_required_exit_detail_is_critical_bounded_and_sanitized(monkeypatch):
-    worker = worker_report()
-    worker.update(reason_codes=["EXIT_REQUIRED_BLOCKED"], capability_assessment=None)
-    action = {
-        "symbol": "JNJ",
-        "required_action": "TIME_EXIT",
-        "detected_at": NOW.isoformat(),
-        "dispatch_status": "EXIT_REQUIRED_BLOCKED",
-    }
-    worker["required_exit_actions"] = [
-        action,
-        dict(action, required_action="PRIVATE PROVIDER ERROR"),
-    ]
-    result = collect(monkeypatch, [worker])
-    assert result["status"] == "unhealthy"
-    assert result["worker_failure_reports"][0]["required_exit_actions"] == [action]
-    decision, _ = decide_alert(result, HealthAlertState(), now=NOW)
-    assert decision.priority == "P1"
-    assert "JNJ TIME_EXIT (EXIT_REQUIRED_BLOCKED)" in decision.body
-    assert "PRIVATE" not in decision.body
-
-
-@pytest.mark.parametrize("limited_last", [False, True])
-@pytest.mark.parametrize("critical_history", [False, True])
-def test_legacy_and_reporting_transitions_remain_noncritical_unless_real_failure(
-    monkeypatch,
-    limited_last,
-    critical_history,
-):
-    from test_cloud_healthcheck import _accepted_degradation
-
-    limited = worker_report()
-    legacy = _accepted_degradation()
-    reports = [legacy, limited] if limited_last else [limited, legacy]
-    if critical_history:
-        broken = dict(full_worker_report(), reason_codes=["EXIT_REQUIRED_BLOCKED"])
-        reports.insert(0, broken)
-    result = collect(monkeypatch, reports)
-    if critical_history:
-        assert result["status"] == "unhealthy"
-        assert result["capability_assessment"] is None
-        assert result["worker_degradation"] is None
-        return
-    assert result["status"] == "degraded"
-    assert health.validate_degraded_health_report(result, now=NOW)
-    if limited_last:
-        assert result["worker_execution_status"] == "PROTECTED_DATA_LIMITED"
-        assert result["worker_degradation"] is None
-    else:
-        assert result["worker_execution_status"] == "DEGRADED"
-        assert result["worker_degradation"]["symbols"] == ["XOM"]
-        assert result["capability_assessment"] is None
-
-
-def test_current_full_is_not_mislabeled_when_noncritical_history_clears(monkeypatch):
-    report = collect(monkeypatch, [full_worker_report()])
-    previous = HealthAlertState(
-        status="unhealthy", failed=("worker_execution_health",),
-        critical_failed=("worker_execution_health",),
-        updated_at=(NOW - timedelta(seconds=60)).isoformat(),
-        noncritical_started_at=(NOW - timedelta(seconds=300)).isoformat(),
-        recovery_started_at=(NOW - timedelta(seconds=120)).isoformat(),
-    )
-    decision, state = decide_alert(report, previous, now=NOW)
-    assert decision.priority == "P2"
-    assert "FULL readiness" in decision.body
-    assert "recovery confirmation" in decision.body
-    assert "ADR0027" not in decision.body
-    assert "execution is still degraded" not in decision.body
-    assert state.status == "degraded"
-    assert datetime.fromisoformat(state.recovery_started_at.replace("Z", "+00:00")) == (
-        NOW - timedelta(seconds=120)
-    )

@@ -67,11 +67,13 @@ entrypoint; if today's provider still fails, report that unresolved dependency.
 
 ## Alerts and recovery
 
-Keep existing immediate/change P1, hourly repeat and five consecutive healthy
-minutes before recovery. Failed checks, non-increasing timestamps and gaps over
-two minutes reset the recovery window. Inspect overlapping worker cycles, not
-just the latest green sample. Keep `/var/lib/swing-trading-assistant/health-alert-state.json`
-and append-only `health-alert-events.jsonl`; never reset them to generate recovery.
+T2 policy (docs/18): P1 only for typed safety/liveness root causes after three
+consecutive checks plus the cause's sustain window; one email per incident, no
+hourly repeat, no P2/restored mail; resolution after five clear checks is logged
+in append-only `health-incidents.jsonl` for the weekly digest. Inspect overlapping
+worker cycles, not just the latest green sample. Keep
+`/var/lib/swing-trading-assistant/health-alert-state.json`, `health-alert-events.jsonl`
+and `health-incidents.jsonl`; never reset them to generate recovery.
 Application outbox and host mail are separate failure domains. AWS instance alarm
 is a third layer: an old documented alarm test does not prove current subscription
 or actual delivery; verify that separately when AWS access is available.

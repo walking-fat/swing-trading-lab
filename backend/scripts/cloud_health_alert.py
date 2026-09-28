@@ -1,8 +1,20 @@
-"""Independent host-health email alerts that do not depend on app containers.
+"""Independent host-health alerts that do not depend on app containers.
+
+T2 policy (docs/18, owner decisions 2/3, 2026-09-27):
+
+* Only ``critical`` root causes from ``scripts.cloud_healthcheck.classify`` can
+  page. A root cause (not an exact failed-check set) must persist for
+  ``DEBOUNCE_CHECKS`` consecutive checks, and for its own sustain window, before
+  it opens an incident.
+* One P1 email per incident. No hourly repeat, no P2 mail, no restored mail.
+* Every incident (critical or degraded) and its resolution is appended to the
+  JSON-lines incident log under the health state dir for the weekly digest.
+* Stale-data skip counters reported by the worker are rolled into the same log
+  once per trading day for the 2-week review of decision 2.
 
 The systemd service runs this module as root so it can read the root-owned SMTP
 configuration even when PostgreSQL or the application notifier is unavailable.
-Only sanitized health-check names are persisted or emailed.
+Only sanitized root-cause keys and fixed vocabulary are persisted or emailed.
 """
 
 from __future__ import annotations
@@ -18,29 +30,35 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
 
 from scripts.cloud_healthcheck import (
+    SEVERITY_CRITICAL,
+    SEVERITY_DEGRADED,
+    classify,
     collect_health,
+    health_status,
     sanitize_execution_diagnostic,
-    sanitize_required_exit_action,
-    validate_degraded_health_report,
 )
 
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
 DEFAULT_ENV_FILE = Path("/opt/swing-trading-assistant/.env.notification")
 DEFAULT_STATE_FILE = Path("/var/lib/swing-trading-assistant/health-alert-state.json")
 DEFAULT_EVENT_FILE = Path("/var/lib/swing-trading-assistant/health-alert-events.jsonl")
-REPEAT_INTERVAL = timedelta(hours=1)
-RECOVERY_INTERVAL = timedelta(minutes=5)
-RECOVERY_MAX_CHECK_GAP = timedelta(minutes=2)
+INCIDENT_LOG_NAME = "health-incidents.jsonl"
+STATE_VERSION = 2
+DEBOUNCE_CHECKS = 3
+CLEAR_CHECKS = 5
+MAX_CHECK_GAP = timedelta(minutes=3)
+DELIVERY_BACKOFF = timedelta(minutes=15)
 DIAGNOSTIC_RETENTION = timedelta(days=30)
 DIAGNOSTIC_MAX_BYTES = 10 * 1024 * 1024
-SAFE_CHECK = re.compile(r"^[A-Za-z0-9_:-]{1,128}$")
+SAFE_KEY = re.compile(r"^[A-Za-z0-9_:.-]{1,128}$")
+SAFE_DETAIL = re.compile(r"^[A-Za-z0-9_:.,/ >-]{0,200}$")
 REQUIRED_EMAIL_VALUES = (
     "NOTIFICATION_EMAIL_ENABLED",
     "SMTP_HOST",
@@ -50,19 +68,47 @@ REQUIRED_EMAIL_VALUES = (
     "NOTIFICATION_EMAIL_FROM",
     "NOTIFICATION_EMAIL_TO",
 )
+ROOT_CAUSE_TEXT = {
+    "liveness": "role process down or heartbeat missing beyond its window",
+    "postgres_down": "PostgreSQL is not healthy",
+    "api_unready": "API readiness failing for more than 10 minutes",
+    "unprotected_position": "open Paper position without matching broker protection",
+    "reconciliation_mismatch": "broker reconciliation mismatch for more than 10 minutes",
+    "required_exit_blocked": "required exit blocked for more than 15 minutes in session",
+    "auth_failure": "broker/provider authentication failure",
+    "healthcheck_runtime": "host health check itself failing for more than 10 minutes",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ConditionState:
+    severity: str
+    first_seen_at: str
+    last_seen_at: str
+    consecutive: int
+    absent: int = 0
+    incident_id: str | None = None
+    opened_at: str | None = None
+    notified: bool = False
+    detail: str = ""
 
 
 @dataclass(frozen=True, slots=True)
 class HealthAlertState:
-    status: str = "unknown"
-    failed: tuple[str, ...] = ()
-    last_failure_email_at: str | None = None
+    version: int = STATE_VERSION
     updated_at: str | None = None
-    recovery_started_at: str | None = None
-    noncritical_started_at: str | None = None
-    critical_failed: tuple[str, ...] = ()
-    notification_pending: bool = False
+    conditions: dict[str, ConditionState] = field(default_factory=dict)
     delivery_retry_after: str | None = None
+    stale_data: dict[str, Any] | None = None
+
+    @property
+    def status(self) -> str:
+        if any(item.incident_id and item.severity == SEVERITY_CRITICAL
+               for item in self.conditions.values()):
+            return "unhealthy"
+        return "degraded" if any(
+            item.absent == 0 for item in self.conditions.values()
+        ) else "healthy"
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +116,7 @@ class AlertDecision:
     priority: str
     subject: str
     body: str
+    incident_keys: tuple[str, ...] = ()
 
 
 def _utc_text(value: datetime) -> str:
@@ -78,357 +125,121 @@ def _utc_text(value: datetime) -> str:
     return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
 
 
-def _failed_checks(report: Mapping[str, Any]) -> tuple[str, ...]:
-    value = report.get("failed")
-    if not isinstance(value, list) or not all(
-        isinstance(item, str) and SAFE_CHECK.fullmatch(item) for item in value
-    ):
-        raise ValueError("Health report contains invalid failure identifiers.")
-    return tuple(sorted(set(value)))
-
-
-def decide_alert(
-    report: Mapping[str, Any],
-    previous: HealthAlertState,
-    *,
-    now: datetime,
-) -> tuple[AlertDecision | None, HealthAlertState]:
-    """Keep incident severity separate from a completed cycle's capability."""
-    observed_at = _utc_text(now)
-    status = _validated_status(report, now=now)
-    failed = _failed_checks(report)
-    if status != "unhealthy":
-        return _noncritical_alert(report, previous, status=status, now=now)
-
-    last_sent = _optional_timestamp(previous.last_failure_email_at)
-    changed = previous.status != "unhealthy" or failed != previous.failed
-    repeat_due = last_sent is None or now.astimezone(UTC) - last_sent >= REPEAT_INTERVAL
-    decision = None
-    if changed or repeat_due or previous.notification_pending:
-        execution_only = (
-            failed == ("worker_execution_health",)
-            and isinstance(report.get("checks"), Mapping)
-            and report["checks"].get("worker_running") is True
-            and report["checks"].get("worker_heartbeat") is True
-        )
-        decision = AlertDecision(
-            priority="P1",
-            subject=(
-                f"{EMAIL_SUBJECT_PREFIX} P1 Paper execution/data degraded"
-                if execution_only
-                else f"{EMAIL_SUBJECT_PREFIX} P1 operational health failure"
-            ),
-            body=(
-                "Swing Trading Assistant host health is UNHEALTHY.\n\n"
-                f"Observed at: {observed_at}\n"
-                f"Failed checks: {', '.join(failed)}\n\n"
-                f"{_worker_health_summary(report)}"
-                f"{_diagnostic_summary(report, now=now)}"
-                f"{_required_exit_summary(report, now=now)}"
-                "Safe default: new Paper entries remain blocked whenever required "
-                "health, reconciliation, authority, or broker evidence is unavailable. "
-                "Real-account execution remains manual only."
-            ),
-        )
-    current = HealthAlertState(
-        status="unhealthy",
-        failed=failed,
-        last_failure_email_at=(
-            observed_at if decision is not None else previous.last_failure_email_at
-        ),
-        updated_at=observed_at,
-        critical_failed=failed,
-    )
-    return decision, current
-
-
-def _validated_status(report: Mapping[str, Any], *, now: datetime | None = None) -> str:
-    status = report.get("status")
-    if not isinstance(status, str) or status not in {"healthy", "degraded", "unhealthy"}:
-        raise ValueError("Health report status is invalid.")
-    failed = _failed_checks(report)
-    checks = report.get("checks")
-    if not isinstance(checks, Mapping) or any(type(value) is not bool for value in checks.values()):
-        raise ValueError("Health report checks are invalid.")
-    if status == "healthy" and (failed or any(not value for value in checks.values())):
-        raise ValueError("Healthy report cannot contain failed checks.")
-    if status == "healthy" and (
-        report.get("worker_execution_status", "FULL") != "FULL"
-        or report.get("warnings", []) != []
-        or report.get("capability_assessment") is not None
-    ):
-        raise ValueError("Healthy report contradicts its execution classification.")
-    if status == "unhealthy" and not failed:
-        raise ValueError("Unhealthy report must identify at least one failed check.")
-    if status == "degraded" and not validate_degraded_health_report(report, now=now):
-        raise ValueError("Degraded report lacks validated bounded protection evidence.")
-    return str(status)
-
-
-def _continued_since(previous: HealthAlertState, start: str | None, now: datetime) -> str:
-    started = _optional_timestamp(start)
-    last_checked = _optional_timestamp(previous.updated_at)
-    moment = now.astimezone(UTC)
-    if (
-        started is None or last_checked is None
-        or not started <= last_checked < moment
-        or moment - last_checked > RECOVERY_MAX_CHECK_GAP
-    ):
-        started = moment
-    return _utc_text(started)
-
-
-def _noncritical_progress(
-    previous: HealthAlertState, *, status: str, now: datetime,
-) -> HealthAlertState:
-    return replace(
-        previous,
-        updated_at=_utc_text(now),
-        recovery_started_at=(
-            _continued_since(previous, previous.recovery_started_at, now)
-            if status == "healthy" else None
-        ),
-        noncritical_started_at=(
-            _continued_since(previous, previous.noncritical_started_at, now)
-            if previous.status == "unhealthy" else None
-        ),
-    )
-
-
-def _window_complete(start: str | None, now: datetime) -> bool:
-    parsed = _optional_timestamp(start)
-    return parsed is not None and now.astimezone(UTC) - parsed >= RECOVERY_INTERVAL
-
-
-def _degraded_decision(
-    report: Mapping[str, Any], *, now: datetime, cleared: bool = False,
-    critical_failed: tuple[str, ...] = (),
-) -> AlertDecision:
-    if (cleared and report.get("status") == "healthy"
-            and report.get("worker_execution_status") == "FULL"):
-        return AlertDecision(
-            priority="P2",
-            subject=(f"{EMAIL_SUBJECT_PREFIX} P2 critical condition cleared; "
-                     "recovery confirmation pending"),
-            body=(
-                "The critical condition cleared through at least five minutes of consecutive "
-                "noncritical checks. The latest completed-cycle checks report FULL readiness.\n\n"
-                f"Observed at: {_utc_text(now)}\n"
-                f"Previously critical checks: {', '.join(critical_failed)}.\n"
-                "Incident recovery confirmation is still pending five consecutive minutes "
-                "of fully healthy checks. Current cycle readiness and incident recovery "
-                "are separate observations. All execution evidence and safety gates are "
-                "rechecked before action. Real-account execution remains manual only."
-            ),
-        )
-    if (report.get("worker_execution_status") == "PROTECTED_DATA_LIMITED"
-            and validate_degraded_health_report(report, now=now)):
-        proof = report["capability_assessment"]
-        details = []
-        for holding in proof["holdings"]:
-            actions = ", ".join(holding["unavailable_actions"]) or "none"
-            verified = datetime.fromisoformat(
-                holding["protection_verified_at"].replace("Z", "+00:00")
-            )
-            age = (now.astimezone(UTC) - verified).total_seconds()
-            details.append(
-                f"{holding['symbol']}: protection verified at {holding['protection_verified_at']} "
-                f"({age:.1f}s before this host check); unavailable actions: {actions}."
-            )
-        transition = (
-            "Critical checks cleared through five minutes of consecutive noncritical checks. "
-            f"Previously critical checks: {', '.join(critical_failed)}.\n" if cleared else ""
-        )
-        return AlertDecision(
-            priority="P2",
-            subject=f"{EMAIL_SUBJECT_PREFIX} P2 protection observed; market data limited",
-            body=(
-                transition + "Paper protection was verified in the reported cycle; "
-                "market-data-dependent actions remain unavailable.\n\n"
-                f"Host observed at: {_utc_text(now)}\n"
-                f"{_worker_health_summary(report)}"
-                f"Cycle classified as of: {proof['classification_as_of']}\n"
-                f"Reporting evidence expires: {proof['reporting_valid_until']}\n"
-                "Reconciliation was CLEAR in that cycle.\n"
-                + "\n".join(details) + "\n"
-                + ("Planner nomination coverage is also incomplete.\n"
-                   if report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS" else "")
-                + "This is as-of protection evidence, not current execution authority. "
-                "Order presence does not guarantee execution, sufficient liquidity, no price gap, "
-                "or continuous protection after that observation. "
-                "New Paper entries remain blocked under this reporting-only classification. "
-                "Execution freshness and risk gates are unchanged. "
-                "Real-account execution remains manual only."
-            ),
-        )
-    planner_warning = report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS"
-    if planner_warning and validate_degraded_health_report(report, now=now):
-        execution_warning = report.get("worker_execution_status") in {
-            "DEGRADED", "PROTECTED_DATA_LIMITED",
+def _conditions(report: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    raw = report.get("conditions")
+    if not isinstance(raw, list):
+        raise ValueError("Health report conditions are invalid.")
+    result: dict[str, dict[str, Any]] = {}
+    for item in raw:
+        if (
+            not isinstance(item, Mapping)
+            or not isinstance(item.get("key"), str) or not SAFE_KEY.fullmatch(item["key"])
+            or item.get("severity") not in {SEVERITY_CRITICAL, SEVERITY_DEGRADED}
+            or type(item.get("sustain_seconds")) is not int or item["sustain_seconds"] < 0
+        ):
+            raise ValueError("Health report contains an invalid condition.")
+        detail = item.get("detail", "")
+        result[item["key"]] = {
+            "severity": item["severity"],
+            "sustain": timedelta(seconds=item["sustain_seconds"]),
+            "detail": detail if isinstance(detail, str) and SAFE_DETAIL.fullmatch(detail) else "",
         }
-        transition = (
-            "The critical condition cleared after at least five minutes of consecutive "
-            "noncritical checks. " if cleared else ""
-        )
-        return AlertDecision(
-            priority="P2",
-            subject=(f"{EMAIL_SUBJECT_PREFIX} P2 planner resumed; research coverage degraded"
-                     if cleared else
-                     f"{EMAIL_SUBJECT_PREFIX} P2 planner research coverage degraded"),
-            body=(
-                f"{transition}Planner output is usable, but nomination coverage is incomplete.\n\n"
-                f"Observed at: {_utc_text(now)}\n"
-                "Some nomination profiles were explicitly unavailable. Those nominations "
-                "were not admitted; completed selected-member planning does not establish "
-                "fully observed discovery or research/promotion qualification.\n"
-                + ("Paper execution also remains under validated bounded protected-position "
-                   "degradation; full execution readiness is not established.\n"
-                   if execution_warning else
-                   "Worker execution health passed the current host checks; this warning "
-                   "concerns research coverage, not an execution-readiness authorization.\n")
-                + (f"Previously critical checks: {', '.join(critical_failed)}.\n"
-                   if cleared else "")
-                + "All execution safeguards remain unchanged. "
-                "Real-account execution remains manual only."
-            ),
-        )
-    degradation = report.get("worker_degradation")
-    detail = ""
-    # The report validator establishes the bounded symbol/as-of contract. Never
-    # infer acceptance from raw diagnostics or repeat arbitrary provider text.
-    if validate_degraded_health_report(report, now=now) and isinstance(degradation, Mapping):
-        detail = (
-            f"Affected symbols: {', '.join(degradation['symbols'])}.\n"
-            f"Assessment as of: {degradation['observed_at']}.\n"
-        )
-    transition = (
-        "The critical condition cleared after at least five minutes of consecutive "
-        "noncritical checks; execution is still degraded, not fully recovered.\n"
-        f"Previously critical checks: {', '.join(critical_failed)}.\n"
-        if cleared else
-        "Swing Trading Assistant execution is DEGRADED, not fully current.\n"
-    )
+    return result
+
+
+def _incident_event(
+    event: str, key: str, state: ConditionState, *, now: datetime, **extra: Any,
+) -> dict[str, Any]:
+    return {
+        "event": event, "incident_id": state.incident_id, "root_cause": key,
+        "severity": state.severity, "started_at": state.first_seen_at,
+        "detail": state.detail, "recorded_at": _utc_text(now), **extra,
+    }
+
+
+def step(
+    report: Mapping[str, Any], previous: HealthAlertState, *, now: datetime,
+) -> tuple[HealthAlertState, list[dict[str, Any]], tuple[str, ...]]:
+    """Advance per-root-cause debounce; return (state, incident events, keys to page).
+
+    Pure: no I/O. The same function drives the host timer and the offline replay.
+    """
+    at = _utc_text(now)
+    moment = now.astimezone(UTC)
+    last = _optional_timestamp(previous.updated_at)
+    continuous = last is not None and timedelta(0) < moment - last <= MAX_CHECK_GAP
+    present = _conditions(report)
+    events: list[dict[str, Any]] = []
+    states: dict[str, ConditionState] = {}
+    for key, current in present.items():
+        before = previous.conditions.get(key)
+        if before is not None and continuous and before.consecutive > 0:
+            state = replace(before, last_seen_at=at, consecutive=before.consecutive + 1,
+                            absent=0, detail=current["detail"] or before.detail)
+        elif before is not None and before.incident_id is not None:
+            # An open incident survives a short absence or a host-timer gap.
+            state = replace(before, last_seen_at=at, consecutive=1, absent=0,
+                            detail=current["detail"] or before.detail)
+        else:
+            state = ConditionState(current["severity"], at, at, 1, detail=current["detail"])
+        first = _optional_timestamp(state.first_seen_at)
+        assert first is not None
+        if (
+            state.incident_id is None and state.consecutive >= DEBOUNCE_CHECKS
+            and moment - first >= current["sustain"]
+        ):
+            state = replace(state, incident_id=str(uuid.uuid4()), opened_at=at,
+                            notified=state.severity != SEVERITY_CRITICAL)
+            events.append(_incident_event("INCIDENT_OPENED", key, state, now=now))
+        states[key] = state
+    for key, before in previous.conditions.items():
+        if key in states:
+            continue
+        if before.incident_id is None:
+            continue  # Never debounced into an incident; nothing to record.
+        absent = before.absent + 1
+        if absent >= CLEAR_CHECKS:
+            events.append(_incident_event(
+                "INCIDENT_RESOLVED", key, before, now=now, ended_at=before.last_seen_at,
+                notified=before.notified,
+            ))
+            continue
+        states[key] = replace(before, consecutive=0, absent=absent)
+    page = tuple(sorted(
+        key for key, state in states.items()
+        if state.incident_id and state.severity == SEVERITY_CRITICAL and not state.notified
+        and state.absent == 0
+    ))
+    return replace(previous, version=STATE_VERSION, updated_at=at, conditions=states), events, page
+
+
+def build_decision(
+    report: Mapping[str, Any], state: HealthAlertState, keys: tuple[str, ...], *, now: datetime,
+) -> AlertDecision | None:
+    if not keys:
+        return None
+    lines = []
+    for key in keys:
+        item = state.conditions[key]
+        family = key.split(":", 1)[0]
+        text = ROOT_CAUSE_TEXT.get(family, "critical health condition")
+        lines.append(f"- {key}: {text}. Since {item.first_seen_at}."
+                     + (f" Detail: {item.detail}." if item.detail else ""))
     return AlertDecision(
-        priority="P2",
-        subject=(
-            f"{EMAIL_SUBJECT_PREFIX} P2 critical condition cleared; execution still degraded"
-            if cleared else f"{EMAIL_SUBJECT_PREFIX} P2 bounded Paper execution degradation"
-        ),
+        priority="P1",
+        subject=f"{EMAIL_SUBJECT_PREFIX} P1 {', '.join(keys)}"[:180],
         body=(
-            f"{transition}\nObserved at: {_utc_text(now)}\n{detail}"
-            "Recent completed-cycle evidence includes only validated bounded ADR0027 "
-            "protected-position degradation, with no remaining critical failure in the "
-            "required observation window. This is not full execution readiness.\n\n"
-            "Fresh quotes do not establish fresh trades. Price-trigger evaluation may be "
-            "temporarily unavailable for affected protected holdings. These are as-of "
-            "observations, not standing order permission: all execution deadlines, broker "
-            "protection, reconciliation and safety gates are rechecked before action. "
-            "Real-account execution remains manual only."
+            "Swing Trading Assistant host health opened a critical incident.\n\n"
+            f"Observed at: {_utc_text(now)}\n"
+            + "\n".join(lines) + "\n\n"
+            f"{_diagnostic_summary(report, now=now)}"
+            "This is the only email for this incident; its resolution is recorded for "
+            "the weekly digest. Paper entries stay blocked whenever reconciliation, "
+            "protection or broker evidence is unavailable. Real-account execution "
+            "remains manual only."
         ),
+        incident_keys=keys,
     )
-
-
-def _noncritical_alert(
-    report: Mapping[str, Any], previous: HealthAlertState, *, status: str, now: datetime,
-) -> tuple[AlertDecision | None, HealthAlertState]:
-    if previous.status not in {"unhealthy", "degraded"}:
-        current = HealthAlertState(status=status, updated_at=_utc_text(now))
-        return (_degraded_decision(report, now=now) if status == "degraded" else None), current
-
-    pending = _noncritical_progress(previous, status=status, now=now)
-    if _window_complete(pending.recovery_started_at, now):
-        return AlertDecision(
-            priority="P2",
-            subject=f"{EMAIL_SUBJECT_PREFIX} P2 operational health restored",
-            body=(
-                "Swing Trading Assistant operational health has recovered after "
-                "at least five minutes of consecutive fully current successful checks.\n\n"
-                f"Observed at: {_utc_text(now)}\n"
-                f"Healthy checks since: {pending.recovery_started_at}\n"
-                "Previously failed checks: "
-                f"{', '.join(previous.critical_failed or previous.failed)}"
-                "\n\nPaper execution remains governed by reconciliation and circuit-breaker "
-                "gates. No real-account action was authorized."
-            ),
-        ), HealthAlertState(status="healthy", updated_at=_utc_text(now))
-
-    if previous.status == "unhealthy":
-        if not _window_complete(pending.noncritical_started_at, now):
-            return None, pending
-        critical_failed = previous.critical_failed or previous.failed
-        return _degraded_decision(
-            report, now=now, cleared=True, critical_failed=critical_failed,
-        ), replace(
-            pending, status="degraded", failed=(), critical_failed=critical_failed,
-            noncritical_started_at=None, notification_pending=False,
-        )
-
-    if previous.notification_pending and status == "degraded":
-        return _degraded_decision(report, now=now), replace(pending, notification_pending=False)
-    return None, pending
-
-
-def _worker_health_summary(report: Mapping[str, Any]) -> str:
-    """Describe only typed health flags, never raw runtime logs or provider errors."""
-    checks = report.get("checks")
-    if not isinstance(checks, Mapping) or "worker_execution_health" not in checks:
-        return ""
-    running = "running" if checks.get("worker_running") is True else "not confirmed running"
-    heartbeat = "current" if checks.get("worker_heartbeat") is True else "missing or invalid"
-    execution = (
-        "healthy" if checks.get("worker_execution_health") is True else "degraded or blocked"
-    )
-    protection = (
-        "broker orders verified at the reported observation only; no fill or safety guarantee"
-        if report.get("worker_execution_status") == "PROTECTED_DATA_LIMITED"
-        else "not separately established by this summary"
-    )
-    price_actions = (
-        "limited; fresh action-time evidence is required"
-        if report.get("worker_execution_status") in {"DEGRADED", "PROTECTED_DATA_LIMITED"}
-        else "must pass the existing action-time evidence and risk checks"
-    )
-    notification = (
-        "notifier heartbeat current; delivery is not guaranteed"
-        if checks.get("notifier_heartbeat") is True else "notifier health not confirmed"
-    )
-    return (
-        f"Worker process: {running}.\n"
-        f"Worker heartbeat: {heartbeat}.\n"
-        f"Paper execution/data checks: {execution}.\n"
-        f"Broker protection: {protection}.\n"
-        f"Price-action readiness: {price_actions}.\n"
-        f"Notification: {notification}.\n"
-        "A current heartbeat does not establish execution readiness or broker protection.\n\n"
-    )
-
-
-def _required_exit_summary(report: Mapping[str, Any], *, now: datetime) -> str:
-    failures = report.get("worker_failure_reports")
-    if not isinstance(failures, list):
-        return ""
-    details: list[str] = []
-    for failure in failures[-8:]:
-        if not isinstance(failure, dict):
-            continue
-        actions = failure.get("required_exit_actions")
-        if not isinstance(actions, list):
-            continue
-        for value in actions[:24]:
-            action = sanitize_required_exit_action(value)
-            if action is None:
-                continue
-            at = _optional_timestamp(action["detected_at"])
-            if at is None or not timedelta(0) <= now.astimezone(UTC) - at <= timedelta(minutes=2):
-                continue
-            detail = f"{action['symbol']} {action['required_action']} ({action['dispatch_status']})"
-            if detail not in details:
-                details.append(detail)
-            if len(details) == 3:
-                break
-        if len(details) == 3:
-            break
-    return ("Required exit actions blocked: " + "; ".join(details) + ".\n\n") if details else ""
 
 
 def _diagnostic_summary(report: Mapping[str, Any], *, now: datetime) -> str:
@@ -438,31 +249,37 @@ def _diagnostic_summary(report: Mapping[str, Any], *, now: datetime) -> str:
     causes: list[str] = []
     for raw in reversed(records):
         record = sanitize_execution_diagnostic(raw)
-        if record is None:
-            continue
-        if record["reason"] in {
+        if record is None or record["reason"] in {
             "COLLECTION_COMPLETE", "CYCLE_COMPLETE", "DEGRADATION_ACCEPTED", "PHASE_COMPLETE",
         }:
             continue
         at = _optional_timestamp(record["observed_at"])
         if at is None or not timedelta(0) <= now.astimezone(UTC) - at <= timedelta(minutes=2):
             continue
-        # Stage/reason pass exact enumerations. The remaining fields are bounded
-        # symbols/numbers; arbitrary external error text never enters this body.
-        cause = (f"{record['symbol']} {record['stage']}/{record['reason']} "
-                 f"({record['elapsed_ms']:g} ms)")
+        cause = f"{record['symbol']} {record['stage']}/{record['reason']}"
         if "provider" in record:
             cause += f", provider={record['provider']}"
-        for key in (
-            "http_status", "quote_age_ms", "trade_age_ms", "last_full_age_ms", "spread_bps",
-        ):
-            if key in record:
-                cause += f", {key}={record[key]:g}"
+        if "http_status" in record:
+            cause += f", http_status={record['http_status']:g}"
         if cause not in causes:
             causes.append(cause)
         if len(causes) == 3:
             break
     return ("Recent diagnostic observations: " + "; ".join(causes) + ".\n\n") if causes else ""
+
+
+def stale_data_rollover(
+    report: Mapping[str, Any], previous: HealthAlertState, *, now: datetime,
+) -> tuple[HealthAlertState, list[dict[str, Any]]]:
+    """Keep the latest worker counters; log the finished day once it rolls over."""
+    current = report.get("stale_data")
+    if not isinstance(current, Mapping) or not isinstance(current.get("day"), str):
+        return previous, []
+    events: list[dict[str, Any]] = []
+    earlier = previous.stale_data
+    if isinstance(earlier, Mapping) and earlier.get("day") not in (None, current["day"]):
+        events.append({"event": "STALE_DATA_DAILY", "recorded_at": _utc_text(now), **earlier})
+    return replace(previous, stale_data=dict(current)), events
 
 
 def retain_execution_diagnostics(
@@ -527,6 +344,7 @@ def retain_execution_diagnostics(
     return [record for _, record in kept]
 
 
+
 def _optional_timestamp(value: str | None) -> datetime | None:
     if value is None:
         return None
@@ -535,119 +353,6 @@ def _optional_timestamp(value: str | None) -> datetime | None:
         raise ValueError("Stored health-alert timestamp has no timezone.")
     return parsed.astimezone(UTC)
 
-
-def load_state(path: Path) -> HealthAlertState:
-    if not path.exists():
-        return HealthAlertState()
-    value = json.loads(path.read_text())
-    if not isinstance(value, dict):
-        raise ValueError("Health-alert state must be an object.")
-    status = value.get("status")
-    failed = value.get("failed")
-    last_failure_email_at = value.get("last_failure_email_at")
-    updated_at = value.get("updated_at")
-    recovery_started_at = value.get("recovery_started_at")
-    noncritical_started_at = value.get("noncritical_started_at")
-    critical_failed = value.get("critical_failed", [])
-    notification_pending = value.get("notification_pending", False)
-    delivery_retry_after = value.get("delivery_retry_after")
-    if not isinstance(status, str) or status not in {"unknown", "healthy", "degraded", "unhealthy"}:
-        raise ValueError("Stored health-alert status is invalid.")
-    if type(notification_pending) is not bool or (
-        notification_pending and status not in {"unhealthy", "degraded"}
-    ):
-        raise ValueError("Stored notification retry state is invalid.")
-    if not isinstance(failed, list):
-        raise ValueError("Stored health-alert failures are invalid.")
-    normalized = _failed_checks({"failed": failed})
-    normalized_critical = _failed_checks({"failed": critical_failed})
-    if (status == "unhealthy" and not normalized) or (
-        status in {"unknown", "healthy"} and (normalized or normalized_critical)
-    ):
-        raise ValueError("Stored health-alert incident is inconsistent.")
-    for timestamp in (
-        last_failure_email_at, updated_at, recovery_started_at, noncritical_started_at,
-        delivery_retry_after,
-    ):
-        if timestamp is not None and not isinstance(timestamp, str):
-            raise ValueError("Stored health-alert timestamp is invalid.")
-        _optional_timestamp(timestamp)
-    recovery_start = _optional_timestamp(recovery_started_at)
-    last_checked = _optional_timestamp(updated_at)
-    retry_at = _optional_timestamp(delivery_retry_after)
-    if retry_at is not None and (
-        not isinstance(delivery_retry_after, str)
-        or last_checked is None or retry_at > last_checked + timedelta(minutes=15)
-        or datetime.fromisoformat(delivery_retry_after.replace("Z", "+00:00")).utcoffset()
-        != timedelta(0)
-    ):
-        raise ValueError("Stored delivery retry deadline is invalid.")
-    if recovery_start is not None and (
-        status not in {"unhealthy", "degraded"}
-        or last_checked is None
-        or recovery_start > last_checked
-    ):
-        raise ValueError("Stored recovery window is invalid.")
-    noncritical_start = _optional_timestamp(noncritical_started_at)
-    if noncritical_start is not None and (
-        status != "unhealthy" or last_checked is None or noncritical_start > last_checked
-    ):
-        raise ValueError("Stored noncritical window is invalid.")
-    return HealthAlertState(
-        status, normalized, last_failure_email_at, updated_at, recovery_started_at,
-        noncritical_started_at, normalized_critical, notification_pending, delivery_retry_after,
-    )
-
-
-def save_state(path: Path, state: HealthAlertState) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    descriptor, temporary_name = tempfile.mkstemp(prefix=".health-state.", dir=path.parent)
-    temporary_path = Path(temporary_name)
-    try:
-        os.fchmod(descriptor, 0o600)
-        with os.fdopen(descriptor, "w") as stream:
-            json.dump(asdict(state), stream, sort_keys=True, separators=(",", ":"))
-            stream.write("\n")
-            stream.flush()
-            os.fsync(stream.fileno())
-        temporary_path.replace(path)
-        path.chmod(0o600)
-    except Exception:
-        temporary_path.unlink(missing_ok=True)
-        raise
-
-
-def append_event(
-    path: Path,
-    *,
-    report: Mapping[str, Any],
-    action: str,
-    now: datetime,
-) -> None:
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    record = {
-        "id": str(uuid.uuid4()),
-        "health_status": report["status"],
-        "failed": list(_failed_checks(report)),
-        "action": action,
-        "occurred_at": _utc_text(now),
-    }
-    if validate_degraded_health_report(report, now=now):
-        record["worker_degradation"] = report["worker_degradation"]
-        if report.get("capability_assessment") is not None:
-            record["capability_assessment"] = report["capability_assessment"]
-    descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
-    try:
-        os.write(
-            descriptor,
-            (json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n").encode(),
-        )
-        os.fsync(descriptor)
-    finally:
-        os.close(descriptor)
-    path.chmod(0o600)
 
 
 def read_email_config(path: Path) -> dict[str, str]:
@@ -721,21 +426,94 @@ def smtp_failure_diagnostic(error: Exception) -> dict[str, str | int]:
     return result
 
 
-def _pending_delivery_state(
-    previous: HealthAlertState, current: HealthAlertState,
-    report: Mapping[str, Any], now: datetime,
-) -> HealthAlertState:
-    if report["status"] == "unhealthy":
-        return replace(current, last_failure_email_at=previous.last_failure_email_at,
-                       notification_pending=True)
-    if previous.status in {"unhealthy", "degraded"}:
-        return _noncritical_progress(previous, status=str(report["status"]), now=now)
-    return replace(current, notification_pending=True)
+
+
+def load_state(path: Path) -> HealthAlertState:
+    if not path.exists():
+        return HealthAlertState()
+    value = json.loads(path.read_text())
+    if not isinstance(value, dict):
+        raise ValueError("Health-alert state must be an object.")
+    if value.get("version") != STATE_VERSION:
+        # Pre-T2 state (hourly-repeat machine): start clean; incidents re-debounce.
+        return HealthAlertState()
+    updated_at = value.get("updated_at")
+    retry = value.get("delivery_retry_after")
+    for timestamp in (updated_at, retry):
+        if timestamp is not None and not isinstance(timestamp, str):
+            raise ValueError("Stored health-alert timestamp is invalid.")
+        _optional_timestamp(timestamp)
+    raw = value.get("conditions")
+    if not isinstance(raw, dict):
+        raise ValueError("Stored health-alert conditions are invalid.")
+    conditions: dict[str, ConditionState] = {}
+    for key, item in raw.items():
+        if not isinstance(key, str) or not SAFE_KEY.fullmatch(key) or not isinstance(item, dict):
+            raise ValueError("Stored health-alert condition is invalid.")
+        try:
+            state = ConditionState(**item)
+        except TypeError as error:
+            raise ValueError("Stored health-alert condition is invalid.") from error
+        if (
+            state.severity not in {SEVERITY_CRITICAL, SEVERITY_DEGRADED}
+            or type(state.consecutive) is not int or type(state.absent) is not int
+            or type(state.notified) is not bool
+        ):
+            raise ValueError("Stored health-alert condition is invalid.")
+        for timestamp in (state.first_seen_at, state.last_seen_at, state.opened_at):
+            _optional_timestamp(timestamp)
+        conditions[key] = state
+    stale = value.get("stale_data")
+    return HealthAlertState(
+        STATE_VERSION, updated_at, conditions, retry,
+        dict(stale) if isinstance(stale, dict) else None,
+    )
+
+
+def save_state(path: Path, state: HealthAlertState) -> None:
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".health-state.", dir=path.parent)
+    temporary_path = Path(temporary_name)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w") as stream:
+            json.dump(asdict(state), stream, sort_keys=True, separators=(",", ":"))
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary_path.replace(path)
+        path.chmod(0o600)
+    except Exception:
+        temporary_path.unlink(missing_ok=True)
+        raise
+
+
+def append_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    """Append-only; audit rows are never rewritten or pruned here."""
+    if not records:
+        return
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path.parent, 0o700)
+    descriptor = os.open(path, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+    try:
+        os.write(descriptor, "".join(
+            json.dumps(record, sort_keys=True, separators=(",", ":")) + "\n"
+            for record in records
+        ).encode())
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    path.chmod(0o600)
 
 
 def _runtime_failure(error: Exception) -> dict[str, Any]:
-    label = f"healthcheck_runtime:{type(error).__name__}"
-    return {"status": "unhealthy", "checks": {}, "failed": [label]}
+    report: dict[str, Any] = {
+        "checks": {}, "failed": [f"healthcheck_runtime:{type(error).__name__}"],
+    }
+    report["conditions"] = classify(report, now=datetime.now(UTC))
+    report["status"] = health_status(report["conditions"])
+    return report
 
 
 def run(
@@ -751,75 +529,77 @@ def run(
         report = collect()
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         report = _runtime_failure(error)
-    # Timestamp the completed observation, not the start of a potentially slow
-    # collection. Recovery gap checks must track when worker history was read.
     observed_at = (now or datetime.now(UTC)).astimezone(UTC)
     try:
         if not isinstance(report, Mapping):
             raise ValueError("Health report must be an object.")
-        _validated_status(report, now=observed_at)
+        _conditions(report)
     except ValueError as error:
-        # A malformed sample must break recovery, not bridge two good samples.
         report = _runtime_failure(error)
     try:
         retained = retain_execution_diagnostics(
             state_file.parent / "execution-diagnostics.jsonl",
             report.get("execution_diagnostics", []), now=observed_at,
         )
-        # Only the bounded recent tail accompanies health output/email. Older
-        # incident observations remain on the host without implying current health.
         report = {**report, "execution_diagnostics": [
             item for item in retained
             if observed_at - datetime.fromisoformat(item["observed_at"].replace("Z", "+00:00"))
             <= timedelta(minutes=2)
         ][-128:]}
     except (OSError, ValueError):
-        # A retention failure must not suppress the existing P1 delivery path or
-        # change health thresholds. It remains explicit in the monitor output.
         report = {**report, "diagnostic_retention": "FAILED"}
+    incident_log = state_file.parent / INCIDENT_LOG_NAME
     try:
         previous = load_state(state_file)
-        decision, current = decide_alert(report, previous, now=observed_at)
-        current = replace(current, delivery_retry_after=previous.delivery_retry_after)
+        current, events, page = step(report, previous, now=observed_at)
+        current, stale_events = stale_data_rollover(report, current, now=observed_at)
+        events.extend(stale_events)
+        append_jsonl(incident_log, events)
         action = "NONE"
+        decision = build_decision(report, current, page, now=observed_at)
         retry_at = _optional_timestamp(previous.delivery_retry_after)
         if decision is not None and retry_at is not None and observed_at < retry_at:
-            current = replace(
-                _pending_delivery_state(previous, current, report, observed_at),
-                delivery_retry_after=previous.delivery_retry_after,
-            )
-            decision = None
-            action = "DEFERRED"
+            decision, action = None, "DEFERRED"
         if decision is not None:
             try:
                 config = read_email_config(env_file)
                 deliver(config, decision)
-                action = f"{decision.priority}_EMAIL_SENT"
-                current = replace(current, delivery_retry_after=None)
             except (OSError, ValueError, smtplib.SMTPException) as error:
-                retry = _pending_delivery_state(previous, current, report, observed_at)
-                deadline = previous.delivery_retry_after
+                deadline = current.delivery_retry_after
                 if isinstance(error, (smtplib.SMTPAuthenticationError,
                                       smtplib.SMTPServerDisconnected)):
-                    deadline = _utc_text(observed_at + timedelta(minutes=15))
-                retry = replace(retry, delivery_retry_after=deadline)
-                save_state(state_file, retry)
+                    deadline = _utc_text(observed_at + DELIVERY_BACKOFF)
+                save_state(state_file, replace(current, delivery_retry_after=deadline))
+                append_jsonl(incident_log, [{
+                    "event": "NOTIFICATION_FAILED", "recorded_at": _utc_text(observed_at),
+                    "root_causes": list(decision.incident_keys),
+                    **smtp_failure_diagnostic(error),
+                }])
                 raise
-        if decision is not None:
-            append_event(event_file, report=report, action=action, now=observed_at)
+            action = "P1_EMAIL_SENT"
+            current = replace(current, delivery_retry_after=None, conditions={
+                key: replace(value, notified=True) if key in decision.incident_keys else value
+                for key, value in current.conditions.items()
+            })
+            append_jsonl(event_file, [{
+                "id": str(uuid.uuid4()), "action": action, "occurred_at": _utc_text(observed_at),
+                "health_status": report.get("status"),
+                "root_causes": list(decision.incident_keys),
+            }])
         save_state(state_file, current)
         output = {
             "health": report,
             "incident_status": current.status,
-            "recovery_pending": current.recovery_started_at is not None,
-            "downgrade_pending": current.noncritical_started_at is not None,
+            "open_incidents": sorted(
+                key for key, value in current.conditions.items() if value.incident_id
+            ),
             "notification_action": action,
             "delivery_retry_after": current.delivery_retry_after,
             "state_fingerprint": hashlib.sha256(
                 json.dumps(asdict(current), sort_keys=True).encode()
             ).hexdigest(),
         }
-        return output, 0 if current.status in {"healthy", "degraded"} else 1
+        return output, 1 if current.status == "unhealthy" else 0
     except (OSError, ValueError, json.JSONDecodeError, smtplib.SMTPException) as error:
         output = {
             "health": report,

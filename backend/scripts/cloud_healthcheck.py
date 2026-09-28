@@ -9,11 +9,13 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Mapping
-from datetime import UTC, datetime, timedelta
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from datetime import time as dt_time
 from pathlib import Path
 from typing import Any
 from urllib.request import urlopen
+from zoneinfo import ZoneInfo
 
 CONTAINERS = {
     "postgres": "swing-trading-assistant-postgres-1",
@@ -546,50 +548,6 @@ def _planner_coverage_degraded(report: Mapping[str, Any] | None) -> bool:
     )
 
 
-def validate_degraded_health_report(
-    report: Mapping[str, Any], *, now: datetime | None = None,
-) -> bool:
-    """Only explicitly validated execution or completed-planner coverage warnings."""
-    checks = report.get("checks")
-    limitation = report.get("worker_degradation")
-    if not isinstance(checks, dict) or any(type(value) is not bool for value in checks.values()):
-        return False
-    failed = sorted(name for name, passed in checks.items() if not passed)
-    if (report.get("status") != "degraded" or not failed
-            or report.get("failed") != failed or report.get("warnings") != failed
-            or not set(failed).issubset({"worker_execution_health", "planner_coverage"})):
-        return False
-    if ((report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS")
-            != ("planner_coverage" in failed)):
-        return False
-    if "planner_coverage" in failed and not (
-        checks.get("planner_running") is True and checks.get("planner_heartbeat") is True
-        and report.get("planner_coverage_status") == "UNAVAILABLE_NOMINATIONS"
-    ):
-        return False
-    if "worker_execution_health" not in failed:
-        return bool(report.get("worker_execution_status") == "FULL"
-                    and checks.get("worker_execution_health") is True
-                    and checks.get("worker_running") is True
-                    and checks.get("worker_heartbeat") is True and limitation is None)
-    if report.get("worker_execution_status") == "PROTECTED_DATA_LIMITED":
-        return bool(
-            checks.get("worker_running") is True and checks.get("worker_heartbeat") is True
-            and limitation is None
-            and _capability_assessment(report.get("capability_assessment"),
-                                       now=now or datetime.now(UTC)) is not None
-        )
-    return bool(
-        report.get("worker_execution_status") == "DEGRADED"
-        and checks.get("worker_running") is True and checks.get("worker_heartbeat") is True
-        and isinstance(limitation, dict)
-        and set(limitation) == {"symbols", "observed_at", "basis"}
-        and limitation.get("basis") == "ADR0027_AS_OF_CYCLE"
-        and _safe_symbols(limitation.get("symbols"))
-        and _utc_timestamp(limitation.get("observed_at")) is not None
-    )
-
-
 def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:
     reports = _recent_reports(name, since=since)
     return reports[-1] if reports else None
@@ -633,9 +591,14 @@ def _worker_heartbeat_current(report: Mapping[str, Any] | None) -> bool:
     )
 
 
+API_READY_TIMEOUT_SECONDS = 10
+
+
 def _api_ready() -> bool:
     try:
-        with urlopen("http://127.0.0.1:8000/health/ready", timeout=5) as response:
+        with urlopen(
+            "http://127.0.0.1:8000/health/ready", timeout=API_READY_TIMEOUT_SECONDS,
+        ) as response:
             body = json.load(response)
     except (OSError, ValueError):
         return False
@@ -667,6 +630,11 @@ FAILURE_SUMMARY_REASONS = frozenset({
     "RECONCILIATION_NOT_CLEAR", "BOOTSTRAP_NOT_CLEAR",
     "EXIT_REQUIRED_BLOCKED", "EXIT_REQUIRED_EVIDENCE_INVALID", "PROTECTED_DATA_LIMITED",
     "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN", "EXISTING_INTENTS_RECOVERED",
+    "SKIPPED_STALE_DATA", "EXIT_FACTS_INVALID", "INITIAL_PROTECTION_PENDING",
+    "UNPROTECTED_POSITION", "UNPROTECTED_FILLED_QUANTITY", "PROTECTIVE_ORDER_MISMATCH",
+    "TERMINAL_FILL_INCREASE_REQUIRES_PROTECTION", "EXIT_PROTECTION_RECOVERY_CRITICAL",
+    "RECONCILIATION_MISMATCH", "EXISTING_EXIT_QUARANTINED", "EXISTING_INTENT_REQUIRES_ATTENTION",
+    "PROVIDER_AUTH_FAILED",
 })
 
 
@@ -727,16 +695,265 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
+# ---------------------------------------------------------------------------
+# T2 health classification (docs/18 owner decisions 2 and T2-B/C, 2026-09-27).
+#
+# Host ``unhealthy`` (P1-eligible after debounce) ONLY for: a role process down
+# or its heartbeat missing beyond the role window; an open position without
+# matching broker protection; a reconciliation mismatch sustained > 10 min;
+# broker/provider auth failure; a required exit blocked > 15 min during the
+# regular session; PostgreSQL down. Everything else is ``degraded`` for the
+# weekly digest, and stale market data is not a health signal at all.
+# ---------------------------------------------------------------------------
+
+# Liveness window = poll interval + worst-case cycle + margin, never below 10 min.
+ROLE_HEARTBEAT_WINDOWS = {
+    "worker": timedelta(minutes=10),    # 30s poll, ~2 min worst cycle
+    "planner": timedelta(minutes=10),   # 30s poll, plan-only/discovery cycle
+    "notifier": timedelta(minutes=10),  # 300s poll, <1 min cycle
+    "advisor": timedelta(minutes=15),   # 300s poll, LLM analysis cycle
+    "governor": timedelta(minutes=30),  # 900s poll, trial/activation cycle
+}
+WORKER_CLASSIFICATION_WINDOW = timedelta(minutes=2)
+RECONCILIATION_SUSTAIN = timedelta(minutes=10)
+REQUIRED_EXIT_SUSTAIN = timedelta(minutes=15)
+API_UNREADY_SUSTAIN = timedelta(minutes=10)
+RUNTIME_FAILURE_SUSTAIN = timedelta(minutes=10)
+
+UNPROTECTED_REASONS = frozenset({
+    "UNPROTECTED_POSITION", "UNPROTECTED_FILLED_QUANTITY", "PROTECTIVE_ORDER_MISMATCH",
+    "TERMINAL_FILL_INCREASE_REQUIRES_PROTECTION", "EXIT_PROTECTION_RECOVERY_CRITICAL",
+    "CLOSED_SESSION_PROTECTION_MISMATCH", "INITIAL_PROTECTION_PENDING",
+})
+RECONCILIATION_REASONS = frozenset({
+    "RECONCILIATION_NOT_CLEAR", "BOOTSTRAP_NOT_CLEAR", "RECONCILIATION_MISMATCH",
+})
+REQUIRED_EXIT_REASONS = frozenset({"EXIT_REQUIRED_BLOCKED", "EXIT_REQUIRED_EVIDENCE_INVALID"})
+AUTH_FAILURE_REASONS = frozenset({"PROVIDER_AUTH_FAILED"})
+# A cycle whose only abnormal codes are these is a stale-data skip: counted, not health.
+STALE_CONSEQUENCE_REASONS = frozenset({
+    "SKIPPED_STALE_DATA", "EXIT_FACTS_UNAVAILABLE", "EXIT_FACTS_INCOMPLETE_OR_STALE",
+    "PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE", "CLOSED_SESSION_FACTS_INVALID",
+    "PROTECTED_EXIT_DEGRADATION_INVALID", "PROTECTED_EXIT_DEGRADATION_EXPIRED",
+})
+BENIGN_WORKER_REASONS = frozenset({
+    "MARKET_SESSION_CLOSED", "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN",
+    "EXISTING_INTENTS_RECOVERED",
+})
+AUTH_PROVIDERS = frozenset({"alpaca_paper", "alpaca_market_data", "massive", "alphavantage"})
+SEVERITY_CRITICAL = "critical"
+SEVERITY_DEGRADED = "degraded"
+_NEW_YORK = ZoneInfo("America/New_York")
+# NYSE full-day closures. The authoritative calendar is the broker's (worker
+# reports MARKET_SESSION_CLOSED from it); this table is the host-side fallback.
+NYSE_HOLIDAYS = frozenset(date.fromisoformat(value) for value in (
+    "2026-01-01", "2026-01-19", "2026-02-16", "2026-04-03", "2026-05-25", "2026-06-19",
+    "2026-07-03", "2026-09-07", "2026-11-26", "2026-12-25",
+    "2027-01-01", "2027-01-18", "2027-02-15", "2027-03-26", "2027-05-31", "2027-06-18",
+    "2027-07-05", "2027-09-06", "2027-11-25", "2027-12-24",
+))
+
+
+def regular_session_clock_open(now: datetime) -> bool:
+    local = now.astimezone(_NEW_YORK)
+    return bool(
+        local.weekday() < 5 and local.date() not in NYSE_HOLIDAYS
+        and dt_time(9, 30) <= local.time() < dt_time(16, 0)
+    )
+
+
+def condition(
+    key: str, severity: str, *, sustain: timedelta = timedelta(0), detail: str = "",
+) -> dict[str, Any]:
+    return {
+        "key": key, "severity": severity,
+        "sustain_seconds": int(sustain.total_seconds()), "detail": detail[:200],
+    }
+
+
+def _heartbeat(role: str, report: Mapping[str, Any]) -> bool:
+    """Liveness only: a well-formed completed-cycle report, whatever its outcome."""
+    if role == "worker":
+        return _worker_heartbeat_current(report)
+    if role == "planner":
+        return report.get("mode") == "PLAN_ONLY" and isinstance(report.get("status"), str)
+    if role == "advisor":
+        return isinstance(report.get("status"), str) or (
+            isinstance(report.get("report"), Mapping)
+            and isinstance(report.get("hypothesis"), Mapping)
+        )
+    return isinstance(report.get("status"), str)
+
+
+def _notifier_auth_failed(report: Mapping[str, Any] | None) -> bool:
+    diagnostic = report.get("delivery_diagnostic") if report is not None else None
+    return bool(
+        report is not None and report.get("status") == "FAILED_CLOSED"
+        and isinstance(diagnostic, Mapping)
+        and diagnostic.get("exception_class") == "SMTPAuthenticationError"
+    )
+
+
+def _worker_signals(
+    failures: list[Mapping[str, Any]], diagnostics: list[Mapping[str, Any]],
+) -> dict[str, Any]:
+    """Derive root-cause signals from sanitized failure summaries only.
+
+    Live collection and offline journal replay share this path, so the replay
+    classifies exactly what the host classifies.
+    """
+    codes: set[str] = set()
+    unprotected: set[str] = set()
+    required: list[str] = []
+    other_failure = False
+    stale_only_cycles = 0
+    for failure in failures:
+        reasons = [code for code in failure.get("reason_codes", []) if isinstance(code, str)]
+        codes.update(reasons)
+        for action in failure.get("required_exit_actions", []) or []:
+            if isinstance(action, Mapping) and isinstance(action.get("symbol"), str):
+                required.append(f"{action['symbol']}:{action.get('required_action')}")
+        abnormal = set(reasons) - BENIGN_WORKER_REASONS
+        if failure.get("status") == "FAILED_CLOSED" or "UNKNOWN" in abnormal:
+            other_failure = True
+        elif abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
+            "SKIPPED_STALE_DATA" in abnormal
+        ):
+            stale_only_cycles += 1
+        elif not abnormal or (
+            abnormal - UNPROTECTED_REASONS - RECONCILIATION_REASONS - REQUIRED_EXIT_REASONS
+        ):
+            # A failed cycle with no typed cause (or an untyped one) is a warning.
+            other_failure = True
+    unprotected.update(codes & UNPROTECTED_REASONS)
+    auth = sorted({
+        str(item.get("provider")) for item in diagnostics
+        if item.get("reason") == "HTTP_ERROR" and item.get("http_status") in (401, 403)
+        and item.get("provider") in AUTH_PROVIDERS
+    } | ({"alpaca_paper"} if codes & AUTH_FAILURE_REASONS else set()))
+    return {
+        "unprotected": sorted(unprotected),
+        "reconciliation": sorted(codes & RECONCILIATION_REASONS),
+        "required_exit": sorted(set(required)) or sorted(codes & REQUIRED_EXIT_REASONS),
+        "auth_providers": auth,
+        "other_failure": other_failure,
+        "stale_only_cycles": stale_only_cycles,
+    }
+
+
+def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]]:
+    """Map one host observation to root-cause conditions (critical or degraded)."""
+    checks = report.get("checks") if isinstance(report.get("checks"), Mapping) else {}
+    assert isinstance(checks, Mapping)
+    conditions: list[dict[str, Any]] = []
+    runtime = [item for item in report.get("failed", []) if str(item).startswith(
+        "healthcheck_runtime:")]
+    if runtime:
+        return [condition("healthcheck_runtime", SEVERITY_CRITICAL,
+                          sustain=RUNTIME_FAILURE_SUSTAIN, detail=str(runtime[0]))]
+    for role in ("postgres", "api", *ROLE_HEARTBEAT_WINDOWS):
+        if checks.get(f"{role}_running") is False or (
+            role in ROLE_HEARTBEAT_WINDOWS and checks.get(f"{role}_heartbeat") is False
+        ):
+            conditions.append(condition(f"liveness:{role}", SEVERITY_CRITICAL,
+                                        detail="process down or heartbeat missing"))
+    if checks.get("postgres_healthy") is False and checks.get("postgres_running") is not False:
+        conditions.append(condition("postgres_down", SEVERITY_CRITICAL))
+    if checks.get("api_ready") is False and checks.get("api_running") is not False:
+        conditions.append(condition("api_unready", SEVERITY_CRITICAL, sustain=API_UNREADY_SUSTAIN,
+                                    detail="/health/ready failing"))
+    if checks.get("backup_fresh") is False:
+        conditions.append(condition("backup_stale", SEVERITY_DEGRADED, detail="backup > 26h"))
+    for role in EXPECTED_GATES:
+        if checks.get(f"{role}_gates") is False:
+            conditions.append(condition(f"gates:{role}", SEVERITY_DEGRADED))
+    failures = [item for item in report.get("worker_failure_reports", []) or []
+                if isinstance(item, Mapping)]
+    diagnostics = [item for item in report.get("execution_diagnostics", []) or []
+                   if isinstance(item, Mapping)]
+    signals = _worker_signals(failures, diagnostics)
+    session_open = report.get("session_open")
+    if not isinstance(session_open, bool):
+        session_open = regular_session_clock_open(now) and not any(
+            "MARKET_SESSION_CLOSED" in item.get("reason_codes", []) for item in failures[-1:]
+        )
+    if signals["unprotected"]:
+        conditions.append(condition("unprotected_position", SEVERITY_CRITICAL,
+                                    detail=",".join(signals["unprotected"])))
+    if signals["reconciliation"]:
+        conditions.append(condition("reconciliation_mismatch", SEVERITY_CRITICAL,
+                                    sustain=RECONCILIATION_SUSTAIN,
+                                    detail=",".join(signals["reconciliation"])))
+    if signals["required_exit"]:
+        conditions.append(condition(
+            "required_exit_blocked" if session_open else "required_exit_blocked_closed",
+            SEVERITY_CRITICAL if session_open else SEVERITY_DEGRADED,
+            sustain=REQUIRED_EXIT_SUSTAIN if session_open else timedelta(0),
+            detail=",".join(signals["required_exit"][:6]),
+        ))
+    for provider in signals["auth_providers"]:
+        conditions.append(condition(f"auth_failure:{provider}", SEVERITY_CRITICAL))
+    if report.get("notifier_auth_failed") is True:
+        conditions.append(condition("auth_failure:smtp", SEVERITY_CRITICAL))
+    if signals["other_failure"] or (
+        checks.get("worker_execution_health") is False and not failures
+        and checks.get("worker_heartbeat") is not False
+    ):
+        conditions.append(condition("worker_execution", SEVERITY_DEGRADED))
+    for role in ("planner", "advisor", "governor", "notifier"):
+        if checks.get(f"{role}_cycle_healthy") is False:
+            conditions.append(condition(f"cycle:{role}", SEVERITY_DEGRADED))
+    if checks.get("planner_coverage") is False:
+        conditions.append(condition("planner_coverage", SEVERITY_DEGRADED))
+    unique: dict[str, dict[str, Any]] = {}
+    for item in conditions:
+        unique.setdefault(item["key"], item)
+    return list(unique.values())
+
+
+def health_status(conditions: Sequence[Mapping[str, Any]]) -> str:
+    if any(item["severity"] == SEVERITY_CRITICAL for item in conditions):
+        return "unhealthy"
+    return "degraded" if conditions else "healthy"
+
+
+def _sanitized_stale_data(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    value = report.get("stale_data") if report is not None else None
+    if not isinstance(value, Mapping) or value.get("schema_version") != 1:
+        return None
+    result: dict[str, Any] = {}
+    day = value.get("day")
+    if isinstance(day, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", day):
+        result["day"] = day
+    for key in (
+        "entries_deferred", "exits_deferred", "entry_skipped_cycles", "exit_skipped_cycles",
+        "max_entry_deferral_seconds", "max_exit_deferral_seconds",
+    ):
+        number = value.get(key)
+        if isinstance(number, (int, float)) and not isinstance(number, bool) and (
+            math.isfinite(number) and 0 <= number <= 1e9
+        ):
+            result[key] = number
+    reasons = value.get("by_reason")
+    if isinstance(reasons, Mapping):
+        result["by_reason"] = {
+            key: count for key, count in reasons.items()
+            if key in {"QUOTE_STALE", "BROKER_SNAPSHOT_STALE", "CLOSED_SESSION_FACTS_STALE"}
+            and type(count) is int and 0 <= count <= 1e9
+        }
+    return result if "day" in result else None
+
+
 def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
+    at = (now or datetime.now(UTC)).astimezone(UTC)
     checks: dict[str, bool] = {}
     diagnostics: list[dict[str, Any]] = []
-    execution_status = "FAILED"
     worker_failures: list[dict[str, Any]] = []
     worker_failure_count = 0
-    degradation: dict[str, Any] | None = None
-    capability: dict[str, Any] | None = None
-    capability_history: list[dict[str, str]] = []
     planner_coverage_status = "UNKNOWN"
+    notifier_auth_failed = False
+    stale: dict[str, Any] | None = None
+    session_open: bool | None = None
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -755,138 +972,78 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         environment = _container_environment(CONTAINERS[role])
         checks[f"{role}_gates"] = _gates_match(role, environment)
         if role == "worker":
-            # Polls may be up to two minutes apart during recovery. Overlapping
-            # history must include failed 30-second cycles between host polls.
-            history_started_at = now or datetime.now(UTC)
-            history_floor = history_started_at - timedelta(minutes=2)
+            # Classify every cycle in the overlap window (30s cycles, 1 min polls).
+            floor = at - WORKER_CLASSIFICATION_WINDOW
             reports = _recent_reports(
-                CONTAINERS[role], since=history_floor.isoformat(), diagnostics=diagnostics,
+                CONTAINERS[role], since=floor.isoformat(), diagnostics=diagnostics,
             )
-            checks["worker_heartbeat"] = (
-                checks["worker_running"]
-                and bool(reports)
-                and _worker_heartbeat_current(reports[-1])
-            )
-            checks["worker_execution_health"] = (
-                checks["worker_heartbeat"]
-                and all(_runtime_report_healthy(role, value) for value in reports)
-            )
+            alive = bool(reports) and _worker_heartbeat_current(reports[-1])
+            if not alive:
+                liveness_floor = at - ROLE_HEARTBEAT_WINDOWS["worker"]
+                older = _recent_reports(CONTAINERS[role], since=liveness_floor.isoformat())
+                alive = any(_worker_heartbeat_current(value) for value in older)
+            checks["worker_heartbeat"] = checks["worker_running"] and alive
             failures = [value for value in reports if not _runtime_report_healthy(role, value)]
+            checks["worker_execution_health"] = checks["worker_heartbeat"] and not failures
             worker_failure_count = len(failures)
             worker_failures = [_worker_failure_summary(value) for value in failures[-8:]]
-            if checks["worker_execution_health"]:
-                execution_status = "FULL"
-            elif checks["worker_heartbeat"]:
-                limitations = [_worker_degradation(value) for value in reports]
-                completed_at = now or datetime.now(UTC)
-                limitations = [value if value is not None and history_floor <= (
-                    datetime.fromisoformat(
-                        value["observed_at"].replace("Z", "+00:00")
+            if reports:
+                stale = _sanitized_stale_data(reports[-1])
+                reasons = reports[-1].get("reason_codes")
+                if isinstance(reasons, list):
+                    session_open = regular_session_clock_open(at) and (
+                        "MARKET_SESSION_CLOSED" not in reasons
                     )
-                ) <= completed_at else None for value in limitations]
-                # Historical noncritical evidence is judged at its own cycle time.
-                # Its expired display lifetime must not create a new critical incident.
-                capabilities = []
-                for value in reports:
-                    raw = value.get("capability_assessment")
-                    as_of = _utc_timestamp(raw.get("classification_as_of")) if isinstance(
-                        raw, dict
-                    ) else None
-                    capabilities.append(_worker_capability(value, now=as_of) if (
-                        as_of is not None and history_floor <= as_of <= completed_at
-                    ) else None)
-                noncritical_history = all(
-                    _runtime_report_healthy(role, value)
-                    or limitation is not None or proof is not None
-                    for value, limitation, proof in zip(
-                        reports, limitations, capabilities, strict=True
-                    )
-                )
-                latest_capability = _worker_capability(reports[-1], now=completed_at)
-                if noncritical_history and latest_capability is not None:
-                    execution_status = "PROTECTED_DATA_LIMITED"
-                    capability = latest_capability
-                elif (noncritical_history and any(proof is not None for proof in capabilities)
-                      and _runtime_report_healthy(role, reports[-1])):
-                    # Current FULL stands on its own report; the alert state machine
-                    # still requires five continuous healthy minutes for recovery.
-                    execution_status = "FULL"
-                    checks["worker_execution_health"] = True
-                    capability_history = [{
-                        "classification": proof["classification"],
-                        "classification_as_of": proof["classification_as_of"],
-                    } for proof in capabilities if proof is not None]
-                elif (noncritical_history and limitations[-1] is not None
-                      and any(proof is not None for proof in capabilities)):
-                    execution_status = "DEGRADED"
-                    degradation = limitations[-1]
-                elif all(_runtime_report_healthy(role, value) or limitation is not None
-                       for value, limitation in zip(reports, limitations, strict=True)):
-                    accepted = [value for value in limitations if value is not None]
-                    if accepted:
-                        execution_status = "DEGRADED"
-                        degradation = {
-                            "symbols": sorted({symbol for value in accepted
-                                               for symbol in value["symbols"]}),
-                            "observed_at": max(value["observed_at"] for value in accepted),
-                            "basis": "ADR0027_AS_OF_CYCLE",
-                        }
             continue
-        report = _latest_report(
-            CONTAINERS[role],
-            since=(
-                "17m"
-                if role == "governor"
-                else "7m"
-                if role in {"advisor", "notifier"}
-                else "2m"
-            ),
+        window = ROLE_HEARTBEAT_WINDOWS[role]
+        reports = _recent_reports(CONTAINERS[role], since=(at - window).isoformat())
+        latest = reports[-1] if reports else None
+        checks[f"{role}_heartbeat"] = checks[f"{role}_running"] and any(
+            _heartbeat(role, value) for value in reports
         )
-        checks[f"{role}_heartbeat"] = _runtime_report_healthy(role, report)
+        checks[f"{role}_cycle_healthy"] = latest is None or _runtime_report_healthy(role, latest)
+        if role == "notifier":
+            notifier_auth_failed = _notifier_auth_failed(latest)
         if role == "planner":
-            if _planner_coverage_degraded(report):
-                checks["planner_heartbeat"] = checks["planner_running"]
+            if _planner_coverage_degraded(latest):
+                checks["planner_cycle_healthy"] = True
                 checks["planner_coverage"] = False
                 planner_coverage_status = "UNAVAILABLE_NOMINATIONS"
-            elif checks["planner_heartbeat"]:
+            elif checks["planner_cycle_healthy"] and latest is not None:
                 planner_coverage_status = "COMPLETE" if (
-                    report is not None and report.get("planner_task_status") == "COMPLETE"
+                    latest.get("planner_task_status") == "COMPLETE"
                 ) else "PROGRESS_OR_LEGACY"
 
-    failed = sorted(name for name, passed in checks.items() if not passed)
-    warning_checks = []
-    if execution_status in {"DEGRADED", "PROTECTED_DATA_LIMITED"}:
-        warning_checks.append("worker_execution_health")
-    if planner_coverage_status == "UNAVAILABLE_NOMINATIONS":
-        warning_checks.append("planner_coverage")
-    warning = bool(failed) and failed == sorted(warning_checks)
-    return {
-        "status": "degraded" if warning else "healthy" if not failed else "unhealthy",
+    report: dict[str, Any] = {
         "checks": checks,
-        "failed": failed,
-        "worker_execution_status": execution_status,
-        "worker_degradation": degradation,
-        "capability_assessment": capability,
-        "worker_capability_history": capability_history,
-        "warnings": sorted(warning_checks) if warning else [],
+        "failed": sorted(name for name, passed in checks.items() if not passed),
         "planner_coverage_status": planner_coverage_status,
         "execution_diagnostics": diagnostics,
         "worker_failure_reports": worker_failures,
         "worker_failure_report_count": worker_failure_count,
+        "notifier_auth_failed": notifier_auth_failed,
+        "session_open": session_open,
+        "stale_data": stale,
     }
+    conditions = classify(report, now=at)
+    report["conditions"] = conditions
+    report["warnings"] = sorted(
+        item["key"] for item in conditions if item["severity"] == SEVERITY_DEGRADED
+    )
+    report["status"] = health_status(conditions)
+    return report
 
 
 def main() -> int:
     try:
         report = collect_health()
     except (OSError, subprocess.SubprocessError) as error:
-        report = {
-            "status": "unhealthy",
-            "checks": {},
-            "failed": [f"healthcheck_runtime:{type(error).__name__}"],
-        }
+        failed = [f"healthcheck_runtime:{type(error).__name__}"]
+        report = {"checks": {}, "failed": failed}
+        report["conditions"] = classify(report, now=datetime.now(UTC))
+        report["status"] = health_status(report["conditions"])
     print(json.dumps(report, sort_keys=True))
-    return 0 if report["status"] == "healthy" or validate_degraded_health_report(report) else 1
+    return 1 if report["status"] == "unhealthy" else 0
 
 
 if __name__ == "__main__":

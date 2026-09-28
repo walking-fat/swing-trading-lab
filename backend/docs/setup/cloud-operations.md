@@ -199,33 +199,29 @@ appear in the worker's
 write fails. A successful retry clears current-cycle degradation; it does not
 restore missing historical coverage. Do not restart merely to erase an alert.
 
-The host health wrapper treats an explicit absence of a pending or triggered
-plan as an expected idle state. It sends an immediate P1 email for a new or changed
-application failure, repeats an unchanged failure after one hour, and sends one
-P2 recovery email only after five minutes of consecutive healthy checks. A failed
-check, non-increasing timestamp, or gap over two minutes resets that window;
-failure resets are persisted even if email delivery fails. Brief good samples
-retain the incident and hourly failure-notification clock. Each host check reads
-all worker cycles in an overlapping two-minute history, not just the latest
-sample; a failed 30-second cycle between minute polls must prevent recovery.
-Observation timestamps are taken after collection. `worker_heartbeat`
-reports current process output; separate `worker_execution_health` retains the
-strict full-readiness result. ADR0029 adds only a validated bounded-protection
-`degraded` category: the boolean remains false, affected symbols/as-of are explicit,
-and the monitor sends a transition-deduplicated P2 warning, never full recovery.
-Any actual failed gate or missing/malformed proof remains P1. Downgrading an
-existing critical incident requires five gap-aware noncritical minutes; full
-recovery independently requires five fully current minutes. SMTP failures retain
-retryable incident state. Host authentication failures and server disconnects persist
-a 15-minute delivery cooldown; minute health observations and recovery tracking
-continue. Changed incidents cannot bypass the cooldown. Failed or deferred delivery
-does not advance the last successful notification time or acknowledge recovery.
-Successful delivery clears the deadline. Normal failed attempts expose only an
-allowlisted exception class, numeric SMTP reply code and leading enhanced status;
-never log server reply text, addresses or credentials. The application notifier
-retains its existing per-message backoff and durable backlog. A disconnect alone
-does not prove invalid credentials. Explicit warning exits zero; pending critical incidents
-and notification failures exit nonzero. Diagnostics never grant this classification.
+The host health wrapper follows the T2 policy (docs/18, 2026-09-27).
+`scripts.cloud_healthcheck.classify` maps each minute's observation to root-cause
+conditions. Only these are `critical` (host `unhealthy`): a role process down or
+its heartbeat missing beyond its window (worker/planner/notifier 10 min, advisor
+15 min, governor 30 min = poll + worst-case cycle + margin); PostgreSQL down;
+`/health/ready` failing for 10 min (10 s probe timeout); an open position without
+matching broker protection; a reconciliation mismatch sustained 10 min; a
+broker/provider (or SMTP) authentication failure; a required exit blocked 15 min
+during the regular session. Everything else (worker cycle failures, planner
+coverage, gate drift, backup older than 26 h, required exits outside the session)
+is `degraded` for the weekly digest. Stale market data is not a health signal:
+the worker records `SKIPPED_STALE_DATA` and retries next cycle.
+`scripts.cloud_health_alert` pages only after a root cause persists for three
+consecutive checks (gaps over three minutes restart the count) and its sustain
+window. It sends one P1 email per incident: no hourly repeat, no P2, no restored
+mail. Incidents (critical and degraded) open and resolve (five clear checks) in the
+append-only `health-incidents.jsonl`, which also receives one `STALE_DATA_DAILY`
+counter row per trading day. SMTP authentication failures and disconnects set a
+15-minute delivery cooldown; the incident stays unnotified until delivery succeeds.
+Only fixed vocabulary is emailed or logged, never server replies or credentials.
+Pre-T2 `health-alert-state.json` is ignored on first run (incidents re-debounce).
+`python -m scripts.replay_health_journal <journal.json>` replays exported
+`journalctl -o json --all` output through the same classifier offline.
 It deliberately runs outside Compose so PostgreSQL or the
 notifier can fail without suppressing the alert. Its sanitized root-only state
 and append-only event journal are:
@@ -233,6 +229,7 @@ and append-only event journal are:
 ```text
 /var/lib/swing-trading-assistant/health-alert-state.json
 /var/lib/swing-trading-assistant/health-alert-events.jsonl
+/var/lib/swing-trading-assistant/health-incidents.jsonl
 ```
 
 Host-monitor-only updates replace the two reviewed health scripts with the timer
