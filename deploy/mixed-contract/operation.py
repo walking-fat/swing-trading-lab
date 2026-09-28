@@ -66,14 +66,16 @@ def activate(h,bundle,backup):
     assert before['parameter_hash']==request['expected_base_parameter_hash']
     proof,guard=h.checked_broker(bundle,backup,'pre-activation')
     assert guard['status']=='PASS' and proof['regular_session_closed']
-    command=['docker','exec','-e','SWING_ACTIVATION_APPLICATION_NAME='+request['application_name'],
-             'swing-trading-assistant-governor-1','python','-B',
+    command=['python','-B',
              '/app/backend/scripts/supervise_conditional_hold.py',
              '--approval-reference',request['approval_reference'],
              '--expected-base-version',request['expected_base_version'],
              '--expected-base-parameter-hash',request['expected_base_parameter_hash'],
              '--preserve-existing-contracts','--execute-owner-approved-paper-research']
-    result=json.loads(h.run(command,timeout=45));save(backup/'activation.json',result)
+    execute=runpy.run_path(str(bundle/'contained_exec.py'))['run']
+    result=execute('swing-trading-assistant-governor-1',command,
+                   application_name=request['application_name'])
+    save(backup/'activation.json',result)
     assert result['contained'] and result['child_exited'] and result['backend_absent']
     assert result['returncode']==0 and result['activation']['status']=='COMPLETE',result
     after=contracts(h,bundle);save(backup/'post-activation-contracts.json',after)
