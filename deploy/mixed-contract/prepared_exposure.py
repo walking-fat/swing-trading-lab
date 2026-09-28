@@ -18,7 +18,7 @@ def prepared(h,stage,backup,label):
             with os.fdopen(fd,'w') as f:
                 database=environment['DATABASE_URL'];assert '\n' not in database and '\r' not in database
                 f.write('DATABASE_URL='+database+'\n')
-            command=['docker','run','--rm','--name',name,'-i','--network',worker['HostConfig']['NetworkMode'],
+            command=['docker','run','--name',name,'-i','--network',worker['HostConfig']['NetworkMode'],
                      '--read-only','--tmpfs','/tmp','--memory','256m','--memory-swap','256m','--cpus','1',
                      '--env-file',path,worker['Image'],'python','-B','-u','-c',bootstrap,code]
             t=time.monotonic()
