@@ -70,7 +70,7 @@ def test_owner_research_email_never_claims_qualified_promotion():
         "prior_version": "1.3.0", "reason_codes": ["OWNER_APPROVED_PAPER_RESEARCH"],
         "paper_authority": True, "occurred_at": "2026-09-08T15:00:00Z",
     })
-    assert "experimental" in subject
+    assert "EXPERIMENTAL" in subject
     assert "not a qualified promotion" in body
-    assert "Real-account authority: DISABLED" in body
+    assert "real-account authority: DISABLED" in body
     assert priority == "P2"

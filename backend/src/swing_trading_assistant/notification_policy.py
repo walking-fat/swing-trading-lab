@@ -44,35 +44,41 @@ DAILY_BRIEF = "DAILY_BRIEF"
 DAILY_BRIEF_ACTIONABLE = "DAILY_BRIEF_ACTIONABLE"
 HEALTH_INCIDENT = "HEALTH_INCIDENT"
 WEEKLY_DIGEST = "WEEKLY_DIGEST"
+OWNER_EXIT_ADVICE = "OWNER_EXIT_ADVICE"
+MONTHLY_SCORECARD = "MONTHLY_SCORECARD"
 
 DEFAULTS: Mapping[str, str] = MappingProxyType({
+    # Owner email policy T3b (2026-09-28): only actionable, short mail.
     STRATEGY_ACTIVATION_EXPERIMENTAL: IMMEDIATE,
     STRATEGY_ACTIVATION_PROMOTED: IMMEDIATE,
     STRATEGY_ACTIVATION_FROZEN: IMMEDIATE,
     STRATEGY_ACTIVATION_ROLLED_BACK: IMMEDIATE,
     OWNER_OPPORTUNITY: IMMEDIATE,
     OWNER_OPPORTUNITY_UPDATE: IMMEDIATE,
+    # Exit advice for sent owner opportunities (ASSUMED position until T10).
+    OWNER_EXIT_ADVICE: IMMEDIATE,
     # Safety: intent UNKNOWN/QUARANTINED; exit QUARANTINED or any discrepancy.
     # A position without broker protection is a host health incident (HEALTH_INCIDENT).
     INTENT_SAFETY: IMMEDIATE,
     EXIT_SAFETY: IMMEDIATE,
     HEALTH_INCIDENT: IMMEDIATE,
-    # Routine fills / exit phases and diagnostics are weekly aggregates only.
-    INTENT_ROUTINE: DIGEST,
-    EXIT_ROUTINE: DIGEST,
-    DIAGNOSTIC_EARLY_REPLAY: DIGEST,
-    DIAGNOSTIC_EVIDENCE_FAILURE: DIGEST,
-    DIAGNOSTIC_EXECUTION_STARVATION: DIGEST,
-    # The daily brief is sent (as P2) only with an actionable qualified
-    # opportunity or a strategy change; otherwise it is not emailed.
+    # Paper fills, exit phases, diagnostics and starvation stay in the DB only.
+    INTENT_ROUTINE: OFF,
+    EXIT_ROUTINE: OFF,
+    DIAGNOSTIC_EARLY_REPLAY: OFF,
+    DIAGNOSTIC_EVIDENCE_FAILURE: OFF,
+    DIAGNOSTIC_EXECUTION_STARVATION: OFF,
+    # The Paper daily brief is never emailed.
     DAILY_BRIEF: OFF,
-    DAILY_BRIEF_ACTIONABLE: IMMEDIATE,
-    WEEKLY_DIGEST: IMMEDIATE,
+    DAILY_BRIEF_ACTIONABLE: OFF,
+    # Weekly digest code is kept; enable via NOTIFICATION_POLICY_WEEKLY_DIGEST=IMMEDIATE.
+    WEEKLY_DIGEST: OFF,
+    MONTHLY_SCORECARD: IMMEDIATE,
 })
 # Safety sources may be batched into the digest but never silenced entirely.
 NEVER_OFF = frozenset({INTENT_SAFETY, EXIT_SAFETY, HEALTH_INCIDENT})
 # The digest itself cannot be deferred into a digest.
-NO_DIGEST = frozenset({WEEKLY_DIGEST})
+NO_DIGEST = frozenset({WEEKLY_DIGEST, MONTHLY_SCORECARD})
 
 INTENT_SAFETY_STATES = frozenset({"UNKNOWN", "QUARANTINED"})
 ACTIVATION_KEYS: Mapping[str, str] = MappingProxyType({

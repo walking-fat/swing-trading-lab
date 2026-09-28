@@ -33,21 +33,27 @@ NOW = datetime(2042, 1, 3, 15, tzinfo=UTC)
 RECIPIENT = "a" * 64
 
 
-def test_default_policy_matches_owner_decision_three() -> None:
+def test_default_policy_matches_owner_email_policy_t3b() -> None:
     policy = NotificationPolicy.default()
     immediate = {key for key, mode in DEFAULTS.items() if mode == IMMEDIATE}
     assert immediate == {
         "STRATEGY_ACTIVATION_EXPERIMENTAL", "STRATEGY_ACTIVATION_PROMOTED",
         "STRATEGY_ACTIVATION_FROZEN", "STRATEGY_ACTIVATION_ROLLED_BACK",
-        "OWNER_OPPORTUNITY", "OWNER_OPPORTUNITY_UPDATE",
-        "INTENT_SAFETY", "EXIT_SAFETY", "HEALTH_INCIDENT",
-        "DAILY_BRIEF_ACTIONABLE", "WEEKLY_DIGEST",
+        "OWNER_OPPORTUNITY", "OWNER_OPPORTUNITY_UPDATE", "OWNER_EXIT_ADVICE",
+        "INTENT_SAFETY", "EXIT_SAFETY", "HEALTH_INCIDENT", "MONTHLY_SCORECARD",
     }
-    assert {key for key, mode in DEFAULTS.items() if mode == DIGEST} == {
+    assert {key for key, mode in DEFAULTS.items() if mode == DIGEST} == set()
+    assert {key for key, mode in DEFAULTS.items() if mode == OFF} == {
         "INTENT_ROUTINE", "EXIT_ROUTINE", "DIAGNOSTIC_EARLY_REPLAY",
         "DIAGNOSTIC_EVIDENCE_FAILURE", "DIAGNOSTIC_EXECUTION_STARVATION",
+        "DAILY_BRIEF", "DAILY_BRIEF_ACTIONABLE", "WEEKLY_DIGEST",
     }
     assert policy.mode("DAILY_BRIEF") == OFF
+    # The weekly digest stays available through config.
+    enabled = NotificationPolicy.from_overrides([("WEEKLY_DIGEST", IMMEDIATE)])
+    assert enabled.immediate("WEEKLY_DIGEST")
+    with pytest.raises(NotificationPolicyError):
+        NotificationPolicy.from_overrides([("MONTHLY_SCORECARD", DIGEST)])
 
 
 @pytest.mark.parametrize(("state", "key"), [
@@ -80,7 +86,7 @@ def test_env_overrides_are_validated_and_safety_cannot_be_silenced() -> None:
     })
     assert settings.notification_policy.immediate("INTENT_ROUTINE")
     assert settings.notification_policy.immediate("DAILY_BRIEF")
-    assert settings.notification_policy.mode("EXIT_ROUTINE") == DIGEST
+    assert settings.notification_policy.mode("EXIT_ROUTINE") == OFF
     for env in (
         {"NOTIFICATION_POLICY_NOT_A_SOURCE": "OFF"},
         {"NOTIFICATION_POLICY_EXIT_ROUTINE": "SOMETIMES"},
@@ -248,22 +254,27 @@ def _report(created_at: datetime, report_hash: str) -> dict[str, Any]:
     }
 
 
+BRIEF_ON = NotificationPolicy.from_overrides([("DAILY_BRIEF_ACTIONABLE", IMMEDIATE)])
+
+
 def _advisor(
     monkeypatch: pytest.MonkeyPatch, *, references: list[dict[str, Any]],
     reports: list[dict[str, Any]], changes: list[datetime],
+    policy: NotificationPolicy | None = BRIEF_ON,
 ) -> PostgresNotificationRepository:
     monkeypatch.setattr(notifier.PostgresOpportunityRepository, "latest",
                         lambda self, now: None)
     monkeypatch.setattr(notifier, "prepare_references",
                         lambda session, snapshot, now: (references, "OK"))
-    monkeypatch.setattr(notifier, "render_reference_section", lambda *args, **kwargs: "ref")
+    monkeypatch.setattr(notifier, "render_buy_email",
+                        lambda reference: (f"[swing] BUY {reference['symbol']} \u2264 1", "b"))
     monkeypatch.setattr(notifier, "render_advisor_email",
                         lambda row: (f"[Swing Paper] Daily brief — {row['report_hash']}", "b"))
     return _repo([
         ("SELECT occurred_at FROM paper_strategy_activation_events",
          [{"occurred_at": value} for value in changes]),
         ("FROM advisor_reports", reports),
-    ])
+    ], policy)
 
 
 def test_daily_brief_without_actionable_content_is_not_enqueued(
@@ -288,8 +299,20 @@ def test_daily_brief_with_qualified_opportunity_is_p2_and_also_sends_reference(
     kinds = sorted((call["source_type"], call["priority"], call["subject"]) for call in inserted)
     assert kinds == [
         ("ADVISOR_REPORT", "P2", "[Swing Paper] Daily brief — latest"),
-        ("OWNER_REFERENCE", "P2", "[Swing Paper] Qualified manual opportunity — NVDA"),
+        ("OWNER_REFERENCE", "P2", "[swing] BUY NVDA \u2264 1"),
     ]
+
+
+def test_default_policy_sends_buy_email_but_never_the_daily_brief(
+    monkeypatch: pytest.MonkeyPatch, inserted: list[dict[str, Any]],
+) -> None:
+    reference = {"id": uuid.uuid4(), "symbol": "NVDA", "created_at": NOW}
+    repository = _advisor(monkeypatch, references=[reference], policy=None,
+                          changes=[NOW - timedelta(hours=2)],
+                          reports=[_report(NOW - timedelta(hours=1), "latest")])
+    assert repository.enqueue_advisor_reports(
+        recipient_hash=RECIPIENT, not_before=NOW - timedelta(days=2), now=NOW) == 1
+    assert [call["source_type"] for call in inserted] == ["OWNER_REFERENCE"]
 
 
 def test_stale_brief_is_not_resurfaced_by_a_later_reference(

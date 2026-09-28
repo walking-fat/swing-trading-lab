@@ -187,6 +187,18 @@ class _Repository:
         self.digest_checked = True
         return 0
 
+    def enqueue_owner_exit_advice(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        self.exit_advice_checked = True
+        return 0
+
+    def enqueue_monthly_scorecard(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        self.scorecard_checked = True
+        return 0
+
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None:
         assert notification is self.pending
         assert now.tzinfo is not None
@@ -878,9 +890,9 @@ def test_shadow_activation_email_names_prospective_not_nomination_evidence(actio
         "trial_hash": "a" * 64, "shadow_evidence_hash": "b" * 64,
         "paper_authority": action != "FROZEN", "live_authority": False,
     })
-    assert "Prospective Shadow evidence: " + "b" * 20 in body
-    assert "Trial evidence:" not in body
-    assert "a" * 20 not in body
+    assert "hash " + "b" * 12 in body
+    assert "a" * 12 not in body
+    assert len(body.splitlines()) <= 8
 
 
 def test_strategy_activation_email_is_paper_only_and_freeze_is_urgent() -> None:
@@ -896,10 +908,11 @@ def test_strategy_activation_email_is_paper_only_and_freeze_is_urgent() -> None:
             "live_authority": False,
         }
     )
-    assert subject == "[Swing Paper] Strategy frozen — paper-abc"
+    assert subject == "[swing] Strategy FROZEN: paper-abc"
     assert priority == "P1"
     assert "Paper authority: FROZEN" in body
-    assert "Real-account authority: DISABLED" in body
+    assert "real-account authority: DISABLED" in body
+    assert len(body.splitlines()) <= 8
     assert "PROMOTED_DRAWDOWN_LIMIT_BREACHED" in body
 
     with pytest.raises(ValueError, match="Unsupported Paper strategy"):
@@ -926,11 +939,12 @@ def test_promotion_email_carries_hypothesis_evidence_and_parameter_diff() -> Non
             "prior_parameters": {"pullback_depth_min": "0.03", "exit_policy": "fixed-10-v1"},
         }
     )
-    assert subject == "[Swing Paper] Strategy promoted — paper-abc"
+    assert subject == "[swing] Strategy PROMOTED: paper-abc"
     assert priority == "P2"
-    assert "Hypothesis: Shallower pullbacks add trades without worse R." in body
-    assert "Trial status: INCOMPLETE (BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE)" in body
-    assert "- Replay challenger: trades 34, avg R 0.200, max DD 0.030" in body
-    assert "- pullback_depth_min: 0.03 -> 0.02" in body
-    assert "exit_policy:" not in body
-    assert "Real-account authority: DISABLED" in body
+    lines = body.splitlines()
+    assert len(lines) <= 8
+    assert lines[0].startswith("Changed: 1.3.0 -> paper-abc (PROMOTED")
+    assert lines[1] == "Why: Shallower pullbacks add trades without worse R."
+    assert lines[2] == "Params: pullback_depth_min 0.03->0.02"
+    assert lines[3].startswith("Evidence: trial INCOMPLETE | replay: trades 34, avg R 0.200")
+    assert "real-account authority: DISABLED" in body

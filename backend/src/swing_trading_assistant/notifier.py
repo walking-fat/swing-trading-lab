@@ -32,6 +32,8 @@ from swing_trading_assistant.notification_policy import (
     DIAGNOSTIC_EARLY_REPLAY,
     DIAGNOSTIC_EVIDENCE_FAILURE,
     DIAGNOSTIC_EXECUTION_STARVATION,
+    MONTHLY_SCORECARD,
+    OWNER_EXIT_ADVICE,
     OWNER_OPPORTUNITY,
     OWNER_OPPORTUNITY_UPDATE,
     WEEKLY_DIGEST,
@@ -45,10 +47,15 @@ from swing_trading_assistant.opportunities import (
     OpportunitySnapshot,
     PostgresOpportunityRepository,
 )
+from swing_trading_assistant.owner_advice import (
+    record_assumed_advice,
+    render_buy_email,
+    render_exit_email,
+    render_withdrawal_email,
+)
 from swing_trading_assistant.owner_opportunities import (
     prepare_references,
     render_reference_section,
-    render_withdrawal,
     withdrawal_status,
 )
 from swing_trading_assistant.recommendations import (
@@ -60,6 +67,11 @@ from swing_trading_assistant.recommendations import (
     parse_recommendation_snapshot,
     recommendation_snapshot_is_current,
 )
+from swing_trading_assistant.scorecard import (
+    collect_scorecard_facts,
+    due_scorecard_slot,
+    render_scorecard_email,
+)
 from swing_trading_assistant.weekly_digest import (
     collect_digest_facts,
     due_slot,
@@ -70,9 +82,11 @@ CLAIM_TTL = timedelta(minutes=10)
 # A qualified opportunity only makes the most recent brief actionable, and only
 # while that brief is fresh; older briefs never resurface for a later reference.
 ACTIONABLE_BRIEF_MAX_AGE = timedelta(hours=24)
+EXIT_ADVICE_MAX_AGE_DAYS = 3
 MAX_BODY_CHARACTERS = 24_000
 MAX_ADVISOR_EMAIL_CHARACTERS = 4_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
+SHORT_SUBJECT_PREFIX = "[swing]"
 SIGNAL_COHORT_SCOPE_NOTICE = (
     "Signal-cohort activity covers plans originating on the signal date, not trades "
     "executed that day. Zero cohort fills does not mean no trading today; older plans "
@@ -148,6 +162,14 @@ class NotificationRepository(Protocol):
         self, *, recipient_hash: str, not_before: datetime, now: datetime
     ) -> int: ...
 
+    def enqueue_owner_exit_advice(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
+    def enqueue_monthly_scorecard(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int: ...
+
     def claim(self, *, now: datetime) -> PendingNotification | None: ...
 
     def mark_sent(self, *, notification: PendingNotification, now: datetime) -> None: ...
@@ -197,14 +219,13 @@ class PostgresNotificationRepository:
                 for reference in references:
                     if reference["created_at"] < not_before:
                         continue
+                    subject, body = render_buy_email(reference)
                     created += self._insert_notification(
                         session,
                         dedupe_key=f"owner-reference:{reference['id']}:{recipient_hash}",
                         source_type="OWNER_REFERENCE", source_id=reference["id"],
                         priority="P2", recipient_hash=recipient_hash,
-                        subject=f"{EMAIL_SUBJECT_PREFIX} Qualified manual opportunity — "
-                                f"{reference['symbol']}",
-                        body=render_reference_section([reference], reason, now=now), now=now,
+                        subject=subject, body=body, now=now,
                     )
             current_ids = {reference["id"] for reference in references}
             prior = session.execute(text("""
@@ -220,13 +241,12 @@ class PostgresNotificationRepository:
                     continue
                 status = withdrawal_status(old, now=now)
                 # Stable reason distinguishes later expiry from temporary evidence suppression.
+                subject, body = render_withdrawal_email(old, status)
                 created += self._insert_notification(
                     session,
                     dedupe_key=f"owner-update:{old['id']}:{status}:{recipient_hash}",
                     source_type="OWNER_REFERENCE", source_id=old["id"], priority="P2",
-                    recipient_hash=recipient_hash,
-                    subject=f"{EMAIL_SUBJECT_PREFIX} Manual opportunity status changed",
-                    body=render_reference_section([], reason, now=now), now=now,
+                    recipient_hash=recipient_hash, subject=subject, body=body, now=now,
                 )
         with self._factory.begin() as session:
             rows = [dict(row) for row in session.execute(
@@ -570,6 +590,61 @@ class PostgresNotificationRepository:
                 subject=subject, body=body[:MAX_BODY_CHARACTERS], now=now.astimezone(UTC),
             )
 
+    def enqueue_owner_exit_advice(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        """ASSUMED exit advice for sent owner opportunities (T3b)."""
+        created = 0
+        with self._factory.begin() as session:
+            fresh = record_assumed_advice(session, now=now)
+            if not self._policy.immediate(OWNER_EXIT_ADVICE):
+                return 0
+            today = now.astimezone(UTC).date()
+            for allocation, event, current in fresh:
+                if (today - event.session).days > EXIT_ADVICE_MAX_AGE_DAYS:
+                    continue  # Recorded, but too old to be actionable mail.
+                subject, body = render_exit_email(
+                    str(allocation["symbol"]), event, current_price=current,
+                    allocation_id=allocation["id"],
+                )
+                created += self._insert_notification(
+                    session,
+                    dedupe_key=f"owner-exit:{allocation['id']}:{event.code}:{recipient_hash}",
+                    source_type="OWNER_EXIT_ADVICE", source_id=allocation["id"],
+                    priority="P2", recipient_hash=recipient_hash, subject=subject,
+                    body=body, now=now.astimezone(UTC),
+                )
+        return created
+
+    def enqueue_monthly_scorecard(
+        self, *, recipient_hash: str, not_before: datetime, now: datetime
+    ) -> int:
+        """Monthly Paper-vs-benchmark scorecard, first trading day 08:00 PT (T3c)."""
+        slot = due_scorecard_slot(now)
+        if (
+            slot is None or not self._policy.immediate(MONTHLY_SCORECARD)
+            or slot.scheduled_at < not_before.astimezone(UTC)
+        ):
+            return 0
+        with self._factory.begin() as session:
+            exists = session.execute(
+                text("SELECT 1 FROM notification_outbox WHERE dedupe_key = :key"),
+                {"key": slot.dedupe_key},
+            ).first()
+            if exists is not None:
+                return 0
+
+            def run(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+                return [dict(row) for row in session.execute(text(sql), dict(params)).mappings()]
+
+            facts = collect_scorecard_facts(run, month_end=slot.as_of, generated_at=now)
+            subject, body = render_scorecard_email(facts, month=slot.month)
+            return self._insert_notification(
+                session, dedupe_key=slot.dedupe_key, source_type="MONTHLY_SCORECARD",
+                source_id=slot.source_id, priority="P2", recipient_hash=recipient_hash,
+                subject=subject, body=body, now=now.astimezone(UTC),
+            )
+
     @staticmethod
     def _insert_notification(
         session: Session,
@@ -642,7 +717,7 @@ class PostgresNotificationRepository:
                     WHERE notification.id = candidate.id
                     RETURNING notification.id, notification.subject, notification.body,
                               notification.attempt_count, notification.source_type,
-                              notification.source_id
+                              notification.source_id, notification.dedupe_key
                     """
                     ),
                     {"now": observed_at, "claim_expires_at": claim_expires_at},
@@ -730,18 +805,22 @@ class PostgresNotificationRepository:
                 ).scalar_one_or_none()
                 if updated is None:
                     raise RuntimeError("Notification claim no longer matches.")
-            if row["source_type"] == "OWNER_REFERENCE":
+            if row["source_type"] == "OWNER_REFERENCE" and str(row["dedupe_key"]).startswith(
+                "owner-reference:"
+            ):
+                # Re-check at send time: a BUY is only sent while still current.
                 snapshot = PostgresOpportunityRepository(self._factory).latest(now=observed_at)
                 references, reason = prepare_references(session, snapshot, now=observed_at)
                 current = [item for item in references if item["id"] == row["source_id"]]
-                body = render_reference_section(current, reason, now=observed_at)
-                if not current:
+                if current:
+                    subject, body = render_buy_email(current[0])
+                else:
                     allocation = session.execute(text(
                         "SELECT * FROM owner_reference_allocations WHERE id=:id"
                     ), {"id": row["source_id"]}).mappings().one()
-                    body = render_withdrawal(allocation, reason, now=observed_at)
-                    subject = (f"{EMAIL_SUBJECT_PREFIX} Manual opportunity withdrawn "
-                               "— recheck required")
+                    subject, body = render_withdrawal_email(
+                        allocation, withdrawal_status(allocation, now=observed_at)
+                    )
                 session.execute(text("UPDATE notification_outbox SET subject=:subject, body=:body "
                                      "WHERE id=:id"),
                                 {"subject": subject, "body": body, "id": row["id"]})
@@ -1301,7 +1380,11 @@ def render_paper_exit_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
     return subject, body, priority
 
 
+ACTIVATION_MAX_LINES = 8
+
+
 def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
+    """Short activation mail (T3b): <= 8 lines, what/why/diff/evidence."""
     action = str(row["action"])
     if action not in {"EXPERIMENTAL", "PROMOTED", "FROZEN", "ROLLED_BACK"}:
         raise ValueError("Unsupported Paper strategy activation action.")
@@ -1311,38 +1394,63 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
     reason_text = (
         ", ".join(str(value) for value in reasons)
         if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes))
-        else "Unavailable"
+        else ""
     )
-    trial_hash = row.get("trial_hash")
-    shadow_hash = row.get("shadow_evidence_hash")
-    evidence_line = (
-        f"Prospective Shadow evidence: {str(shadow_hash)[:20]}"
-        if shadow_hash else f"Trial evidence: {str(trial_hash)[:20] if trial_hash else 'None'}"
+    thesis = row.get("hypothesis_thesis")
+    why = (
+        " ".join(thesis.split())[:200] if isinstance(thesis, str) and thesis.strip()
+        else reason_text[:200] or "not recorded"
     )
     if action == "EXPERIMENTAL":
-        evidence_line = (
-            "Owner-approved Paper research; not a qualified promotion "
-            "or real-money BUY endorsement."
-        )
-    lines = (
-        "Swing Trading Assistant — Paper strategy lifecycle",
-        "",
-        f"Action: {action}",
-        f"Active version: {version}",
-        f"Prior version: {row.get('prior_version') or 'None'}",
-        f"Reason: {reason_text or 'None'}",
-        f"Observed at: {row['occurred_at']}",
-        evidence_line,
-        *_activation_detail_lines(row),
-        "",
-        "Paper authority: " + ("ENABLED" if bool(row["paper_authority"]) else "FROZEN"),
-        "Real-account authority: DISABLED",
-    )
+        why = "Owner-approved Paper research; not a qualified promotion. " + why
+    lines = [
+        f"Changed: {row.get('prior_version') or 'none'} -> {version} ({action}, "
+        f"{row['occurred_at']})",
+        f"Why: {why}",
+        "Params: " + _activation_diff_text(row),
+        "Evidence: " + _activation_evidence_text(row),
+        "Paper authority: " + ("ENABLED" if bool(row["paper_authority"]) else "FROZEN")
+        + "; real-account authority: DISABLED",
+    ]
+    if reason_text and why != reason_text[:200]:
+        lines.append(f"Codes: {reason_text[:200]}")
     return (
-        f"{EMAIL_SUBJECT_PREFIX} Strategy {action.lower()} — {version}",
-        "\n".join(lines),
+        f"{SHORT_SUBJECT_PREFIX} Strategy {action}: {version}",
+        "\n".join(lines[:ACTIVATION_MAX_LINES]),
         priority,
     )
+
+
+def _activation_diff_text(row: Mapping[str, Any]) -> str:
+    current = row.get("parameters")
+    prior = row.get("prior_parameters")
+    if not isinstance(current, Mapping) or not isinstance(prior, Mapping):
+        return "n/a"
+    diff = [
+        f"{key} {prior.get(key)}->{current.get(key)}"
+        for key in sorted(set(current) | set(prior))
+        if current.get(key) != prior.get(key)
+    ]
+    return ("; ".join(diff) or "none")[:300]
+
+
+def _activation_evidence_text(row: Mapping[str, Any]) -> str:
+    parts = [
+        item
+        for item in (
+            _cohort_summary("replay", row.get("trial_all_periods")),
+            _cohort_summary("replay base", row.get("trial_base_all_periods")),
+            _cohort_summary("shadow", row.get("shadow_challenger")),
+            _cohort_summary("shadow base", row.get("shadow_base")),
+        )
+        if item is not None
+    ]
+    if row.get("trial_status"):
+        parts.insert(0, f"trial {row['trial_status']}")
+    if not parts:
+        evidence = row.get("shadow_evidence_hash") or row.get("trial_hash")
+        parts.append(f"hash {str(evidence)[:12]}" if evidence else "none recorded")
+    return " | ".join(parts)[:300]
 
 
 def _short_decimal(value: object) -> str:
@@ -1361,44 +1469,6 @@ def _cohort_summary(label: str, value: object) -> str | None:
         f"avg R {_short_decimal(value.get('average_r'))}, "
         f"max DD {_short_decimal(drawdown)}"
     )
-
-
-def _activation_detail_lines(row: Mapping[str, Any]) -> tuple[str, ...]:
-    """Hypothesis, evidence summary and parameter diff (docs/18 decision 3)."""
-    lines: list[str] = []
-    thesis = row.get("hypothesis_thesis")
-    if isinstance(thesis, str) and thesis.strip():
-        lines += ["", "Hypothesis: " + " ".join(thesis.split())[:600]]
-    evidence = [
-        item
-        for item in (
-            _cohort_summary("Replay challenger", row.get("trial_all_periods")),
-            _cohort_summary("Replay base", row.get("trial_base_all_periods")),
-            _cohort_summary("Shadow challenger", row.get("shadow_challenger")),
-            _cohort_summary("Shadow base", row.get("shadow_base")),
-        )
-        if item is not None
-    ]
-    if row.get("trial_status"):
-        codes = row.get("trial_reason_codes")
-        code_text = (
-            ", ".join(str(code) for code in codes)
-            if isinstance(codes, Sequence) and not isinstance(codes, (str, bytes)) and codes
-            else "none"
-        )
-        evidence.insert(0, f"Trial status: {row['trial_status']} ({code_text})")
-    if evidence:
-        lines += ["", "Evidence summary:", *("- " + item for item in evidence)]
-    current = row.get("parameters")
-    prior = row.get("prior_parameters")
-    if isinstance(current, Mapping) and isinstance(prior, Mapping):
-        diff = [
-            f"- {key}: {prior.get(key)} -> {current.get(key)}"
-            for key in sorted(set(current) | set(prior))
-            if current.get(key) != prior.get(key)
-        ]
-        lines += ["", "Parameter diff (prior -> active):", *(diff or ["- none"])]
-    return tuple(lines)
 
 
 def render_evidence_failure_email(
@@ -1610,15 +1680,19 @@ def run_notification_cycle(
             now=now,
         )
         digest_codes: tuple[str, ...] = ()
-        try:
-            enqueued += repository.enqueue_weekly_digest(
-                recipient_hash=recipient_hash,
-                not_before=not_before,
-                now=now,
-            )
-        except Exception:
-            # A digest defect must not block IMMEDIATE safety mail; retried next cycle.
-            digest_codes = ("WEEKLY_DIGEST_FAILED",)
+        # A defect in these optional mails must not block IMMEDIATE safety mail;
+        # each is retried next cycle.
+        for enqueue, failure_code in (
+            (repository.enqueue_owner_exit_advice, "OWNER_EXIT_ADVICE_FAILED"),
+            (repository.enqueue_weekly_digest, "WEEKLY_DIGEST_FAILED"),
+            (repository.enqueue_monthly_scorecard, "MONTHLY_SCORECARD_FAILED"),
+        ):
+            try:
+                enqueued += enqueue(
+                    recipient_hash=recipient_hash, not_before=not_before, now=now,
+                )
+            except Exception:
+                digest_codes = (*digest_codes, failure_code)
         notification = repository.claim(now=now)
         if notification is None:
             return NotificationCycleResult(

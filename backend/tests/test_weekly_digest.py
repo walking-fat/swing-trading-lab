@@ -190,10 +190,21 @@ def _incident_log(tmp_path: Path) -> Path:
     return path
 
 
+# T3b made the digest and routine sources OFF by default; the digest is kept for
+# re-enabling via config, with routine sources aggregated as under T3.
+T3_DIGEST_KEYS = (
+    "INTENT_ROUTINE", "EXIT_ROUTINE", "DIAGNOSTIC_EARLY_REPLAY",
+    "DIAGNOSTIC_EVIDENCE_FAILURE", "DIAGNOSTIC_EXECUTION_STARVATION",
+)
+T3_POLICY = NotificationPolicy.from_overrides(
+    [(key, "DIGEST") for key in T3_DIGEST_KEYS] + [("WEEKLY_DIGEST", "IMMEDIATE")]
+)
+
+
 def test_render_from_prod_shaped_fixture(tmp_path: Path) -> None:
     slot = wd.slot_for_week(2026, 39)
     facts = wd.collect_digest_facts(
-        _prod_shaped_runner(), slot=slot, incident_log=_incident_log(tmp_path),
+        _prod_shaped_runner(), slot=slot, incident_log=_incident_log(tmp_path), policy=T3_POLICY,
     )
     subject, body = wd.render_weekly_digest(facts)
     assert subject == "[Swing Paper] Weekly digest — 2026-W39"
@@ -261,6 +272,7 @@ def test_missing_inputs_render_explicit_unknown_never_zero_or_fabricated() -> No
 
 def test_digest_sections_honor_off_policy() -> None:
     policy = NotificationPolicy.from_overrides([
+        *[(key, "DIGEST") for key in T3_DIGEST_KEYS],
         ("INTENT_ROUTINE", "OFF"), ("DIAGNOSTIC_EARLY_REPLAY", "OFF"),
     ])
     facts = wd.collect_digest_facts(
@@ -298,7 +310,7 @@ def test_pg_weekly_digest_enqueues_once_per_iso_week(tmp_path: Path) -> None:
                 )
                 # Every digest query must run against the real migrated schema.
                 repository = PostgresNotificationRepository(
-                    factory, health_incident_log=_incident_log(tmp_path),
+                    factory, health_incident_log=_incident_log(tmp_path), policy=T3_POLICY,
                 )
                 recipient = uuid.uuid4().hex * 2
                 week = wd.slot_for_week(2031, 3)
@@ -316,9 +328,7 @@ def test_pg_weekly_digest_enqueues_once_per_iso_week(tmp_path: Path) -> None:
                 assert row["priority"] == "P2" and row["state"] == "PENDING"
                 assert row["subject"] == "[Swing Paper] Weekly digest — 2031-W03"
                 assert "一、业绩 PERFORMANCE" in row["body"]
-                off = PostgresNotificationRepository(
-                    factory, policy=NotificationPolicy.from_overrides([("WEEKLY_DIGEST", "OFF")]),
-                )
+                off = PostgresNotificationRepository(factory)  # T3b default: digest OFF
                 later = wd.slot_for_week(2031, 4)
                 assert off.enqueue_weekly_digest(
                     recipient_hash=recipient, not_before=week.window_start,

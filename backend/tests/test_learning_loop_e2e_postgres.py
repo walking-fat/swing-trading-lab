@@ -409,10 +409,11 @@ def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatc
         bodies = [row[0] for row in connection.execute(text(
             "SELECT body FROM notification_outbox WHERE source_type='PAPER_STRATEGY_ACTIVATION' "
             "ORDER BY created_at, id"))]
-        promotion_body = next(body for body in bodies if "Action: PROMOTED" in body)
-        assert "Hypothesis: " + THESIS in promotion_body
-        assert "- pullback_depth_max: 0.10 -> 0.12" in promotion_body
-        assert "Shadow challenger: trades 12" in promotion_body
+        promotion_body = next(body for body in bodies if "(PROMOTED," in body)
+        assert "Why: " + " ".join(THESIS.split())[:200] in promotion_body
+        assert "pullback_depth_max 0.10->0.12" in promotion_body
+        assert "shadow: trades 12" in promotion_body
+        assert all(len(body.splitlines()) <= 8 for body in bodies)
     finally:
         outer.rollback()
         connection.close()

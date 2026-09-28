@@ -1216,13 +1216,14 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
             )
         ).all()
         email_by_action = {
-            action: next(row for row in activation_emails if f"Strategy {action}" in row.subject)
-            for action in ("promoted", "frozen", "rolled_back")
+            action: next(row for row in activation_emails if f"Strategy {action}:" in row.subject)
+            for action in ("PROMOTED", "FROZEN", "ROLLED_BACK")
         }
-        assert email_by_action["promoted"].priority == "P2"
-        assert email_by_action["frozen"].priority == "P1"
-        assert email_by_action["rolled_back"].priority == "P2"
-        assert all("Real-account authority: DISABLED" in row.body for row in activation_emails)
+        assert email_by_action["PROMOTED"].priority == "P2"
+        assert email_by_action["FROZEN"].priority == "P1"
+        assert email_by_action["ROLLED_BACK"].priority == "P2"
+        assert all("real-account authority: DISABLED" in row.body for row in activation_emails)
+        assert all(len(row.body.splitlines()) <= 8 for row in activation_emails)
     finally:
         outer.rollback()
         connection.close()

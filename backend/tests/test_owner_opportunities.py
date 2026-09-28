@@ -283,8 +283,9 @@ def test_pg_notifier_real_outbox_rechecks_and_dedupes(factory):
         )
         pending = repository.claim(now=NOW)
         assert pending is not None
-        assert "up to 20 shares" in pending.body and "$2000" in pending.body
-        assert "Sessions (UTC)" in pending.body and "same ID" in pending.body
+        assert pending.subject.startswith("[swing] BUY N") and pending.subject.endswith("\u2264 100")
+        assert "20 shares = $2000.00" in pending.body and "GTC stop" in pending.body
+        assert len(pending.body.splitlines()) <= 10
         repository.mark_sent(notification=pending, now=NOW)
         # Same source after its window has ended must emit one withdrawal, not a BUY.
         late = NOW + timedelta(days=3)
@@ -294,7 +295,8 @@ def test_pg_notifier_real_outbox_rechecks_and_dedupes(factory):
         )
         pending = repository.claim(now=late)
         assert pending is not None
-        assert "withdrawn" in pending.subject and "CONDITIONAL MANUAL ENTRY" not in pending.body
+        assert pending.subject.startswith("[swing] EXPIRED ") and "BUY" not in pending.subject
+        assert len(pending.body.splitlines()) == 1
         repository.mark_sent(notification=pending, now=late)
         assert (
             repository.enqueue_advisor_reports(recipient_hash=recipient, not_before=NOW, now=late)
