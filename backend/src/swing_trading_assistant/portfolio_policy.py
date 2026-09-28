@@ -6,15 +6,70 @@ from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
-CHAMPION_PORTFOLIO_POLICY_VERSION = "champion-paper-research-12-v1"
-MAX_ACTIVE_OR_PENDING_POSITIONS = 12
-MAX_PORTFOLIO_PLANNED_RISK_FRACTION = Decimal("0.03")
 MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION = Decimal("1.00")
 MAX_POSITIONS_PER_BUCKET = 5
 MAX_TECHNOLOGY_ETFS = 2
 CORRELATION_LOOKBACK_RETURNS = 60
 MAX_PAIRWISE_CORRELATION = Decimal("0.95")
 MAX_PORTFOLIO_POLICY_EVIDENCE_BARS = 252
+YELLOW_REGIME_SIZING_MULTIPLIER = Decimal("0.50")
+
+
+@dataclass(frozen=True, slots=True)
+class PaperSizingPolicy:
+    """One immutable Paper sizing/capacity contract; plans record its version."""
+
+    version: str
+    per_trade_risk_fraction: Decimal
+    single_plan_notional_fraction: Decimal
+    active_or_pending_positions: int
+    portfolio_planned_risk_fraction: Decimal
+
+    def limits_snapshot(self) -> dict[str, object]:
+        """Exact `portfolio_selection.limits` evidence written at planning time."""
+        return {
+            "active_or_pending_positions": self.active_or_pending_positions,
+            "portfolio_planned_risk_fraction": str(self.portfolio_planned_risk_fraction),
+            "portfolio_gross_notional_fraction": str(MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION),
+            "positions_per_bucket": MAX_POSITIONS_PER_BUCKET,
+            "technology_etfs": MAX_TECHNOLOGY_ETFS,
+            "correlation_lookback_returns": CORRELATION_LOOKBACK_RETURNS,
+            "maximum_pairwise_correlation": str(MAX_PAIRWISE_CORRELATION),
+        }
+
+
+# Legacy contract: plans published before T5 keep it for their whole life.
+LEGACY_12_SLOT_POLICY = PaperSizingPolicy(
+    version="champion-paper-research-12-v1",
+    per_trade_risk_fraction=Decimal("0.0025"),
+    single_plan_notional_fraction=Decimal("0.10"),
+    active_or_pending_positions=12,
+    portfolio_planned_risk_fraction=Decimal("0.03"),
+)
+# Paper-only data-volume envelope (owner decision 4, docs/18 T5). New plans only.
+PAPER_DATA_VOLUME_15_SLOT_POLICY = PaperSizingPolicy(
+    version="champion-paper-research-15-v2",
+    per_trade_risk_fraction=Decimal("0.005"),
+    single_plan_notional_fraction=Decimal("0.15"),
+    active_or_pending_positions=15,
+    portfolio_planned_risk_fraction=Decimal("0.06"),
+)
+CURRENT_SIZING_POLICY = PAPER_DATA_VOLUME_15_SLOT_POLICY
+SIZING_POLICIES: dict[str, PaperSizingPolicy] = {
+    policy.version: policy for policy in (LEGACY_12_SLOT_POLICY, PAPER_DATA_VOLUME_15_SLOT_POLICY)
+}
+# Portfolio-level (current) limits; a plan's own frozen sizing comes from its version.
+CHAMPION_PORTFOLIO_POLICY_VERSION = CURRENT_SIZING_POLICY.version
+ACCEPTED_PLAN_POLICY_VERSIONS = frozenset(SIZING_POLICIES)
+MAX_ACTIVE_OR_PENDING_POSITIONS = CURRENT_SIZING_POLICY.active_or_pending_positions
+MAX_PORTFOLIO_PLANNED_RISK_FRACTION = CURRENT_SIZING_POLICY.portfolio_planned_risk_fraction
+
+
+def sizing_policy(version: object) -> PaperSizingPolicy:
+    """Resolve a recorded plan policy version; unknown versions fail closed."""
+    if not isinstance(version, str) or version not in SIZING_POLICIES:
+        raise ValueError("Unknown Paper sizing policy version.")
+    return SIZING_POLICIES[version]
 
 
 @dataclass(frozen=True, slots=True)

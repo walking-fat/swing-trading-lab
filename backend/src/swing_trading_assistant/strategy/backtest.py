@@ -12,12 +12,14 @@ from decimal import ROUND_FLOOR, ROUND_HALF_UP, Decimal
 from typing import Any
 
 from swing_trading_assistant.portfolio_policy import (
+    CURRENT_SIZING_POLICY,
     MAX_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PAIRWISE_CORRELATION,
     MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
     MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
     MAX_POSITIONS_PER_BUCKET,
     MAX_TECHNOLOGY_ETFS,
+    YELLOW_REGIME_SIZING_MULTIPLIER,
     return_correlation,
 )
 from swing_trading_assistant.strategy.champion_v1 import (
@@ -53,8 +55,9 @@ MINIMUM_HOLDOUT_TRADES = 8
 MINIMUM_OPPORTUNITIES_PER_SESSION = Decimal("0.10")
 MINIMUM_ACTIVITY_RETENTION = Decimal("0.80")
 RESEARCH_STARTING_CAPITAL = Decimal("100000")
-PLAN_RISK_BUDGET_FRACTION = Decimal("0.0025")
-PLAN_NOTIONAL_CAP_FRACTION = Decimal("0.10")
+# Replay sizes like new production plans (versioned Paper sizing policy).
+PLAN_RISK_BUDGET_FRACTION = CURRENT_SIZING_POLICY.per_trade_risk_fraction
+PLAN_NOTIONAL_CAP_FRACTION = CURRENT_SIZING_POLICY.single_plan_notional_fraction
 MINIMUM_FOLD_TRADES = 2
 MINIMUM_FOLD_SIGNAL_SESSIONS = 2
 MINIMUM_FOLD_EXIT_SESSIONS = 2
@@ -179,6 +182,7 @@ class ChallengerTrial:
             "portfolio_replay": {
                 "starting_capital": str(RESEARCH_STARTING_CAPITAL),
                 "sizing": "WHOLE_SHARES_CHAMPION_PLAN_FORMULA",
+                "sizing_policy_version": CURRENT_SIZING_POLICY.version,
                 "candidate_order": "CHAMPION_DETERMINISTIC_PRIORITY",
                 "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
                 "portfolio_planned_risk_fraction": str(
@@ -618,7 +622,7 @@ def _select_portfolio_trades(
             multiplier = (
                 Decimal("1.00")
                 if opportunity.regime == "GREEN"
-                else Decimal("0.50")
+                else YELLOW_REGIME_SIZING_MULTIPLIER
             )
             candidate = opportunity.candidate
             slippage = max(

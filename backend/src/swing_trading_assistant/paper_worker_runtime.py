@@ -84,14 +84,12 @@ from swing_trading_assistant.persistence.paper_execution import (
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
+    ACCEPTED_PLAN_POLICY_VERSIONS,
     CHAMPION_PORTFOLIO_POLICY_VERSION,
-    CORRELATION_LOOKBACK_RETURNS,
     MAX_ACTIVE_OR_PENDING_POSITIONS,
-    MAX_PAIRWISE_CORRELATION,
     MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
     MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
-    MAX_POSITIONS_PER_BUCKET,
-    MAX_TECHNOLOGY_ETFS,
+    sizing_policy,
 )
 from swing_trading_assistant.providers import (
     AlphaVantageEarningsCalendarCache,
@@ -2605,11 +2603,15 @@ def _evaluation_identity_is_verified(
             "pairwise_correlations",
             "limits",
         }
-        or selection.get("policy_version") != CHAMPION_PORTFOLIO_POLICY_VERSION
+        # A plan keeps the sizing/capacity contract recorded when it was planned.
+        or selection.get("policy_version") not in ACCEPTED_PLAN_POLICY_VERSIONS
+        or selection.get("policy_version") != plan_snapshot.get("portfolio_policy_version")
         or selection.get("selected") is not True
         or not isinstance(selection_rank, int)
         or isinstance(selection_rank, bool)
-        or not 1 <= selection_rank <= MAX_ACTIVE_OR_PENDING_POSITIONS
+        or not 1
+        <= selection_rank
+        <= sizing_policy(selection["policy_version"]).active_or_pending_positions
         or selection.get("reason_codes") != []
         or not isinstance(selection.get("bucket"), str)
         or not selection["bucket"]
@@ -2620,16 +2622,7 @@ def _evaluation_identity_is_verified(
             or not value
             for symbol, value in correlations.items()
         )
-        or limits
-        != {
-            "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
-            "portfolio_planned_risk_fraction": str(MAX_PORTFOLIO_PLANNED_RISK_FRACTION),
-            "portfolio_gross_notional_fraction": str(MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION),
-            "positions_per_bucket": MAX_POSITIONS_PER_BUCKET,
-            "technology_etfs": MAX_TECHNOLOGY_ETFS,
-            "correlation_lookback_returns": CORRELATION_LOOKBACK_RETURNS,
-            "maximum_pairwise_correlation": str(MAX_PAIRWISE_CORRELATION),
-        }
+        or limits != sizing_policy(selection["policy_version"]).limits_snapshot()
     ):
         return False
     feature_created = _aware_datetime(row["feature_created_at"])

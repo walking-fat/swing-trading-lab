@@ -45,8 +45,8 @@ def test_shared_capacity_gate_accepts_exact_limits_and_released_capacity() -> No
 @pytest.mark.parametrize(
     ("field", "value", "reason"),
     [
-        ("active_plan_count", 12, "PORTFOLIO_SLOT_LIMIT"),
-        ("committed_risk", Decimal("2750.01"), "PORTFOLIO_PLANNED_RISK_LIMIT"),
+        ("active_plan_count", 15, "PORTFOLIO_SLOT_LIMIT"),
+        ("committed_risk", Decimal("5750.01"), "PORTFOLIO_PLANNED_RISK_LIMIT"),
         ("committed_notional", Decimal("90000.01"), "PORTFOLIO_GROSS_NOTIONAL_LIMIT"),
         ("cash", Decimal("9999.99"), "PORTFOLIO_SETTLED_CASH_LIMIT"),
         ("buying_power", Decimal("9999.99"), "PORTFOLIO_BUYING_POWER_LIMIT"),
@@ -100,7 +100,7 @@ def _candidate(
     )
 
 
-def test_twelve_slot_policy_enforces_risk_notional_cash_and_concentration(
+def test_fifteen_slot_policy_enforces_risk_notional_cash_and_concentration(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Alternating return shapes keep candidates below the
@@ -117,11 +117,11 @@ def test_twelve_slot_policy_enforces_risk_notional_cash_and_concentration(
             bucket=("core_technology", "supply_chain", "adjacent_infrastructure")[
                 index % 3
             ],
-            risk="250",
-            notional="8000",
+            risk="400",
+            notional="6600",
             closes=paths[index % len(paths)],
         )
-        for index in range(13)
+        for index in range(16)
     )
     monkeypatch.setattr(
         "swing_trading_assistant.portfolio_policy.MAX_PAIRWISE_CORRELATION",
@@ -133,13 +133,14 @@ def test_twelve_slot_policy_enforces_risk_notional_cash_and_concentration(
         settled_unreserved_cash=Decimal("100000"),
     )
 
-    assert len(result.selected_symbols) == 12
-    assert result.skipped_reasons["T12"] == (
+    assert len(result.selected_symbols) == 15
+    assert set(result.skipped_reasons["T15"]) == {
         "PORTFOLIO_SLOT_LIMIT",
         "PORTFOLIO_PLANNED_RISK_LIMIT",
         "PORTFOLIO_GROSS_NOTIONAL_LIMIT",
         "PORTFOLIO_SETTLED_CASH_LIMIT",
-    )
+        "PORTFOLIO_BUCKET_CONCENTRATION_LIMIT",
+    }
 
 
 def test_policy_allows_two_etfs_then_blocks_a_third(
@@ -325,3 +326,29 @@ def test_ranked_selection_rejects_candidate_evidence_identity_mismatch() -> None
             ),
             seed=seed,
         )
+
+
+def test_sizing_policies_are_versioned_and_legacy_is_unchanged() -> None:
+    from swing_trading_assistant.portfolio_policy import (
+        ACCEPTED_PLAN_POLICY_VERSIONS,
+        CHAMPION_PORTFOLIO_POLICY_VERSION,
+        LEGACY_12_SLOT_POLICY,
+        sizing_policy,
+    )
+
+    assert CHAMPION_PORTFOLIO_POLICY_VERSION == "champion-paper-research-15-v2"
+    current = sizing_policy(CHAMPION_PORTFOLIO_POLICY_VERSION)
+    assert current.per_trade_risk_fraction == Decimal("0.005")
+    assert current.single_plan_notional_fraction == Decimal("0.15")
+    assert current.portfolio_planned_risk_fraction == Decimal("0.06")
+    assert current.active_or_pending_positions == 15
+    legacy = sizing_policy("champion-paper-research-12-v1")
+    assert legacy is LEGACY_12_SLOT_POLICY
+    assert legacy.per_trade_risk_fraction == Decimal("0.0025")
+    assert legacy.single_plan_notional_fraction == Decimal("0.10")
+    assert legacy.portfolio_planned_risk_fraction == Decimal("0.03")
+    assert legacy.active_or_pending_positions == 12
+    assert {current.version, legacy.version} == ACCEPTED_PLAN_POLICY_VERSIONS
+    assert legacy.limits_snapshot()["active_or_pending_positions"] == 12
+    with pytest.raises(ValueError):
+        sizing_policy("champion-paper-3slot-v1")

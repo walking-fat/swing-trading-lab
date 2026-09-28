@@ -239,7 +239,7 @@ def test_fixed_reference_uses_production_sizing_and_preserves_nonsizing_fields()
         regime=production.effective_regime,
         portfolio=PortfolioSnapshot(Decimal("100000"), Decimal("100000")),
     )
-    assert reference.quantity == values[3] == 35
+    assert reference.quantity == values[3] == 70
     assert reference.sizing_risk_per_share == values[0]
     assert reference.exit_lifecycle == production.exit_lifecycle
     assert reference.pullback_low == production.pullback_low

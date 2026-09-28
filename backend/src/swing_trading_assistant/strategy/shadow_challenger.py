@@ -41,6 +41,7 @@ from swing_trading_assistant.execution.paper_exit import (
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
     CHAMPION_PORTFOLIO_POLICY_VERSION,
+    CURRENT_SIZING_POLICY,
     MAX_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PAIRWISE_CORRELATION,
     MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
@@ -66,8 +67,8 @@ MAXIMUM_DRAWDOWN_NONINFERIORITY_R = Decimal("1.00")
 RESEARCH_STARTING_CAPITAL = Decimal("100000")
 PRODUCTION_RISK_ENVELOPE = {
     "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
-    "per_trade_risk_fraction": "0.0025",
-    "single_plan_notional_fraction": "0.10",
+    "per_trade_risk_fraction": str(CURRENT_SIZING_POLICY.per_trade_risk_fraction),
+    "single_plan_notional_fraction": str(CURRENT_SIZING_POLICY.single_plan_notional_fraction),
     "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
     "portfolio_risk_fraction": str(MAX_PORTFOLIO_PLANNED_RISK_FRACTION),
     "portfolio_notional_fraction": str(MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION),

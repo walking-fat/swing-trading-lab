@@ -10,7 +10,12 @@ from decimal import ROUND_FLOOR, Decimal
 from zoneinfo import ZoneInfo
 
 from swing_trading_assistant.ingestion import MarketSession
-from swing_trading_assistant.portfolio_policy import CHAMPION_PORTFOLIO_POLICY_VERSION
+from swing_trading_assistant.portfolio_policy import (
+    CHAMPION_PORTFOLIO_POLICY_VERSION,
+    CURRENT_SIZING_POLICY,
+    YELLOW_REGIME_SIZING_MULTIPLIER,
+    PaperSizingPolicy,
+)
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
 from swing_trading_assistant.strategy.release import BASELINE_RELEASE, StrategyRelease
 
@@ -75,17 +80,20 @@ def size_paper_plan_values(
     initial_stop: Decimal,
     regime: Regime,
     portfolio: PortfolioSnapshot,
+    policy: PaperSizingPolicy = CURRENT_SIZING_POLICY,
 ) -> tuple[Decimal, Decimal, Decimal, int]:
     """Shared fixed policy arithmetic for executable plans and research references."""
     if regime not in {Regime.GREEN, Regime.YELLOW}:
         raise ValueError("Sizing requires an entry-eligible regime.")
     if portfolio.equity <= 0 or portfolio.settled_unreserved_cash < 0:
         raise ValueError("Portfolio equity must be positive and settled cash non-negative.")
-    multiplier = Decimal("1.00") if regime is Regime.GREEN else Decimal("0.50")
+    multiplier = (
+        Decimal("1.00") if regime is Regime.GREEN else YELLOW_REGIME_SIZING_MULTIPLIER
+    )
     slippage = max(Decimal("0.01"), maximum_entry * Decimal("0.0010"))
     sizing_risk_per_share = maximum_entry - initial_stop + slippage
-    risk_budget = portfolio.equity * Decimal("0.0025") * multiplier
-    notional_cap = portfolio.equity * Decimal("0.10") * multiplier
+    risk_budget = portfolio.equity * policy.per_trade_risk_fraction * multiplier
+    notional_cap = portfolio.equity * policy.single_plan_notional_fraction * multiplier
     theoretical = min(
         risk_budget / sizing_risk_per_share,
         notional_cap / maximum_entry,
@@ -103,8 +111,12 @@ def build_paper_trade_plan(
     portfolio: PortfolioSnapshot,
     activation_sessions: tuple[MarketSession, MarketSession],
     release: StrategyRelease = BASELINE_RELEASE,
+    policy: PaperSizingPolicy = CURRENT_SIZING_POLICY,
 ) -> PaperTradePlan | None:
-    """Size and publish a plan artifact; this function cannot submit an order."""
+    """Size and publish a plan artifact; this function cannot submit an order.
+
+    The plan records `policy.version`; it keeps that sizing contract for life.
+    """
     if regime not in {Regime.GREEN, Regime.YELLOW}:
         return None
     sizing_risk_per_share, risk_budget, notional_cap, quantity = size_paper_plan_values(
@@ -112,6 +124,7 @@ def build_paper_trade_plan(
         initial_stop=candidate.initial_stop,
         regime=regime,
         portfolio=portfolio,
+        policy=policy,
     )
     if quantity < 2:
         return None
@@ -150,7 +163,7 @@ def build_paper_trade_plan(
     canonical = {
         "strategy_id": release.strategy_id,
         "strategy_version": release.version,
-        "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+        "portfolio_policy_version": policy.version,
         "portfolio": CHAMPION_PORTFOLIO,
         "symbol": symbol,
         "side": "BUY_LONG",
@@ -177,7 +190,7 @@ def build_paper_trade_plan(
     return PaperTradePlan(
         strategy_id=release.strategy_id,
         strategy_version=release.version,
-        portfolio_policy_version=CHAMPION_PORTFOLIO_POLICY_VERSION,
+        portfolio_policy_version=policy.version,
         portfolio=CHAMPION_PORTFOLIO,
         symbol=symbol,
         side="BUY_LONG",

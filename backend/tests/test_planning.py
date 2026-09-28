@@ -5,6 +5,7 @@ from decimal import Decimal
 
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.planning import PortfolioSnapshot, build_paper_trade_plan
+from swing_trading_assistant.portfolio_policy import LEGACY_12_SLOT_POLICY
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
 from swing_trading_assistant.strategy.champion_v1.identity import (
     PARAMETER_HASH,
@@ -76,7 +77,22 @@ class PlanningTest(unittest.TestCase):
         self.assertEqual(plan.valid_from, datetime(2025, 3, 10, 13, 45, tzinfo=UTC))
         self.assertEqual(plan.expires_at, datetime(2025, 3, 11, 19, 45, tzinfo=UTC))
         self.assertEqual(plan.state, "PUBLISHED_NO_SUBMISSION")
-        self.assertEqual(plan.quantity, 8)
+        # Paper data-volume sizing (15-v2): 0.5% risk doubles the legacy size.
+        self.assertEqual(plan.quantity, 17)
+        self.assertEqual(plan.portfolio_policy_version, "champion-paper-research-15-v2")
+        legacy = build_paper_trade_plan(
+            symbol="TEST",
+            candidate=_candidate(),
+            regime=Regime.GREEN,
+            portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+            activation_sessions=(monday, tuesday),
+            policy=LEGACY_12_SLOT_POLICY,
+        )
+        assert legacy is not None
+        self.assertEqual(legacy.quantity, 8)
+        self.assertEqual(legacy.portfolio_policy_version, "champion-paper-research-12-v1")
+        self.assertEqual(legacy.risk_budget, Decimal("50.0000"))
+        self.assertNotEqual(legacy.decision_hash, plan.decision_hash)
         self.assertEqual(plan.strategy_version, "1.3.0")
         self.assertEqual(STRATEGY_VERSION, "1.3.0")
         self.assertEqual(len(PARAMETER_HASH), 64)
@@ -110,7 +126,7 @@ class PlanningTest(unittest.TestCase):
         )
         assert green is not None and yellow is not None
         self.assertLessEqual(yellow.quantity, green.quantity)
-        self.assertEqual(yellow.quantity, 4)
+        self.assertEqual(yellow.quantity, 8)
 
     def test_second_session_half_day_expires_at_exchange_close(self) -> None:
         sessions = (

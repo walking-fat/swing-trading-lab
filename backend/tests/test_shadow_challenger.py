@@ -710,7 +710,8 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
         now=NOW,
     )
     assert stressed.status == "REJECTED"
-    assert stressed.metrics["challenger"]["portfolio_drawdown_r"] == "24"
+    # 6,000 USD drawdown / (100,000 * 0.5% per-trade risk) = 12R.
+    assert stressed.metrics["challenger"]["portfolio_drawdown_r"] == "12"
     assert "SHADOW_CHALLENGER_DRAWDOWN_LIMIT_BREACHED" in stressed.reason_codes
     assert "SHADOW_CHALLENGER_DRAWDOWN_DEGRADED" in stressed.reason_codes
 

@@ -168,8 +168,9 @@ def test_replay_is_chronological_deterministic_and_fails_closed_without_trades()
     }
     portfolio = result.metrics_value()["portfolio_replay"]
     assert portfolio["starting_capital"] == "100000"
-    assert portfolio["active_or_pending_positions"] == 12
-    assert portfolio["portfolio_planned_risk_fraction"] == "0.03"
+    assert portfolio["active_or_pending_positions"] == 15
+    assert portfolio["portfolio_planned_risk_fraction"] == "0.06"
+    assert portfolio["sizing_policy_version"] == "champion-paper-research-15-v2"
     assert portfolio["portfolio_gross_notional_fraction"] == "1.00"
     assert not portfolio["available_capabilities"]["bucket_classification"]
     assert not portfolio["available_capabilities"]["intraday_activation_quotes"]
@@ -413,12 +414,13 @@ def test_portfolio_replay_applies_priority_whole_shares_and_cross_session_caps()
         f"T{index:02d}" for index in range(12)
     )
     assert "LATE" not in {trade.symbol for trade in selected}
-    assert {trade.quantity for trade in selected} == {24}
+    # 0.5% risk: 49 shares each; the 6% total-risk cap (not 15 slots) binds at 12.
+    assert {trade.quantity for trade in selected} == {49}
     assert sum((trade.planned_risk for trade in selected), Decimal(0)) == Decimal(
-        "2880"
+        "5880"
     )
     assert sum((trade.maximum_notional for trade in selected), Decimal(0)) == Decimal(
-        "28800"
+        "58800"
     )
 
 

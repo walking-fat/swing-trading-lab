@@ -39,6 +39,7 @@ from swing_trading_assistant.execution import (
 )
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
+    ACCEPTED_PLAN_POLICY_VERSIONS,
     CHAMPION_PORTFOLIO_POLICY_VERSION,
     MAX_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PORTFOLIO_POLICY_EVIDENCE_BARS,
@@ -336,7 +337,7 @@ WHERE plan.portfolio = 'CHAMPION_PAPER'
   AND portfolio.environment = 'PAPER'
   AND portfolio.broker = 'ALPACA_PAPER'
   AND portfolio.execution_mode = 'JOURNAL_FIRST'
-  AND portfolio.policy_version = 'champion-paper-research-12-v1'
+  AND portfolio.policy_version = 'champion-paper-research-15-v2'
   AND plan.state = 'PUBLISHED_NO_SUBMISSION'
   AND plan.decision_hash IS NOT NULL
   AND plan.quantity >= 2
@@ -2366,7 +2367,7 @@ def _validate_portfolio_claim(
     if (
         not commitment.complete
         or candidate_policy_evidence.symbol != plan.symbol
-        or plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+        or plan.portfolio_policy_version not in ACCEPTED_PLAN_POLICY_VERSIONS
         or plan.symbol in commitment.symbols
         or capacity_reasons
         or policy_reasons
@@ -2542,7 +2543,7 @@ def _hydrate_paper_trade_plan(row: RowMapping) -> PaperTradePlan:
     _aware(plan.expires_at, "expires_at")
     if (
         plan.portfolio != "CHAMPION_PAPER"
-        or plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+        or plan.portfolio_policy_version not in ACCEPTED_PLAN_POLICY_VERSIONS
         or plan.side != "BUY_LONG"
         or plan.entry_order_type != "BOUNDED_MARKETABLE_LIMIT"
         or plan.state != "PUBLISHED_NO_SUBMISSION"
@@ -2871,14 +2872,14 @@ def _portfolio_commitment_from_session(
                 # This is reserved capacity with zero locally possible exposure,
                 # not a fabricated broker observation. Bootstrap still requires
                 # a fresh complete broker snapshot matching that absence.
-                if (plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+                if (plan.portfolio_policy_version not in ACCEPTED_PLAN_POLICY_VERSIONS
                         or str(row["state"]) != "ACTIVE"):
                     raise ValueError("reservation plan does not verify")
                 quantity = Decimal(0)
                 observed_at = None
             else:
                 if (
-                    plan.portfolio_policy_version != CHAMPION_PORTFOLIO_POLICY_VERSION
+                    plan.portfolio_policy_version not in ACCEPTED_PLAN_POLICY_VERSIONS
                     or str(row["state"]) != "ACTIVE"
                     or not isinstance(exit_snapshot, dict)
                     or canonical_hash(exit_snapshot) != str(row["exit_hash"])

@@ -108,7 +108,10 @@ RECENT_SEMANTIC_HASH = canonical_hash(
 )
 
 
-def _plan() -> PaperTradePlan:
+def _plan(policy_version: str | None = None) -> PaperTradePlan:
+    from swing_trading_assistant.portfolio_policy import CURRENT_SIZING_POLICY, sizing_policy
+
+    policy = CURRENT_SIZING_POLICY if policy_version is None else sizing_policy(policy_version)
     candidate = SignalCandidate(
         pivot_session=date(2025, 3, 6),
         signal_session=date(2025, 3, 7),
@@ -140,6 +143,7 @@ def _plan() -> PaperTradePlan:
         regime=Regime.GREEN,
         portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
         activation_sessions=sessions,
+        policy=policy,
     )
     assert plan is not None
     return plan
@@ -532,8 +536,8 @@ def _gates() -> PaperExecutionGates:
     )
 
 
-def _candidate_database_rows() -> dict[str, object]:
-    plan = _plan()
+def _candidate_database_rows(policy_version: str | None = None) -> dict[str, object]:
+    plan = _plan(policy_version)
     instrument_id = UUID("99999999-9999-4999-8999-999999999999")
     trade_plan_id = UUID("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa")
     signal_id = UUID("bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb")
@@ -731,9 +735,10 @@ class CandidateFactory:
 
 
 def _context_from_candidate_rows(
-    rows: dict[str, object], *, evaluated_at: datetime = NOW
+    rows: dict[str, object], *, evaluated_at: datetime = NOW,
+    policy_version: str | None = None,
 ) -> VerifiedCandidateDatabaseContext | None:
-    plan = _plan()
+    plan = _plan(policy_version)
     return _candidate_context_from_rows(
         decision_hash=plan.decision_hash,
         symbol=plan.symbol,
@@ -1678,7 +1683,7 @@ def test_postgres_candidate_source_verifies_full_database_context() -> None:
     assert session.results == []
 
 
-@pytest.mark.parametrize("rank", [None, 0, -1, True, "1", 13])
+@pytest.mark.parametrize("rank", [None, 0, -1, True, "1", 16])
 def test_candidate_context_rejects_invalid_or_missing_selection_rank(rank: object) -> None:
     rows = _candidate_database_rows()
     plan = dict(rows["plan"])  # type: ignore[arg-type]
@@ -2389,3 +2394,35 @@ def test_ps_042_permanent_quote_rejection_is_durably_canceled_with_bound_evidenc
 def test_adapter_capabilities_do_not_arm_the_default_runtime() -> None:
     assert POSTGRES_SUPERVISOR_SAFETY.safe_for_recovery is True
     assert POSTGRES_SUPERVISOR_SAFETY.safe_for_new_claim is True
+
+
+@pytest.mark.parametrize(
+    ("plan_version", "selection_version", "accepted"),
+    [
+        ("champion-paper-research-12-v1", "champion-paper-research-12-v1", True),
+        ("champion-paper-research-15-v2", "champion-paper-research-15-v2", True),
+        ("champion-paper-research-12-v1", "champion-paper-research-15-v2", False),
+        ("champion-paper-research-15-v2", "champion-paper-research-12-v1", False),
+    ],
+)
+def test_candidate_keeps_the_sizing_contract_recorded_at_planning(
+    plan_version: str, selection_version: str, accepted: bool
+) -> None:
+    from swing_trading_assistant.portfolio_policy import sizing_policy
+
+    rows = _candidate_database_rows(plan_version)
+    plan = dict(rows["plan"])  # type: ignore[arg-type]
+    evaluation = dict(plan["evaluation_snapshot"])  # type: ignore[arg-type]
+    selection = dict(evaluation["portfolio_selection"])  # type: ignore[arg-type]
+    selection["policy_version"] = selection_version
+    selection["limits"] = sizing_policy(selection_version).limits_snapshot()
+    evaluation["portfolio_selection"] = selection
+    evaluation_hash = canonical_hash(evaluation)
+    plan.update(evaluation_snapshot=evaluation, signal_snapshot=evaluation,
+                evaluation_decision_hash=evaluation_hash, signal_decision_hash=evaluation_hash)
+    rows["plan"] = plan
+    if plan_version.endswith("12-v1"):
+        # Legacy plans keep their frozen 0.25%/10% sizing.
+        assert Decimal(plan["plan_snapshot"]["risk_budget"]) == 50  # type: ignore[index]
+    context = _context_from_candidate_rows(rows, policy_version=plan_version)
+    assert (context is not None) is accepted
