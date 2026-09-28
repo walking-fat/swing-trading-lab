@@ -222,7 +222,7 @@ class PostgresTrialRepository:
     def next_input(self, *, evaluator_version: str) -> TrialInput | None:
         self.wait_reasons = ()
         with self._factory() as session:
-            has_candidate = session.execute(
+            has_candidate: bool = session.execute(
                 text(
                     """
                     WITH active_paper AS (
@@ -579,7 +579,7 @@ class PostgresTrialRepository:
         )
         with self._factory.begin() as session:
             session.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": int(key[:15], 16)})
-            attempts = session.execute(
+            attempts: int = session.execute(
                 text("""
                 SELECT count(*) FROM audit_events
                 WHERE action = 'STRATEGY_TRIAL_EVALUATION_FAILED'

@@ -66,7 +66,7 @@ def collect_learning_activity(
     week_start = datetime.combine(monday, time.min, _NY).astimezone(UTC)
     params = dict(as_of=as_of, week_start=week_start, local_date=local_date,
                   strategy_id=strategy_id, strategy_version=strategy_version)
-    facts = session.execute(text(_ACTIVITY_SQL), params).scalar_one()
+    facts: dict[str, Any] = session.execute(text(_ACTIVITY_SQL), params).scalar_one()
     return {
         "schema_version": "learning-activity-v1",
         "as_of": as_of.astimezone(UTC).isoformat(),
@@ -101,7 +101,7 @@ def collect_cancellation_activity(
     """Recorded study activity, not proof of continuous coverage or runtime health."""
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
-    facts = session.execute(text(_CANCELLATION_SQL), dict(
+    facts: dict[str, Any] = session.execute(text(_CANCELLATION_SQL), dict(
         as_of=as_of, strategy_id=strategy_id, strategy_version=strategy_version,
         local_date=as_of.astimezone(_NY).date(),
     )).scalar_one()

@@ -100,14 +100,14 @@ class DurableModelUsage:
             """), {"key": f"model-generation:reserved:{key}"}).first()
             if existing:
                 raise ModelUsageError("MODEL_ATTEMPT_ALREADY_RESERVED")
-            count = session.execute(text("""
+            count: int = session.execute(text("""
                 SELECT count(*) FROM audit_events WHERE action=:action
                   AND event_data->>'purpose'=:purpose AND occurred_at>=:start
             """), {"action": RESERVED, "purpose": purpose,
                    "start": now.replace(hour=0, minute=0, second=0, microsecond=0)}).scalar_one()
             if count >= daily_limit:
                 raise ModelUsageError("MODEL_DAILY_ATTEMPT_LIMIT")
-            global_count = session.execute(text("""
+            global_count: int = session.execute(text("""
                 SELECT count(*) FROM audit_events WHERE action=:action AND occurred_at>=:start
             """), {"action": RESERVED,
                    "start": now.replace(hour=0, minute=0, second=0, microsecond=0)}).scalar_one()

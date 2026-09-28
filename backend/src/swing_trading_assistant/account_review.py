@@ -264,9 +264,9 @@ class FixtureReviewStore:
 
     @staticmethod
     def _events(c: Connection, account: str, recommendation_id: UUID) -> list[ReviewEvent]:
-        rows = c.execute(select(records.c.payload).where(
+        rows: list[str] = list(c.execute(select(records.c.payload).where(
             records.c.account_id == account, records.c.kind == "EVENT",
-        )).scalars()
+        )).scalars())
         events = [ReviewEvent.model_validate_json(row) for row in rows]
         return sorted((e for e in events if e.recommendation_id == recommendation_id),
                       key=lambda e: (e.occurred_at, str(e.event_id)))
@@ -276,13 +276,14 @@ class FixtureReviewStore:
             raise ValueError("Review requires an aware time")
         with self.engine.connect() as c:
             identity = self._get(c, account, "ACCOUNT", account)
-            rows = list(c.execute(select(records.c.payload).where(
+            rows: list[str] = list(c.execute(select(records.c.payload).where(
                 records.c.account_id == account, records.c.kind == "RECOMMENDATION",
             )).scalars())
-            snapshots = [AccountSnapshot.model_validate_json(row) for row in c.execute(
+            snapshot_rows: list[str] = list(c.execute(
                 select(records.c.payload).where(records.c.account_id == account,
                                                records.c.kind == "SNAPSHOT"),
-            ).scalars()]
+            ).scalars())
+            snapshots = [AccountSnapshot.model_validate_json(raw) for raw in snapshot_rows]
             latest = max(snapshots, key=lambda s: (s.observed_at, str(s.snapshot_id)))
             items = []
             for raw in rows:

@@ -96,7 +96,7 @@ def collect_weekly_review(
         return {"cadence": {"status": "UNAVAILABLE", "reason": "WEEKLY_BACKFILL_DISABLED"}}
     if cadence["status"] != "ELIGIBLE":
         return {"cadence": cadence}
-    facts = session.execute(text(_WEEKLY_SQL), params).scalar_one()
+    facts: dict[str, Any] = session.execute(text(_WEEKLY_SQL), params).scalar_one()
     # Reuse strict existing arithmetic; lazy import avoids the advisor's collector import cycle.
     from swing_trading_assistant.advisor import _paper_performance_facts
 

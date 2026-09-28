@@ -940,7 +940,7 @@ class PostgresShadowChallengerRepository:
 
     def pending_plans(self, *, now: datetime) -> tuple[ShadowPlan, ...]:
         with self._factory() as session:
-            identifiers = tuple(
+            identifiers: tuple[uuid.UUID, ...] = tuple(
                 session.execute(
                     text(
                         """
@@ -1020,7 +1020,7 @@ class PostgresShadowChallengerRepository:
         """Append terminal cancellation for never-triggered plans past entry expiry."""
         current = now.astimezone(UTC)
         with self._factory.begin() as session:
-            identifiers = tuple(
+            identifiers: tuple[uuid.UUID, ...] = tuple(
                 session.execute(
                     text(
                         """
@@ -1682,7 +1682,7 @@ class PostgresShadowChallengerRepository:
             if program_row is None:
                 return None
             program = _program_from_row(dict(program_row))
-            expected_sessions = tuple(
+            expected_sessions: tuple[date, ...] = tuple(
                 session.execute(
                     text(
                         """
@@ -2690,7 +2690,7 @@ def _append_planning_run_row(
             },
         ).mappings()
     )
-    plan_hashes = tuple(
+    plan_hashes: tuple[str, ...] = tuple(
         session.execute(
             text(
                 """

@@ -78,7 +78,7 @@ class PostgresProtectionReportingVerifier:
             # Capacity to fund a new entry is intentionally not a reporting condition.
             if paper_account_policy_reason_codes(account):
                 return None
-            latest_account = session.execute(text("""
+            latest_account: UUID = session.execute(text("""
                 SELECT id FROM paper_account_observations WHERE portfolio_id=:portfolio
                 ORDER BY ingested_at DESC, id DESC LIMIT 1
             """), {"portfolio": row["portfolio_id"]}).scalar_one()
@@ -168,7 +168,7 @@ class PostgresProtectionReportingVerifier:
                 if item["quantity"] != 0} != expected_positions:
                 diagnostics.reporting_rejection("VERIFY_EXPOSURE_MISMATCH")
                 return False
-            latest_snapshot = session.execute(text("""
+            latest_snapshot: UUID = session.execute(text("""
                 SELECT id FROM paper_position_snapshots WHERE portfolio_id=:portfolio
                 ORDER BY ingested_at DESC, id DESC LIMIT 1
             """), {"portfolio": row["portfolio_id"]}).scalar_one()

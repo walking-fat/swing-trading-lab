@@ -280,7 +280,7 @@ def _verify_frozen_sources(session: Session, *, program: FrozenShadowProgram) ->
         and origin["non_marginable_buying_power"] == program.initial_buying_power,
         "Frozen Shadow balances do not match their fresh initial checkpoint.",
     )
-    calendar = session.execute(
+    calendar: object = session.execute(
         text("""
         SELECT jsonb_agg(jsonb_build_object(
           'session_date',session_date,'open_at',open_at,'close_at',close_at,

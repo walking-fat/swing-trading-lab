@@ -319,7 +319,7 @@ class PostgresPaperExitJournal:
                 ):
                     raise PersistenceConflict("Paper exit was initialized with different state.")
                 return PersistResult(first["id"], False)
-            plan_state = session.execute(
+            plan_state: str = session.execute(
                 text("SELECT state FROM trade_plans WHERE id = :plan_id"),
                 {"plan_id": plan_id},
             ).scalar_one()
@@ -384,7 +384,7 @@ class PostgresPaperExitJournal:
                         "Paper exit replay changed commands, actions, or discrepancies."
                     )
                 return _dispatches_for_event(session, cast(uuid.UUID, replay["id"]), plan)
-            plan_state = session.execute(
+            plan_state: str = session.execute(
                 text("SELECT state FROM trade_plans WHERE id = :plan_id"),
                 {"plan_id": plan_id},
             ).scalar_one()
@@ -942,24 +942,24 @@ class PostgresPaperExitJournal:
                 )
                 if verified_transition_hash != str(row["transition_hash"]):
                     raise PersistenceConflict("Stored Paper exit transition hash does not verify.")
-                stored_command_hashes = tuple(
-                    str(item)
-                    for item in session.execute(
+                stored_command_rows: list[object] = list(
+                    session.execute(
                         text(EXIT_EVENT_COMMAND_HASHES_SQL),
                         {"exit_event_id": row["exit_event_id"]},
                     ).scalars()
                 )
+                stored_command_hashes = tuple(str(item) for item in stored_command_rows)
                 if stored_command_hashes != tuple(str(item) for item in command_hashes):
                     raise PersistenceConflict(
                         "Stored Paper exit transition command set does not verify."
                     )
-                stored_action_hashes = tuple(
-                    str(item)
-                    for item in session.execute(
+                stored_action_rows: list[object] = list(
+                    session.execute(
                         text(EXIT_EVENT_ACTION_HASHES_SQL),
                         {"exit_event_id": row["exit_event_id"]},
                     ).scalars()
                 )
+                stored_action_hashes = tuple(str(item) for item in stored_action_rows)
                 if stored_action_hashes != tuple(str(item) for item in action_hashes):
                     raise PersistenceConflict(
                         "Stored Paper exit transition action set does not verify."

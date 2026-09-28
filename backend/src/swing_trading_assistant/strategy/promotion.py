@@ -1187,7 +1187,7 @@ def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...
         session, checkpoint=checkpoint, protected_plan_hashes=protected_hashes
     ):
         reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_NONTERMINAL_ENTRY")
-    open_breakers = session.execute(
+    open_breakers: int = session.execute(
         text(
             """
             WITH latest AS (

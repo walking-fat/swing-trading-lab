@@ -76,7 +76,7 @@ def activate_conditional_hold_research(
         if active["version"] == VERSION and active["action"] == "EXPERIMENTAL":
             if active["parameter_hash"] != parameters.parameter_hash:
                 raise RuntimeError("Conditional hold identity is inconsistent.")
-            bound_request = session.execute(
+            bound_request: bool = session.execute(
                 text(
                     "SELECT EXISTS (SELECT 1 FROM audit_events WHERE "
                     "action='CONDITIONAL_HOLD_RESEARCH_AUTHORIZED' "

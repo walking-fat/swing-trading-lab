@@ -69,7 +69,7 @@ class PostgresEventContextRepository:
             ):
                 return None
             # Latest known broker holdings take priority; no inferred ownership.
-            held = tuple(
+            held: tuple[str, ...] = tuple(
                 session.execute(
                     text(
                         "SELECT instrument.symbol FROM paper_position_snapshot_items item "
@@ -86,7 +86,7 @@ class PostgresEventContextRepository:
                     {"now": now},
                 ).scalars()
             )
-            candidates = tuple(
+            candidates: tuple[str, ...] = tuple(
                 session.execute(
                     text(
                         "SELECT instrument.symbol FROM strategy_evaluations evaluation "
@@ -155,7 +155,7 @@ class PostgresEventContextRepository:
         ):
             raise ValueError("Event collection exceeds its bounded contract.")
         with self._factory.begin() as session:
-            reserved = session.execute(
+            reserved: datetime = session.execute(
                 text("SELECT reserved_at FROM event_context_attempts WHERE id=:id FOR SHARE"),
                 {"id": attempt_id},
             ).scalar_one()
@@ -236,7 +236,7 @@ class PostgresEventContextRepository:
                     ),
                     {"source": source_id, "event": _json(clean), "at": first},
                 )
-                previous = session.execute(
+                previous: dict[str, Any] = session.execute(
                     text("SELECT event FROM event_context_sources WHERE source_id=:source"),
                     {"source": source_id},
                 ).scalar_one()

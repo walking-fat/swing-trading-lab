@@ -1132,7 +1132,7 @@ class PostgresAdvisorRepository:
             # A forecast exists only when published, not at the older signal or
             # collection cutoff. No later follow-up may backdate this baseline.
             with self._factory() as timestamp_session:
-                published_at = timestamp_session.execute(
+                published_at: datetime = timestamp_session.execute(
                     text("SELECT clock_timestamp()"),
                 ).scalar_one()
             created_at = published_at

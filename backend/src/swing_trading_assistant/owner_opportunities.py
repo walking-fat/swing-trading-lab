@@ -276,7 +276,7 @@ def import_feedback(session: Session, feedback: ManualFeedback, *, now: datetime
         raise ValueError("feedback predates recommendation")
     if allocation["state"] == "RELEASED":
         raise ValueError("released allocation cannot acquire more fills")
-    history = list(
+    history: list[dict[str, Any]] = list(
         session.execute(
             text("SELECT payload FROM owner_manual_feedback WHERE allocation_id=:id"),
             {"id": feedback.allocation_id},

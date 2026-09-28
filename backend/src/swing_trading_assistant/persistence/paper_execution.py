@@ -3200,7 +3200,7 @@ def _unsent_entry_reservation(
         SELECT exit_snapshot, exit_hash, command_hashes, action_hashes, discrepancy_codes
         FROM paper_exit_events WHERE trade_plan_id=:plan_id ORDER BY event_version
     """), {"plan_id": row["trade_plan_id"]}).mappings().all()
-    exit_dispatches = session.execute(text(
+    exit_dispatches: int = session.execute(text(
         "SELECT count(*) FROM paper_exit_commands WHERE trade_plan_id=:plan_id"
     ), {"plan_id": row["trade_plan_id"]}).scalar_one()
     if exit_dispatches:

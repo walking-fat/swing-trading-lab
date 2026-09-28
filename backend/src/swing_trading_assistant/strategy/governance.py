@@ -8,7 +8,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Protocol
 
 from sqlalchemy import text
@@ -502,7 +502,7 @@ class PostgresHypothesisRepository:
                 {"key": f"research:{source.base_strategy_id}:{source.base_strategy_version}"},
             )
             gate = source.evidence.get("deterministic_sample_gate", {})
-            signal_session = session.execute(
+            signal_session: date = session.execute(
                 text("SELECT signal_session FROM advisor_reports WHERE id=:id"),
                 {"id": source.source_report_id},
             ).scalar_one()
@@ -699,7 +699,7 @@ class PostgresHypothesisRepository:
                     )
                 },
             )
-            duplicate_parameters = session.execute(
+            duplicate_parameters: bool = session.execute(
                 text(
                     """
                     SELECT EXISTS (

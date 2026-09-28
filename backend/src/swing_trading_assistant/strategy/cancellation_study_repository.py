@@ -141,7 +141,7 @@ class PostgresCancellationStudyRepository:
                 if existing != manifest.program_hash:
                     raise ValueError("Study manifest identity cannot be changed.")
                 return False
-            sessions = tuple(
+            sessions: tuple[date, ...] = tuple(
                 session.execute(
                     text(
                         "SELECT session_date FROM market_sessions WHERE close_at > :enabled "
@@ -225,7 +225,7 @@ class PostgresCancellationStudyRepository:
             raise ValueError("Study pair must be identical except cancellation branch.")
         with self._factory.begin() as session:
             self._lock(session, baseline.program.id)
-            persisted_hash = session.execute(
+            persisted_hash: str = session.execute(
                 text("SELECT manifest_hash FROM cancellation_study_manifests WHERE id=:id"),
                 {"id": baseline.program.id},
             ).scalar_one()
@@ -341,23 +341,27 @@ class PostgresCancellationStudyRepository:
     def _load(
         self, session: Session, plan_id: UUID
     ) -> tuple[CancellationStudyPlan, ShadowLifecycle]:
-        value = session.execute(
+        value: dict[str, Any] = session.execute(
             text("SELECT plan FROM cancellation_study_plans WHERE id=:id"), {"id": plan_id}
         ).scalar_one()
         plan = _plan(value)
         self._lock(session, plan.program.id)
-        value = session.execute(
+        lifecycle: dict[str, Any] | None = session.execute(
             text(
                 "SELECT lifecycle FROM cancellation_study_events "
                 "WHERE plan_id=:id ORDER BY sequence DESC LIMIT 1"
             ),
             {"id": plan_id},
         ).scalar_one_or_none()
-        return plan, ShadowLifecycle() if value is None else _lifecycle_from_value(value)
+        return plan, (
+            ShadowLifecycle() if lifecycle is None else _lifecycle_from_value(lifecycle)
+        )
 
     def pending_plan_cursors(self, *, now: datetime) -> tuple[ShadowCycleCursor, ...]:
         with self._factory() as session:
-            ids = session.execute(text("SELECT id FROM cancellation_study_manifests")).scalars()
+            ids: tuple[UUID, ...] = tuple(
+                session.execute(text("SELECT id FROM cancellation_study_manifests")).scalars()
+            )
             pairs = tuple(
                 pair
                 for identity in ids

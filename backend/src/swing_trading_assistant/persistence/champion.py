@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -669,7 +670,7 @@ class PostgresChampionRepository:
                 f"paper-universe:{universe.policy_version}:{signal_session.isoformat()}"
             )
             now = recorded_at.astimezone(UTC)
-            previous = session.execute(text("""
+            previous: Sequence[str] = session.execute(text("""
                 SELECT decision_hash FROM paper_universe_releases
                 WHERE signal_session = :signal_session AND policy_version <> :policy_version
             """), {"signal_session": signal_session,
@@ -1362,7 +1363,7 @@ class PostgresChampionRepository:
             ).scalar_one_or_none()
             created_evaluation = inserted_evaluation is not None
             if not created_evaluation and existing_hash is None:
-                concurrent_hash = session.execute(
+                concurrent_hash: str = session.execute(
                     text(
                         """
                         SELECT decision_hash FROM strategy_evaluations
@@ -2037,7 +2038,7 @@ def _usable_planner_evaluation(
     if len(calendar) != 252 or calendar[-1].session_date != signal_session:
         return False
     evaluation_key = f"{release.strategy_id}:{release.version}:{row['symbol']}:{signal_session}"
-    quarantined = session.execute(text("""
+    quarantined: bool = session.execute(text("""
         SELECT EXISTS (
           SELECT 1 FROM audit_events
           WHERE (action='EVALUATION_INPUT_CONFLICT_QUARANTINED'
