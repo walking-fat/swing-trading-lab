@@ -26,7 +26,7 @@ _random: Callable[[], float] = random.random
 
 def _delay(attempt: int) -> float:
     # Full jitter around an exponential base: 0.125-0.375s, then 0.25-0.75s.
-    return _BASE_DELAY_SECONDS * (2**attempt) * (0.5 + _random())
+    return _BASE_DELAY_SECONDS * (1 << attempt) * (0.5 + _random())
 
 
 def read_with_retry(method: str, send: Callable[[], httpx.Response]) -> httpx.Response:
@@ -57,6 +57,6 @@ def _may_retry(attempt: int, started: float) -> bool:
     """Retry only while the next attempt still fits inside the read budget."""
     return (
         attempt < READ_RETRIES
-        and _monotonic() - started + _BASE_DELAY_SECONDS * (2**attempt) * 1.5
+        and _monotonic() - started + _BASE_DELAY_SECONDS * (1 << attempt) * 1.5
         <= READ_RETRY_BUDGET_SECONDS
     )
