@@ -491,7 +491,27 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--universe", choices=UNIVERSES, required=True)
     run.add_argument("--variants", nargs="*", default=list(VARIANTS))
     run.add_argument("--output", type=Path)
+    a2_fetch = sub.add_parser("a2-fetch")
+    a2_fetch.add_argument("--bars", type=Path, required=True)
+    a2_fetch.add_argument("--cache", type=Path, required=True)
+    a2 = sub.add_parser("a2")
+    a2.add_argument("--bars", type=Path, required=True)
+    a2.add_argument("--cache", type=Path, required=True)
+    a2.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
+    if args.command in ("a2-fetch", "a2"):
+        from scripts import research_a2
+
+        if args.command == "a2-fetch":
+            research_a2.fetch_pit(args.bars, args.cache)
+            return 0
+        text = json.dumps(research_a2.run_a2(args.bars, args.cache), indent=1,
+                          default=_json_default)
+        if args.output:
+            args.output.write_text(text)
+        else:
+            sys.stdout.write(text)
+        return 0
     if args.command == "fetch":
         failed = fetch_bars(args.bars, args.start, args.end, all_symbols())
         if failed:
