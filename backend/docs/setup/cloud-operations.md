@@ -69,32 +69,10 @@ conditional research never verifies the current price or real-account suitabilit
 
 ## Owner-authorized Paper research switch
 
-ADR 0026 authorizes only `research-shallow-pullback-v1` (minimum depth 3%→2%).
-This switch was completed on September 8; routine deployments do not repeat it.
-For an authorized switch, after the reviewed deployment passes health/source checks,
-run this **read-only
-preflight** inside the existing non-execution governor role:
-
-```bash
-docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml \
-  exec -T governor python scripts/activate_paper_research.py \
-  --approval-reference owner-2026-09-08-shallow-pullback \
-  --expected-base-version 1.3.0 \
-  --expected-base-parameter-hash 0418757d8dad857383e72b0637361d51829622fc78380b1c0536fcb29515c1dd
-```
-
-Only after READY, repeat with `--execute-owner-approved-paper-research`. That
-command rechecks safety under locks; DEFERRED must not be bypassed. An active
-retry is idempotent; an ended experiment cannot restart with the same command.
-This records `EXPERIMENTAL`, preserves the baseline, retires unsubmitted baseline
-plans and retains runtime assessment/freeze/rollback. It grants no Live authority
-and is not a qualified promotion. A new complete strategy cohort is required
-before the opportunity view can become AVAILABLE after switching. The planner's
-cadence and durable completion checks are scoped to the resolved release, so a
-baseline-processed session must not suppress a newly activated research cohort.
-Non-baseline persistence uses the governor's stored strategy UUID, not the
-bootstrap identity namespace. Verify actual new-version evaluations after a switch,
-not only container health or `/review/strategy`.
+ADR 0026 authorized only `research-shallow-pullback-v1` (minimum depth 3%→2%).
+This one-off switch was completed on September 8. Its script
+(`scripts/activate_paper_research.py`) was removed in T4 (2026-09-28); see git
+history. Strategy changes now go through the governor's Paper autopilot (docs/18 T5).
 
 Schema 0030 (like 0029) is forward-only. After a migration failure or a post-migration code
 failure, stop affected application roles and preserve evidence/backup assets;
