@@ -294,29 +294,61 @@ class ShadowNomination:
     frozen_at: datetime
 
 
+SHADOW_NOMINATION_EVALUATORS = frozenset(
+    {"trend-pullback-daily-replay-v4", "trend-pullback-governance-v5"}
+)
+_NON_PROMOTABLE_REPLAY_MODES = {
+    "EXECUTION_DIAGNOSTIC_REPLAY_NON_PROMOTABLE": "EXECUTION_DIAGNOSTIC_REPLAY",
+    "EARLY_DIAGNOSTIC_REPLAY_NON_PROMOTABLE": "EARLY_DIAGNOSTIC_REPLAY",
+    "BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE": "BOUNDED_RESEARCH_REPLAY",
+}
+
+
+def shadow_nominable_reasons(
+    evaluator_version: str, reason_codes: tuple[str, ...], evidence_mode: object
+) -> bool:
+    """A trial may seed Shadow only when evidence volume, not quality, blocked it.
+
+    Allowed blockers: INSUFFICIENT_* sample/coverage codes and the one
+    non-promotable diagnostic/research replay code matching its evidence mode.
+    Any performance or integrity failure (anything else) keeps it out of Shadow.
+    """
+    if evaluator_version not in SHADOW_NOMINATION_EVALUATORS or not reason_codes:
+        return False
+    modes = [_NON_PROMOTABLE_REPLAY_MODES[code] for code in reason_codes
+             if code in _NON_PROMOTABLE_REPLAY_MODES]
+    if len(modes) != 1 or modes[0] != evidence_mode:
+        return False
+    return all(
+        code.startswith("INSUFFICIENT_") or code in _NON_PROMOTABLE_REPLAY_MODES
+        for code in reason_codes
+    )
+
+
 def nominate_shadow_program(source: ShadowNomination) -> FrozenShadowProgram:
-    """Freeze only an otherwise-qualified v4 execution diagnostic trial."""
+    """Freeze a replay-qualified-except-for-evidence-volume trial for prospective Shadow."""
     parameters = TrendPullbackParameters.from_mapping(source.challenger_parameters)
     decision = source.source_metrics.get("decision")
     governance = source.source_metrics.get("governance")
     if not isinstance(decision, Mapping) or not isinstance(governance, Mapping):
         raise ValueError("Shadow nomination trial evidence is malformed.")
-    only_gap = ("EXECUTION_DIAGNOSTIC_REPLAY_NON_PROMOTABLE",)
     if (
-        source.source_evaluator_version != "trend-pullback-daily-replay-v4"
+        not shadow_nominable_reasons(
+            source.source_evaluator_version,
+            source.source_reason_codes,
+            governance.get("evidence_mode"),
+        )
         or source.source_status != "INCOMPLETE"
         or not source.source_complete
         or source.source_promotable
-        or source.source_reason_codes != only_gap
         or decision.get("status") != "INCOMPLETE"
         or decision.get("promotable") is not False
-        or tuple(decision.get("reason_codes", ())) != only_gap
-        or governance.get("evidence_mode") != "EXECUTION_DIAGNOSTIC_REPLAY"
+        or tuple(decision.get("reason_codes", ())) != source.source_reason_codes
         or source.source_metrics.get("base_parameter_hash") != source.active_parameter_hash
         or source.source_metrics.get("challenger_parameter_hash") != parameters.parameter_hash
     ):
         raise ValueError(
-            "Historical evidence may nominate Shadow only when execution evidence is its sole gap."
+            "Historical evidence may nominate Shadow only when evidence volume is its sole gap."
         )
     identifier = shadow_program_id(
         hypothesis_id=source.hypothesis_id, source_trial_id=source.source_trial_id

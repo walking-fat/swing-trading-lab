@@ -60,6 +60,21 @@ type _EquityPlanState = tuple[Mapping[str, Any], Mapping[str, Any] | None]
 type _EquityPointStates = dict[datetime, tuple[_EquityPlanState, ...]]
 
 
+# Evidence-volume-only blockers (see shadow_challenger.shadow_nominable_reasons,
+# which re-checks the evidence mode in Python before freezing a program).
+NOMINABLE_REASON_CODES_SQL = """(
+  jsonb_array_length({codes}) > 0
+  AND NOT EXISTS (
+    SELECT 1 FROM jsonb_array_elements_text({codes}) code
+    WHERE code NOT LIKE 'INSUFFICIENT\\_%'
+      AND code NOT IN ('EXECUTION_DIAGNOSTIC_REPLAY_NON_PROMOTABLE',
+                       'EARLY_DIAGNOSTIC_REPLAY_NON_PROMOTABLE',
+                       'BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE'))
+  AND (SELECT count(*) FROM jsonb_array_elements_text({codes}) code
+       WHERE code LIKE '%\\_REPLAY\\_NON\\_PROMOTABLE') = 1
+)"""
+
+
 @dataclass(frozen=True, slots=True)
 class QualifiedShadowPromotion:
     program: FrozenShadowProgram
@@ -683,13 +698,15 @@ class PostgresShadowChallengerRepository:
                         CROSS JOIN latest_universe
                         CROSS JOIN latest_checkpoint
                         CROSS JOIN calendar
-                        WHERE trial.evaluator_version =
-                              'trend-pullback-daily-replay-v4'
+                        WHERE trial.evaluator_version IN
+                              ('trend-pullback-daily-replay-v4',
+                               'trend-pullback-governance-v5')
                           AND trial.status = 'INCOMPLETE'
                           AND trial.complete = true
                           AND trial.promotable = false
-                          AND trial.reason_codes =
-                              '["EXECUTION_DIAGNOSTIC_REPLAY_NON_PROMOTABLE"]'::jsonb
+                          AND """
+                        + NOMINABLE_REASON_CODES_SQL.format(codes="trial.reason_codes")
+                        + """
                           AND active.paper_authority = true
                           AND active.live_authority = false
                           AND active.action <> 'FROZEN'
