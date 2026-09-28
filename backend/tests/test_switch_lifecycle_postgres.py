@@ -312,7 +312,7 @@ def test_switch_lifecycle(case):
                 else:
                     assert reasons, case
                 if case in {"open_snapshot", "expected_positions"}:
-                    assert "PAPER_STRATEGY_SWITCH_DEFERRED_OPEN_POSITIONS" in reasons
+                    assert "PAPER_STRATEGY_SWITCH_DEFERRED_UNPROTECTED_POSITIONS" in reasons
                 assert (
                     s.execute(
                         text("SELECT state FROM order_intents WHERE id=:id"), {"id": intent}

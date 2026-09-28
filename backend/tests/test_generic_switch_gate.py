@@ -1,3 +1,4 @@
+"""T6 generic switch gate: open positions allowed only as protected immutable contracts."""
 from datetime import timedelta
 from decimal import Decimal
 from types import SimpleNamespace as NS
@@ -6,8 +7,8 @@ from unittest.mock import MagicMock
 import pytest
 from test_conditional_hold_activation import NOW, REQUEST, setup_governor
 
-from swing_trading_assistant.strategy import mixed_contract_switch as mixed
 from swing_trading_assistant.strategy import promotion
+from swing_trading_assistant.strategy import switch_safety as mixed
 from swing_trading_assistant.strategy.conditional_hold_activation import (
     activate_conditional_hold_research,
 )
@@ -92,7 +93,7 @@ def proof(monkeypatch):
 
 
 def test_old_journal_anchor_with_fresh_protection_is_valid(proof):
-    assert mixed._protected_contracts(proof[0], now=NOW)[1] == frozenset({"plan"})
+    assert mixed.protected_open_contracts(proof[0], now=NOW)[1] == frozenset({"plan"})
 
 
 @pytest.mark.parametrize(
@@ -111,8 +112,9 @@ def test_old_journal_anchor_with_fresh_protection_is_valid(proof):
         "partial_entry",
         "exit_pending",
         "command",
-        "old_policy",
-        "other_strategy",
+        "unknown_policy",
+        "not_active",
+        "discrepancy",
     ],
 )
 def test_fail_closed_protection(proof, case):
@@ -143,26 +145,145 @@ def test_fail_closed_protection(proof, case):
         exit.phase.value = "FIRST_REDUCTION_PENDING"
     if case == "command":
         exit.pending_command_id = "queued"
-    if case == "old_policy":
-        plan.exit_lifecycle.exit_policy = "conditional-hold-v1"
-    if case == "other_strategy":
-        plan.strategy_version = "other"
-    assert mixed._protected_contracts(session, now=NOW) is None
+    if case == "unknown_policy":
+        plan.exit_lifecycle.exit_policy = "not-a-policy"
+    if case == "not_active":
+        session.execute.side_effect = lambda q, *args: (
+            _cp(cp) if "SELECT c.*" in str(q) else _row({"id": "p", "state": "CLOSED"})
+        )
+    if case == "discrepancy":
+        exit.discrepancy_codes = ("EXIT_MISMATCH",)
+    assert mixed.protected_open_contracts(session, now=NOW) is None
 
 
-def test_generic_gate_unchanged_and_unsafe_dispatch_still_refuses(monkeypatch):
-    reasons = tuple(sorted(mixed._ALLOWED))
-    monkeypatch.setattr(promotion, "_switch_safety_reasons", lambda *a, **k: reasons)
-    monkeypatch.setattr(mixed, "_protected_contracts", lambda *a, **k: ({}, frozenset({"p"})))
-    monkeypatch.setattr(mixed, "unresolved_entries", lambda *a, **k: True)
-    assert "MIXED_CONTRACT_UNSAFE_ENTRY_OR_DISPATCH" in mixed.safety_reasons(None, now=NOW)
-    monkeypatch.setattr(promotion, "_switch_safety_reasons", lambda *a, **k: ("CIRCUIT",))
-    assert mixed.safety_reasons(None, now=NOW) == ("CIRCUIT",)
+def _cp(value):
+    result = MagicMock()
+    result.mappings.return_value.one.return_value = value
+    return result
 
 
-def test_explicit_mode_preserves_plans_and_has_new_request_hash(monkeypatch):
+def _row(value):
+    return _cp(value)
+
+
+@pytest.mark.parametrize(
+    ("strategy", "policy"),
+    [
+        (promotion.RESEARCH_VERSION, "fixed-10-v1"),
+        ("research-conditional-hold-v1", "conditional-hold-v1"),
+        ("some-later-promotion", "fixed-10-v1"),
+    ],
+)
+def test_protection_is_generic_over_strategy_and_exit_policy(proof, strategy, policy):
+    session, cp, order, known, plan, exit, commitment = proof
+    plan.strategy_version = strategy
+    plan.exit_lifecycle.exit_policy = policy
+    assert mixed.protected_open_contracts(session, now=NOW)[1] == frozenset({"plan"})
+
+
+class _GateResult:
+    def __init__(self, value):
+        self.value = value
+
+    def mappings(self):
+        return self
+
+    def one_or_none(self):
+        return self.value
+
+    def scalar_one(self):
+        return self.value
+
+
+class _GateSession:
+    """Serves the gate's checkpoint query then the breaker count."""
+
+    def __init__(self, checkpoint, breakers=0):
+        self.results = iter((checkpoint, breakers))
+
+    def execute(self, *_a, **_k):
+        return _GateResult(next(self.results))
+
+
+def _open_checkpoint(**changes):
+    value = dict(
+        status="CLEAR", broker="ALPACA_PAPER", broker_observed_at=NOW, is_complete=True,
+        snapshot_has_positions=True, actual_positions={"i": "10"},
+        expected_positions={"i": "10"},
+    )
+    value.update(changes)
+    return value
+
+
+@pytest.fixture
+def gate(monkeypatch):
+    calls = {}
+    monkeypatch.setattr(mixed, "complete_switch_checkpoint", lambda cp: True)
+
+    def unresolved(session, *, checkpoint, protected_plan_hashes=frozenset()):
+        calls["protected"] = protected_plan_hashes
+        return calls.get("unresolved", False)
+
+    monkeypatch.setattr(mixed, "unresolved_entries", unresolved)
+    monkeypatch.setattr(
+        mixed, "protected_open_contracts",
+        lambda *a, **k: calls.get("protected_result", ({}, frozenset({"p1", "p2"}))),
+    )
+    return calls
+
+
+def test_generic_gate_allows_switch_with_open_protected_positions(gate):
+    assert promotion._switch_safety_reasons(_GateSession(_open_checkpoint()), now=NOW) == ()
+    assert gate["protected"] == frozenset({"p1", "p2"})
+
+
+@pytest.mark.parametrize(
+    ("case", "reason"),
+    [
+        ("stale", "PAPER_STRATEGY_SWITCH_REQUIRES_FRESH_CLEAR_CHECKPOINT"),
+        ("not_clear", "PAPER_STRATEGY_SWITCH_REQUIRES_FRESH_CLEAR_CHECKPOINT"),
+        ("unprotected", "PAPER_STRATEGY_SWITCH_DEFERRED_UNPROTECTED_POSITIONS"),
+        ("evidence_error", "PAPER_STRATEGY_SWITCH_DEFERRED_UNPROTECTED_POSITIONS"),
+        ("partial_or_unknown_entry", "PAPER_STRATEGY_SWITCH_DEFERRED_NONTERMINAL_ENTRY"),
+        ("breaker", "PAPER_STRATEGY_SWITCH_DEFERRED_CIRCUIT_BREAKER"),
+    ],
+)
+def test_generic_gate_rejects_unsafe_states(gate, monkeypatch, case, reason):
+    checkpoint = _open_checkpoint()
+    breakers = 0
+    if case == "stale":
+        checkpoint["broker_observed_at"] = NOW - timedelta(minutes=11)
+    if case == "not_clear":
+        checkpoint["status"] = "DISCREPANCY"
+    if case == "unprotected":
+        gate["protected_result"] = None
+    if case == "evidence_error":
+        def broken(*a, **k):
+            raise KeyError("exit_snapshot")
+
+        monkeypatch.setattr(mixed, "protected_open_contracts", broken)
+    if case == "partial_or_unknown_entry":
+        gate["unresolved"] = True
+    if case == "breaker":
+        breakers = 1
+    reasons = promotion._switch_safety_reasons(_GateSession(checkpoint, breakers), now=NOW)
+    assert reason in reasons
+    if case in {"stale", "not_clear"}:
+        # Protection is never verified against a stale or unclear checkpoint.
+        assert "PAPER_STRATEGY_SWITCH_DEFERRED_UNPROTECTED_POSITIONS" in reasons
+
+
+def test_flat_book_still_switches_without_protection_proof(gate):
+    gate["protected_result"] = None
+    flat = _open_checkpoint(
+        snapshot_has_positions=False, actual_positions={}, expected_positions={}
+    )
+    assert promotion._switch_safety_reasons(_GateSession(flat), now=NOW) == ()
+    assert gate["protected"] == frozenset()
+
+
+def test_conditional_hold_request_uses_generic_gate(monkeypatch):
     factory, session, activation = setup_governor(monkeypatch)
-    monkeypatch.setattr(mixed, "safety_reasons", lambda *a, **k: ())
     activate_conditional_hold_research(factory, execute=True, **REQUEST)
     original = [
         c.args[1]["event_data"]

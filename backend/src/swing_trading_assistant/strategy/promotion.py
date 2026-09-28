@@ -1141,7 +1141,7 @@ def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...
         .mappings()
         .one_or_none()
     )
-    if (
+    fresh = not (
         checkpoint is None
         or checkpoint["status"] != "CLEAR"
         or checkpoint["broker"] != "ALPACA_PAPER"
@@ -1149,19 +1149,37 @@ def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...
         or checkpoint["broker_observed_at"] < now - MAXIMUM_CHECKPOINT_AGE
         or checkpoint["broker_observed_at"] > now
         or not complete_switch_checkpoint(checkpoint)
-    ):
+    )
+    if not fresh:
         reasons.append("PAPER_STRATEGY_SWITCH_REQUIRES_FRESH_CLEAR_CHECKPOINT")
     # The legacy `positions` table is never written; open exposure comes only
     # from the broker-observed snapshot and the portfolio commitment evidence.
+    # Open positions no longer block a switch: each keeps its immutable plan
+    # contract, but every one must be verifiably protected with an intact journal.
+    protected_hashes: frozenset[str] = frozenset()
     if checkpoint is not None and (
         checkpoint["snapshot_has_positions"]
         or checkpoint["actual_positions"] != {}
         or checkpoint["expected_positions"] != {}
     ):
-        reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_OPEN_POSITIONS")
+        from swing_trading_assistant.persistence.paper_execution import PersistenceConflict
+        from swing_trading_assistant.strategy.switch_safety import protected_open_contracts
+
+        protected = None
+        if fresh:
+            try:
+                protected = protected_open_contracts(session, now=now)
+            except (ArithmeticError, KeyError, TypeError, ValueError, PersistenceConflict):
+                protected = None
+        if protected is None:
+            reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_UNPROTECTED_POSITIONS")
+        else:
+            protected_hashes = protected[1]
     from swing_trading_assistant.strategy.switch_safety import unresolved_entries
 
-    if unresolved_entries(session, checkpoint=checkpoint):
+    if unresolved_entries(
+        session, checkpoint=checkpoint, protected_plan_hashes=protected_hashes
+    ):
         reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_NONTERMINAL_ENTRY")
     open_breakers = session.execute(
         text(

@@ -431,7 +431,7 @@ def test_switch_rejects_stale_checkpoint_open_position_and_pending_entry(monkeyp
 
     assert reasons == (
         "PAPER_STRATEGY_SWITCH_REQUIRES_FRESH_CLEAR_CHECKPOINT",
-        "PAPER_STRATEGY_SWITCH_DEFERRED_OPEN_POSITIONS",
+        "PAPER_STRATEGY_SWITCH_DEFERRED_UNPROTECTED_POSITIONS",
         "PAPER_STRATEGY_SWITCH_DEFERRED_NONTERMINAL_ENTRY",
     )
 
