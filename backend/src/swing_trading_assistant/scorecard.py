@@ -18,6 +18,9 @@ Metrics per window (month-to-date and since Paper start):
 
 Running costs: field present, excluded (owner decision 2026-09-28).
 
+T6: one extra line compares fixed-10-v1 vs conditional-hold-v1 on closed Paper
+trades (actual vs replayed counterfactual; see ``exit_comparison.py``).
+
 Pre-registered checkpoints: 3 and 6 months from the Paper start (first fill
 2026-09-10). Before 6 months the verdict is ON_TRACK/BEHIND; from 6 months, if
 Paper does not beat the better of SPY or 60/40 and its max drawdown is not
@@ -407,7 +410,18 @@ def collect_scorecard_facts(
                 flags.append(message)
     code, note = verdict(windows[0], as_of=last)
     return ScorecardFacts(as_of, tuple(windows), code, note, tuple(flags),
-                          extra={"generated_at": generated_at.astimezone(UTC).isoformat()})
+                          extra={"generated_at": generated_at.astimezone(UTC).isoformat(),
+                                 "exit_comparison": _exit_comparison_line(run, as_of)})
+
+
+def _exit_comparison_line(run: QueryRunner, as_of: datetime) -> str:
+    """T6 paired fixed-10 vs conditional-hold line; never blocks the scorecard."""
+    from swing_trading_assistant.exit_comparison import collect_exit_comparison
+
+    try:
+        return collect_exit_comparison(run, as_of=as_of).summary_line()
+    except Exception:  # read-only research evidence: degrade, never fail the email
+        return "Exit A/B: UNKNOWN"
 
 
 # ---------------------------------------------------------------------------
@@ -442,6 +456,9 @@ def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, s
             f"{_sr(since.series[name].sharpe):>9}" for name in COLUMNS))
         lines.append(f"Window: {since.start} close -> {since.end} close; costs "
                      f"{facts.running_costs}.")
+    exit_line = facts.extra.get("exit_comparison")
+    if isinstance(exit_line, str) and exit_line:
+        lines.append(exit_line[:200])
     if facts.flags:
         lines.append("Data: " + "; ".join(facts.flags)[:300])
     return subject, "\n".join(lines[:MAX_BODY_LINES])
