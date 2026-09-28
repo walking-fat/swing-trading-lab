@@ -64,6 +64,10 @@ services:
       LIVE_EXECUTION_ENABLED: "false"
 
   notifier:
+    # Read-only mirror of host health incidents (written by cloud_health_alert)
+    # for the weekly digest; a missing mirror renders UNKNOWN, never zero.
+    volumes:
+      - /var/lib/swing-trading-assistant/digest-share:/var/lib/swing-trading-assistant/digest-share:ro
     environment:
       ADVISOR_ANALYSIS_ENABLED: "false"
       OPENAI_RESEARCH_ENABLED: "false"

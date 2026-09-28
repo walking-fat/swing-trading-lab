@@ -345,3 +345,41 @@ def _env(path: Path) -> None:
         )
     )
 
+
+
+def test_health_policy_digest_records_incident_without_email_and_mirrors_log(
+    tmp_path: Path,
+) -> None:
+    env_file = tmp_path / ".env.notification"
+    _env(env_file)
+    env_file.write_text(env_file.read_text() + "NOTIFICATION_POLICY_HEALTH_INCIDENT=digest\n")
+    state_file = tmp_path / "state" / "health.json"
+    delivered: list[AlertDecision] = []
+    actions = []
+    for minute in range(5):
+        output, _ = run(
+            env_file=env_file, state_file=state_file, event_file=tmp_path / "e.jsonl",
+            now=NOW + timedelta(minutes=minute), collect=lambda: _report(_critical()),
+            deliver=lambda _config, decision: delivered.append(decision),
+        )
+        actions.append(output["notification_action"])
+    assert actions == ["NONE", "NONE", "POLICY_DIGEST", "NONE", "NONE"]
+    assert delivered == []
+    mirror = state_file.parent / "digest-share" / "health-incidents.jsonl"
+    assert mirror.read_text() == (state_file.parent / "health-incidents.jsonl").read_text()
+    assert mirror.stat().st_mode & 0o777 == 0o644
+    assert mirror.parent.stat().st_mode & 0o777 == 0o755
+    assert json.loads(mirror.read_text().splitlines()[0])["event"] == "INCIDENT_OPENED"
+
+
+def test_health_policy_defaults_to_immediate_and_invalid_values_fail_toward_email(
+    tmp_path: Path,
+) -> None:
+    from scripts.cloud_health_alert import read_health_policy
+
+    path = tmp_path / ".env.notification"
+    assert read_health_policy(path) == "IMMEDIATE"
+    path.write_text("NOTIFICATION_POLICY_HEALTH_INCIDENT=sometimes\n")
+    assert read_health_policy(path) == "IMMEDIATE"
+    path.write_text("NOTIFICATION_POLICY_HEALTH_INCIDENT=OFF\n")
+    assert read_health_policy(path) == "OFF"

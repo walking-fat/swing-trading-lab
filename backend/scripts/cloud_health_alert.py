@@ -12,6 +12,12 @@ T2 policy (docs/18, owner decisions 2/3, 2026-09-27):
 * Stale-data skip counters reported by the worker are rolled into the same log
   once per trading day for the 2-week review of decision 2.
 
+T3 (owner decision 3): the P1 email obeys ``NOTIFICATION_POLICY_HEALTH_INCIDENT``
+from the shared ``.env.notification`` (IMMEDIATE default; DIGEST/OFF record the
+incident for the weekly digest without email). After each append the incident
+log is mirrored, world-readable, to ``digest-share/`` so the unprivileged
+notifier container can read it via a read-only bind mount.
+
 The systemd service runs this module as root so it can read the root-owned SMTP
 configuration even when PostgreSQL or the application notifier is unavailable.
 Only sanitized root-cause keys and fixed vocabulary are persisted or emailed.
@@ -19,6 +25,7 @@ Only sanitized root-cause keys and fixed vocabulary are persisted or emailed.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -50,6 +57,8 @@ DEFAULT_ENV_FILE = Path("/opt/swing-trading-assistant/.env.notification")
 DEFAULT_STATE_FILE = Path("/var/lib/swing-trading-assistant/health-alert-state.json")
 DEFAULT_EVENT_FILE = Path("/var/lib/swing-trading-assistant/health-alert-events.jsonl")
 INCIDENT_LOG_NAME = "health-incidents.jsonl"
+DIGEST_SHARE_DIR = "digest-share"
+HEALTH_POLICY_KEY = "NOTIFICATION_POLICY_HEALTH_INCIDENT"
 STATE_VERSION = 2
 DEBOUNCE_CHECKS = 3
 CLEAR_CHECKS = 5
@@ -355,6 +364,43 @@ def _optional_timestamp(value: str | None) -> datetime | None:
 
 
 
+def read_health_policy(path: Path) -> str:
+    """Delivery mode for health incidents; unreadable/invalid config fails toward email."""
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return "IMMEDIATE"
+    for raw_line in lines:
+        name, separator, value = raw_line.strip().partition("=")
+        if separator and name == HEALTH_POLICY_KEY:
+            mode = value.strip().upper()
+            return mode if mode in {"IMMEDIATE", "DIGEST", "OFF"} else "IMMEDIATE"
+    return "IMMEDIATE"
+
+
+def mirror_incident_log(source: Path, share_dir: Path) -> None:
+    """Atomically copy the sanitized incident log for the notifier's digest.
+
+    Only fixed-vocabulary root-cause keys and timestamps are in this file, so it
+    is published 0644 in a 0755 directory that compose bind-mounts read-only.
+    """
+    share_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    os.chmod(share_dir, 0o755)
+    content = source.read_bytes() if source.exists() else b""
+    descriptor, name = tempfile.mkstemp(prefix=".health-incidents.", dir=share_dir)
+    temporary = Path(name)
+    try:
+        os.fchmod(descriptor, 0o644)
+        with os.fdopen(descriptor, "wb") as target:
+            target.write(content)
+            target.flush()
+            os.fsync(target.fileno())
+        temporary.replace(share_dir / INCIDENT_LOG_NAME)
+    except Exception:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def read_email_config(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
     for raw_line in path.read_text().splitlines():
@@ -555,9 +601,21 @@ def run(
         current, stale_events = stale_data_rollover(report, current, now=observed_at)
         events.extend(stale_events)
         append_jsonl(incident_log, events)
+        share_dir = state_file.parent / DIGEST_SHARE_DIR
+        if events or not (share_dir / INCIDENT_LOG_NAME).exists():
+            # The digest reports UNKNOWN; alerting must not depend on the mirror.
+            with contextlib.suppress(OSError):
+                mirror_incident_log(incident_log, share_dir)
         action = "NONE"
         decision = build_decision(report, current, page, now=observed_at)
         retry_at = _optional_timestamp(previous.delivery_retry_after)
+        if decision is not None and read_health_policy(env_file) != "IMMEDIATE":
+            # Recorded in the incident log for the weekly digest; never emailed.
+            current = replace(current, conditions={
+                key: replace(value, notified=True) if key in decision.incident_keys else value
+                for key, value in current.conditions.items()
+            })
+            decision, action = None, "POLICY_DIGEST"
         if decision is not None and retry_at is not None and observed_at < retry_at:
             decision, action = None, "DEFERRED"
         if decision is not None:
