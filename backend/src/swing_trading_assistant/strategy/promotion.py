@@ -211,8 +211,9 @@ class PostgresPaperStrategyGovernor:
             if active["action"] == "FROZEN":
                 if paper_autopilot.HARD_FREEZE_REASON in (active.get("reason_codes") or ()):
                     # Account-level hard freeze never auto-unfreezes (owner action).
+                    # DEFERRED keeps host health green; the freeze already mailed.
                     return StrategyActivationCycleResult(
-                        "FROZEN_HOLD",
+                        "DEFERRED",
                         (paper_autopilot.HARD_FREEZE_REASON,),
                         action="FROZEN",
                         strategy_version=str(active["version"]),

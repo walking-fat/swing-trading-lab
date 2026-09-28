@@ -393,7 +393,8 @@ def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatc
         assert hard.action == "FROZEN"
         assert hard.reason_codes == (paper_autopilot.HARD_FREEZE_REASON,)
         held = governor.reconcile(now=promoted_at + timedelta(minutes=7))
-        assert held.status == "FROZEN_HOLD"
+        assert (held.status, held.action) == ("DEFERRED", "FROZEN")
+        assert held.reason_codes == (paper_autopilot.HARD_FREEZE_REASON,)
 
         assert connection.execute(text(
             "SELECT count(*) FROM paper_strategy_activation_events WHERE live_authority"
