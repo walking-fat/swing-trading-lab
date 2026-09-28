@@ -92,6 +92,15 @@ class Repository:
     def universe_symbols(self) -> tuple[str, ...]:
         return self.universe
 
+    def ensure_instruments(self, *, symbols: Sequence[str], recorded_at: datetime) -> None:
+        self.ensured = tuple(symbols)
+
+    def latest_stored(self, *, symbols: Sequence[str], window_end: date) -> dict[str, Any]:
+        return {
+            symbol: max((d for d in self.stored[symbol] if d <= window_end), default=None)
+            for symbol in symbols if symbol in self.stored
+        }
+
     def candidates(self, *, symbols: Sequence[str], window_start: date,
                    window_end: date) -> tuple[BackfillCandidate, ...]:
         return tuple(
@@ -299,3 +308,19 @@ def test_postgres_backfill_stores_bars_and_second_run_is_noop() -> None:
                 transaction.rollback()
     finally:
         engine.dispose()
+
+
+def test_benchmark_etfs_are_ensured_and_kept_current_forward() -> None:
+    # BIL stored up to 3 sessions ago -> forward fetch of exactly the missing sessions;
+    # IEF fully current -> no forward request.
+    recent = _weekdays(date(2026, 9, 25), TARGET)
+    repository = Repository({
+        "SPY": set(recent), "BIL": set(recent[:-3]), "IEF": set(recent),
+    })
+    massive = Massive()
+    result = _run(repository, massive)
+    assert repository.ensured == ("SPY", "QQQ", "IEF", "AGG", "BIL")
+    assert ("BIL", recent[-3], recent[-1]) in massive.requests
+    assert not any(symbol == "IEF" for symbol, _, _ in massive.requests)
+    assert recent[-1] in repository.stored["BIL"]
+    assert result.bars_inserted >= 3

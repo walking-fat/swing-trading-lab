@@ -49,6 +49,9 @@ _BAR_CLOSE_DELAY = timedelta(minutes=20)
 _PRE_OPEN_GUARD = timedelta(minutes=60)
 _PROVIDER = "massive"
 _ADJUSTMENT_BASIS = "split-adjusted-dividend-unadjusted"
+# Benchmark ETFs for the T3c scorecard (SPY/QQQ are also planner sensors). They
+# are backfilled like universe symbols and additionally kept current forward.
+BENCHMARK_SYMBOLS = ("SPY", "QQQ", "IEF", "AGG", "BIL")
 FETCHED_ACTION = "HISTORY_BACKFILL_FETCHED"
 FAILED_ACTION = "HISTORY_BACKFILL_FAILED"
 
@@ -126,6 +129,12 @@ class HistoryBackfillRepository(Protocol):
     def candidates(
         self, *, symbols: Sequence[str], window_start: date, window_end: date
     ) -> tuple[BackfillCandidate, ...]: ...
+
+    def ensure_instruments(self, *, symbols: Sequence[str], recorded_at: datetime) -> None: ...
+
+    def latest_stored(
+        self, *, symbols: Sequence[str], window_end: date
+    ) -> Mapping[str, date | None]: ...
 
     def store(
         self,
@@ -221,10 +230,13 @@ def run_history_backfill(
         return HistoryBackfillResult(status="NO_CALENDAR")
     window_start = window[0].session_date
     window_end = window[-1].session_date
+    repository.ensure_instruments(symbols=BENCHMARK_SYMBOLS, recorded_at=now)
     symbols = tuple(
         dict.fromkeys(
             symbol.strip().upper()
-            for symbol in (*repository.universe_symbols(), "SPY", *extra_symbols)
+            for symbol in (
+                *repository.universe_symbols(), "SPY", *extra_symbols, *BENCHMARK_SYMBOLS
+            )
             if symbol and symbol.strip()
         )
     )
@@ -315,6 +327,18 @@ def run_history_backfill(
                 )
             except Exception:
                 _LOGGER.error("History backfill failure marker could not be recorded.")
+    def _source() -> DailyBarsSource:
+        nonlocal massive
+        if massive is None:
+            massive = massive_factory()
+        return massive
+
+    forward = _forward_benchmarks(
+        repository=repository, massive_factory=_source,
+        window=window, now=now, deadline=started + config.max_seconds, monotonic=monotonic,
+    )
+    inserted += forward[0]
+    failures.extend(forward[1])
     return HistoryBackfillResult(
         status="COMPLETE" if len(candidates) == completed else "PARTIAL",
         symbols_attempted=attempted,
@@ -325,6 +349,50 @@ def run_history_backfill(
         window_start=window_start.isoformat(),
         window_end=window_end.isoformat(),
     )
+
+
+def _forward_benchmarks(
+    *,
+    repository: HistoryBackfillRepository,
+    massive_factory: Callable[[], DailyBarsSource],
+    window: tuple[MarketSession, ...],
+    now: datetime,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> tuple[int, list[str]]:
+    """Keep benchmark ETFs current: fetch completed sessions after the latest stored bar.
+
+    A symbol without any stored bar is left to the backward backfill above.
+    """
+    inserted = 0
+    failures: list[str] = []
+    latest = repository.latest_stored(symbols=BENCHMARK_SYMBOLS, window_end=window[-1].session_date)
+    for symbol in BENCHMARK_SYMBOLS:
+        last = latest.get(symbol)
+        if last is None or monotonic() > deadline:
+            continue
+        expected = tuple(session for session in window if session.session_date > last)
+        if not expected:
+            continue
+        try:
+            response = massive_factory().daily_bars_response(
+                symbol, expected[0].session_date, expected[-1].session_date
+            )
+            tail = contiguous_tail(response, expected)
+            if not tail:
+                continue
+            bars = normalize_massive_daily_bars(response, expected_sessions=tail, ingested_at=now)
+            outcome = repository.store(
+                symbol=symbol, sessions=tail, bars=bars, provider_response=response,
+                requested_start=expected[0].session_date,
+                requested_end=expected[-1].session_date, recorded_at=now,
+            )
+            if outcome.conflict_session is None:
+                inserted += outcome.bars_inserted
+        except Exception as error:  # a benchmark must never abort the planner hook
+            failures.append(f"benchmark:{symbol}")
+            _LOGGER.warning("Benchmark bars failed for %s: %s", symbol, type(error).__name__)
+    return inserted, failures
 
 
 class HistoryBackfillRunner:
@@ -417,6 +485,43 @@ class PostgresHistoryBackfillRepository:
                 if isinstance(member, dict) and isinstance(member.get("symbol"), str)
             )
         return tuple(symbols)
+
+    def ensure_instruments(self, *, symbols: Sequence[str], recorded_at: datetime) -> None:
+        with self._factory.begin() as session:
+            for symbol in symbols:
+                session.execute(
+                    text(
+                        """
+                        INSERT INTO instruments
+                          (id, symbol, asset_type, exchange, currency, is_active, created_at)
+                        VALUES (:id, :symbol, 'BENCHMARK_ETF', 'US', 'USD', true, :created_at)
+                        ON CONFLICT (symbol) DO NOTHING
+                        """
+                    ),
+                    {"id": uuid.uuid4(), "symbol": symbol, "created_at": recorded_at},
+                )
+
+    def latest_stored(
+        self, *, symbols: Sequence[str], window_end: date
+    ) -> Mapping[str, date | None]:
+        with self._factory() as session:
+            rows = session.execute(
+                text(
+                    """
+                    SELECT instrument.symbol, MAX(bar.session_date) AS latest
+                    FROM instruments instrument
+                    LEFT JOIN daily_bars bar ON bar.instrument_id = instrument.id
+                      AND bar.provider = :provider AND bar.adjustment_basis = :basis
+                      AND bar.quality_status = 'VALID' AND bar.is_complete = true
+                      AND bar.session_date <= :window_end
+                    WHERE instrument.symbol = ANY(CAST(:symbols AS text[]))
+                    GROUP BY instrument.symbol
+                    """
+                ),
+                {"provider": _PROVIDER, "basis": _ADJUSTMENT_BASIS,
+                 "window_end": window_end, "symbols": list(symbols)},
+            ).mappings().all()
+        return {str(row["symbol"]): row["latest"] for row in rows}
 
     def candidates(
         self, *, symbols: Sequence[str], window_start: date, window_end: date
