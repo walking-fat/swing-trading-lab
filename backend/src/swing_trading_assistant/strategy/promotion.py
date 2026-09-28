@@ -1104,22 +1104,13 @@ def _switch_safety_reasons(session: Session, *, now: datetime) -> tuple[str, ...
         or not complete_switch_checkpoint(checkpoint)
     ):
         reasons.append("PAPER_STRATEGY_SWITCH_REQUIRES_FRESH_CLEAR_CHECKPOINT")
-    open_positions = session.execute(
-        text(
-            """
-            SELECT count(*)
-            FROM positions position
-            JOIN portfolios portfolio ON portfolio.id = position.portfolio_id
-            WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
-              AND position.quantity <> 0
-            """
-        )
-    ).scalar_one()
-    if open_positions or (checkpoint is not None and (
+    # The legacy `positions` table is never written; open exposure comes only
+    # from the broker-observed snapshot and the portfolio commitment evidence.
+    if checkpoint is not None and (
         checkpoint["snapshot_has_positions"]
         or checkpoint["actual_positions"] != {}
         or checkpoint["expected_positions"] != {}
-    )):
+    ):
         reasons.append("PAPER_STRATEGY_SWITCH_DEFERRED_OPEN_POSITIONS")
     from swing_trading_assistant.strategy.switch_safety import unresolved_entries
 

@@ -1756,10 +1756,17 @@ class PostgresShadowChallengerRepository:
                 session.execute(
                     text(
                         """
-                        SELECT count(*) FROM positions position
-                        JOIN portfolios portfolio ON portfolio.id=position.portfolio_id
+                        SELECT count(*) FROM paper_broker_checkpoints checkpoint
+                        JOIN portfolios portfolio ON portfolio.id=checkpoint.portfolio_id
+                        JOIN paper_position_snapshot_items item
+                          ON item.snapshot_id=checkpoint.position_snapshot_id
                         WHERE portfolio.portfolio_key='CHAMPION_PAPER'
-                          AND position.quantity <> 0
+                          AND item.quantity <> 0
+                          AND checkpoint.id = (
+                            SELECT latest.id FROM paper_broker_checkpoints latest
+                            WHERE latest.portfolio_id=checkpoint.portfolio_id
+                            ORDER BY latest.broker_observed_at DESC, latest.id DESC
+                            LIMIT 1)
                         """
                     )
                 ).scalar_one()

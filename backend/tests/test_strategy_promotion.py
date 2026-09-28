@@ -407,10 +407,10 @@ def test_switch_rejects_stale_checkpoint_open_position_and_pending_entry(monkeyp
                         "broker": "ALPACA_PAPER",
                         "broker_observed_at": NOW - timedelta(minutes=11),
                         "is_complete": True,
-                        "snapshot_has_positions": False,
+                        # Open exposure is broker snapshot evidence, not `positions`.
+                        "snapshot_has_positions": True,
                         "actual_positions": {}, "expected_positions": {},
                     },
-                    1,
                     0,
                 )
             )

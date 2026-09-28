@@ -77,7 +77,9 @@ INTENT_TRANSITIONS: dict[str, frozenset[str]] = {
         }
     ),
     "CANCEL_PENDING": frozenset({"PARTIALLY_FILLED", "FILLED", "CANCELED", "QUARANTINED"}),
-    "FILLED": frozenset({"PROTECTED", "QUARANTINED"}),
+    # CLOSED: the exit journal closed the plan flat (broker GTC protection is
+    # tracked on the exit journal, so an ENTRY may never record PROTECTED).
+    "FILLED": frozenset({"PROTECTED", "CLOSED", "QUARANTINED"}),
     "PROTECTED": frozenset({"CLOSED", "QUARANTINED"}),
     "CLOSED": frozenset(),
     "REJECTED": frozenset(),

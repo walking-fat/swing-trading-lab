@@ -306,11 +306,12 @@ def test_switch_lifecycle(case):
                     text("SELECT state FROM order_intents WHERE id=:id"), {"id": intent}
                 ).scalar_one()
                 reasons = _switch_safety_reasons(s, now=observed)
-                if case == "closed":
+                if case in {"closed", "legacy_positions"}:
+                    # The never-written legacy `positions` table is not evidence.
                     assert reasons == ()
                 else:
                     assert reasons, case
-                if case in {"open_snapshot", "expected_positions", "legacy_positions"}:
+                if case in {"open_snapshot", "expected_positions"}:
                     assert "PAPER_STRATEGY_SWITCH_DEFERRED_OPEN_POSITIONS" in reasons
                 assert (
                     s.execute(

@@ -454,6 +454,14 @@ class PostgresPaperExitJournal:
                     ),
                     {"plan_id": plan_id},
                 )
+                if transition.exit.last_broker_position_quantity == 0:
+                    _close_filled_entry_intents(
+                        session,
+                        plan_id=plan_id,
+                        entry_client_order_id=transition.exit.entry_client_order_id,
+                        exit_hash=exit_hash,
+                        occurred_at=recorded_at,
+                    )
             return dispatches
 
     def mark_dispatch_sent(self, *, dispatch_id: str, sent_at: datetime) -> bool:
@@ -2771,6 +2779,73 @@ def _append_terminal_exit_intent_fact(
             },
         )
         current = state
+
+
+ENTRY_CLOSED_REASON = "PLAN_EXIT_CLOSED_FLAT"
+
+
+def _close_filled_entry_intents(
+    session: Session,
+    *,
+    plan_id: uuid.UUID,
+    entry_client_order_id: str,
+    exit_hash: str,
+    occurred_at: datetime,
+) -> None:
+    """Terminate the plan's filled ENTRY intent when its exit closes flat.
+
+    Appends one CLOSED event (never rewrites history) in the exit transaction so
+    a naturally closed trade no longer looks like an unresolved entry.
+    """
+    rows = (
+        session.execute(
+            text(
+                "SELECT id FROM order_intents WHERE trade_plan_id = :plan_id "
+                "AND purpose = 'ENTRY' AND client_order_id = :client_order_id"
+            ),
+            {"plan_id": plan_id, "client_order_id": entry_client_order_id},
+        )
+        .scalars()
+        .all()
+    )
+    for intent_id in rows:
+        _lock(session, f"intent:{intent_id}")
+        current = (
+            session.execute(
+                text(
+                    "SELECT state, event_version FROM order_intent_events "
+                    "WHERE order_intent_id = :id ORDER BY event_version DESC LIMIT 1"
+                ),
+                {"id": intent_id},
+            )
+            .mappings()
+            .one_or_none()
+        )
+        if current is None or current["state"] not in {"FILLED", "PROTECTED"}:
+            continue
+        validate_intent_transition(str(current["state"]), "CLOSED")
+        data = {"trade_plan_id": str(plan_id), "exit_hash": exit_hash}
+        key = f"paper-entry-closed:{intent_id}"
+        session.execute(
+            text(
+                "INSERT INTO order_intent_events (id, order_intent_id, event_version, state, "
+                "reason_code, event_hash, event_data, idempotency_key, occurred_at) "
+                "VALUES (:id, :intent_id, :version, 'CLOSED', :reason, :hash, "
+                "CAST(:data AS jsonb), :key, :now) ON CONFLICT (idempotency_key) DO NOTHING"
+            ),
+            {
+                "id": stable_id(key),
+                "intent_id": intent_id,
+                "version": int(current["event_version"]) + 1,
+                "reason": ENTRY_CLOSED_REASON,
+                "hash": canonical_hash(
+                    {"intent_id": intent_id, "state": "CLOSED", "data": data}
+                ),
+                "data": canonical_json(data),
+                "key": key,
+                "now": occurred_at,
+            },
+        )
 
 
 def _reject_exit_intent_without_order(
