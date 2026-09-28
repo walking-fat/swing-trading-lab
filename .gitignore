@@ -40,3 +40,6 @@ frontend/dist/
 frontend/test-results/
 frontend/playwright-report/
 *.tsbuildinfo
+
+# Release tooling scratch (tools/release)
+.release/

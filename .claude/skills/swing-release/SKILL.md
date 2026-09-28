@@ -1,0 +1,33 @@
+---
+name: swing-release
+description: Check swing-trading-assistant Paper host health (read-only), or ship an authorized fix/change through the tiered release flow (classify, test, review by tier, freeze, deploy affected roles, 5-minute acceptance). Use for health checks, bug fixes and releases of this repo.
+---
+
+# Swing release (tiered)
+
+Rules: [tools/release/authority.md](../../../tools/release/authority.md). Read it once; do not restate it. Scripts live in `tools/release/` (stdlib, py3.9); outputs go to `.release/` (gitignored).
+
+## Health-only requests
+Read-only. `python3 tools/release/capture_baseline.py --cache` (markers, images, schema, timers, env hash, last health line). Report; do not repair or deploy unless separately authorized.
+
+## Release flow
+1. **Classify**: `python3 tools/release/classify_change.py <deployed-base> HEAD` (`make release-classify BASE=<rev>`).
+   - T0: only docs/**, *.md, .claude/**, tools/release/** -> no review, no deploy.
+   - T1: non-trading code -> 1 fresh reviewer.
+   - T2: worker/execution/strategy/governor/planning/brokers/persistence/policy modules, migrations, compose*.yaml, deploy/** -> 2 sequential fresh reviewers.
+   - Base = the deployed marker revision of each affected role (from the baseline), not main.
+2. **Test**: run the affected suites (`make test-host` or `make test`; `make release-test` for tools/release), tee the summary to `.release/tests.txt`.
+3. **Baseline**: `capture_baseline.py --cache` once; reuse while markers are unchanged. Do not re-measure.
+4. **Review (T1/T2)**: `python3 tools/release/review_brief.py <base> HEAD --baseline .release/baseline.json --tests .release/tests.txt`.
+   Give each fresh reviewer (subagent with no prior context) only the brief plus `git diff <base>..HEAD` of the changed files. Not the runbooks.
+   Reviewer returns JSON `{verdict, revision, manifest_sha256, reviewer_agent_id, evidence[], blocking_findings[]}` saved outside the repo tree or under `.release/reviews/`.
+   T2: second reviewer starts only after the first returns GO.
+   NO-GO: fix, commit, re-freeze. If the fix touches only T0/T1 files, freeze with `--delta-from <old manifest>` and have one fresh reviewer check just the delta; earlier GO reviews carry over. A fix touching T2 files needs full re-review.
+5. **Freeze**: `python3 tools/release/freeze_release.py <base> HEAD --baseline .release/baseline.json --tests .release/tests.txt` (clean tree required). Never hand-write manifests or hashes.
+6. **Gate**: `python3 tools/release/check_release_gate.py .release/manifest.json <reviews...>` must print GO. Unrelated later commits do not invalidate it; re-freeze only if the release content changes.
+7. **Deploy affected roles** only (the roles whose code the diff touches), outside market hours, with the existing role tooling under `deploy/` and the relevant section of `backend/docs/setup/cloud-operations.md`. Update each role's `/opt/swing-trading-assistant/.<role>-revision` marker.
+8. **Accept**: `python3 tools/release/accept_window.py --minutes 5` must exit 0 (continuous healthy samples; prints protection/reconciliation fields). On failure: roll back the role to the baseline image, report, stop.
+9. Record: commit the manifest summary + gate output + accept result to `docs/` in one short status note.
+
+## Blocked
+Missing authority, a safety incident, or market hours without an active incident -> stop with a precise blocked note; do not work around it.

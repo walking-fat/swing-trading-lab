@@ -1,6 +1,7 @@
 .PHONY: check-env config docker-up docker-down env health migrate test test-host test-integration
 .PHONY: lint lint-host smoke plan verify-host
 .PHONY: ui-contract ui-test ui-build
+.PHONY: release-classify release-test
 
 export PYTHONDONTWRITEBYTECODE := 1
 
@@ -63,3 +64,11 @@ ui-test:
 
 ui-build:
 	npm --prefix frontend run build
+
+BASE ?= HEAD~1
+release-classify:
+	python3 tools/release/classify_change.py $(BASE) HEAD
+
+release-test:
+	@if python3 -c 'import pytest' 2>/dev/null; then python3 -m pytest tools/release/tests -q -p no:cacheprovider; \
+	else python3 -m unittest discover -s tools/release/tests; fi

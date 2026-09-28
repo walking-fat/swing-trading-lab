@@ -1,0 +1,306 @@
+"""Offline tests for tools/release. No network: ssh is monkeypatched; git runs in a temp repo."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(HERE))
+
+import _common  # noqa: E402
+import accept_window  # noqa: E402
+import capture_baseline  # noqa: E402
+import check_release_gate  # noqa: E402
+import classify_change  # noqa: E402
+import freeze_release  # noqa: E402
+
+
+def health(status="healthy", **extra):
+    payload = {"incident_status": status, "health": {"status": status, "failed": [],
+                                                     "warnings": [], "checks": {}}}
+    payload["health"].update(extra)
+    return payload
+
+
+class ClassifyTests(unittest.TestCase):
+    def tier(self, *files):
+        return classify_change.classify(list(files))
+
+    def test_docs_only_is_t0(self):
+        r = self.tier("docs/18-execution-plan.md", "README.md", ".claude/skills/x/SKILL.md",
+                      "tools/release/classify_change.py", "backend/docs/setup/x.md")
+        self.assertEqual(r["tier"], "T0")
+        self.assertEqual(r["required_reviewers"], 0)
+
+    def test_non_trading_is_t1(self):
+        r = self.tier("docs/a.md", "backend/src/swing_trading_assistant/notifier.py",
+                      "backend/scripts/cloud_healthcheck.py", "Makefile")
+        self.assertEqual(r["tier"], "T1")
+        self.assertEqual(r["required_reviewers"], 1)
+        self.assertEqual(r["files_by_tier"]["T0"], ["docs/a.md"])
+
+    def test_trading_path_is_t2(self):
+        for path in ("backend/src/swing_trading_assistant/worker.py",
+                     "backend/src/swing_trading_assistant/execution/orders.py",
+                     "backend/src/swing_trading_assistant/strategy/deep/x.py",
+                     "backend/src/swing_trading_assistant/governor.py",
+                     "backend/src/swing_trading_assistant/brokers/alpaca.py",
+                     "backend/src/swing_trading_assistant/persistence/models.py",
+                     "backend/src/swing_trading_assistant/paper_account_policy.py",
+                     "backend/migrations/versions/0037_x.py", "compose.cloud-paper.yaml",
+                     "compose.yaml", "deploy/mixed-contract/contract.md"):
+            with self.subTest(path=path):
+                r = self.tier("docs/a.md", path)
+                self.assertEqual(r["tier"], "T2")
+                self.assertEqual(r["required_reviewers"], 2)
+
+    def test_near_misses_stay_t1(self):
+        for path in ("backend/src/swing_trading_assistant/worker_helpers.py",
+                     "backend/tests/test_worker.py", "tools/skills/x/scripts/a.py",
+                     "backend/src/swing_trading_assistant/execution_diagnostics.py",
+                     "subdir/compose.yaml"):
+            with self.subTest(path=path):
+                self.assertEqual(self.tier(path)["tier"], "T1")
+
+    def test_empty_is_t0(self):
+        self.assertEqual(self.tier()["tier"], "T0")
+
+
+RAW = """@@@markers
+.worker-revision\t4b8391c662ec2447482219b4b7a4c3b8fab744a3
+.api-revision\t8657398bfad277d48d9d60de2f212855eba04d2e
+@@@containers
+/swing-trading-assistant-worker-1\tworker\tsha256:aa\te81ed87\trunning
+/swing-trading-assistant-postgres-1\tpostgres\tsha256:bb\t<no value>\trunning
+@@@schema
+0036_owner_opportunities
+@@@timers
+swing-healthcheck.timer loaded active waiting Swing health timer
+@@@env
+abc123  -
+@@@health
+2026-09-28T05:21:42+00:00 host python3[1]: """ + json.dumps(health())
+
+
+class BaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.out = Path(self.tmp.name) / "baseline.json"
+        self.calls = []
+        self.orig = _common.ssh
+        self.addCleanup(setattr, _common, "ssh", self.orig)
+
+    def fake(self, marker_output):
+        def ssh(cmd, timeout=60):
+            self.calls.append(cmd)
+            if cmd == capture_baseline.MARKERS_CMD:
+                return marker_output
+            return RAW
+        _common.ssh = ssh
+
+    def test_parse(self):
+        snap = capture_baseline.parse(RAW)
+        self.assertEqual(snap["markers"]["worker"], "4b8391c662ec2447482219b4b7a4c3b8fab744a3")
+        self.assertEqual(snap["containers"]["worker"]["revision_label"], "e81ed87")
+        self.assertEqual(snap["containers"]["postgres"]["revision_label"], "")
+        self.assertEqual(snap["schema_revision"], "0036_owner_opportunities")
+        self.assertEqual(snap["timers"]["swing-healthcheck.timer"]["active"], "active")
+        self.assertEqual(snap["health"]["status"], "healthy")
+        self.assertEqual(snap["env_sha256"], "abc123")
+
+    def test_cache_reused_when_markers_unchanged(self):
+        self.fake(".worker-revision\t4b8391c662ec2447482219b4b7a4c3b8fab744a3\n"
+                  ".api-revision\t8657398bfad277d48d9d60de2f212855eba04d2e\n")
+        first, cached = capture_baseline.capture(self.out, use_cache=True)
+        self.assertFalse(cached)
+        second, cached = capture_baseline.capture(self.out, use_cache=True)
+        self.assertTrue(cached)
+        self.assertEqual(first, second)
+        self.assertEqual(len(self.calls), 2)  # full capture + marker probe only
+
+    def test_cache_refreshed_when_markers_change(self):
+        self.fake(".worker-revision\tdeadbeef\n")
+        capture_baseline.capture(self.out, use_cache=False)
+        _, cached = capture_baseline.capture(self.out, use_cache=True)
+        self.assertFalse(cached)
+
+
+class AcceptWindowTests(unittest.TestCase):
+    def setUp(self):
+        self.orig = _common.ssh
+        self.addCleanup(setattr, _common, "ssh", self.orig)
+
+    def install(self, statuses, start=1000.0, step=60.0):
+        entries = [json.dumps({"__REALTIME_TIMESTAMP": str(int((start + step * (i + 1)) * 1e6)),
+                               "MESSAGE": json.dumps(health(s, protection_status="all_protected"))})
+                   for i, s in enumerate(statuses)]
+        entries.append(json.dumps({"__REALTIME_TIMESTAMP": "1", "MESSAGE": "Finished unit"}))
+        _common.ssh = lambda cmd, timeout=60: "\n".join(entries)
+        clock = {"t": start}
+        return (lambda: clock["t"]), (lambda s: clock.__setitem__("t", clock["t"] + s))
+
+    def test_continuous_healthy_accepted(self):
+        now, sleep = self.install(["healthy"] * 5)
+        result = accept_window.run(5, 60, 150, clock=now, sleep=sleep)
+        self.assertTrue(result["accepted"], result)
+        self.assertEqual(result["samples"], 5)
+        self.assertEqual(result["protection_reconciliation"], {"health.protection_status": "all_protected"})
+
+    def test_unhealthy_rejected(self):
+        now, sleep = self.install(["healthy", "degraded", "healthy"])
+        result = accept_window.run(5, 60, 150, clock=now, sleep=sleep)
+        self.assertFalse(result["accepted"])
+        self.assertIn("unhealthy sample", result["reasons"])
+
+    def test_gap_rejected(self):
+        now, sleep = self.install(["healthy"] * 2, step=200)
+        result = accept_window.run(5, 60, 150, clock=now, sleep=sleep)
+        self.assertFalse(result["accepted"])
+
+    def test_find_keys(self):
+        found = accept_window.find_keys({"a": {"reconciliation_ok": True, "x": 1},
+                                         "unprotected_positions": []})
+        self.assertEqual(found, {"a.reconciliation_ok": True, "unprotected_positions": []})
+
+
+class GitRepoCase(unittest.TestCase):
+    """A throwaway git repo so freeze/gate run real git offline."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.repo = Path(self.tmp.name).resolve()
+        for module in (_common, freeze_release):
+            orig = module.REPO
+            self.addCleanup(setattr, module, "REPO", orig)
+            module.REPO = self.repo
+        self.run_git("init", "-q")
+        self.run_git("config", "user.email", "t@example.invalid")
+        self.run_git("config", "user.name", "t")
+        self.commit({"docs/a.md": "a"})
+        self.base = self.head()
+        self.baseline = self.repo / "baseline.json"
+        self.baseline.write_text("{}")
+        self.tests = self.repo / "tests.txt"
+        self.tests.write_text("10 passed")
+
+    def run_git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.repo, check=True,
+                              capture_output=True, text=True).stdout
+
+    def commit(self, files):
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+        self.run_git("add", *files)
+        self.run_git("commit", "-q", "-m", "c")
+
+    def head(self):
+        return self.run_git("rev-parse", "HEAD").strip()
+
+    def freeze(self, name="manifest.json", delta_from=None):
+        manifest = freeze_release.build(self.base, "HEAD", self.baseline, self.tests, delta_from)
+        path = self.repo / ".." / f"{self.repo.name}-{name}"
+        _common.write_json(path, manifest)
+        self.addCleanup(path.unlink)
+        return path, manifest
+
+    def review(self, manifest_path, who, verdict="GO"):
+        manifest = json.loads(manifest_path.read_text())
+        path = manifest_path.parent / f"{self.repo.name}-review-{who}-{manifest_path.name}"
+        path.write_text(json.dumps({
+            "verdict": verdict, "revision": manifest["revision"],
+            "manifest_sha256": _common.sha256_file(manifest_path),
+            "reviewer_agent_id": who, "evidence": ["read diff"], "blocking_findings": []}))
+        self.addCleanup(path.unlink)
+        return path
+
+
+class FreezeAndGateTests(GitRepoCase):
+    def test_freeze_records_hashes_and_tier(self):
+        self.commit({"backend/src/swing_trading_assistant/worker.py": "x = 1\n"})
+        _, manifest = self.freeze()
+        self.assertEqual(manifest["tier"], "T2")
+        self.assertEqual(manifest["revision"], self.head())
+        self.assertEqual(manifest["files"]["backend/src/swing_trading_assistant/worker.py"],
+                         _common.sha256_bytes(b"x = 1\n"))
+        self.assertEqual(manifest["tests"]["sha256"], _common.sha256_bytes(b"10 passed"))
+
+    def test_t0_needs_no_review(self):
+        self.commit({"docs/b.md": "b"})
+        path, _ = self.freeze()
+        self.assertEqual(check_release_gate.check(path, [])["tier"], "T0")
+
+    def test_t1_needs_one(self):
+        self.commit({"backend/src/swing_trading_assistant/notifier.py": "n"})
+        path, _ = self.freeze()
+        with self.assertRaises(ValueError):
+            check_release_gate.check(path, [])
+        self.assertEqual(check_release_gate.check(path, [self.review(path, "r1")])["verdict"], "GO")
+
+    def test_t2_needs_two_distinct(self):
+        self.commit({"deploy/x.py": "d"})
+        path, _ = self.freeze()
+        r1 = self.review(path, "r1")
+        with self.assertRaises(ValueError):
+            check_release_gate.check(path, [r1])
+        with self.assertRaises(ValueError):
+            check_release_gate.check(path, [r1, r1])
+        self.assertEqual(len(check_release_gate.check(path, [r1, self.review(path, "r2")])
+                             ["reviewers"]), 2)
+
+    def test_no_go_and_stale_review_rejected(self):
+        self.commit({"deploy/x.py": "d"})
+        path, _ = self.freeze()
+        with self.assertRaises(ValueError):
+            check_release_gate.check(path, [self.review(path, "r1"),
+                                            self.review(path, "r2", verdict="NO-GO")])
+        old = self.review(path, "r3")
+        self.commit({"deploy/x.py": "d2"})
+        new, _ = self.freeze("m2.json")
+        with self.assertRaises(ValueError):
+            check_release_gate.check(new, [old, self.review(new, "r4")])
+
+    def test_unrelated_later_commit_keeps_go(self):
+        self.commit({"backend/a.py": "a"})
+        path, _ = self.freeze()
+        r1 = self.review(path, "r1")
+        self.commit({"docs/later.md": "later"})
+        self.assertEqual(check_release_gate.check(path, [r1])["verdict"], "GO")
+
+    def test_released_file_changed_after_freeze_rejected(self):
+        self.commit({"backend/a.py": "a"})
+        path, _ = self.freeze()
+        r1 = self.review(path, "r1")
+        self.commit({"backend/a.py": "a2"})
+        with self.assertRaises(ValueError):
+            check_release_gate.check(path, [r1])
+
+    def test_delta_rereview_for_t1_fix(self):
+        self.commit({"deploy/x.py": "d"})
+        first, _ = self.freeze()
+        go = self.review(first, "r1")
+        self.commit({"backend/scripts/helper.py": "fix"})
+        second, manifest = self.freeze("m2.json", delta_from=first)
+        self.assertEqual(manifest["delta_from"]["tier"], "T1")
+        with self.assertRaises(ValueError):  # carried review alone is not enough
+            check_release_gate.check(second, [go])
+        result = check_release_gate.check(second, [go, self.review(second, "r2")])
+        self.assertTrue(result["delta"])
+
+    def test_delta_refused_when_fix_touches_t2(self):
+        self.commit({"deploy/x.py": "d"})
+        first, _ = self.freeze()
+        self.commit({"deploy/x.py": "d2"})
+        with self.assertRaises(ValueError):
+            self.freeze("m2.json", delta_from=first)
+
+
+if __name__ == "__main__":
+    unittest.main()
