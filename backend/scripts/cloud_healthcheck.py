@@ -841,6 +841,17 @@ def _worker_signals(
     }
 
 
+def _stale_skip_only(report: Mapping[str, Any]) -> bool:
+    """A cycle that only skipped on stale data: counted by the worker, not health."""
+    reasons = report.get("reason_codes")
+    if not isinstance(reasons, list) or report.get("status") == "FAILED_CLOSED":
+        return False
+    abnormal = set(reasons) - BENIGN_WORKER_REASONS
+    return "SKIPPED_STALE_DATA" in abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
+        report.get("required_exit_actions", []) == []
+    )
+
+
 def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]]:
     """Map one host observation to root-cause conditions (critical or degraded)."""
     checks = report.get("checks") if isinstance(report.get("checks"), Mapping) else {}
@@ -983,7 +994,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
                 older = _recent_reports(CONTAINERS[role], since=liveness_floor.isoformat())
                 alive = any(_worker_heartbeat_current(value) for value in older)
             checks["worker_heartbeat"] = checks["worker_running"] and alive
-            failures = [value for value in reports if not _runtime_report_healthy(role, value)]
+            failures = [value for value in reports if not _runtime_report_healthy(role, value)
+                        and not _stale_skip_only(value)]
             checks["worker_execution_health"] = checks["worker_heartbeat"] and not failures
             worker_failure_count = len(failures)
             worker_failures = [_worker_failure_summary(value) for value in failures[-8:]]
@@ -1024,6 +1036,11 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "notifier_auth_failed": notifier_auth_failed,
         "session_open": session_open,
         "stale_data": stale,
+        # Kept for the per-role deploy tooling's acceptance check.
+        "worker_execution_status": (
+            "FULL" if checks["worker_execution_health"]
+            else "DEGRADED" if checks["worker_heartbeat"] else "FAILED"
+        ),
     }
     conditions = classify(report, now=at)
     report["conditions"] = conditions

@@ -391,7 +391,7 @@ def test_missing_or_malformed_cycle_is_not_a_heartbeat(report):
     (True, {
         "mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
         "reason_codes": ["EXIT_FACTS_UNAVAILABLE", "SKIPPED_STALE_DATA"],
-    }, ["worker_execution_health"]),
+    }, []),
     (True, None, ["worker_execution_health", "worker_heartbeat"]),
     (False, {
         "mode": "PAPER", "status": "IDLE", "submission_attempted": False,
@@ -423,10 +423,13 @@ def test_collect_health_separates_liveness_without_clearing_data_failure(
     ))
     result = cloud_healthcheck.collect_health()
     assert result["failed"] == expected_failed
-    stale_only = report is not None and "SKIPPED_STALE_DATA" in report["reason_codes"]
     assert result["status"] == (
         "unhealthy" if "worker_heartbeat" in expected_failed
-        else "healthy" if not expected_failed or stale_only else "degraded"
+        else "degraded" if expected_failed else "healthy"
+    )
+    assert result["worker_execution_status"] == (
+        "FAILED" if "worker_heartbeat" in expected_failed
+        else "DEGRADED" if expected_failed else "FULL"
     )
 
 
