@@ -19,6 +19,7 @@ from scripts.cloud_health_alert import (
     AlertDecision,
     HealthAlertState,
     build_decision,
+    deadman_ping,
     load_state,
     run,
     save_state,
@@ -128,7 +129,7 @@ def test_degraded_conditions_are_logged_for_digest_but_never_page() -> None:
     ]
 
 
-def test_decision_is_single_p1_with_sanitized_recent_diagnostics() -> None:
+def test_decision_is_status_only_four_lines() -> None:
     report = _report(_critical("auth_failure:alpaca_paper"), execution_diagnostics=[
         _diagnostic(observed_at=(NOW - timedelta(minutes=3)).isoformat(), symbol="OLD"),
         _diagnostic(reason="UNTRUSTED_SECRET"), _diagnostic(error="SECRET", quote_age_ms=9000),
@@ -137,11 +138,16 @@ def test_decision_is_single_p1_with_sanitized_recent_diagnostics() -> None:
     state, pages, _ = _drive([report] * 3, start=NOW - timedelta(minutes=2))
     decision = build_decision(report, state, pages[-1], now=NOW)
     assert decision is not None and decision.priority == "P1"
-    assert decision.subject.startswith(f"{EMAIL_SUBJECT_PREFIX} P1 auth_failure:alpaca_paper")
-    assert "XOM market_validation/QUOTE_STALE" in decision.body
-    assert "OLD" not in decision.body and "SECRET" not in decision.body
-    assert "CYCLE_COMPLETE" not in decision.body
-    assert "only email for this incident" in decision.body
+    assert decision.subject == "[swing] UNHEALTHY \u2014 auth_failure:alpaca_paper"
+    lines = decision.body.splitlines()
+    assert lines[0] == "Status: UNHEALTHY"
+    assert lines[1].startswith("Root cause: auth_failure:alpaca_paper (")
+    assert lines[2].startswith("Since: 2042-01-02 02:58 UTC (2042-01-01 18:58 PST)")
+    assert lines[3] == (
+        "Open a new Claude Code session in the repo and run the swing-release skill (health)."
+    )
+    assert len(lines) == 4
+    assert "SECRET" not in decision.body and "XOM" not in decision.body
     assert build_decision(report, state, (), now=NOW) is None
 
 
@@ -272,8 +278,51 @@ def test_state_round_trip_and_pre_t2_state_is_reset(tmp_path: Path) -> None:
         load_state(path)
 
 
-def test_host_and_application_email_prefix_contract_is_identical() -> None:
-    assert EMAIL_SUBJECT_PREFIX == NOTIFIER_PREFIX == "[Swing Paper]"
+def test_host_alert_uses_the_short_owner_prefix() -> None:
+    assert EMAIL_SUBJECT_PREFIX == "[swing]"
+    assert NOTIFIER_PREFIX == "[Swing Paper]"  # Paper lifecycle mail (OFF by default).
+
+
+def test_deadman_ping_hourly_and_suppressed_during_critical_incident() -> None:
+    calls: list[str] = []
+    url = "https://hc-ping.com/abc"
+    state = HealthAlertState()
+    state, action = deadman_ping(state, url=None, now=NOW, ping=calls.append)
+    assert action == "DISABLED" and calls == []
+    state, action = deadman_ping(state, url=url, now=NOW, ping=calls.append)
+    assert action == "SENT" and calls == [url]
+    state, action = deadman_ping(state, url=url, now=NOW + timedelta(minutes=59),
+                                 ping=calls.append)
+    assert action == "NOT_DUE" and len(calls) == 1
+    state, action = deadman_ping(state, url=url, now=NOW + timedelta(hours=1),
+                                 ping=calls.append)
+    assert action == "SENT" and len(calls) == 2
+
+    def boom(_: str) -> None:
+        raise TimeoutError("slow")
+
+    state, action = deadman_ping(state, url=url, now=NOW + timedelta(hours=2), ping=boom)
+    assert action == "FAILED"
+    unhealthy, _, _ = _drive([_report(_critical())] * 3)
+    assert unhealthy.status == "unhealthy"
+    _, action = deadman_ping(unhealthy, url=url, now=NOW + timedelta(hours=5), ping=calls.append)
+    assert action == "SUPPRESSED_INCIDENT" and len(calls) == 2
+
+
+def test_run_pings_deadman_from_env_file_and_persists_timestamp(tmp_path: Path) -> None:
+    env_file = tmp_path / "env"
+    env_file.write_text("DEADMAN_PING_URL=https://hc-ping.com/xyz\n")
+    calls: list[str] = []
+    for minute in (0, 1):
+        output, status = run(
+            env_file=env_file, state_file=tmp_path / "state.json",
+            event_file=tmp_path / "events.jsonl", now=NOW + timedelta(minutes=minute),
+            collect=lambda: _report(), deliver=lambda *_: None, ping=calls.append,
+        )
+        assert status == 0
+    assert calls == ["https://hc-ping.com/xyz"]
+    assert output["deadman_ping"] == "NOT_DUE"
+    assert load_state(tmp_path / "state.json").deadman_pinged_at == "2042-01-02T03:00:00Z"
 
 
 def test_diagnostic_retention_survives_replacement_deduplicates_and_bounds(tmp_path):

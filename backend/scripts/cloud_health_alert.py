@@ -35,6 +35,7 @@ import ssl
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
@@ -42,6 +43,7 @@ from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from scripts.cloud_healthcheck import (
     SEVERITY_CRITICAL,
@@ -52,13 +54,19 @@ from scripts.cloud_healthcheck import (
     sanitize_execution_diagnostic,
 )
 
-EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
+EMAIL_SUBJECT_PREFIX = "[swing]"
 DEFAULT_ENV_FILE = Path("/opt/swing-trading-assistant/.env.notification")
 DEFAULT_STATE_FILE = Path("/var/lib/swing-trading-assistant/health-alert-state.json")
 DEFAULT_EVENT_FILE = Path("/var/lib/swing-trading-assistant/health-alert-events.jsonl")
 INCIDENT_LOG_NAME = "health-incidents.jsonl"
 DIGEST_SHARE_DIR = "digest-share"
 HEALTH_POLICY_KEY = "NOTIFICATION_POLICY_HEALTH_INCIDENT"
+DEADMAN_URL_KEY = "DEADMAN_PING_URL"
+DEADMAN_INTERVAL = timedelta(hours=1)
+DEADMAN_TIMEOUT_SECONDS = 5
+HEALTH_ACTION_LINE = (
+    "Open a new Claude Code session in the repo and run the swing-release skill (health)."
+)
 STATE_VERSION = 2
 DEBOUNCE_CHECKS = 3
 CLEAR_CHECKS = 5
@@ -109,6 +117,7 @@ class HealthAlertState:
     conditions: dict[str, ConditionState] = field(default_factory=dict)
     delivery_retry_after: str | None = None
     stale_data: dict[str, Any] | None = None
+    deadman_pinged_at: str | None = None
 
     @property
     def status(self) -> str:
@@ -227,25 +236,25 @@ def build_decision(
 ) -> AlertDecision | None:
     if not keys:
         return None
-    lines = []
+    families = []
     for key in keys:
-        item = state.conditions[key]
-        family = key.split(":", 1)[0]
-        text = ROOT_CAUSE_TEXT.get(family, "critical health condition")
-        lines.append(f"- {key}: {text}. Since {item.first_seen_at}."
-                     + (f" Detail: {item.detail}." if item.detail else ""))
+        text = ROOT_CAUSE_TEXT.get(key.split(":", 1)[0], "critical health condition")
+        detail = state.conditions[key].detail
+        families.append(f"{key} ({text})" + (f" {detail}" if detail else ""))
+    since = min(
+        (_optional_timestamp(state.conditions[key].first_seen_at) for key in keys),
+        key=lambda value: value or now,
+    ) or now
+    pacific = since.astimezone(ZoneInfo("America/Los_Angeles"))
     return AlertDecision(
         priority="P1",
-        subject=f"{EMAIL_SUBJECT_PREFIX} P1 {', '.join(keys)}"[:180],
+        subject=f"{EMAIL_SUBJECT_PREFIX} UNHEALTHY \u2014 {', '.join(keys)}"[:180],
         body=(
-            "Swing Trading Assistant host health opened a critical incident.\n\n"
-            f"Observed at: {_utc_text(now)}\n"
-            + "\n".join(lines) + "\n\n"
-            f"{_diagnostic_summary(report, now=now)}"
-            "This is the only email for this incident; its resolution is recorded for "
-            "the weekly digest. Paper entries stay blocked whenever reconciliation, "
-            "protection or broker evidence is unavailable. Real-account execution "
-            "remains manual only."
+            "Status: UNHEALTHY\n"
+            f"Root cause: {'; '.join(families)}\n"
+            f"Since: {since.strftime('%Y-%m-%d %H:%M')} UTC "
+            f"({pacific.strftime('%Y-%m-%d %H:%M %Z')})\n"
+            f"{HEALTH_ACTION_LINE}"
         ),
         incident_keys=keys,
     )
@@ -376,6 +385,52 @@ def read_health_policy(path: Path) -> str:
             mode = value.strip().upper()
             return mode if mode in {"IMMEDIATE", "DIGEST", "OFF"} else "IMMEDIATE"
     return "IMMEDIATE"
+
+
+def read_env_value(path: Path, name: str) -> str | None:
+    """One optional value: process environment first, then the notification env file."""
+    value = os.environ.get(name, "").strip()
+    if value:
+        return value
+    try:
+        lines = path.read_text().splitlines()
+    except OSError:
+        return None
+    for raw_line in lines:
+        key, separator, raw = raw_line.strip().partition("=")
+        if separator and key == name and raw.strip():
+            return raw.strip()
+    return None
+
+
+def http_ping(url: str) -> None:
+    request = urllib.request.Request(url, method="GET")
+    with urllib.request.urlopen(request, timeout=DEADMAN_TIMEOUT_SECONDS) as response:  # noqa: S310
+        response.read(512)
+
+
+def deadman_ping(
+    state: HealthAlertState, *, url: str | None, now: datetime,
+    ping: Callable[[str], None] = http_ping,
+) -> tuple[HealthAlertState, str]:
+    """External dead-man heartbeat: at most hourly, never during a critical incident.
+
+    Failures are ignored (logged by the caller); the next hourly slot retries.
+    """
+    if not url or not url.startswith(("https://", "http://")):
+        return state, "DISABLED"
+    if state.status == "unhealthy":
+        return state, "SUPPRESSED_INCIDENT"
+    last = _optional_timestamp(state.deadman_pinged_at)
+    if last is not None and now.astimezone(UTC) - last < DEADMAN_INTERVAL:
+        return state, "NOT_DUE"
+    try:
+        ping(url)
+    except Exception as error:  # noqa: BLE001 - the heartbeat must never break alerting
+        print(json.dumps({"deadman_ping": "FAILED", "error_class": type(error).__name__}),
+              file=sys.stderr)
+        return replace(state, deadman_pinged_at=_utc_text(now)), "FAILED"
+    return replace(state, deadman_pinged_at=_utc_text(now)), "SENT"
 
 
 def mirror_incident_log(source: Path, share_dir: Path) -> None:
@@ -510,9 +565,13 @@ def load_state(path: Path) -> HealthAlertState:
             _optional_timestamp(timestamp)
         conditions[key] = state
     stale = value.get("stale_data")
+    pinged = value.get("deadman_pinged_at")
+    if pinged is not None and not isinstance(pinged, str):
+        raise ValueError("Stored health-alert timestamp is invalid.")
+    _optional_timestamp(pinged)
     return HealthAlertState(
         STATE_VERSION, updated_at, conditions, retry,
-        dict(stale) if isinstance(stale, dict) else None,
+        dict(stale) if isinstance(stale, dict) else None, pinged,
     )
 
 
@@ -570,6 +629,7 @@ def run(
     now: datetime | None = None,
     collect: Callable[[], dict[str, Any]] = collect_health,
     deliver: Callable[[Mapping[str, str], AlertDecision], None] = send_email,
+    ping: Callable[[str], None] = http_ping,
 ) -> tuple[dict[str, Any], int]:
     try:
         report = collect()
@@ -644,8 +704,12 @@ def run(
                 "health_status": report.get("status"),
                 "root_causes": list(decision.incident_keys),
             }])
+        current, deadman = deadman_ping(
+            current, url=read_env_value(env_file, DEADMAN_URL_KEY), now=observed_at, ping=ping,
+        )
         save_state(state_file, current)
         output = {
+            "deadman_ping": deadman,
             "health": report,
             "incident_status": current.status,
             "open_incidents": sorted(
