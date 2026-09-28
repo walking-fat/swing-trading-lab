@@ -208,17 +208,20 @@ class PostgresPaperStrategyGovernor:
                 return StrategyActivationCycleResult("IDLE", ("NO_PAPER_STRATEGY_AUTHORITY",))
             _validate_active_identity(active)
 
-            if active["action"] == "FROZEN":
-                if paper_autopilot.HARD_FREEZE_REASON in (active.get("reason_codes") or ()):
-                    # Account-level hard freeze never auto-unfreezes (owner action).
-                    # DEFERRED keeps host health green; the freeze already mailed.
-                    return StrategyActivationCycleResult(
-                        "DEFERRED",
-                        (paper_autopilot.HARD_FREEZE_REASON,),
-                        action="FROZEN",
-                        strategy_version=str(active["version"]),
-                    )
-                return _rollback_if_safe(session, active=active, now=occurred_at)
+            if active["action"] == "FROZEN" and (
+                paper_autopilot.HARD_FREEZE_REASON in (active.get("reason_codes") or ())
+            ):
+                # Account-level hard freeze never auto-unfreezes (owner action).
+                # DEFERRED keeps host health green; the freeze already mailed.
+                return StrategyActivationCycleResult(
+                    "DEFERRED",
+                    (paper_autopilot.HARD_FREEZE_REASON,),
+                    action="FROZEN",
+                    strategy_version=str(active["version"]),
+                )
+            # The account hard freeze is evaluated before any rollback or
+            # promotion: a FROZEN release must never roll back (and resume
+            # entries) while drawdown from peak exceeds 15%.
             account_drawdown = _account_drawdown(session, since=None)
             if paper_autopilot.hard_freeze_required(account_drawdown):
                 return _freeze(
@@ -227,6 +230,8 @@ class PostgresPaperStrategyGovernor:
                     identity_suffix=f"hard-freeze:{active['activation_event_id']}",
                     assessment_status="ACCOUNT_DRAWDOWN",
                 )
+            if active["action"] == "FROZEN":
+                return _rollback_if_safe(session, active=active, now=occurred_at)
 
             assessment: RuntimeAssessment | None = None
             if active["action"] in {"PROMOTED", "EXPERIMENTAL"}:

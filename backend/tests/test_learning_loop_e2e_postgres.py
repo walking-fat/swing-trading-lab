@@ -305,6 +305,75 @@ def _observe_equity(connection: Any, portfolio_id: uuid.UUID, equity: str, at: d
     )
 
 
+def _promote(
+    connection: Any, factory: Any, monkeypatch: pytest.MonkeyPatch,
+) -> tuple[PostgresPaperStrategyGovernor, uuid.UUID, uuid.UUID, datetime]:
+    """Steps 1-5: advisor report -> hypothesis -> trial -> Shadow -> auto-promotion."""
+    portfolio_id = PostgresPaperExecutionRepository(factory).ensure_champion_portfolio(
+        created_at=T0 - timedelta(days=30))
+    baseline_id = _seed_baseline(connection)
+    _seed_report(connection)
+
+    # 1. advisor report -> hypothesis (stub LLM), weekly research budget.
+    llm = _StubLLM()
+    cycle = run_hypothesis_cycle(
+        settings=_settings(), repository=PostgresHypothesisRepository(factory),
+        client=llm, now=T0 + timedelta(minutes=1),
+    )
+    assert cycle.status == "COMPLETE", cycle.reason_codes
+    assert cycle.hypothesis_created
+    evidence = llm.inputs[0].evidence
+    assert evidence["closed_trade_attribution"]["columns"][6] == "realized_r"
+    assert evidence["learning_health"]["research_cadence"]["closed_trade_gate"] == (
+        "PROMOTION_ONLY")
+    hypothesis_id = connection.execute(
+        text("SELECT id FROM strategy_hypotheses WHERE hypothesis->>'thesis' = :t"),
+        {"t": THESIS},
+    ).scalar_one()
+
+    # 2. governance-v5 trial blocked only by evidence volume.
+    trial_id, trial_hash, metrics = _seed_v5_trial(connection, hypothesis_id)
+
+    # 3. Shadow nomination of the v5 trial (previously a dead path).
+    shadow = PostgresShadowChallengerRepository(factory)
+    program = shadow.nominate_program(_nomination(hypothesis_id, trial_id, trial_hash,
+                                                  metrics))
+    assert program is not None
+
+    # 4. prospective Shadow assessment qualifies under the envelope.
+    cutoff = program.frozen_at + timedelta(days=21)
+    assessment = _qualifying_assessment(program, cutoff)
+    assert assessment.status == "QUALIFIED", assessment.reason_codes
+    assert shadow.persist_assessment(assessment)
+    qualified = QualifiedShadowPromotion(
+        program=program,
+        assessment_id=uuid.uuid5(uuid.NAMESPACE_URL, assessment.evidence_hash),
+        assessment=assessment,
+        source_trial_id=trial_id,
+        hypothesis_id=hypothesis_id,
+    )
+
+    class _Source:
+        def __init__(self) -> None:
+            self.value: QualifiedShadowPromotion | None = qualified
+
+        def qualified_for_promotion(self, *, session, active, now):  # noqa: ANN001
+            value, self.value = self.value, None
+            return value
+
+    # Flat-only switching is the existing safety gate (generic contract
+    # preservation is T6); it is satisfied here by construction.
+    monkeypatch.setattr(strategy_promotion, "_switch_safety_reasons",
+                        lambda session, now: ())
+    governor = PostgresPaperStrategyGovernor(factory, shadow_repository=_Source())
+
+    # 5. auto-promotion (no owner approval).
+    promoted_at = cutoff + timedelta(minutes=5)
+    promoted = governor.reconcile(now=promoted_at)
+    assert promoted.action == "PROMOTED", promoted.reason_codes
+    return governor, portfolio_id, baseline_id, promoted_at
+
+
 def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     assert engine.url.database.startswith("swing_ui_positions_")
@@ -313,68 +382,8 @@ def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatc
     factory = sessionmaker(bind=connection, class_=Session, expire_on_commit=False,
                            join_transaction_mode="create_savepoint")
     try:
-        portfolio_id = PostgresPaperExecutionRepository(factory).ensure_champion_portfolio(
-            created_at=T0 - timedelta(days=30))
-        baseline_id = _seed_baseline(connection)
-        _seed_report(connection)
-
-        # 1. advisor report -> hypothesis (stub LLM), weekly research budget.
-        llm = _StubLLM()
-        cycle = run_hypothesis_cycle(
-            settings=_settings(), repository=PostgresHypothesisRepository(factory),
-            client=llm, now=T0 + timedelta(minutes=1),
-        )
-        assert cycle.status == "COMPLETE", cycle.reason_codes
-        assert cycle.hypothesis_created
-        evidence = llm.inputs[0].evidence
-        assert evidence["closed_trade_attribution"]["columns"][6] == "realized_r"
-        assert evidence["learning_health"]["research_cadence"]["closed_trade_gate"] == (
-            "PROMOTION_ONLY")
-        hypothesis_id = connection.execute(
-            text("SELECT id FROM strategy_hypotheses WHERE hypothesis->>'thesis' = :t"),
-            {"t": THESIS},
-        ).scalar_one()
-
-        # 2. governance-v5 trial blocked only by evidence volume.
-        trial_id, trial_hash, metrics = _seed_v5_trial(connection, hypothesis_id)
-
-        # 3. Shadow nomination of the v5 trial (previously a dead path).
-        shadow = PostgresShadowChallengerRepository(factory)
-        program = shadow.nominate_program(_nomination(hypothesis_id, trial_id, trial_hash,
-                                                      metrics))
-        assert program is not None
-
-        # 4. prospective Shadow assessment qualifies under the envelope.
-        cutoff = program.frozen_at + timedelta(days=21)
-        assessment = _qualifying_assessment(program, cutoff)
-        assert assessment.status == "QUALIFIED", assessment.reason_codes
-        assert shadow.persist_assessment(assessment)
-        qualified = QualifiedShadowPromotion(
-            program=program,
-            assessment_id=uuid.uuid5(uuid.NAMESPACE_URL, assessment.evidence_hash),
-            assessment=assessment,
-            source_trial_id=trial_id,
-            hypothesis_id=hypothesis_id,
-        )
-
-        class _Source:
-            def __init__(self) -> None:
-                self.value: QualifiedShadowPromotion | None = qualified
-
-            def qualified_for_promotion(self, *, session, active, now):  # noqa: ANN001
-                value, self.value = self.value, None
-                return value
-
-        # Flat-only switching is the existing safety gate (generic contract
-        # preservation is T6); it is satisfied here by construction.
-        monkeypatch.setattr(strategy_promotion, "_switch_safety_reasons",
-                            lambda session, now: ())
-        governor = PostgresPaperStrategyGovernor(factory, shadow_repository=_Source())
-
-        # 5. auto-promotion (no owner approval).
-        promoted_at = cutoff + timedelta(minutes=5)
-        promoted = governor.reconcile(now=promoted_at)
-        assert promoted.action == "PROMOTED", promoted.reason_codes
+        governor, portfolio_id, baseline_id, promoted_at = _promote(
+            connection, factory, monkeypatch)
 
         # 6. envelope rollback: Paper equity down > 8% since promotion.
         _observe_equity(connection, portfolio_id, "100000", promoted_at + timedelta(minutes=1))
@@ -414,6 +423,43 @@ def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatc
         assert "pullback_depth_max 0.10->0.12" in promotion_body
         assert "shadow: trades 12" in promotion_body
         assert all(len(body.splitlines()) <= 8 for body in bodies)
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()
+
+
+def test_frozen_release_hard_freezes_instead_of_rolling_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """NB4: account drawdown > 15% from peak is checked before any rollback."""
+    engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
+    assert engine.url.database.startswith("swing_ui_positions_")
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(bind=connection, class_=Session, expire_on_commit=False,
+                           join_transaction_mode="create_savepoint")
+    try:
+        governor, portfolio_id, baseline_id, promoted_at = _promote(
+            connection, factory, monkeypatch)
+        # Envelope freeze (non-hard) at -9%.
+        _observe_equity(connection, portfolio_id, "100000", promoted_at + timedelta(minutes=1))
+        _observe_equity(connection, portfolio_id, "91000", promoted_at + timedelta(minutes=2))
+        frozen = governor.reconcile(now=promoted_at + timedelta(minutes=3))
+        assert frozen.action == "FROZEN"
+        assert frozen.reason_codes == (paper_autopilot.ROLLBACK_EQUITY_REASON,)
+        # Before the next cycle can roll back, the account falls > 15% below peak.
+        _observe_equity(connection, portfolio_id, "84000", promoted_at + timedelta(minutes=4))
+        hard = governor.reconcile(now=promoted_at + timedelta(minutes=5))
+        assert (hard.action, hard.reason_codes) == ("FROZEN", (paper_autopilot.HARD_FREEZE_REASON,))
+        held = governor.reconcile(now=promoted_at + timedelta(minutes=6))
+        assert (held.status, held.action) == ("DEFERRED", "FROZEN")
+        assert connection.execute(text(
+            "SELECT count(*) FROM paper_strategy_activation_events WHERE action = 'ROLLED_BACK'"
+        )).scalar_one() == 0
+        active = strategy_promotion._latest_activation(factory())
+        assert active is not None and active["action"] == "FROZEN"
+        assert active["strategy_version_id"] != baseline_id
     finally:
         outer.rollback()
         connection.close()

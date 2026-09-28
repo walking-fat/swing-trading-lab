@@ -390,7 +390,7 @@ def test_missing_or_malformed_cycle_is_not_a_heartbeat(report):
     }, ["worker_execution_health"]),
     (True, {
         "mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
-        "reason_codes": ["EXIT_FACTS_UNAVAILABLE", "SKIPPED_STALE_DATA"],
+        "reason_codes": ["NO_TRIGGERED_PLAN", "SKIPPED_STALE_DATA"],
     }, []),
     (True, None, ["worker_execution_health", "worker_heartbeat"]),
     (False, {
@@ -745,3 +745,103 @@ def test_worker_failure_summary_handles_malformed_report_fields(malformed):
     assert summary["exit_application_statuses"] == []
     assert summary["status"] == "UNKNOWN"
     assert "revision" not in summary and "cycle_id" not in summary
+
+
+_IN_SESSION = datetime(2042, 1, 3, 15, tzinfo=UTC)  # Friday 10:00 New York
+_CLOSED = datetime(2042, 1, 2, 3, tzinfo=UTC)
+
+
+def _classify(report, now):
+    return {c["key"]: c for c in cloud_healthcheck.classify(
+        {"checks": {}, "failed": [], **report}, now=now)}
+
+
+@pytest.mark.parametrize("reasons", [
+    ["EXIT_FACTS_UNAVAILABLE", "SKIPPED_STALE_DATA"],
+    ["NO_PENDING_PLAN", "PROTECTED_EXIT_DEGRADATION_EXPIRED", "SKIPPED_STALE_DATA"],
+])
+def test_nb2_stale_skip_masking_exit_facts_is_surfaced(monkeypatch, reasons):
+    cycle = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": reasons}
+    # Every cycle in the 15-minute window and before it lacked exit data.
+    report = _collect_worker_reports(monkeypatch, [cycle])
+    # The skip itself is still not a worker execution failure.
+    assert report["checks"]["worker_execution_health"] is True
+    assert report["worker_exit_data_unavailable"] is True
+    assert report["status"] == "degraded"  # _collect_worker_reports is outside session.
+    assert cloud_healthcheck._exit_data_unavailable(cycle)
+
+
+def test_nb2_entry_only_stale_skip_is_not_exit_data_loss(monkeypatch):
+    cycle = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": ["NO_TRIGGERED_PLAN", "SKIPPED_STALE_DATA"]}
+    report = _collect_worker_reports(monkeypatch, [cycle])
+    assert report["worker_exit_data_unavailable"] is False
+    assert report["status"] == "healthy"
+
+
+def test_nb2_sustained_exit_data_loss_is_critical_in_session_only():
+    found = _classify({"worker_exit_data_unavailable": True, "session_open": True}, _IN_SESSION)
+    item = found["exit_data_unavailable"]
+    assert item["severity"] == "critical"
+    closed = _classify({"worker_exit_data_unavailable": True, "session_open": False}, _CLOSED)
+    assert set(closed) == {"exit_data_unavailable_closed"}
+    assert closed["exit_data_unavailable_closed"]["severity"] == "degraded"
+    assert _classify({"worker_exit_data_unavailable": False, "session_open": True},
+                     _IN_SESSION) == {}
+
+
+def test_nb2_nb3_root_causes_have_alert_text():
+    from datetime import timedelta
+
+    from scripts import cloud_health_alert
+
+    assert "exit_data_unavailable" in cloud_health_alert.ROOT_CAUSE_TEXT
+    assert "quarantine" in cloud_health_alert.ROOT_CAUSE_TEXT
+    assert timedelta(minutes=15) == cloud_healthcheck.EXIT_DATA_UNAVAILABLE_SUSTAIN
+
+
+@pytest.mark.parametrize("failure", [
+    {"status": "BLOCKED", "reason_codes": ["EXISTING_EXIT_QUARANTINED"]},
+    {"status": "BLOCKED", "reason_codes": ["EXISTING_INTENT_REQUIRES_ATTENTION"]},
+    {"status": "BLOCKED", "reason_codes": ["CLOSED_SESSION_EXIT_REQUIRES_ATTENTION"]},
+    {"status": "BLOCKED", "reason_codes": ["NO_PENDING_PLAN"],
+     "exit_application_statuses": ["QUARANTINED"]},
+])
+def test_nb3_quarantine_and_exit_discrepancy_are_host_critical(failure):
+    found = _classify({"worker_failure_reports": [failure], "session_open": False}, _CLOSED)
+    assert found["quarantine"]["severity"] == "critical"
+    assert found["quarantine"]["sustain_seconds"] == 0
+
+
+def test_nb3_quarantined_status_survives_failure_summary(monkeypatch):
+    cycle = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": ["EXISTING_EXIT_QUARANTINED"],
+             "exit_application_statuses": ["QUARANTINED"]}
+    report = _collect_worker_reports(monkeypatch, [cycle])
+    assert report["status"] == "unhealthy"
+    assert report["worker_failure_reports"][-1]["exit_application_statuses"] == ["QUARANTINED"]
+    assert "quarantine" in {c["key"] for c in report["conditions"]
+                            if c["severity"] == "critical"}
+
+
+def test_nb2_single_or_recovering_exit_skip_is_not_sustained(monkeypatch):
+    skip = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+            "reason_codes": ["EXIT_FACTS_UNAVAILABLE", "SKIPPED_STALE_DATA"]}
+    fresh = {"mode": "PAPER", "status": "IDLE", "submission_attempted": False,
+             "reason_codes": ["NO_TRIGGERED_PLAN"]}
+    calls = []
+
+    def recent(name, *, since="2m", diagnostics=None, until=None):
+        calls.append((since, until))
+        if name != cloud_healthcheck.CONTAINERS["worker"]:
+            return (_IDLE_ROLE,)
+        # Before the 15-minute window exit data was still available.
+        return (fresh,) if until is not None else (skip,)
+
+    _collect_worker_reports(monkeypatch, [skip])
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", recent)
+    report = cloud_healthcheck.collect_health(now=_IN_SESSION)
+    assert report["worker_exit_data_unavailable"] is False
+    assert report["status"] == "healthy"
+    assert any(until is not None for _, until in calls)

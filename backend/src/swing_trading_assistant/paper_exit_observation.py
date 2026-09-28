@@ -1415,15 +1415,26 @@ def _quote_priced[S: (AlpacaActivationSnapshot, AlpacaExitSnapshot)](market: S, 
     freshness gate. A stale or missing IEX/SIP last trade no longer makes exit
     facts incomplete when the quote is fresh. The substituted print carries the
     quote's own source timestamp, never a receipt time, and no trade conditions.
+
+    The midpoint is used only under the entry side's executable-quality spread
+    bound (<= 0.25% of mid). A wider quote substitutes the bid instead: the
+    price a reduce-only market sell could actually get, so a first-target or
+    partial-profit trigger cannot fire on a midpoint nothing traded at. The
+    market stays current, so stop/protection handling is unchanged.
     """
     if (
         _exit_trade_is_current(market, now)
         or not _exit_quote_is_current(market, market.symbol, now)
     ):
         return market
+    reference = (
+        stale_data.quote_midpoint(market.bid, market.ask)
+        if stale_data.quote_spread_ok(market.bid, market.ask)
+        else market.bid
+    )
     return replace(
         market,
-        last_trade=stale_data.quote_midpoint(market.bid, market.ask),
+        last_trade=reference,
         trade_at=market.quote_at,
         trade_conditions=(),
     )

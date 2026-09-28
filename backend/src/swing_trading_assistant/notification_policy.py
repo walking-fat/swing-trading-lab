@@ -75,8 +75,11 @@ DEFAULTS: Mapping[str, str] = MappingProxyType({
     WEEKLY_DIGEST: OFF,
     MONTHLY_SCORECARD: IMMEDIATE,
 })
-# Safety sources may be batched into the digest but never silenced entirely.
+# Safety sources may never be silenced entirely.
 NEVER_OFF = frozenset({INTENT_SAFETY, EXIT_SAFETY, HEALTH_INCIDENT})
+# Quarantined/UNKNOWN intents and exit discrepancies are safety incidents
+# (authority.md rule 6): IMMEDIATE only, never deferred into a digest.
+IMMEDIATE_ONLY = frozenset({INTENT_SAFETY, EXIT_SAFETY})
 # The digest itself cannot be deferred into a digest.
 NO_DIGEST = frozenset({WEEKLY_DIGEST, MONTHLY_SCORECARD})
 
@@ -122,6 +125,10 @@ class NotificationPolicy:
             if mode not in MODES:
                 raise NotificationPolicyError(
                     f"{ENV_PREFIX}{key} must be one of: IMMEDIATE, DIGEST, OFF."
+                )
+            if key in IMMEDIATE_ONLY and mode != IMMEDIATE:
+                raise NotificationPolicyError(
+                    f"{ENV_PREFIX}{key} is a safety notification and must be IMMEDIATE."
                 )
             if key in NEVER_OFF and mode == OFF:
                 raise NotificationPolicyError(

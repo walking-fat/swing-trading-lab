@@ -15,6 +15,7 @@ from enum import StrEnum
 from swing_trading_assistant.brokers import client_order_id_for
 from swing_trading_assistant.entry_window import entry_clock_open
 from swing_trading_assistant.planning import CHAMPION_PORTFOLIO, PaperTradePlan
+from swing_trading_assistant.stale_data import QUOTE_REFERENCE_MAX_SPREAD
 
 
 class ApprovalStatus(StrEnum):
@@ -399,7 +400,7 @@ def check_plan_eligibility(
     spread = (observation.ask - observation.bid) / (
         (observation.ask + observation.bid) / Decimal(2)
     )
-    if not trade_fresh and spread > Decimal("0.0025"):
+    if not trade_fresh and spread > QUOTE_REFERENCE_MAX_SPREAD:
         # A quote-derived reference price needs an executable-quality spread
         # before it may retire a setup or trigger an entry.
         return EligibilityReview(EligibilityOutcome.WAIT, ("SPREAD_TOO_WIDE",), gate_checks)
@@ -422,7 +423,7 @@ def check_plan_eligibility(
     # A wide venue quote can prohibit entry without invalidating the setup.
     # Actual trade-price breaches above remain terminal; an ask-only breach
     # requires an executable-quality spread before it can retire the plan.
-    if spread > Decimal("0.0025"):
+    if spread > QUOTE_REFERENCE_MAX_SPREAD:
         return EligibilityReview(EligibilityOutcome.WAIT, ("SPREAD_TOO_WIDE",), gate_checks)
     if observation.ask > plan.maximum_entry:
         return EligibilityReview(

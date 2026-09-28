@@ -555,9 +555,11 @@ def _latest_report(name: str, *, since: str = "2m") -> dict[str, Any] | None:
 
 def _recent_reports(
     name: str, *, since: str = "2m", diagnostics: list[dict[str, Any]] | None = None,
+    until: str | None = None,
 ) -> tuple[dict[str, Any], ...]:
     """Keep all cycles in the overlap window, not just the most recent sample."""
-    raw = _run("docker", "logs", "--since", since, name)
+    bound = ("--until", until) if until is not None else ()
+    raw = _run("docker", "logs", "--since", since, *bound, name)
     reports: list[dict[str, Any]] = []
     for line in raw.splitlines():
         try:
@@ -669,7 +671,7 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
         ] if isinstance(reasons, list) else [],
         "exit_application_statuses": [
             value if isinstance(value, str) and value in {
-                "APPLIED", "BLOCKED", "DEGRADED", "DATA_LIMITED",
+                "APPLIED", "BLOCKED", "DEGRADED", "DATA_LIMITED", "QUARANTINED",
             }
             else "UNKNOWN" for value in statuses[:24]
         ] if isinstance(statuses, list) else [],
@@ -702,7 +704,9 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
 # or its heartbeat missing beyond the role window; an open position without
 # matching broker protection; a reconciliation mismatch sustained > 10 min;
 # broker/provider auth failure; a required exit blocked > 15 min during the
-# regular session; PostgreSQL down. Everything else is ``degraded`` for the
+# regular session; PostgreSQL down; a quarantined intent/exit or exit
+# discrepancy (authority.md rule 6 safety incident); required exit data
+# unavailable > 15 min during the regular session. Everything else is ``degraded`` for the
 # weekly digest, and stale market data is not a health signal at all.
 # ---------------------------------------------------------------------------
 
@@ -719,6 +723,7 @@ RECONCILIATION_SUSTAIN = timedelta(minutes=10)
 REQUIRED_EXIT_SUSTAIN = timedelta(minutes=15)
 API_UNREADY_SUSTAIN = timedelta(minutes=10)
 RUNTIME_FAILURE_SUSTAIN = timedelta(minutes=10)
+EXIT_DATA_UNAVAILABLE_SUSTAIN = timedelta(minutes=15)
 
 UNPROTECTED_REASONS = frozenset({
     "UNPROTECTED_POSITION", "UNPROTECTED_FILLED_QUANTITY", "PROTECTIVE_ORDER_MISMATCH",
@@ -730,12 +735,22 @@ RECONCILIATION_REASONS = frozenset({
 })
 REQUIRED_EXIT_REASONS = frozenset({"EXIT_REQUIRED_BLOCKED", "EXIT_REQUIRED_EVIDENCE_INVALID"})
 AUTH_FAILURE_REASONS = frozenset({"PROVIDER_AUTH_FAILED"})
+# Quarantined intents/exits and exit discrepancies are safety incidents (rule 6).
+QUARANTINE_REASONS = frozenset({
+    "EXISTING_EXIT_QUARANTINED", "EXISTING_INTENT_REQUIRES_ATTENTION",
+    "CLOSED_SESSION_EXIT_REQUIRES_ATTENTION",
+})
+QUARANTINE_STATUSES = frozenset({"QUARANTINED"})
 # A cycle whose only abnormal codes are these is a stale-data skip: counted, not health.
 STALE_CONSEQUENCE_REASONS = frozenset({
     "SKIPPED_STALE_DATA", "EXIT_FACTS_UNAVAILABLE", "EXIT_FACTS_INCOMPLETE_OR_STALE",
     "PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE", "CLOSED_SESSION_FACTS_INVALID",
     "PROTECTED_EXIT_DEGRADATION_INVALID", "PROTECTED_EXIT_DEGRADATION_EXPIRED",
 })
+# The exit-side members: a stale-data skip that carries one of these means a
+# position's required exit facts were unavailable that cycle. One skip is not
+# health, but a sustained run is (``exit_data_unavailable``).
+EXIT_DATA_REASONS = STALE_CONSEQUENCE_REASONS - {"SKIPPED_STALE_DATA"}
 BENIGN_WORKER_REASONS = frozenset({
     "MARKET_SESSION_CLOSED", "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN",
     "EXISTING_INTENTS_RECOVERED",
@@ -805,6 +820,7 @@ def _worker_signals(
     codes: set[str] = set()
     unprotected: set[str] = set()
     required: list[str] = []
+    quarantine: set[str] = set()
     other_failure = False
     stale_only_cycles = 0
     for failure in failures:
@@ -814,6 +830,11 @@ def _worker_signals(
             if isinstance(action, Mapping) and isinstance(action.get("symbol"), str):
                 required.append(f"{action['symbol']}:{action.get('required_action')}")
         abnormal = set(reasons) - BENIGN_WORKER_REASONS
+        quarantine.update(abnormal & QUARANTINE_REASONS)
+        quarantine.update(
+            status for status in failure.get("exit_application_statuses", []) or []
+            if status in QUARANTINE_STATUSES
+        )
         if failure.get("status") == "FAILED_CLOSED" or "UNKNOWN" in abnormal:
             other_failure = True
         elif abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
@@ -822,6 +843,7 @@ def _worker_signals(
             stale_only_cycles += 1
         elif not abnormal or (
             abnormal - UNPROTECTED_REASONS - RECONCILIATION_REASONS - REQUIRED_EXIT_REASONS
+            - QUARANTINE_REASONS
         ):
             # A failed cycle with no typed cause (or an untyped one) is a warning.
             other_failure = True
@@ -836,6 +858,7 @@ def _worker_signals(
         "reconciliation": sorted(codes & RECONCILIATION_REASONS),
         "required_exit": sorted(set(required)) or sorted(codes & REQUIRED_EXIT_REASONS),
         "auth_providers": auth,
+        "quarantine": sorted(quarantine),
         "other_failure": other_failure,
         "stale_only_cycles": stale_only_cycles,
     }
@@ -849,6 +872,31 @@ def _stale_skip_only(report: Mapping[str, Any]) -> bool:
     abnormal = set(reasons) - BENIGN_WORKER_REASONS
     return "SKIPPED_STALE_DATA" in abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
         report.get("required_exit_actions", []) == []
+    )
+
+
+def _exit_data_unavailable(report: Mapping[str, Any]) -> bool:
+    """A stale-data skip that also lacked a position's required exit facts."""
+    reasons = report.get("reason_codes")
+    return _stale_skip_only(report) and isinstance(reasons, list) and bool(
+        set(reasons) & EXIT_DATA_REASONS
+    )
+
+
+def _exit_data_unavailable_sustained(name: str, at: datetime) -> bool:
+    """Every worker cycle for > 15 min lacked required exit data behind a stale skip.
+
+    One skip stays out of health (owner decision 2). Persistence is proven from
+    the worker's own cycle log: the whole sustain window plus a cycle before it.
+    """
+    start = at - EXIT_DATA_UNAVAILABLE_SUSTAIN
+    before = [value for value in _recent_reports(
+        name, since=(start - WORKER_CLASSIFICATION_WINDOW).isoformat(), until=start.isoformat(),
+    ) if _worker_heartbeat_current(value)]
+    during = [value for value in _recent_reports(name, since=start.isoformat())
+              if _worker_heartbeat_current(value)]
+    return bool(before) and bool(during) and all(
+        _exit_data_unavailable(value) for value in (*before, *during)
     )
 
 
@@ -904,6 +952,18 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
         ))
     for provider in signals["auth_providers"]:
         conditions.append(condition(f"auth_failure:{provider}", SEVERITY_CRITICAL))
+    if signals["quarantine"]:
+        conditions.append(condition("quarantine", SEVERITY_CRITICAL,
+                                    detail=",".join(signals["quarantine"])))
+    if report.get("worker_exit_data_unavailable") is True:
+        # Stale skips stay out of health, but required exit facts missing for
+        # > 15 min (measured by the collector) is critical in session and then
+        # debounced like every root cause; outside the session it only degrades.
+        conditions.append(condition(
+            "exit_data_unavailable" if session_open else "exit_data_unavailable_closed",
+            SEVERITY_CRITICAL if session_open else SEVERITY_DEGRADED,
+            detail="required exit data unavailable or stale > 15 min",
+        ))
     if report.get("notifier_auth_failed") is True:
         conditions.append(condition("auth_failure:smtp", SEVERITY_CRITICAL))
     if signals["other_failure"] or (
@@ -965,6 +1025,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     notifier_auth_failed = False
     stale: dict[str, Any] | None = None
     session_open: bool | None = None
+    worker_exit_data_unavailable = False
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -999,6 +1060,9 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
             checks["worker_execution_health"] = checks["worker_heartbeat"] and not failures
             worker_failure_count = len(failures)
             worker_failures = [_worker_failure_summary(value) for value in failures[-8:]]
+            if reports and _exit_data_unavailable(reports[-1]):
+                worker_exit_data_unavailable = _exit_data_unavailable_sustained(
+                    CONTAINERS[role], at)
             if reports:
                 stale = _sanitized_stale_data(reports[-1])
                 reasons = reports[-1].get("reason_codes")
@@ -1035,6 +1099,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "worker_failure_report_count": worker_failure_count,
         "notifier_auth_failed": notifier_auth_failed,
         "session_open": session_open,
+        "worker_exit_data_unavailable": worker_exit_data_unavailable,
         "stale_data": stale,
         # Kept for the per-role deploy tooling's acceptance check.
         "worker_execution_status": (

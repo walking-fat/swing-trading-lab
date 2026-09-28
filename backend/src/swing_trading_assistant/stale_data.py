@@ -21,6 +21,9 @@ from zoneinfo import ZoneInfo
 
 QUOTE_MAX_AGE = timedelta(seconds=5)
 TRADE_MAX_AGE = timedelta(seconds=5)
+# Entry and exit share one bound: a quote-derived reference price needs a
+# spread <= 0.25% of the midpoint.
+QUOTE_REFERENCE_MAX_SPREAD = Decimal("0.0025")
 SKIPPED_STALE_DATA = "SKIPPED_STALE_DATA"
 STALE_KINDS = frozenset({"ENTRY", "EXIT"})
 STALE_REASONS = frozenset({
@@ -61,6 +64,11 @@ def trade_is_fresh(*, last_trade: object, trade_at: object, now: datetime) -> bo
 
 def quote_midpoint(bid: Decimal, ask: Decimal) -> Decimal:
     return (bid + ask) / Decimal(2)
+
+
+def quote_spread_ok(bid: Decimal, ask: Decimal) -> bool:
+    """Executable-quality spread required before a midpoint may stand in for a trade."""
+    return (ask - bid) / quote_midpoint(bid, ask) <= QUOTE_REFERENCE_MAX_SPREAD
 
 
 @dataclass

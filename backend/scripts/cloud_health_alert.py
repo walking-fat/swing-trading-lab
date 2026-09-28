@@ -93,6 +93,8 @@ ROOT_CAUSE_TEXT = {
     "reconciliation_mismatch": "broker reconciliation mismatch for more than 10 minutes",
     "required_exit_blocked": "required exit blocked for more than 15 minutes in session",
     "auth_failure": "broker/provider authentication failure",
+    "quarantine": "quarantined intent/exit or exit discrepancy (safety incident)",
+    "exit_data_unavailable": "required exit data unavailable for more than 15 minutes in session",
     "healthcheck_runtime": "host health check itself failing for more than 10 minutes",
 }
 

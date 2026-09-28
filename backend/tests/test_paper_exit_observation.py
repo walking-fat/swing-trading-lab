@@ -1607,3 +1607,91 @@ def test_expired_slow_cache_cannot_mask_missing_or_malformed_refresh(
     events.daily_results = results
     assert source.facts_for_exit(plan=plan, exit=exit, now=received_at) is None
     assert broker.calendar_calls == 2
+
+
+def _sparse_exit_snapshot(bid: str, ask: str):
+    from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
+
+    return AlpacaExitSnapshot(
+        "AAPL", "iex", Decimal(bid), Decimal(ask), Decimal("48.00"),
+        NOW - timedelta(seconds=1), NOW - timedelta(minutes=10), (), (),
+    )
+
+
+def test_nb1_wide_spread_midpoint_never_prices_first_target() -> None:
+    """A stale trade plus a wide quote (> 0.25% of mid) may not trade at the midpoint."""
+    target = Decimal("50.80")
+    wide = observation_module._quote_priced(_sparse_exit_snapshot("49.00", "53.00"), NOW)
+    # Midpoint 51.00 would clear the target; the executable bid does not.
+    assert wide.last_trade == Decimal("49.00") < target
+    assert wide.trade_at == wide.quote_at
+    assert observation_module._exit_trade_is_current(wide, NOW)
+    assert observation_module._exit_quote_is_current(wide, "AAPL", NOW)
+
+    tight = observation_module._quote_priced(_sparse_exit_snapshot("50.90", "51.00"), NOW)
+    assert tight.last_trade == Decimal("50.95") >= target
+    assert tight.trade_at == tight.quote_at
+
+
+def test_nb1_wide_spread_blocks_first_reduction_but_tight_spread_fires() -> None:
+    from swing_trading_assistant.brokers import client_order_id_for
+    from swing_trading_assistant.execution import (
+        EntryFillFact,
+        EntryIntentStatus,
+        PaperExitCommandKind,
+        apply_exit_observation,
+    )
+    from swing_trading_assistant.execution.paper_exit import ExitObservation
+
+    plan = _plan()
+    fills = (EntryFillFact("fill-1", 4, Decimal("100"), NOW - timedelta(hours=20)),)
+
+    def observe(last_trade: Decimal, at: datetime) -> ExitObservation:
+        return ExitObservation(
+            setup_key=plan.setup_key, plan_decision_hash=plan.decision_hash, symbol=plan.symbol,
+            observed_at=at, broker_observed_at=at - timedelta(seconds=1),
+            broker_snapshot_complete=True, event_snapshot_current=True,
+            market_snapshot_current=True, regular_session_open=True,
+            entry_client_order_id=client_order_id_for(f"paper-entry:{plan.decision_hash}"),
+            entry_intent_status=EntryIntentStatus.FILLED, entry_fills=fills,
+            broker_position_quantity=4, broker_available_long_quantity=0,
+            aggregate_open_sell_quantity=4, confirmed_protective_quantity=4,
+            confirmed_stop=Decimal("94"), protective_triggered_or_filled=False,
+            emergency_exit_required=False, mandatory_event_exit_due=False, holding_day=1,
+            last_trade=last_trade, last_trade_at=at - timedelta(seconds=1),
+            highest_complete_close=Decimal("100"),
+            highest_complete_close_at=at - timedelta(hours=18),
+            first_reduction_filled_quantity=0, first_reduction_client_order_id=None,
+            first_reduction_order_terminal=False, runner_stop_client_order_id=None,
+            runner_stop_order_terminal=False, full_exit_client_order_id=None,
+            full_exit_order_terminal=False,
+        )
+
+    frozen = apply_exit_observation(new_paper_exit(plan), plan, observe(Decimal("100"), NOW))
+    assert frozen.exit.phase is PaperExitPhase.INITIAL_PROTECTION
+    target = frozen.exit.first_target
+    assert target is not None
+    later = NOW + timedelta(seconds=2)
+
+    def priced(bid: Decimal, ask: Decimal) -> Decimal:
+        from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
+
+        snap = observation_module._quote_priced(AlpacaExitSnapshot(
+            "AAPL", "iex", bid, ask, Decimal("100"), later - timedelta(seconds=1),
+            later - timedelta(minutes=10), (), (),
+        ), later)
+        assert snap.last_trade is not None
+        return snap.last_trade
+
+    wide = apply_exit_observation(
+        frozen.exit, plan,
+        observe(priced(target - Decimal("1.80"), target + Decimal("2.20")), later),
+    )
+    assert wide.commands == ()
+    assert wide.exit.phase is PaperExitPhase.INITIAL_PROTECTION
+
+    tight = apply_exit_observation(
+        frozen.exit, plan,
+        observe(priced(target + Decimal("0.05"), target + Decimal("0.15")), later),
+    )
+    assert tight.commands[0].kind is PaperExitCommandKind.FIRST_REDUCTION
