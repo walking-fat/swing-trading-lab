@@ -367,7 +367,8 @@ def _promote(
                         lambda session, now: ())
     governor = PostgresPaperStrategyGovernor(factory, shadow_repository=_Source())
 
-    # 5. auto-promotion (no owner approval).
+    # 5. auto-promotion (no owner approval). T12: promotion needs drawdown evidence.
+    _observe_equity(connection, portfolio_id, "100000", cutoff)
     promoted_at = cutoff + timedelta(minutes=5)
     promoted = governor.reconcile(now=promoted_at)
     assert promoted.action == "PROMOTED", promoted.reason_codes

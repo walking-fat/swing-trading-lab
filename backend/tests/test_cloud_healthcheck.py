@@ -285,7 +285,8 @@ def test_future_or_replayed_old_proof_cannot_make_host_warning(monkeypatch, obse
     cycle["protected_exit_assessment"].update(observed_at=observed, valid_until=deadline)
     report = _collect_worker_reports(monkeypatch, [cycle])
     assert report["status"] == "degraded"
-    assert report["warnings"] == ["worker_execution"]
+    # T12: sustained exit-data loss is surfaced whatever the cause (closed session: degraded).
+    assert report["warnings"] == ["exit_data_unavailable_closed", "worker_execution"]
 
 
 def test_diagnostic_wire_tokens_match_application():
@@ -845,3 +846,44 @@ def test_nb2_single_or_recovering_exit_skip_is_not_sustained(monkeypatch):
     assert report["worker_exit_data_unavailable"] is False
     assert report["status"] == "healthy"
     assert any(until is not None for _, until in calls)
+
+
+@pytest.mark.parametrize("cycle", [
+    # T12: a non-stale loss of exit facts counts too.
+    {"status": "BLOCKED", "reason_codes": ["EXIT_FACTS_UNAVAILABLE"]},
+    {"status": "BLOCKED", "reason_codes": ["PROTECTED_DATA_LIMITED"]},
+    {"status": "FAILED_CLOSED", "reason_codes": ["EXIT_FACTS_INCOMPLETE_OR_STALE"]},
+    {"status": "BLOCKED", "reason_codes": ["EXISTING_EXIT_REQUIRES_ATTENTION",
+                                           "PROTECTED_DATA_LIMITED", "SKIPPED_STALE_DATA"]},
+])
+def test_t12_any_exit_data_loss_counts_whatever_the_cause(cycle):
+    assert cloud_healthcheck._exit_data_unavailable(cycle)
+
+
+@pytest.mark.parametrize("reasons", [
+    ["NO_TRIGGERED_PLAN"], ["NO_TRIGGERED_PLAN", "SKIPPED_STALE_DATA"],
+    ["MARKET_SESSION_CLOSED"], [],
+])
+def test_t12_cycles_without_exit_data_codes_do_not_count(reasons):
+    assert not cloud_healthcheck._exit_data_unavailable({"status": "BLOCKED",
+                                                         "reason_codes": reasons})
+    assert not cloud_healthcheck._exit_data_unavailable({"status": "BLOCKED"})
+
+
+def test_t12_mixed_stale_and_non_stale_exit_loss_is_sustained(monkeypatch):
+    stale = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": ["EXIT_FACTS_UNAVAILABLE", "SKIPPED_STALE_DATA"]}
+    other = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": ["EXIT_FACTS_UNAVAILABLE"]}
+
+    def recent(name, *, since="2m", diagnostics=None, until=None):
+        if name != cloud_healthcheck.CONTAINERS["worker"]:
+            return (_IDLE_ROLE,)
+        return (other,) if until is not None else (other, stale, other, stale)
+
+    _collect_worker_reports(monkeypatch, [stale])
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", recent)
+    report = cloud_healthcheck.collect_health(now=_IN_SESSION)
+    assert report["worker_exit_data_unavailable"] is True
+    assert "exit_data_unavailable" in {c["key"] for c in report["conditions"]
+                                       if c["severity"] == "critical"}

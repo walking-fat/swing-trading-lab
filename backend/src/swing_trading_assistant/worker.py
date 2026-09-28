@@ -438,7 +438,11 @@ class PaperExitClosedSessionFacts:
 
 @dataclass(frozen=True, slots=True)
 class ProtectedExitAssessmentReport:
-    """Validated ADR0027 facts as of an observation, never standing permission."""
+    """Validated ADR0027 facts as of an observation, never standing permission.
+
+    Dormant since T2 (quote-midpoint pricing); kept on purpose, see the ADR0027
+    T12 addendum before removing it.
+    """
 
     observed_at: str
     valid_until: str

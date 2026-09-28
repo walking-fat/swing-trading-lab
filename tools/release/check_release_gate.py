@@ -5,6 +5,7 @@ Usage: check_release_gate.py <manifest.json> [review.json ...]
 T0 needs 0 reviews, T1 1, T2 2 distinct reviewers. Each review is JSON:
   {"verdict": "GO", "revision": <40-hex>, "manifest_sha256": <64-hex>,
    "reviewer_agent_id": "...", "evidence": ["..."], "blocking_findings": []}
+A short "revision" (>= 7 hex) is accepted when it uniquely resolves to the frozen one.
 A review of the manifest named in the current manifest's "delta_from" still counts,
 provided at least one GO review covers the current manifest (delta re-review).
 Also verifies the frozen revision is an ancestor of HEAD and every released file is
@@ -45,6 +46,21 @@ def read_json(raw) -> dict:
 
 def is_hex(value, length: int) -> bool:
     return isinstance(value, str) and len(value) == length and set(value) <= HEX
+
+
+def same_revision(value, revision: str, verify_repo: bool) -> bool:
+    """Full match, or a unique short sha (>= 7 hex) of the frozen revision."""
+    if value == revision:
+        return True
+    if not (isinstance(value, str) and 7 <= len(value) < 40 and set(value) <= HEX
+            and revision.startswith(value)):
+        return False
+    if not verify_repo:
+        return True
+    try:  # git refuses an ambiguous prefix
+        return git("rev-parse", "--verify", "--quiet", value + "^{commit}").strip() == revision
+    except subprocess.CalledProcessError:
+        return False
 
 
 def check(manifest_path: Path, review_paths: list[Path], verify_repo: bool = True) -> dict:
@@ -89,9 +105,10 @@ def check(manifest_path: Path, review_paths: list[Path], verify_repo: bool = Tru
         if review.get("blocking_findings") != []:
             raise ValueError(f"{path.name}: unresolved blocking findings")
         covered = review.get("manifest_sha256")
-        if covered == digest and review.get("revision") == revision:
+        if covered == digest and same_revision(review.get("revision"), revision, verify_repo):
             current += 1
-        elif delta_sha and covered == delta_sha and review.get("revision") == delta.get("revision"):
+        elif delta_sha and covered == delta_sha and same_revision(
+                review.get("revision"), delta.get("revision") or "", verify_repo):
             pass  # earlier full review, carried by delta re-review
         else:
             raise ValueError(f"{path.name}: review does not cover this manifest")

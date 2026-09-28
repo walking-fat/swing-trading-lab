@@ -77,9 +77,9 @@ DEFAULTS: Mapping[str, str] = MappingProxyType({
 })
 # Safety sources may never be silenced entirely.
 NEVER_OFF = frozenset({INTENT_SAFETY, EXIT_SAFETY, HEALTH_INCIDENT})
-# Quarantined/UNKNOWN intents and exit discrepancies are safety incidents
-# (authority.md rule 6): IMMEDIATE only, never deferred into a digest.
-IMMEDIATE_ONLY = frozenset({INTENT_SAFETY, EXIT_SAFETY})
+# Quarantined/UNKNOWN intents, exit discrepancies (authority.md rule 6) and
+# critical host health incidents: IMMEDIATE only, never deferred into a digest.
+IMMEDIATE_ONLY = frozenset({INTENT_SAFETY, EXIT_SAFETY, HEALTH_INCIDENT})
 # The digest itself cannot be deferred into a digest.
 NO_DIGEST = frozenset({WEEKLY_DIGEST, MONTHLY_SCORECARD})
 

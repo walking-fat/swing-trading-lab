@@ -747,9 +747,9 @@ STALE_CONSEQUENCE_REASONS = frozenset({
     "PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE", "CLOSED_SESSION_FACTS_INVALID",
     "PROTECTED_EXIT_DEGRADATION_INVALID", "PROTECTED_EXIT_DEGRADATION_EXPIRED",
 })
-# The exit-side members: a stale-data skip that carries one of these means a
-# position's required exit facts were unavailable that cycle. One skip is not
-# health, but a sustained run is (``exit_data_unavailable``).
+# The exit-side members: any cycle that carries one of these (stale-tagged or
+# not) means a position's required exit facts were unavailable that cycle. One
+# cycle is not health, but a sustained run is (``exit_data_unavailable``).
 EXIT_DATA_REASONS = STALE_CONSEQUENCE_REASONS - {"SKIPPED_STALE_DATA"}
 BENIGN_WORKER_REASONS = frozenset({
     "MARKET_SESSION_CLOSED", "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN",
@@ -876,15 +876,17 @@ def _stale_skip_only(report: Mapping[str, Any]) -> bool:
 
 
 def _exit_data_unavailable(report: Mapping[str, Any]) -> bool:
-    """A stale-data skip that also lacked a position's required exit facts."""
+    """A cycle that lacked a position's required exit facts, whatever the cause.
+
+    Stale-tagged or not, failed-closed or not: a non-stale loss of exit facts
+    must count toward the page too, and must not reset the sustain window.
+    """
     reasons = report.get("reason_codes")
-    return _stale_skip_only(report) and isinstance(reasons, list) and bool(
-        set(reasons) & EXIT_DATA_REASONS
-    )
+    return isinstance(reasons, list) and bool(set(reasons) & EXIT_DATA_REASONS)
 
 
 def _exit_data_unavailable_sustained(name: str, at: datetime) -> bool:
-    """Every worker cycle for > 15 min lacked required exit data behind a stale skip.
+    """Every worker cycle for > 15 min lacked required exit data.
 
     One skip stays out of health (owner decision 2). Persistence is proven from
     the worker's own cycle log: the whole sustain window plus a cycle before it.

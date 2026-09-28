@@ -36,6 +36,7 @@ from swing_trading_assistant.paper_universe import (
     paper_research_universe_snapshot,
 )
 from swing_trading_assistant.persistence.champion import PostgresChampionRepository
+from swing_trading_assistant.persistence.paper_execution import PostgresPaperExecutionRepository
 from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJournal
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
@@ -1079,6 +1080,20 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
             },
         )
         monkeypatch.setattr(strategy_promotion, "_switch_safety_reasons", lambda session, now: ())
+        # T12: promotion and rollback need drawdown evidence (a complete account read).
+        portfolio_id = PostgresPaperExecutionRepository(factory).ensure_champion_portfolio(
+            created_at=now - timedelta(days=1)
+        )
+        connection.execute(
+            text(
+                "INSERT INTO paper_account_observations (id, portfolio_id, broker, is_complete, "
+                "cash, equity, non_marginable_buying_power, trading_blocked, account_blocked, "
+                "trade_suspended_by_user, broker_observed_at, ingested_at, content_hash) "
+                "VALUES (:id, :portfolio, 'ALPACA_PAPER', true, 100000, 100000, 100000, "
+                "false, false, false, :at, :at, :hash)"
+            ),
+            {"id": uuid.uuid4(), "portfolio": portfolio_id, "at": now, "hash": "e" * 64},
+        )
         governor = PostgresPaperStrategyGovernor(factory)
         newer_verdict = connection.begin_nested()
         connection.execute(

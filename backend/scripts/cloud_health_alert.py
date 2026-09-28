@@ -12,11 +12,11 @@ T2 policy (docs/18, owner decisions 2/3, 2026-09-27):
 * Stale-data skip counters reported by the worker are rolled into the same log
   once per trading day for the 2-week review of decision 2.
 
-T3 (owner decision 3): the P1 email obeys ``NOTIFICATION_POLICY_HEALTH_INCIDENT``
-from the shared ``.env.notification`` (IMMEDIATE default; DIGEST/OFF record the
-incident for the weekly digest without email). After each append the incident
-log is mirrored, world-readable, to ``digest-share/`` so the unprivileged
-notifier container can read it via a read-only bind mount.
+The P1 email for a critical incident is always sent: HEALTH_INCIDENT is an
+IMMEDIATE-only safety source (T12), so ``NOTIFICATION_POLICY_HEALTH_INCIDENT``
+can no longer defer it to the digest or turn it off. After each append the
+incident log is mirrored, world-readable, to ``digest-share/`` so the
+unprivileged notifier container can read it via a read-only bind mount.
 
 The systemd service runs this module as root so it can read the root-owned SMTP
 configuration even when PostgreSQL or the application notifier is unavailable.
@@ -60,7 +60,6 @@ DEFAULT_STATE_FILE = Path("/var/lib/swing-trading-assistant/health-alert-state.j
 DEFAULT_EVENT_FILE = Path("/var/lib/swing-trading-assistant/health-alert-events.jsonl")
 INCIDENT_LOG_NAME = "health-incidents.jsonl"
 DIGEST_SHARE_DIR = "digest-share"
-HEALTH_POLICY_KEY = "NOTIFICATION_POLICY_HEALTH_INCIDENT"
 DEADMAN_URL_KEY = "DEADMAN_PING_URL"
 DEADMAN_INTERVAL = timedelta(hours=1)
 DEADMAN_TIMEOUT_SECONDS = 5
@@ -375,19 +374,6 @@ def _optional_timestamp(value: str | None) -> datetime | None:
 
 
 
-def read_health_policy(path: Path) -> str:
-    """Delivery mode for health incidents; unreadable/invalid config fails toward email."""
-    try:
-        lines = path.read_text().splitlines()
-    except OSError:
-        return "IMMEDIATE"
-    for raw_line in lines:
-        name, separator, value = raw_line.strip().partition("=")
-        if separator and name == HEALTH_POLICY_KEY:
-            mode = value.strip().upper()
-            return mode if mode in {"IMMEDIATE", "DIGEST", "OFF"} else "IMMEDIATE"
-    return "IMMEDIATE"
-
 
 def read_env_value(path: Path, name: str) -> str | None:
     """One optional value: process environment first, then the notification env file."""
@@ -671,13 +657,6 @@ def run(
         action = "NONE"
         decision = build_decision(report, current, page, now=observed_at)
         retry_at = _optional_timestamp(previous.delivery_retry_after)
-        if decision is not None and read_health_policy(env_file) != "IMMEDIATE":
-            # Recorded in the incident log for the weekly digest; never emailed.
-            current = replace(current, conditions={
-                key: replace(value, notified=True) if key in decision.incident_keys else value
-                for key, value in current.conditions.items()
-            })
-            decision, action = None, "POLICY_DIGEST"
         if decision is not None and retry_at is not None and observed_at < retry_at:
             decision, action = None, "DEFERRED"
         if decision is not None:
