@@ -1,0 +1,38 @@
+{
+  "broker_observed_at": "2026-09-28T00:49:31.105447+00:00",
+  "broker_sha256": "2667b4ba6aee2ae3fcd34984bd9153b5e7ce0d2ca08088a608169e937db74d7b",
+  "cleanup_ok": true,
+  "elapsed_seconds": 24.035066289128736,
+  "exit_status": 0,
+  "proof": {
+    "checkpoint_anchor_age_seconds": 252.497182,
+    "checkpoint_clear": true,
+    "emergency": false,
+    "fresh_terminal_order_match": true,
+    "pending_commands_or_dispatches": false,
+    "positions": 11,
+    "status": "PASS"
+  },
+  "proof_sha256": "c5f4c7d23f9fce6c50d978c5f24d9a6263c6c3bdc365eed508c027c777d8762e",
+  "ready_seconds": 3.263932914007455,
+  "sent_at": "2026-09-28T00:49:35.871790+00:00",
+  "stage": "paired-restore-proof",
+  "started_at": "2026-09-28T00:49:22.068571+00:00",
+  "status": "PASS",
+  "stderr": {
+    "bytes": 0,
+    "codes": [],
+    "content": "[REDACTED]",
+    "exception_types": [],
+    "frames": [],
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "stdout": {
+    "bytes": 204,
+    "codes": [],
+    "content": "[REDACTED]",
+    "exception_types": [],
+    "frames": [],
+    "sha256": "1c5e47f08ddca82c52d4f75aeb575e011a825a7b4ebae4c3418f78d0216292da"
+  }
+}

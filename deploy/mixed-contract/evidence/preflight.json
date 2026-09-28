@@ -1,0 +1,173 @@
+{
+  "backup": {
+    "aged_anchor_recovery_proof": {
+      "checkpoint_anchor_age_seconds": 252.497182,
+      "checkpoint_clear": true,
+      "emergency": false,
+      "fresh_terminal_order_match": true,
+      "pending_commands_or_dispatches": false,
+      "positions": 11,
+      "status": "PASS"
+    },
+    "backup": "swing-20260928T004603Z.dump",
+    "bytes": 121304954,
+    "expired_removed": 0,
+    "isolated_restore": "PASS",
+    "migration_rehearsal": "PASS",
+    "readiness_after": {
+      "advisor": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "api": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "governor": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "notifier": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "planner": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "ui": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "worker": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      }
+    },
+    "readiness_before": {
+      "advisor": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "api": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "governor": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "notifier": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "planner": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "ui": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      },
+      "worker": {
+        "base_image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        },
+        "image": {
+          "revision": "0036_owner_opportunities",
+          "status": "ready"
+        }
+      }
+    },
+    "sha256": "71cbb86cbf053638778f13a4157899964cc6dfa475b214eca5b80d6e6a655714",
+    "status": "complete",
+    "ui_read_models": "{\"resource\": \"database\", \"revision\": \"0036_owner_opportunities\", \"read_only\": true, \"mark_columns\": [\"current_price\", \"market_value\"]}\n{\"resource\": \"positions\", \"availability\": \"AVAILABLE\", \"freshness\": \"STALE\", \"observed_at\": \"2026-09-28T00:45:23.377168Z\", \"reconciliation\": \"CLEAR\", \"total\": 11, \"attention_total\": 11, \"reason_codes\": [\"CHECKPOINT_STALE\"], \"execution_authority\": false}\n{\"resource\": \"opportunities\", \"availability\": \"AVAILABLE\", \"freshness\": \"UNKNOWN\", \"reason_codes\": [\"CURRENT_PRICE_NOT_CHECKED\"], \"signal_session\": \"2026-09-25\", \"total\": 3, \"execution_authority\": false}\n{\"resource\": \"reports\", \"availability\": \"AVAILABLE\", \"freshness\": \"NOT_APPLICABLE\", \"execution_authority\": false, \"visible_sessions\": 17, \"latest_session\": \"2026-09-25\", \"has_next_page\": false}\n{\"resource\": \"strategy\", \"availability\": \"AVAILABLE\", \"version\": \"research-shallow-pullback-v1\", \"action\": \"EXPERIMENTAL\", \"reason_codes\": [\"OWNER_AUTHORIZED_UNPROVEN_PAPER_RESEARCH\"], \"assessment_status\": \"INSUFFICIENT\", \"assessment_as_of\": \"2026-09-24T19:46:44.428268Z\", \"execution_authority\": false}\n{\"resource\": \"system\", \"availability\": \"AVAILABLE\", \"alert_total\": 0, \"execution_authority\": false, \"sources\": [{\"source\": \"BROKER_CHECKPOINT\", \"observed_at\": \"2026-09-28T00:45:23.377168Z\", \"process_health\": \"UNKNOWN\"}, {\"source\": \"SAVED_REPORT\", \"observed_at\": \"2026-09-25T21:04:19.902118Z\", \"process_health\": \"UNKNOWN\"}, {\"source\": \"STRATEGY_ASSESSMENT\", \"observed_at\": \"2026-09-24T19:46:44.428268Z\", \"process_health\": \"UNKNOWN\"}]}\n{\"resource\": \"funnel\", \"availability\": \"AVAILABLE\", \"session_date\": \"2026-09-25\", \"evaluated\": 100, \"qualified\": 3, \"saved_plan_symbols\": 3, \"entry_order_symbols\": 0, \"filled_symbols\": 0, \"reason_codes\": [\"CURRENT_PRICE_NOT_CHECKED\"], \"execution_authority\": false}"
+  },
+  "guard": {
+    "checkpoint_clear": true,
+    "emergency": false,
+    "pending_commands_or_dispatches": false,
+    "positions": 11,
+    "status": "PASS"
+  },
+  "status": "PASS"
+}

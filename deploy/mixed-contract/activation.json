@@ -1,0 +1,8 @@
+{
+  "approval_reference": "owner-conditional-hold-v1:mixed-contract-20260928",
+  "expected_base_version": "research-shallow-pullback-v1",
+  "expected_base_parameter_hash": "649af28042a4c96e8c69a7d7bc7c94bafe6f84a641917e7e0cb5b388ae97f67e",
+  "transition_contract": "paper-exit-policy-only-mixed-v1",
+  "existing_contracts": "PRESERVE_IMMUTABLE",
+  "application_name": "swing-i-activation-9cc0595f7bd0467bae41b1098c343775"
+}

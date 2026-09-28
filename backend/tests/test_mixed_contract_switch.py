@@ -179,3 +179,27 @@ def test_explicit_mode_preserves_plans_and_has_new_request_hash(monkeypatch):
     ][-1]
     assert activation.call_args.kwargs["retire_unsubmitted"] is False
     assert "paper-exit-policy-only-mixed-v1" in changed and original != changed
+
+
+@pytest.mark.parametrize("state", ["PARTIALLY_FILLED", "UNKNOWN", "SUBMITTING", "FILLED"])
+def test_real_unresolved_query_logic_never_exempts_unsafe_entry(state):
+    from swing_trading_assistant.strategy.switch_safety import unresolved_entries
+
+    session = MagicMock()
+    session.execute.return_value.first.return_value = None
+    session.execute.return_value.mappings.return_value.all.return_value = [
+        {"decision_hash": "p", "plan_state": "ACTIVE", "state": state}
+    ]
+    session.execute.return_value.scalar_one.return_value = False
+    result = unresolved_entries(
+        session,
+        checkpoint={"open_order_client_ids": ["stop"]},
+        protected_plan_hashes=frozenset({"p"}),
+    )
+    assert result is (state != "FILLED")
+    session.execute.return_value.first.return_value = ("pending-dispatch",)
+    assert unresolved_entries(
+        session,
+        checkpoint={"open_order_client_ids": ["stop"]},
+        protected_plan_hashes=frozenset({"p"}),
+    )
