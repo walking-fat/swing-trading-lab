@@ -1,6 +1,6 @@
 # ADR 0020: Non-executable broad-market discovery queue
 
-- Status: Accepted
+- Status: Superseded in part by ADR 0021 and ADR 0022
 - Date: 2026-09-03
 
 ## Context

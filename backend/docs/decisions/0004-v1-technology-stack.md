@@ -1,6 +1,9 @@
 # ADR 0004: V1 Technology Stack
 
-- Status: Accepted
+- Status: Superseded in part by [owner-decisions](../../../docs/owner-decisions.md) (UI removed 2026-09-28)
+
+> Note (2026-09-28): The Web/PWA/React UI parts no longer apply; FastAPI, PostgreSQL and Docker Compose still hold.
+
 - Date: 2026-08-13
 
 ## Context

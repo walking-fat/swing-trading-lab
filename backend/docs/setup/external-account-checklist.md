@@ -13,10 +13,13 @@ Version 1.x uses only:
 - Alpha Vantage for common-stock earnings-calendar evidence;
 - OpenAI for daily analysis and structured strategy hypotheses;
 - AWS Lightsail for the autonomous runtime;
-- Gmail SMTP for owner notifications.
+- Gmail SMTP for owner notifications;
+- healthchecks.io for the external dead-man heartbeat.
 
-Real holdings, Robinhood or another real broker, and real-account orders are
-2.0+ work. Do not create or connect them for 1.x.
+Robinhood follows `docs/owner-decisions.md` and the handoff board: the main account
+gets read-only monitoring only (T10, on hold; order tools blocked in code), and a
+separate Agentic account only after the T11 gates. Do not connect either until the
+owner starts that task.
 
 ## Provider setup
 
@@ -62,7 +65,13 @@ and [usage limits](https://platform.openai.com/settings/organization/limits).
 - Keep PostgreSQL and the review API bound to loopback, not the public internet.
 - Store the Gmail app password only in the notifier's mode-600 environment file.
 
-See `docs/setup/cloud-operations.md` for the current runtime and recovery rules.
+### healthchecks.io (dead-man heartbeat)
+
+- One check, period 1 h, grace 2 h, alerting the owner by email.
+- Store its ping URL as `DEADMAN_PING_URL` in the notifier's `.env.notification`;
+  the host health alert pings it hourly.
+
+See [cloud operations](cloud-operations.md) for the current runtime and recovery rules.
 
 ## Credential receipt record
 
@@ -76,3 +85,4 @@ This table records status only, never secret values.
 | OpenAI API | Configured and advisor-verified | 2026-09-04 |
 | AWS Lightsail | Deployed with health, backup, and alarm controls | 2026-09-04 |
 | Gmail SMTP | Configured and owner receipt verified | 2026-09-04 |
+| healthchecks.io | Dead-man heartbeat configured, first ping sent | 2026-09-28 |

@@ -24,6 +24,7 @@ backups/
 .coverage
 
 # Local tooling and operating system
+.claude/settings.local.json
 .DS_Store
 .idea/
 .vscode/

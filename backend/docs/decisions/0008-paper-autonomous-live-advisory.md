@@ -4,6 +4,8 @@
 
 Accepted
 
+> Note (2026-09-28): Roadmap in [owner-decisions](../../../docs/owner-decisions.md): main account read-only + manual (T10); autonomous Agentic only behind the T11 gates, which requires the new decision this ADR calls for.
+
 Supersedes the Live-execution portion of ADR 0002. Its autonomous Paper decision
 remains in force.
 

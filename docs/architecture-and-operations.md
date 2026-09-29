@@ -1,0 +1,100 @@
+# Architecture and operations (current)
+
+How the system runs today. Purpose, accounts and email policy: [owner-decisions](owner-decisions.md). Open work: [handoff board](handoff/README.md). Release history: [upgrade/HISTORY.md](upgrade/HISTORY.md). Standing rules: [tools/release/authority.md](../tools/release/authority.md). Host runbook details: [cloud operations](../backend/docs/setup/cloud-operations.md).
+
+## What it does
+The system runs an autonomous Alpaca **Paper** lab and emails the owner only what needs action. The pipeline is: discovery and a daily universe of up to 100 symbols, then Champion planning, Paper execution with broker GTC stops, fills and exits, structured attribution, AI hypotheses, deterministic replay/Shadow trials, and finally gated Paper promotion, rollback or freeze. The owner gets qualified BUY suggestions and exit advice for the real account and executes them by hand. There is no Live order path in code; Alpaca is pinned to the Paper endpoint. There is no UI (removed 2026-09-28, tag `archive/ui-dashboard-e546ae0`).
+
+Strategy research status: T9 concluded "hold QQQ" (see owner-decisions). The Paper sleeve is a data lab, not a proven edge.
+
+## Runtime
+There is one Lightsail Ubuntu 24.04 host (`us-west-2`), and the app lives in `/opt/swing-trading-assistant`. It runs as Compose project `swing-trading-assistant` with `compose.yaml` + `compose.cloud-paper.yaml`. All roles run from one image built from `backend/Dockerfile`.
+
+| Role | Does | Cadence | Credentials |
+|---|---|---|---|
+| `postgres` 16 | All market, plan, execution, audit, learning and notification evidence (append-only for audit) | — | loopback only, named volume |
+| `migrate` | `alembic upgrade head`, one-shot | per release | DB |
+| `api` | Read-only health and review endpoints (`/health/*`, `/advisor/latest`, `/review/*`) on 127.0.0.1:8000 | — | DB only |
+| `planner` | Market data, discovery/universe, Champion plans, history/benchmark backfill (out of hours); no submission | 30 s poll | market data |
+| `worker` | Alpaca Paper execution, exits, protection, reconciliation; orders only on quote age ≤ 5 s | 30 s poll | Alpaca Paper |
+| `advisor` | OpenAI analysis, weekly research cycle (≤ 3 hypotheses) | 5 min poll | OpenAI only |
+| `governor` | Trials, Shadow, Paper autopilot promotion/rollback/freeze | 15 min poll | DB only |
+| `notifier` | Sends IMMEDIATE outbox mail (strategy change, owner BUY/withdraw/exit advice, safety, monthly scorecard on the first trading day 08:00 PT) | 5 min poll | SMTP (`.env.notification`, mode 600) |
+
+Strategy and risk: [Champion strategy](../backend/docs/07-champion-v1-strategy.md) and [trading and risk policy](../backend/docs/02-trading-and-risk-policy.md). The key points:
+- Sizing is `champion-paper-research-15-v2` for new plans.
+- The exit policy is bound per plan at publish time: `fixed-10-v1` for legacy plans, `conditional-hold-v1` for new ones.
+- The autopilot envelope is in `strategy/paper_autopilot.py`.
+
+Execution invariants:
+- Intents commit before any broker call.
+- Ambiguous dispatch is resolved by lookup, never by blind retry.
+- Unknown orders or positions, missing protection and incomplete reconciliation fail closed.
+- Audit rows are never edited.
+
+The permanent regression list is the [safety scenario catalog](../backend/docs/10-paper-safety-scenario-catalog.md).
+
+## Health, alerts, backups
+- **`swing-healthcheck.timer`** runs every minute as root, outside Compose, via `python3 -m scripts.cloud_health_alert`.
+  - `cloud_healthcheck.classify` decides critical vs degraded. Critical covers:
+    - role liveness (heartbeat windows 10/10/10/15/30 min for worker/planner/notifier/advisor/governor)
+    - postgres
+    - API readiness
+    - unprotected position
+    - reconciliation mismatch over 10 min
+    - provider or SMTP auth failure
+    - required exit blocked, or exit data missing, for over 15 min in regular session (T12)
+  - Stale market data alone is not an incident; the worker skips the cycle and counts it.
+  - A critical incident needs 3 consecutive checks, then sends one `[swing] UNHEALTHY — <cause>` mail. There is no repeat, no degraded mail and no recovery mail.
+  - State lives in `/var/lib/swing-trading-assistant/` (`health-alert-state.json`, `health-incidents.jsonl`). Never reset it.
+- **Dead-man heartbeat:** the alert script pings healthchecks.io hourly (`DEADMAN_PING_URL` in `.env.notification`; 1 h period, 2 h grace). This covers the case where the host cannot send its own mail.
+- **`swing-backup.timer`** runs 08:30 UTC daily (`backend/scripts/cloud_backup.py`). It writes a validated `pg_dump` and keeps 8 days.
+  - The list check does not prove a restore works; see the drill below.
+  - Release backups go to `/opt/swing-trading-assistant/backups/<release>/`. The 3 newest `/opt/swing-trading-assistant.rollback-*` dirs are kept.
+  - Unused images and build cache older than 14 days are pruned after quiet releases.
+- **Outer layer:** Lightsail snapshots and the AWS `StatusCheckFailed` alarm.
+- **Read-only diagnosis** on the host: `python3 -B backend/scripts/operations_snapshot.py` and `python3 -B backend/scripts/cloud_healthcheck.py`. Do not run `cloud_health_alert.py` for diagnosis, because it sends mail and changes state.
+  - From the Mac: `python3 tools/release/capture_baseline.py --cache`.
+  - Compare the last due eligible session with durable completion. Weekends, holidays, no signal and insufficient samples are not a dead scheduler.
+
+## Release flow
+Use `.claude/skills/swing-release` and [authority](../tools/release/authority.md):
+1. classify (T0 docs / T1 non-trading / T2 trading path)
+2. test
+3. baseline
+4. freeze
+5. `review_brief.py --manifest`
+6. fresh reviewers (T1: 1, T2: 2 sequential)
+7. `check_release_gate.py`
+8. `stage_release.py` (offline image build, `:stage-<rev12>` tags)
+9. back up, then deploy affected roles only, outside US market hours
+10. update the per-role `/opt/swing-trading-assistant/.<role>-revision` markers
+11. `accept_window.py --minutes 5`
+12. tag `deployed/<date>-<task>` and record a one-line entry in HISTORY.md
+
+Host release guard and baseline collector: `deploy/contract-o/recovery-tools/`.
+
+## Restore drill (local, isolated)
+Take one completed host backup. Copy it read-only to a mode-700 local directory, verify its SHA256 against the host, and record the PostgreSQL image. Then restore it into a scratch container with **no network, no ports, no production credentials or volumes**:
+
+```sh
+docker run -d --name swing-restore-UNIQUE --network none --memory 768m --cpus 1 \
+  --mount type=tmpfs,destination=/var/lib/postgresql/data,tmpfs-size=2147483648 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_USER=swing -e POSTGRES_DB=swing \
+  sha256:RECORDED_LOCAL_PG16_IMAGE_ID
+docker exec swing-restore-UNIQUE pg_isready -U swing -d swing
+docker exec -i swing-restore-UNIQUE pg_restore -U swing -d swing \
+  --no-owner --no-privileges --exit-on-error < /PRIVATE/LOCAL/BACKUP.dump
+docker exec swing-restore-UNIQUE psql -X -U swing -d swing -At -v ON_ERROR_STOP=1 \
+  -c 'BEGIN READ ONLY; SELECT version_num FROM alembic_version; SELECT count(*) FROM paper_fill_observations; COMMIT;'
+```
+
+Record the exit code, duration, schema and counts, then remove only that container. Never start worker, governor, advisor or notifier on restored data.
+
+The last successful drill was 2026-09-27, on the 2026-09-26 dump. Repeat it after schema or backup-format changes and before a high-risk migration. A dump restore does not verify snapshot recovery, credentials, mail or broker reconciliation.
+
+## Documentation rules
+- Current docs hold current rules and state. Superseded material is deleted (git keeps it) and indexed in HISTORY.md.
+- Durable owner decisions go in owner-decisions.md. To-dos go in handoff notes. Design rationale goes in ADRs (`backend/docs/decisions/`), which owner-decisions may supersede.
+- DB trading/audit evidence is never deleted as doc cleanup. `backups/` (gitignored) holds local evidence.
+- Research access (prod DB read-only, 5-year bars, evaluator in Docker): [research-access.md](research-access.md).

@@ -1,6 +1,9 @@
 # ADR 0007: Champion V1 Uses One Deterministic Trend-Pullback Strategy
 
 - Status: Accepted
+
+> Note (2026-09-28): Current release is 1.3.0 (`strategy/champion_v1/identity.py`). Exits are named per-plan policies (`strategy/exit_policy.py`): `fixed-10-v1` (legacy plans), `conditional-hold-v1` (new plans, hard max 15 sessions); `trailing-dead-money-v1` is design-only.
+
 - Date: 2026-08-18
 
 ## Context

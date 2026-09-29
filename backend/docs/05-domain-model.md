@@ -1,6 +1,6 @@
 # Domain Model
 
-> Current authority boundary: under [ADR 0008](decisions/0008-paper-autonomous-live-advisory.md), autonomous execution is limited to Alpaca Paper. Every real-account buy, sell, and hold action remains manual. Any older Live execution or Canary material below is deferred design context, not an active V1 implementation requirement.
+> Accounts, purpose and authority: see [owner decisions](../../docs/owner-decisions.md) (single source).
 
 This document defines conceptual entities and invariants. Physical PostgreSQL
 tables and migrations will be specified in the low-level design.
@@ -33,7 +33,9 @@ tables and migrations will be specified in the low-level design.
 
 ## 2. Portfolio identities
 
-- `LIVE`: dedicated Robinhood Agentic Cash portfolio
+- `LIVE`: real-account identity. The main Robinhood account is read-only
+  (T10, not built) with manual execution forever; the Robinhood Agentic account
+  (a small fixed amount) is autonomous only after the T11 gates hold.
 - `CHAMPION_PAPER`: formal Alpaca Paper Twin of Live-compatible strategy
 - `BROAD_MARKET_CHALLENGER`: cross-sector Paper experiment
 - `BIOTECH_EVENT_LAB`: Paper-only catalyst experiment
@@ -79,10 +81,13 @@ than overwriting history.
 
 ## 5. Required invariants
 
+Invariants 2–3 apply to future Agentic execution (per T11); today no code path
+submits a real-account order.
+
 1. Every external order side effect has a stable idempotency key.
-2. A Live entry Order Intent cannot reach submission without a valid, unexpired
-   Approval for the same Trade Plan revision.
-3. Revalidation must occur after approval and immediately before Live submit.
+2. A future Agentic entry Order Intent cannot reach submission without a valid,
+   unexpired Approval for the same Trade Plan revision.
+3. Revalidation must occur after approval and immediately before Agentic submit.
 4. Filled quantity, not submitted quantity, determines actual position risk.
 5. A protective order is considered active only after broker confirmation.
 6. No order can reserve more cash than the portfolio has available under its

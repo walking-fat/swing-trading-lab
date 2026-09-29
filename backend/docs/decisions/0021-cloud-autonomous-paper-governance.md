@@ -1,6 +1,6 @@
 # ADR 0021: Cloud-autonomous Paper strategy governance
 
-- Status: Accepted
+- Status: Superseded in part by ADR 0025
 - Date: 2026-09-03
 - Supersedes: the human-approval requirement for Paper Champion promotion in
   ADR 0003 and ADR 0020

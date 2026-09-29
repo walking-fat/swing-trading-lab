@@ -11,7 +11,7 @@ The production path is `/opt/swing-trading-assistant` on the Ubuntu Lightsail
 host. The required Compose invocation is always:
 
 ```bash
-docker compose -f compose.yaml -f compose.cloud-paper.yaml ps
+docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml ps
 ```
 
 Never start the base file alone as the production runtime. The cloud override
@@ -38,11 +38,11 @@ Live execution must remain false in every role.
 
 ```bash
 cd /opt/swing-trading-assistant
-docker compose -f compose.yaml -f compose.cloud-paper.yaml ps
-docker compose -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 planner
-docker compose -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 worker
-docker compose -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 advisor
-docker compose -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 notifier
+docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml ps
+docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 planner
+docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 worker
+docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 advisor
+docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 notifier
 sudo journalctl -u swing-healthcheck.service -n 20 --no-pager
 sudo journalctl -u swing-backup.service -n 20 --no-pager
 ```
@@ -72,7 +72,8 @@ conditional research never verifies the current price or real-account suitabilit
 ADR 0026 authorized only `research-shallow-pullback-v1` (minimum depth 3%→2%).
 This one-off switch was completed on September 8. Its script
 (`scripts/activate_paper_research.py`) was removed in T4 (2026-09-28); see git
-history. Strategy changes now go through the governor's Paper autopilot (docs/18 T5).
+history. Strategy changes now go through the governor's Paper autopilot
+([trading and risk policy](../02-trading-and-risk-policy.md)).
 
 Schema 0030 (like 0029) is forward-only. After a migration failure or a post-migration code
 failure, stop affected application roles and preserve evidence/backup assets;
@@ -80,41 +81,21 @@ older images, including the retained 0029 runtime, cannot satisfy the 0030 exact
 readiness check. Do not restore an
 old dump over newer trading records as an automatic rollback.
 
-## Release packaging
+## Releases
 
-When packaging from macOS, suppress Apple metadata and rely on `.dockerignore`
-to exclude any residual `._*` files. The release archive must never include any
-`.env*` file, `.git`, local databases or dumps, backups, caches, or virtual
-environments. Inspect the archive for AppleDouble names before upload:
+Releases follow `.claude/skills/swing-release/SKILL.md` and
+[tools/release/authority.md](../../../tools/release/authority.md):
+`stage_release.py` builds the tree tarball and the offline `:stage-<rev12>` image
+(no `.env*`, `.git`, dumps, backups or caches), then affected roles are recreated with
+`docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml up -d --no-deps <role>`,
+each role's `/opt/swing-trading-assistant/.<role>-revision` marker is updated and
+`tools/release/accept_window.py --minutes 5` must pass. Preserve the mode-600 cloud
+`.env` and `.env.notification`; never put them in a release archive or build context.
+When syncing the tree, exclude `/.env.example` (it changes the baseline env hash).
 
-```bash
-COPYFILE_DISABLE=1 tar --no-xattrs \
-  --exclude=.git --exclude='.env*' --exclude=.venv \
-  --exclude=__pycache__ --exclude=.pytest_cache --exclude=.mypy_cache \
-  --exclude=.ruff_cache --exclude=postgres-data --exclude=data \
-  --exclude=backups --exclude='*.dump' \
-  -czf /tmp/swing-trading-assistant-release.tgz .
-tar -tzf /tmp/swing-trading-assistant-release.tgz | rg '(^|/)\._'
-```
-
-The final inspection should have no output. Preserve the existing mode-600
-cloud `.env` and `.env.notification`; do not place either file in a release
-archive or Docker build context.
-
-Uploaded archives and one-off deployment scripts in `/tmp` are disposable after
-the matching tracked checkpoint is deployed, the post-deployment health check
-passes, and a validated database backup is retained. They are not rollback
-state. Do not remove the active application directory, `.env` files, database
-volume, health-alert state/events, or retained backups as part of this cleanup.
-
-Prefer uploading a deployment script and executing it as a host file instead of
-streaming it over SSH standard input. If a script is streamed, every one-shot
-Compose command must disable the pseudo-terminal and explicitly detach its
-standard input. Run migrations as
-`docker compose ... run --rm -T migrate </dev/null`. `-T` alone is insufficient
-with current Docker Compose: the migration container can still consume the
-unread remainder of a streamed script, leaving a valid migration with the old
-application containers still running.
+If a one-shot Compose command runs from a streamed script, detach its stdin:
+`docker compose ... run --rm -T migrate </dev/null` (`-T` alone lets the container
+consume the rest of the script).
 
 ## Scheduling and recovery
 
@@ -124,10 +105,11 @@ application containers still running.
 - `swing-healthcheck.timer` checks the runtime every minute.
 - `swing-backup.timer` creates a validated database dump at 08:30 UTC daily.
 - Lightsail automatic snapshots are scheduled around 09:00 UTC.
-- External Codex review is optional and has no standing scheduled runtime
-  responsibility. The Lightsail processes, systemd watchdog, native AWS alarm,
-  durable email notifier, and backup timer operate independently of any local
-  task.
+- The healthcheck timer pings the healthchecks.io dead-man URL hourly
+  (`DEADMAN_PING_URL` in `.env.notification`; 1 h period, 2 h grace), so a host
+  that cannot send its own mail is still noticed.
+- The Lightsail processes, systemd watchdog, native AWS alarm, durable email
+  notifier, and backup timer operate independently of any local task.
 
 An unexpected position/order, incomplete reconciliation, missing protection,
 stale evidence, or failed authority check is a reason to stop new Paper entries.
@@ -136,8 +118,7 @@ Never repair a discrepancy by editing or deleting audit/journal rows.
 Broker observation must continue even when candidate execution context, portfolio
 commitment or known-order evidence is incomplete. The read-only fallback has no
 candidate and cannot authorize an entry; its checkpoint remains `MISMATCH` until
-authoritative journal/broker facts agree. Idle refresh is due after 60 seconds,
-within the private UI's unchanged 120-second freshness threshold.
+authoritative journal/broker facts agree. Idle refresh is due after 60 seconds.
 
 Initial protection belongs to entry recovery before exit ownership freezes fills.
 The September 10 repair recognizes only the exact pristine historical
@@ -146,11 +127,12 @@ complete broker facts confirm the normal entry workflow's full planned stop, it
 may append a command-free `INITIAL_PROTECTION` event. This is not a general
 unquarantine procedure; all other quarantine evidence remains blocked.
 
-An IEX quote can be fresh while its last trade is older than the exit policy's
-five-second limit. `EXIT_FACTS_UNAVAILABLE` then represents genuine degraded
-dynamic-exit evidence, not a crashed worker or proof of missing broker protection.
-Verify the broker GTC stop separately. Do not substitute quote time for trade
-time, relax freshness, or suppress the health alert merely to obtain green status.
+Order submission is gated on quote age <= 5 s only (owner decision, 2026-09-27);
+a sparse IEX last trade is priced from the fresh quote midpoint. Stale facts make the
+cycle `SKIPPED_STALE_DATA` (counted, retried next cycle), not an incident. Missing
+required exit data for more than 15 minutes in the regular session still pages (T12).
+Verify the broker GTC stop separately; do not relax freshness or suppress an alert
+merely to obtain green status.
 
 Outside regular sessions, dynamic-exit prices are not expected to remain fresh.
 The worker uses a separate broker-only closed-session assessment: a fresh broker
@@ -177,22 +159,22 @@ appear in the worker's
 write fails. A successful retry clears current-cycle degradation; it does not
 restore missing historical coverage. Do not restart merely to erase an alert.
 
-The host health wrapper follows the T2 policy (docs/18, 2026-09-27).
+The host health wrapper follows the T2 policy (2026-09-27) as amended by T12 (2026-09-28).
 `scripts.cloud_healthcheck.classify` maps each minute's observation to root-cause
 conditions. Only these are `critical` (host `unhealthy`): a role process down or
 its heartbeat missing beyond its window (worker/planner/notifier 10 min, advisor
 15 min, governor 30 min = poll + worst-case cycle + margin); PostgreSQL down;
 `/health/ready` failing for 10 min (10 s probe timeout); an open position without
 matching broker protection; a reconciliation mismatch sustained 10 min; a
-broker/provider (or SMTP) authentication failure; a required exit blocked 15 min
-during the regular session. Everything else (worker cycle failures, planner
-coverage, gate drift, backup older than 26 h, required exits outside the session)
-is `degraded` for the weekly digest. Stale market data is not a health signal:
+broker/provider (or SMTP) authentication failure; a required exit blocked, or required
+exit data missing (stale-tagged or not), for 15 min during the regular session.
+Everything else (worker cycle failures, planner coverage, gate drift, backup older
+than 26 h, required exits outside the session) is `degraded`: logged, not mailed. Stale market data is not a health signal:
 the worker records `SKIPPED_STALE_DATA` and retries next cycle.
 `scripts.cloud_health_alert` pages only after a root cause persists for three
 consecutive checks (gaps over three minutes restart the count) and its sustain
-window. It sends one P1 email per incident: no hourly repeat, no P2, no restored
-mail. Incidents (critical and degraded) open and resolve (five clear checks) in the
+window. It sends one `[swing] UNHEALTHY — <cause>` email per incident (`HEALTH_INCIDENT`
+is IMMEDIATE-only): no hourly repeat, no degraded, no restored mail. Incidents (critical and degraded) open and resolve (five clear checks) in the
 append-only `health-incidents.jsonl`, which also receives one `STALE_DATA_DAILY`
 counter row per trading day. SMTP authentication failures and disconnects set a
 15-minute delivery cooldown; the incident stays unnotified until delivery succeeds.
@@ -212,9 +194,9 @@ and append-only event journal are:
 
 Host-monitor-only updates replace the two reviewed health scripts with the timer
 paused and any in-flight oneshot completed, then restore the timer. Preserve state,
-events and SMTP configuration; do not restart trading/UI containers or reset state
+events and SMTP configuration; do not restart trading containers or reset state
 to simulate recovery. `.host-monitor-revision` tracks these scripts separately
-from the application image's `.release-revision`.
+from the per-role `.<role>-revision` markers.
 Install the ADR0029 host consumer before the new worker proof producer. Its alert
 state adds a degradation status and separate noncritical/retry fields. Keep the
 old scripts and a state backup, but never restore an old recovery clock after a
@@ -246,14 +228,15 @@ within five minutes, email delivery, and tested alarm delivery. This covers
 whole-instance failure, which the host watchdog cannot self-report. The
 independent host watchdog covers container, heartbeat, authority, API, backup,
 and notifier health and does not depend on the application notifier. Native AWS
-alarm subjects are outside the application-owned `[Swing Paper]` prefix
-contract.
+alarm subjects are outside the application-owned subject prefixes.
 
-The application notifier delivers the newest and all subsequent advisor
-reports plus immutable Paper order, fill, protection, exit, closure, and
-quarantine lifecycle evidence at or after its explicit UTC boundary. Normal
-Paper progression is P2; unknown, quarantined, or discrepancy-bearing evidence
-is P1 and requests owner review. For Gmail, create a revocable app password and
+The application notifier sends only IMMEDIATE sources from
+`notification_policy.py` (owner decisions, "Email"): strategy
+promotion/rollback/freeze, owner BUY and its withdrawal/expiry, owner exit
+advice, safety events and the monthly scorecard. Daily brief, weekly digest and
+routine Paper fill/exit/diagnostic mail are OFF; their evidence is still persisted.
+`NOTIFICATION_POLICY_<KEY>` in `.env.notification` overrides a default (safety keys
+cannot be OFF). For Gmail, create a revocable app password and
 configure it interactively on the host; never paste it into chat, source, logs,
 a command-line argument, or shell history:
 
@@ -263,7 +246,7 @@ sudo python3 backend/scripts/configure_owner_email.py \
   --email OWNER_EMAIL \
   --not-before FIRST_REPORT_UTC
 test "$(stat -c '%a' .env.notification)" = 600
-docker compose -f compose.yaml -f compose.cloud-paper.yaml up -d notifier
+docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml up -d notifier
 ```
 
 The prompt hides the app password. The script atomically preserves the ignored
@@ -272,11 +255,12 @@ delivery in both the mailbox and the append-only
 `notification_delivery_events` journal. SMTP is at-least-once, so a crash in
 the narrow remote-accept/local-commit interval may produce a duplicate email.
 
-Every application email subject is required to start with `[Swing Paper]`.
-The SMTP boundary fails closed before connecting if the prefix is absent, so an
-owner Gmail filter may safely use that subject prefix. During early operation,
-apply the `Swing Paper` label without `Skip the Inbox`; archive-only routing can
-be enabled later after urgent alert behavior is separately established.
+Application subjects start with `[swing]` (owner mail, host health) or the
+legacy `[Swing Paper]`. The SMTP boundary (`SmtpEmailSender.send`) fails closed
+before connecting if the prefix is absent. As of 2026-09-28 it accepts only
+`[Swing Paper] `, so application `[swing]` mail is rejected at send time (suspected
+bug, found in T13; fix tracked separately). Host health mail is sent by
+`cloud_health_alert.py`, not by this sender.
 
 ## Paper fill and performance evidence
 
@@ -307,22 +291,6 @@ pinned candidate image environment. Require exact equality to the previous
 container environment plus the explicitly approved changes; compare credentials
 in memory and retain only hashes or nonsecret differing key names/boolean values.
 
-The September23 B2 rollout initially detected `CANCELLATION_STUDY_ENABLED=false`
-from the template instead of the cloud's existing `true`. Its reviewed fallback
-restored C2 worker while retaining schema0035 and compatible API/UI. The bounded
-resume preserves the cloud value and adds only
-`ACTION_SPECIFIC_EXIT_EVIDENCE_ENABLED=true` to the worker. This does not authorize
-changing generic defaults or planner configuration. Worker Live remains false;
-Paper submission and provider connectivity retain their existing true values.
-API/UI retain their disabled execution authority.
-
-Schema0035 is forward-only. Disabling new action-specific admissions does not
-make existing versioned recovery chains readable by old workers. Keep compatible
-API/UI readers. Old-worker fallback requires a safely quiescent writer plus
-zero new-format history; otherwise use the reviewed compatible containment or
-forward-repair path. Never downgrade the database or delete evidence to roll back.
-
-
 ## Closed-session consume-expiry repair
 
 A closed-session collection can pass its original five-second lifetime check,
@@ -340,6 +308,5 @@ mutations, relax the five-second limit, erase incident history, or restart solel
 to clear those alerts. Closed-session acceptance does not establish intraday
 market-data availability.
 
-The local Codex skill `swing-bugfix-release` standardizes incident diagnosis,
-regression, Go/No-Go, authorized release and post-deployment verification. It is
-installed at `~/.codex/skills/swing-bugfix-release/SKILL.md`.
+Diagnosis and releases: `.claude/skills/swing-release/SKILL.md` (the Codex skill
+`swing-bugfix-release` in `tools/skills/` points to it).

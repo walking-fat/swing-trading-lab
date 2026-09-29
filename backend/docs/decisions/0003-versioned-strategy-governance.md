@@ -1,6 +1,6 @@
 # ADR 0003: Versioned Strategy Governance
 
-- Status: Accepted
+- Status: Superseded in part by ADR 0021
 - Date: 2026-08-13
 
 ## Context
