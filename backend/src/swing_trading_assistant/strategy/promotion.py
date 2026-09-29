@@ -231,6 +231,16 @@ class PostgresPaperStrategyGovernor:
                     assessment_status="ACCOUNT_DRAWDOWN",
                 )
             if active["action"] == "FROZEN":
+                if account_drawdown is None:
+                    # Fail closed: without drawdown evidence a rollback could
+                    # resume entries past the hard freeze. Stay FROZEN.
+                    return StrategyActivationCycleResult(
+                        "DEFERRED",
+                        (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,),
+                        action="FROZEN",
+                        strategy_version=str(active["version"]),
+                        trial_hash=_optional_string(active["trial_hash"]),
+                    )
                 return _rollback_if_safe(session, active=active, now=occurred_at)
 
             assessment: RuntimeAssessment | None = None
@@ -289,6 +299,15 @@ class PostgresPaperStrategyGovernor:
                 return StrategyActivationCycleResult(
                     "IDLE",
                     reasons,
+                    strategy_version=str(active["version"]),
+                    assessment_status=(assessment.status if assessment else None),
+                )
+            if account_drawdown is None:
+                # Fail closed: never promote without drawdown evidence. A
+                # runtime freeze above still applies; exits are unaffected.
+                return StrategyActivationCycleResult(
+                    "DEFERRED",
+                    (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,),
                     strategy_version=str(active["version"]),
                     assessment_status=(assessment.status if assessment else None),
                 )

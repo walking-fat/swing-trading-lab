@@ -97,16 +97,17 @@ def test_env_overrides_are_validated_and_safety_cannot_be_silenced() -> None:
         {"NOTIFICATION_POLICY_INTENT_SAFETY": "DIGEST"},
         {"NOTIFICATION_POLICY_EXIT_SAFETY": "DIGEST"},
         {"NOTIFICATION_POLICY_EXIT_SAFETY": "OFF"},
+        # T12: critical host health incidents are IMMEDIATE-only as well.
+        {"NOTIFICATION_POLICY_HEALTH_INCIDENT": "DIGEST"},
     ):
         with pytest.raises(ConfigurationError):
             Settings.from_env(env)
     assert Settings.from_env(
         {"NOTIFICATION_POLICY_INTENT_SAFETY": "IMMEDIATE"}
     ).notification_policy.immediate("INTENT_SAFETY")
-    # The host health incident keeps the owner's T3 DIGEST option.
     assert Settings.from_env(
-        {"NOTIFICATION_POLICY_HEALTH_INCIDENT": "DIGEST"}
-    ).notification_policy.mode("HEALTH_INCIDENT") == DIGEST
+        {"NOTIFICATION_POLICY_HEALTH_INCIDENT": "IMMEDIATE"}
+    ).notification_policy.immediate("HEALTH_INCIDENT")
 
 
 # ---------------------------------------------------------------------------

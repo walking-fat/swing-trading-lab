@@ -3,8 +3,10 @@
 
 Usage: freeze_release.py <base> [<head>] --baseline B.json --tests T.txt [--out M.json]
                          [--delta-from PREV_MANIFEST.json] [--allow-dirty]
-The manifest records the head revision, tier, sha256 of every changed file at head
+The manifest records the head revision, tier, sha256 of every released file at head
 (null when deleted), the baseline sha256 and the test summary path/sha256.
+Released files exclude T0 docs/runbooks (listed under "unreleased_t0_files", unhashed),
+so a later runbook fix does not invalidate the freeze. A T0-only range hashes all files.
 --delta-from records that this candidate is a fix on top of a reviewed manifest; it is
 refused when the fix itself touches T2 files (then a full re-review is required).
 """
@@ -19,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _common import REPO, canonical, git, sha256_bytes, sha256_file, write_json  # noqa: E402
-from classify_change import changed_files, classify  # noqa: E402
+from classify_change import changed_files, classify, tier_of  # noqa: E402
 
 
 def blob_hash(revision: str, path: str) -> str | None:
@@ -34,6 +36,8 @@ def build(base: str, head: str, baseline: Path, tests: Path,
     base_rev = git("rev-parse", base).strip()
     files = changed_files(base_rev, revision)
     result = classify(files)
+    released = [f for f in files if tier_of(f) != "T0"] or list(files)
+    unreleased = sorted(set(files) - set(released))
     manifest = {
         "schema": 1,
         "revision": revision,
@@ -41,7 +45,8 @@ def build(base: str, head: str, baseline: Path, tests: Path,
         "tier": result["tier"],
         "required_reviewers": result["required_reviewers"],
         "files_by_tier": result["files_by_tier"],
-        "files": {f: blob_hash(revision, f) for f in sorted(files)},
+        "files": {f: blob_hash(revision, f) for f in sorted(released)},
+        "unreleased_t0_files": unreleased,
         "baseline": {"path": str(baseline), "sha256": sha256_file(baseline)},
         "tests": {"path": str(tests), "sha256": sha256_file(tests)},
         "frozen_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),

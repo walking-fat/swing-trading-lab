@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
@@ -17,6 +18,8 @@ import capture_baseline  # noqa: E402
 import check_release_gate  # noqa: E402
 import classify_change  # noqa: E402
 import freeze_release  # noqa: E402
+import review_brief  # noqa: E402
+import stage_release  # noqa: E402
 
 
 def health(status="healthy", **extra):
@@ -300,6 +303,77 @@ class FreezeAndGateTests(GitRepoCase):
         self.commit({"deploy/x.py": "d2"})
         with self.assertRaises(ValueError):
             self.freeze("m2.json", delta_from=first)
+
+
+class T12ToolingTests(GitRepoCase):
+    def test_freeze_excludes_t0_docs_from_released_files(self):
+        self.commit({"backend/a.py": "a", "docs/runbook.md": "r"})
+        path, manifest = self.freeze()
+        self.assertEqual(list(manifest["files"]), ["backend/a.py"])
+        self.assertEqual(manifest["unreleased_t0_files"], ["docs/runbook.md"])
+        r1 = self.review(path, "r1")
+        self.commit({"docs/runbook.md": "runbook fix"})  # no longer invalidates the freeze
+        self.assertEqual(check_release_gate.check(path, [r1])["verdict"], "GO")
+
+    def test_t0_only_freeze_still_hashes_files(self):
+        self.commit({"docs/b.md": "b"})
+        _, manifest = self.freeze()
+        self.assertEqual(list(manifest["files"]), ["docs/b.md"])
+
+    def _review_with(self, manifest_path, who, revision):
+        path = self.review(manifest_path, who)
+        data = json.loads(path.read_text())
+        data["revision"] = revision
+        path.write_text(json.dumps(data))
+        return path
+
+    def test_gate_accepts_unique_short_sha(self):
+        self.commit({"backend/a.py": "a"})
+        path, manifest = self.freeze()
+        short = self._review_with(path, "r1", manifest["revision"][:10])
+        self.assertEqual(check_release_gate.check(path, [short])["verdict"], "GO")
+
+    def test_gate_rejects_too_short_or_wrong_sha(self):
+        self.commit({"backend/a.py": "a"})
+        path, manifest = self.freeze()
+        for bad in (manifest["revision"][:6], "0" * 12, manifest["revision"][:10] + "zz"):
+            with self.assertRaises(ValueError):
+                check_release_gate.check(path, [self._review_with(path, "r-" + bad[:8], bad)])
+
+    def test_brief_embeds_exact_gate_template(self):
+        self.commit({"backend/a.py": "a"})
+        path, manifest = self.freeze()
+        with mock.patch.object(review_brief, "git", _common.git):
+            text = review_brief.build(self.base, "HEAD", None, None, path)
+        start = text.index("```json") + len("```json")
+        template = json.loads(text[start:text.index("```", start)])
+        self.assertEqual(template["revision"], manifest["revision"])
+        self.assertEqual(template["manifest_sha256"], _common.sha256_file(path))
+        self.assertEqual(template["blocking_findings"], [])
+        self.assertIn("reviewer_agent_id", template)
+
+
+class StageReleaseTests(unittest.TestCase):
+    def test_refuses_dependency_changes(self):
+        with self.assertRaises(ValueError):
+            stage_release.plan({"revision": "a" * 40, "files": {"backend/pyproject.toml": "x"}})
+
+    def test_commands_are_offline_and_never_touch_latest_or_compose(self):
+        commands = stage_release.build_commands(stage_release.plan({"revision": "b" * 40}))
+        self.assertIn("docker build -q --network none", commands)
+        self.assertNotIn(":latest", commands)
+        self.assertNotIn("compose", commands.replace("compose.yaml", ""))
+        self.assertIn("swing-trading-assistant-worker:stage-" + "b" * 12, commands)
+
+    def test_verify_flags_every_mismatch(self):
+        p = stage_release.plan({"revision": "c" * 40})
+        result = stage_release.parse_output(
+            "IMAGE=sha256:1\nLABEL=other\nALEMBIC=x y\nHASH backend/scripts/a.py 00\n")
+        problems = stage_release.verify(p, result, "0039_x")
+        self.assertTrue(any("label" in item for item in problems))
+        self.assertTrue(any("import" in item for item in problems))
+        self.assertTrue(any("alembic" in item for item in problems))
+        self.assertTrue(any("tags" in item for item in problems))
 
 
 if __name__ == "__main__":

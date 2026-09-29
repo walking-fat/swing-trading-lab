@@ -62,3 +62,26 @@ This can reduce unrelated entry blocking during a brief data gap. It knowingly
 permits a new qualified Paper position while another holding's price-triggered
 profit evaluation is temporarily unavailable, only within the bounded policy.
 It does not count conditional eligibility as a fill or establish higher returns.
+
+## Addendum (T12, 2026-09-28): dormant, kept on purpose
+
+Since T2 (deployed with T7 on 2026-09-28), the worker prices a sparse or stale
+last trade from the fresh quote midpoint, and gates orders on quote age alone.
+The stale-last-trade condition this ADR admits (`PROTECTED_EXIT_TRADE_STALE`)
+therefore no longer arises in normal operation; the path is dormant.
+
+It stays for now, for three reasons:
+
+- It is interleaved with the protected-exit supervisor, the capability report
+  and entry admission (`worker.py`, `ProtectedExitAssessmentReport` and
+  `_limited_capability_report`). Removing it changes trading-path execution
+  policy, which needs its own scope and T2 review (authority.md rule 8), not a
+  fix-forward item.
+- It fails closed: unknown or failed evidence keeps portfolio-wide blocking, and
+  expiry before SENT waits, after SENT quarantines.
+- It stays visible. Its reason codes are in the host health `EXIT_DATA_REASONS`,
+  so if it ever runs for more than 15 minutes during the session, it pages
+  (`exit_data_unavailable`, T12), whether or not the cycle is stale-tagged.
+
+Revisit when the exit/entry path is next rescoped. Remove it together with its
+PS-069 tests, the capability-report branch and the reason codes.

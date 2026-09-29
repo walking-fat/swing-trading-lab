@@ -16,7 +16,7 @@ HEALTH_UNIT = "swing-healthcheck.service"
 
 
 def ssh(command: str, timeout: int = 60) -> str:
-    """Run one read-only command on the host. Tests monkeypatch this."""
+    """Run one command on the host (read-only except stage_release.py). Tests monkeypatch this."""
     result = subprocess.run(
         ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-i", SSH_KEY, HOST, command],
         capture_output=True, text=True, timeout=timeout, check=False,

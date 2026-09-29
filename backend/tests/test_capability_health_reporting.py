@@ -83,7 +83,8 @@ def test_protected_data_limited_is_a_warning_not_an_incident(monkeypatch):
     original = deepcopy(worker)
     report = collect(monkeypatch, [worker])
     assert report["status"] == "degraded"
-    assert report["warnings"] == ["worker_execution"]
+    # T12: sustained exit-data loss counts whatever the cause; closed session => degraded.
+    assert report["warnings"] == ["exit_data_unavailable_closed", "worker_execution"]
     assert not _critical(report)
     assert worker == original
     state, events, page = step(report, HealthAlertState(), now=NOW)
@@ -91,8 +92,8 @@ def test_protected_data_limited_is_a_warning_not_an_incident(monkeypatch):
         state, more, page = step(report, state, now=NOW + timedelta(minutes=minute))
         events.extend(more)
         assert page == ()
-    assert [event["event"] for event in events] == ["INCIDENT_OPENED"]
-    assert events[0]["severity"] == "degraded"
+    assert [event["event"] for event in events] == ["INCIDENT_OPENED", "INCIDENT_OPENED"]
+    assert {event["severity"] for event in events} == {"degraded"}
 
 
 def test_stale_data_skip_is_removed_from_host_health(monkeypatch):

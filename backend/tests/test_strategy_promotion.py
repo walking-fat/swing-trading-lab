@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 import swing_trading_assistant.strategy.promotion as strategy_promotion
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.governor import run_governor_cycle
+from swing_trading_assistant.strategy import paper_autopilot
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.promotion import (
     PostgresPaperStrategyGovernor,
@@ -147,8 +148,10 @@ def test_shadow_activation_rejects_changed_identity_before_any_write(invalid: st
 
 
 def _patch_autopilot_reads(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Mocked sessions have no account/calendar facts: no freeze, no cooldown."""
-    monkeypatch.setattr(strategy_promotion, "_account_drawdown", lambda *_a, **_k: None)
+    """Mocked sessions: a known flat account and no calendar facts: no freeze, no cooldown."""
+    monkeypatch.setattr(
+        strategy_promotion, "_account_drawdown", lambda *_a, **_k: Decimal("0")
+    )
     monkeypatch.setattr(
         strategy_promotion, "_sessions_since_last_promotion", lambda *_a, **_k: None
     )
@@ -254,6 +257,9 @@ def test_waiting_governor_reads_newly_committed_breaker_before_promotion(
         lambda _: {"action": "BASELINE", "version": "test-current"},
     )
     monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    monkeypatch.setattr(
+        strategy_promotion, "_account_drawdown", lambda *_a, **_k: Decimal("0")
+    )
     monkeypatch.setattr(
         strategy_promotion, "_next_qualified_challenger",
         lambda *_args, **_kwargs: {"trial_hash": "a" * 64},
@@ -609,3 +615,96 @@ def test_runtime_rollback_waits_for_sample_except_hard_safety_guards() -> None:
         "DEGRADED",
         ("PROMOTED_AVERAGE_R_DEGRADED", "PROMOTED_DRAWDOWN_LIMIT_BREACHED"),
     )
+
+
+class _LockOnlyFactory:
+    class _Transaction:
+        def __enter__(self) -> object:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def execute(self, *_: object, **__: object) -> None:
+            return None
+
+    def begin(self) -> _LockOnlyFactory._Transaction:
+        return self._Transaction()
+
+
+def test_frozen_release_with_unknown_drawdown_stays_frozen(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """T12: no drawdown evidence must not roll back (and resume entries)."""
+    active = {
+        "action": "FROZEN", "version": "paper-current", "reason_codes": ["X"],
+        "trial_hash": "a" * 64, "prior_strategy_version_id": "prior-id",
+    }
+    _patch_autopilot_reads(monkeypatch)
+    monkeypatch.setattr(strategy_promotion, "_account_drawdown", lambda *_a, **_k: None)
+    monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
+    monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    rollback = MagicMock()
+    monkeypatch.setattr(strategy_promotion, "_rollback_if_safe", rollback)
+
+    result = PostgresPaperStrategyGovernor(_LockOnlyFactory()).reconcile(now=NOW)  # type: ignore[arg-type]
+
+    assert (result.status, result.action) == ("DEFERRED", "FROZEN")
+    assert result.reason_codes == (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,)
+    rollback.assert_not_called()
+
+
+def test_frozen_release_with_known_drawdown_may_roll_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active = {"action": "FROZEN", "version": "paper-current", "reason_codes": ["X"]}
+    _patch_autopilot_reads(monkeypatch)
+    monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
+    monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    rolled = StrategyActivationCycleResult("COMPLETE", (), action="ROLLED_BACK")
+    monkeypatch.setattr(strategy_promotion, "_rollback_if_safe", lambda *_a, **_k: rolled)
+
+    result = PostgresPaperStrategyGovernor(_LockOnlyFactory()).reconcile(now=NOW)  # type: ignore[arg-type]
+
+    assert result == rolled
+
+
+def test_unknown_drawdown_blocks_promotion_of_qualified_challenger(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active = {"action": "BASELINE", "version": "1.3.0"}
+    _patch_autopilot_reads(monkeypatch)
+    monkeypatch.setattr(strategy_promotion, "_account_drawdown", lambda *_a, **_k: None)
+    monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
+    monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    monkeypatch.setattr(
+        strategy_promotion, "_next_qualified_challenger",
+        lambda *_a, **_k: {"trial_hash": "c" * 64},
+    )
+    monkeypatch.setattr(strategy_promotion, "_switch_safety_reasons", lambda *_a, **_k: ())
+    promote = MagicMock()
+    monkeypatch.setattr(strategy_promotion, "_promote", promote)
+
+    result = PostgresPaperStrategyGovernor(_LockOnlyFactory()).reconcile(now=NOW)  # type: ignore[arg-type]
+
+    assert result.status == "DEFERRED"
+    assert result.reason_codes == (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,)
+    promote.assert_not_called()
+
+
+def test_unknown_drawdown_without_challenger_stays_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    active = {"action": "BASELINE", "version": "1.3.0"}
+    _patch_autopilot_reads(monkeypatch)
+    monkeypatch.setattr(strategy_promotion, "_account_drawdown", lambda *_a, **_k: None)
+    monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
+    monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    monkeypatch.setattr(
+        strategy_promotion, "_next_qualified_challenger", lambda *_a, **_k: None,
+    )
+
+    result = PostgresPaperStrategyGovernor(_LockOnlyFactory()).reconcile(now=NOW)  # type: ignore[arg-type]
+
+    assert result.status == "IDLE"
+    assert result.reason_codes == ("NO_QUALIFIED_CHALLENGER",)
