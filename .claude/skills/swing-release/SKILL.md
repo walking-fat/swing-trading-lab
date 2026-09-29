@@ -29,7 +29,7 @@ Read-only. `python3 tools/release/capture_baseline.py --cache` (markers, images,
 7. **Deploy affected roles** only (the roles whose code the diff touches), outside market hours: backup first, then `docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml up -d --no-deps <role>` per `backend/docs/setup/cloud-operations.md`. Reusable read-only broker/exposure/reconciliation checks and the host release guard are in `deploy/contract-o/` (past one-shot bundles are in git history). Update each role's `/opt/swing-trading-assistant/.<role>-revision` marker. There is no UI role.
 8. **Accept**: `python3 tools/release/accept_window.py --minutes 5` must exit 0 (continuous healthy samples; prints protection/reconciliation fields). On failure: roll back the role to the baseline image, report, stop.
 9. Record: commit the manifest summary + gate output + accept result to `docs/` in one short status note.
-10. Sync the remote: tag `deployed/<date>-<task>`, move `production` to the deployed commit, `git push origin main production deployed/<date>-<task>` (never force; the pre-push guard must pass). See "Remote and backup" in docs/architecture-and-operations.md.
+10. Sync the remote: tag `deployed/<date>-<task>` on the deployed commit, `git push origin main deployed/<date>-<task>` (never force; the pre-push guard must pass). See "Remote and backup" in docs/architecture-and-operations.md.
 
 ## Blocked
 Missing authority, a safety incident, or market hours without an active incident -> stop with a precise blocked note; do not work around it.
