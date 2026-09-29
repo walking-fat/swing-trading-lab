@@ -8,7 +8,7 @@ services:
 
   worker:
     environment:
-      CANCELLATION_STUDY_ENABLED: ${CANCELLATION_STUDY_ENABLED:-false}
+      CANCELLATION_STUDY_ENABLED: "true"
       ALPACA_MARKET_DATA_FEED: sip
       ALPACA_TRADING_BASE_URL: https://paper-api.alpaca.markets
       APP_ENV: paper
@@ -16,12 +16,13 @@ services:
       ADVISOR_ANALYSIS_ENABLED: "false"
       OPENAI_RESEARCH_ENABLED: "false"
       PAPER_ORDER_SUBMISSION_ENABLED: "true"
+      ACTION_SPECIFIC_EXIT_EVIDENCE_ENABLED: "true"
       PROVIDER_CONNECTIVITY_ENABLED: "true"
 
   planner:
     environment:
-      EVENT_CONTEXT_ENABLED: ${EVENT_CONTEXT_ENABLED:-false}
-      CANCELLATION_STUDY_ENABLED: ${CANCELLATION_STUDY_ENABLED:-false}
+      EVENT_CONTEXT_ENABLED: "true"
+      CANCELLATION_STUDY_ENABLED: "true"
       ALPACA_TRADING_BASE_URL: https://paper-api.alpaca.markets
       APP_ENV: development
       LIVE_EXECUTION_ENABLED: "false"
@@ -37,7 +38,7 @@ services:
 
   advisor:
     environment:
-      EVENT_CONTEXT_ENABLED: ${EVENT_CONTEXT_ENABLED:-false}
+      EVENT_CONTEXT_ENABLED: "true"
       ADVISOR_ANALYSIS_ENABLED: "true"
       STRATEGY_HYPOTHESIS_ENABLED: "true"
       OPENAI_ADVISOR_MODEL: gpt-5.6-terra
@@ -64,13 +65,13 @@ services:
       LIVE_EXECUTION_ENABLED: "false"
 
   notifier:
-    # Read-only mirror of host health incidents (written by cloud_health_alert)
-    # for the weekly digest; a missing mirror renders UNKNOWN, never zero.
-    volumes:
-      - /var/lib/swing-trading-assistant/digest-share:/var/lib/swing-trading-assistant/digest-share:ro
     environment:
       ADVISOR_ANALYSIS_ENABLED: "false"
       OPENAI_RESEARCH_ENABLED: "false"
       PROVIDER_CONNECTIVITY_ENABLED: "false"
       PAPER_ORDER_SUBMISSION_ENABLED: "false"
       LIVE_EXECUTION_ENABLED: "false"
+    # T3: read-only mirror of host health incidents (written by cloud_health_alert)
+    # for the digest/scorecard; a missing mirror renders UNKNOWN, never zero.
+    volumes:
+      - /var/lib/swing-trading-assistant/digest-share:/var/lib/swing-trading-assistant/digest-share:ro
