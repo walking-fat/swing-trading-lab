@@ -1,6 +1,9 @@
 # ADR 0001: Separate Paper and Live Brokers
 
 - Status: Accepted
+
+> Note (2026-09-28): Main Robinhood is read-only monitoring plus manual execution (T10); a separate Robinhood Agentic account (a small fixed amount) may trade autonomously only after the T11 gates in [owner-decisions](../../../docs/owner-decisions.md).
+
 - Date: 2026-08-13
 
 ## Context

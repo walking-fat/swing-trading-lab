@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Superseded in part by [owner-decisions](../../../docs/owner-decisions.md) (Email)
+
+> Note (2026-09-28): Routine intent/exit lifecycle mail is OFF; only the safety sources are sent.
 
 ## Context
 

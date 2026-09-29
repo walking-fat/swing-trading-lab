@@ -4,6 +4,8 @@
 
 Accepted
 
+> Note (2026-09-28): Release 1.1.0 is legacy; the current Champion release is 1.3.0.
+
 ## Context
 
 Champion `1.0.0` was validated on a six-ETF integration canary. Activating a

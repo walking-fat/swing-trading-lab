@@ -1,6 +1,9 @@
 # ADR 0014: Three-slot Champion Paper portfolio
 
-- Status: Accepted
+- Status: Superseded (capacity/sizing) by ADR 0022 and T5 sizing `champion-paper-research-15-v2` ([risk policy](../02-trading-and-risk-policy.md))
+
+> Note (2026-09-28): Now 15 slots, 0.5% risk, 15% notional, 6% portfolio risk (`portfolio_policy.py`); the journal/broker commitment rules still apply.
+
 - Date: 2026-09-03
 
 ## Context

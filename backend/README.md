@@ -2,8 +2,9 @@
 
 Swing Trading Assistant is a private, self-hosted research and autonomous
 paper-trading system for US equities and ETFs. It is designed for one owner and
-the USD 100,000 Alpaca Paper account. Real-account connectivity and execution
-are not part of 1.x.
+the USD 100,000 Alpaca Paper account. There is no Live order path; the owner's
+real-account roadmap (read-only main account T10, gated Agentic T11) is in
+[owner decisions](../docs/owner-decisions.md).
 
 The goal is not to promise a magical financial model. The system makes a
 versioned trading process observable, testable, risk-bounded, and capable of
@@ -16,8 +17,8 @@ Version 1.x is deployed on Lightsail as a cloud-autonomous loop:
 `discovery -> validation -> Paper planning/execution -> outcomes -> OpenAI hypothesis -> deterministic replay/walk-forward/holdout -> Paper-only promotion/freeze/rollback -> owner recommendations and alerts`
 
 The daily immutable research universe contains 54 reviewed anchors and up to 46
-qualified dynamic equities. The portfolio permits at most 12 concurrent Paper
-positions, with per-position, aggregate-risk, gross-notional, bucket, ETF, and
+qualified dynamic equities. The portfolio permits at most 15 concurrent Paper
+positions (sizing policy `champion-paper-research-15-v2`), with per-position, aggregate-risk, gross-notional, bucket, ETF, and
 correlation limits. Entry, partial-fill protection, cancellation, exits,
 reconciliation, recovery, circuit breakers, and append-only audit evidence are
 implemented. OpenAI produces bounded analysis and structured hypotheses; an
@@ -36,39 +37,37 @@ requirements for every strategy or execution change.
 ## 1.x operating model
 
 - Market: US stocks and ordinary ETFs
-- Holding period: approximately 1–10 trading days
+- Holding period: up to 10 sessions (`fixed-10-v1`, legacy plans) or 15
+  (`conditional-hold-v1`, new plans)
 - Direction: long only
 - Leverage, short selling, and options: disabled
 - Broker-backed Champion Paper: Alpaca Paper
 - Challenger/Lab Paper: isolated deterministic replay and Paper-only releases
 - Paper execution: autonomous and continuously running on Lightsail
-- Real holdings, real broker connectivity, and real orders: deferred to 2.0+
+- Real holdings and orders: main Robinhood read-only + manual (T10, on hold);
+  Agentic only behind T11 gates
 - Data: Massive Stocks plus Alpha Vantage earnings evidence
 - AI: concise daily analysis and schema-constrained strategy hypotheses; never
   direct execution authority
+- Strategy research outcome (T9): hold QQQ; the Paper sleeve is a data lab
 
 ## Documentation map
 
-- [Product Vision](docs/00-product-vision.md)
-- [Business Requirements](docs/01-business-requirements.md)
+- [Owner Decisions](../docs/owner-decisions.md) (purpose, accounts, email; single source)
+- [Architecture and Operations](../docs/architecture-and-operations.md) (how it runs now)
+- [Handoff Board](../docs/handoff/README.md) (open work)
+- [Release History](../docs/upgrade/HISTORY.md)
+- [Research Access](../docs/research-access.md)
 - [Trading and Risk Policy](docs/02-trading-and-risk-policy.md)
-- [1.x Product Requirements](docs/03-v1-product-requirements.md)
-- [High-Level Design](docs/04-high-level-design.md)
 - [Domain Model](docs/05-domain-model.md)
-- [Delivery Plan and Decision Register](docs/06-delivery-plan-and-decision-register.md)
 - [Champion Strategy](docs/07-champion-v1-strategy.md)
-- [Low-Level Design](docs/08-m1-low-level-design.md)
-- [Implementation Handoff](docs/09-implementation-handoff.md)
 - [Paper Safety Scenario Catalog](docs/10-paper-safety-scenario-catalog.md)
-- [Release Evidence Index](docs/11-offline-verification-report.md)
 - [Cloud Operations Runbook](docs/setup/cloud-operations.md)
 - [External Account Setup](docs/setup/external-account-checklist.md)
 - [Local Development Setup](docs/setup/local-development.md)
 - [Architecture Decision Records](docs/decisions/README.md)
 
-The current accepted release and verification baseline is maintained in the
-[release evidence index](docs/11-offline-verification-report.md). The private UI was
-removed on 2026-09-28 (tag `archive/ui-dashboard-e546ae0`).
+The private UI was removed on 2026-09-28 (tag `archive/ui-dashboard-e546ae0`).
 
 ## Offline account-review foundation
 
@@ -99,7 +98,7 @@ Every current output remains non-executable, with no proposed executable quantit
 `AccountSnapshot`, `ResearchRecord`, `ReviewEvent`, `analyze_portfolio`, and
 `assess_recommendation` can be reused by the existing application. Only the current
 SQLite adapter/CLI restrict ingestion to explicitly marked `FIXTURE` records and
-`fixture:` account IDs. Production persistence/API/UI wiring, read-only broker
+`fixture:` account IDs. Production persistence/API wiring, read-only broker
 ingestion, verified valuation/sizing and lot-matched return accounting remain
 integration gaps; this release does not claim those capabilities.
 This observation ledger is not a complete suitability or recommendation engine;
@@ -112,8 +111,7 @@ exit evidence, and recorded owner approval never creates broker authority.
 
 Never commit API keys, brokerage credentials, session tokens, account numbers,
 or raw authentication payloads. Local development uses an ignored mode-600
-`.env`; deployment uses root-readable runtime environment files. The browser
-must never receive provider secrets.
+`.env`; deployment uses root-readable runtime environment files.
 
 ## Disclaimer
 

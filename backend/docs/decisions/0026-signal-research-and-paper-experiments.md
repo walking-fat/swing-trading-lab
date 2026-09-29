@@ -2,6 +2,8 @@
 
 Accepted by the owner on 2026-09-08. This does not authorize Live execution or UI work.
 
+> Note (2026-09-28): The UI requirements mentioned here are obsolete (UI removed 2026-09-28).
+
 ## Decision
 
 - Signal opportunities come from complete, source-verified strategy evaluations,

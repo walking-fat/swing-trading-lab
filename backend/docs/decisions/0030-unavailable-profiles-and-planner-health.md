@@ -1,6 +1,6 @@
 # ADR 0030 — Unavailable profiles and durable planner task health
 
-Status: accepted by task07, including its corrected operational population rule.
+- Status: Accepted (task07, including its corrected operational population rule)
 
 ## Failure and scope
 

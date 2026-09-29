@@ -1,6 +1,9 @@
 # ADR 0029: Distinguish accepted protection degradation from critical failure
 
-- Status: Accepted and deployed; local regression, two sequential source reviews and guarded rollout passed
+- Status: Superseded in part by T2 (2026-09-27) and T12 (2026-09-28) ([HISTORY](../../../docs/upgrade/HISTORY.md))
+
+> Note (2026-09-28): No degraded (P2) mail is sent. Any missing required exit data, including `PROTECTED_DATA_LIMITED`, stale or not, sustained over 15 min in the regular session is critical and pages (`backend/scripts/cloud_healthcheck.py` `_exit_data_unavailable`).
+
 - Date: 2026-09-14
 - Authority: Owner-authorized task07 decision; task03 implements, task08 coordinates maintenance
 

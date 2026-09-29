@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Superseded in part by [owner-decisions](../../../docs/owner-decisions.md) (Email)
+
+> Note (2026-09-28): The brief is never emailed (`DAILY_BRIEF` and `DAILY_BRIEF_ACTIONABLE` are OFF in `notification_policy.py`); its evidence and prompt rules remain.
 
 ## Context
 

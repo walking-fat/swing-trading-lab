@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Superseded in part by T2 (2026-09-27) and T12 ([HISTORY](../../../docs/upgrade/HISTORY.md))
+
+> Note (2026-09-28): One `[swing] UNHEALTHY — <cause>` mail per incident after a 3-check debounce; no hourly repeat, degraded or recovery mail; plus a healthchecks.io dead-man heartbeat (`backend/scripts/cloud_health_alert.py`).
 
 ## Context
 

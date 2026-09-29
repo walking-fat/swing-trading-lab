@@ -74,9 +74,9 @@ exchange calendar and Massive bars, stores normalized lineage, evaluates the
 current daily universe, ranks candidates, and publishes immutable
 `PUBLISHED_NO_SUBMISSION` Paper plans. It never creates a broker request.
 
-The current production policy evaluates up to 100 symbols and permits at most 12
+The current production policy evaluates up to 100 symbols and permits at most 15
 concurrent active or pending Paper positions. Exact scope and risk limits live in
-ADR 0022 and the implementation handoff; do not duplicate mutable production
+ADR 0022 and the [trading and risk policy](../02-trading-and-risk-policy.md); do not duplicate mutable production
 status here.
 
 ## Staged Paper activation
@@ -107,7 +107,6 @@ the key in argv, Git, or logs. Missing, unauthorized, malformed, or stale event
 evidence fails closed. Verified ETFs skip the company calendar but retain every
 other provider, reconciliation, risk, and execution gate.
 
-Production status and the newest accepted release proof live in
-`docs/09-implementation-handoff.md` and
-`docs/11-offline-verification-report.md`; this runbook intentionally contains no
-dated test transcript.
+Production status lives in `docs/architecture-and-operations.md` and release
+history in `docs/upgrade/HISTORY.md` (repository root); this runbook intentionally
+contains no dated test transcript.

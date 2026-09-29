@@ -1,6 +1,9 @@
 # ADR 0031: Separate execution readiness from protection observations
 
-- Status: Accepted; Paper worker deployed September21, 2026 after independent reviews
+- Status: Superseded in part by T12 (2026-09-28, [HISTORY](../../../docs/upgrade/HISTORY.md))
+
+> Note (2026-09-28): `PROTECTED_DATA_LIMITED` lasting over 15 min in the regular session now pages; recovery mail is no longer sent.
+
 - Date: 2026-09-21
 - Scope: Paper reporting and mandatory-exit detection, not expanded execution authority
 

@@ -2,7 +2,9 @@
 
 ## Status
 
-Accepted
+Superseded in part by [owner-decisions](../../../docs/owner-decisions.md) (Email)
+
+> Note (2026-09-28): The daily Paper digest/brief is OFF and there is no Web Push; the outbox and isolated notifier design still hold.
 
 ## Context
 

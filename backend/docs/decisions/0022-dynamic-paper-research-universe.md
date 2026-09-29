@@ -2,6 +2,8 @@
 
 Status: Accepted
 
+> Note (2026-09-28): Capacity is now 15 positions (sizing `champion-paper-research-15-v2`, T5).
+
 ## Decision
 
 The daily Champion Paper research universe contains every reviewed 54-symbol

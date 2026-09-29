@@ -9,7 +9,7 @@ email. Live-account execution is not implemented. The private UI was deprecated 
 | Directory | Owns |
 | --- | --- |
 | [backend/](backend/README.md) | Python/FastAPI, strategies, workers, database migrations, backend tests and operating documents |
-| [docs/](docs/18-execution-plan.md) | Current execution plan, architecture overview, upgrade history and handoff board |
+| [docs/](docs/owner-decisions.md) | [Owner decisions](docs/owner-decisions.md), [architecture and operations](docs/architecture-and-operations.md), [handoff board](docs/handoff/README.md), [release history](docs/upgrade/HISTORY.md) |
 | deploy/ | Host service units (`systemd/`) and the host release guard (`contract-o/recovery-tools/`) |
 | tools/release/ | Tiered release workflow scripts and the standing authority |
 
