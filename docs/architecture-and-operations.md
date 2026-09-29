@@ -3,7 +3,7 @@
 How the system runs today. Purpose, accounts and email policy: [owner-decisions](owner-decisions.md). Open work: [handoff board](handoff/README.md). Release history: [upgrade/HISTORY.md](upgrade/HISTORY.md). Standing rules: [tools/release/authority.md](../tools/release/authority.md). Host runbook details: [cloud operations](../backend/docs/setup/cloud-operations.md).
 
 ## What it does
-The system runs an autonomous Alpaca **Paper** lab and emails the owner only what needs action. The pipeline is: discovery and a daily universe of up to 100 symbols, then Champion planning, Paper execution with broker GTC stops, fills and exits, structured attribution, AI hypotheses, deterministic replay/Shadow trials, and finally gated Paper promotion, rollback or freeze. The owner gets qualified BUY suggestions and exit advice for the real account and executes them by hand. There is no Live order path in code; Alpaca is pinned to the Paper endpoint. There is no UI (removed 2026-09-28, tag `archive/ui-dashboard-e546ae0`).
+The system runs an autonomous Alpaca **Paper** lab and emails the owner only what needs action. The pipeline is: discovery and a daily universe of up to 100 symbols, then Champion planning, Paper execution with broker GTC stops, fills and exits, structured attribution, AI hypotheses, deterministic replay/Shadow trials, and finally gated Paper promotion, rollback or freeze. The owner gets qualified BUY suggestions and exit advice for the real account and executes them by hand. There is no Live order path in code; Alpaca is pinned to the Paper endpoint. There is no UI (removed 2026-09-28; the old UI branch is in the local archive bundle, see "Remote and backup").
 
 Strategy research status: T9 concluded "hold QQQ" (see owner-decisions). The Paper sleeve is a data lab, not a proven edge.
 
@@ -78,11 +78,12 @@ Host release guard and baseline collector: `deploy/contract-o/recovery-tools/`.
 ## Remote and backup
 - Remote `origin` = `github.com/walking-fat/swing-trading-assistant`, **private**: owner is the only collaborator, no deploy keys, no Actions secrets. GitHub secret scanning is not available on this plan, so the local pre-push guard below is the check. `gh` authenticates over HTTPS.
 - One branch: `main`. What runs on the host is the newest `deployed/*` tag (the `production` branch was dropped 2026-09-29; add a `dev` branch only if live-account work needs a pre-merge stage). Session work happens on local `claude/*` branches and merges into `main`.
-- Pushed: `main`, tags `deployed/*` and `archive/*`, and `refs/notes/commits` (Codex attribution for old commits; GitHub does not display notes, `git log --notes` does). Session branches (`claude/*`) stay local.
+- Pushed: `main`, tags `deployed/*`, and `refs/notes/commits` (Codex attribution for old commits; GitHub does not display notes, `git log --notes` does). Session branches (`claude/*`) stay local.
 - Hooks in `tools/git-hooks/`: `pre-push` (secret guard, below) and `commit-msg` (co-author trailer required, see owner-decisions "Working style").
 - Never pushed: `.env*` (except `.env.example` with empty values), `backups/`, DB dumps, `.release/`, `*.pem`/keys, `.claude/settings.local.json`, account data or receipts that contain it. No force-push or history rewrite without the owner. History is kept as committed (no squashing): `deployed/*` tags and host revision markers point at these SHAs.
 - Guard: `tools/git-hooks/pre-push` refuses forbidden paths and high-confidence key/token patterns in any commit not yet on the remote. Enable it in every clone: `git config core.hooksPath tools/git-hooks`.
 - Keep in sync: push `main` after every merge; after a deploy, push the new `deployed/*` tag (release flow step 12). Check: `git rev-parse "$(git tag -l 'deployed/*' --sort=-creatordate | head -1)^{commit}"` equals the `release` marker from `capture_baseline.py --cache`, and `git ls-remote origin 'refs/tags/deployed/*'` lists that tag.
+- Unmerged old work (the 9 former `archive/*` tags, 28 commits: Codex branches, UI dashboard, notifier-prefix docs) was removed from GitHub and the local repo on 2026-09-29. It is kept only in `backups/archive-tags-2026-09-29.bundle` in the main checkout (gitignored, never pushed). Restore: `git fetch backups/archive-tags-2026-09-29.bundle 'refs/tags/*:refs/tags/*'`.
 - The server IP, SSH key filename and the Mac-local author email are in history; accepted by the owner for a private repo (2026-09-29).
 
 ## Restore drill (local, isolated)
