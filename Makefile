@@ -28,7 +28,7 @@ migrate:
 	docker compose run --rm migrate
 
 test:
-	docker compose run --rm test
+	docker compose run --rm --build test
 
 test-host:
 	cd backend && PYTHONPATH=src python -m pytest -q -p no:cacheprovider
@@ -37,7 +37,7 @@ test-integration:
 	docker compose run --rm --build integration-test
 
 lint:
-	docker compose run --rm lint
+	docker compose run --rm --build lint
 
 lint-host:
 	cd backend && PYTHONPATH=src python -m ruff check . --no-cache
