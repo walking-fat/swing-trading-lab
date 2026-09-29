@@ -264,7 +264,9 @@ def _qualifying_assessment(program: FrozenShadowProgram, cutoff: datetime):
                               hashlib.sha256(f"curve:{cohort}".encode()).hexdigest()),
         )
 
-    rows = (*outcomes(ShadowCohort.BASE, 10, "0.3"), *outcomes(ShadowCohort.CHALLENGER, 12, "0.5"))
+    # Autopilot v2 bar: >= 250 Challenger trades, avg R >= Base + 0.10, not
+    # below holding QQQ over the window (docs/19 section 6).
+    rows = (*outcomes(ShadowCohort.BASE, 10, "0.3"), *outcomes(ShadowCohort.CHALLENGER, 250, "0.5"))
     sessions = tuple(date(2051, 3, 4) + timedelta(days=i) for i in range(15))
     context = ShadowPromotionContext(
         holdout_sessions=15,
@@ -287,6 +289,7 @@ def _qualifying_assessment(program: FrozenShadowProgram, cutoff: datetime):
         circuit_breaker_open=False,
         base_equity_curve=curve(ShadowCohort.BASE, "100300"),
         challenger_equity_curve=curve(ShadowCohort.CHALLENGER, "100600"),
+        core_only_return=Decimal("0.005"),
     )
     return assess_shadow_promotion(program=program, outcomes=rows, context=context, now=cutoff)
 
@@ -422,7 +425,11 @@ def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatc
         promotion_body = next(body for body in bodies if "(PROMOTED," in body)
         assert "Why: " + " ".join(THESIS.split())[:200] in promotion_body
         assert "pullback_depth_max 0.10->0.12" in promotion_body
-        assert "shadow: trades 12" in promotion_body
+        assert "shadow: trades 250" in promotion_body
+        assert "Bar: paper-auto-promotion-v2" in promotion_body
+        assert "variants tried since last promotion: 1 (Bonferroni 0.05/1 = 0.0500)" in (
+            promotion_body)
+        assert "core-only QQQ +0.5% vs challenger +0.6%" in promotion_body
         assert all(len(body.splitlines()) <= 8 for body in bodies)
     finally:
         outer.rollback()

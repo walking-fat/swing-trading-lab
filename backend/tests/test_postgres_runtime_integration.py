@@ -890,7 +890,21 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
             "challenger_paper_shadow_comparison": None,
             "paper_authority": False,
             "live_authority": False,
+            # Autopilot v2 (docs/19 section 6): a replay promotes only with the
+            # historical gate recorded as passed on both clean universes.
+            "clean_universe_gate": {
+                "schema_version": "clean-universe-gate-v1",
+                "universes": {"etf": {"passed": True}, "largecap": {"passed": True}},
+            },
         },
+        # All-periods cohort metrics at the section 6 bar (>= 250 trades,
+        # avg R >= +0.15 and >= base + 0.10, profit factor >= 1.0).
+        "challenger": {"all_periods": {"trades": 260, "average_r": "0.31",
+                                       "profit_factor": "1.42", "winning_trades": 90,
+                                       "losing_trades": 170, "maximum_drawdown": "0.04"}},
+        "base": {"all_periods": {"trades": 240, "average_r": "0.12", "profit_factor": "1.1",
+                                 "winning_trades": 80, "losing_trades": 160,
+                                 "maximum_drawdown": "0.05"}},
     }
     evaluation_trial_hash = hashlib.sha256(
         json.dumps(

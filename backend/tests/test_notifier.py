@@ -1011,7 +1011,7 @@ def test_promotion_email_carries_hypothesis_evidence_and_parameter_diff() -> Non
             "action": "PROMOTED",
             "version": "paper-abc",
             "prior_version": "1.3.0",
-            "reason_codes": ["PAPER_AUTOPILOT_REPLAY_QUALIFIED"],
+            "reason_codes": ["DETERMINISTIC_PROSPECTIVE_SHADOW_QUALIFIED"],
             "occurred_at": datetime(2042, 1, 3, tzinfo=UTC),
             "trial_hash": "a" * 64,
             "paper_authority": True,
@@ -1021,6 +1021,13 @@ def test_promotion_email_carries_hypothesis_evidence_and_parameter_diff() -> Non
             "trial_reason_codes": ["BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE"],
             "trial_all_periods": {"trades": 34, "average_r": "0.2", "maximum_drawdown": "0.03"},
             "trial_base_all_periods": {"trades": 30, "average_r": "0.1"},
+            "shadow_challenger": {"trades": 260, "average_r": "0.31", "profit_factor": "1.4",
+                                  "portfolio_drawdown_fraction": "0.04",
+                                  "portfolio_return": "0.0825"},
+            "shadow_base": {"trades": 240, "average_r": "0.12",
+                            "portfolio_drawdown_fraction": "0.05"},
+            "shadow_core_only": {"symbol": "QQQ", "return": "0.0612"},
+            "variants_tried_since_last_promotion": 7,
             "parameters": {"pullback_depth_min": "0.02", "exit_policy": "fixed-10-v1"},
             "prior_parameters": {"pullback_depth_min": "0.03", "exit_policy": "fixed-10-v1"},
         }
@@ -1033,4 +1040,28 @@ def test_promotion_email_carries_hypothesis_evidence_and_parameter_diff() -> Non
     assert lines[1] == "Why: Shallower pullbacks add trades without worse R."
     assert lines[2] == "Params: pullback_depth_min 0.03->0.02"
     assert lines[3].startswith("Evidence: trial INCOMPLETE | replay: trades 34, avg R 0.200")
+    assert "shadow: trades 260, avg R 0.310" in lines[3]
     assert "real-account authority: DISABLED" in body
+    # docs/19 section 6: the bar, the multiplicity (Bonferroni) note and the
+    # core-only standing challenger travel with every promotion mail.
+    assert lines[-1] == (
+        "Bar: paper-auto-promotion-v2 (>=250 trades, avg R >=+0.15 and base+0.10, PF >=1.0, "
+        "clean-universe gate); variants tried since last promotion: 7 "
+        "(Bonferroni 0.05/7 = 0.0071); core-only QQQ +6.1% vs challenger +8.2%"
+    )
+
+
+def test_activation_bar_line_needs_a_variant_count() -> None:
+    row = {
+        "action": "ROLLED_BACK", "version": "1.3.0", "prior_version": "paper-abc",
+        "reason_codes": ["PROMOTED_AVERAGE_R_BELOW_BASE"],
+        "occurred_at": datetime(2042, 2, 3, tzinfo=UTC), "trial_hash": "a" * 64,
+        "paper_authority": True, "live_authority": False,
+    }
+    _, body, _ = render_strategy_activation_email(row)
+    assert "Bar:" not in body
+    _, body, _ = render_strategy_activation_email(
+        {**row, "variants_tried_since_last_promotion": 0}
+    )
+    assert body.splitlines()[-1].endswith("variants tried since last promotion: 0")
+    assert len(body.splitlines()) <= 8

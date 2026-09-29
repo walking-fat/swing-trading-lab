@@ -22,15 +22,21 @@ from swing_trading_assistant.strategy.champion_v1 import (
 )
 from swing_trading_assistant.token_budget import DurableInputBudget, InputBudgetError
 
-HYPOTHESIS_PROMPT_VERSION = "bounded-trend-pullback-hypothesis-v4"
+HYPOTHESIS_PROMPT_VERSION = "bounded-trend-pullback-hypothesis-v5"
 HYPOTHESIS_FAMILY = "trend_pullback_v1"
 MAX_CHANGED_PARAMETERS = 3
 
 PARAMETER_PROPERTIES: dict[str, Any] = {
     "exit_policy": {
         "type": "string",
-        # trailing-dead-money-v1 is design-only (T6): replay research, never activatable.
-        "enum": ["fixed-10-v1", "conditional-hold-v1", "trailing-dead-money-v1"],
+        # trailing-dead-money-v1 (T6) and -v2 (T9 D2, T14) are design-only:
+        # replay research, never activatable until an exit-engine runner exists.
+        "enum": [
+            "fixed-10-v1",
+            "conditional-hold-v1",
+            "trailing-dead-money-v1",
+            "trailing-dead-money-v2",
+        ],
     },
     "pullback_depth_min": {
         "type": "string",
@@ -138,9 +144,14 @@ choose only values allowed by the output schema. Every unchanged field must be
 copied exactly. An exit_policy experiment must change only exit_policy, keeping
 all entry parameters identical to the base. trailing-dead-money-v1 (hard max 20
 sessions; exit after day 7 if close < entry + 0.5R and < SMA10; after +1R a
-highest-close minus 3 ATR14 trailing stop) is replay research only. Every policy
-requires independent research validation; neither this proposal nor low-sample
-replay can activate it.
+highest-close minus 3 ATR14 trailing stop) and trailing-dead-money-v2 (hard max
+60 sessions; no half-sell; no dead-money exit; after the first completed close
+at or above entry + 1R a highest-close minus 4 ATR14 trailing stop, raised only)
+are replay research only. Every policy requires independent research
+validation; neither this proposal nor low-sample replay can activate it. A
+promotion needs average R >= +0.15 over at least 250 trades, profit factor
+>= 1.0, and the historical gate on the clean etf and largecap universes;
+holding the core ETF (QQQ) is a standing challenger every proposal must beat.
 The changes array must exactly describe the changed fields using
 canonical string values. Do not emit code, new indicators, position sizing,
 portfolio limits, broker actions, live-trading authority, or promotion decisions.

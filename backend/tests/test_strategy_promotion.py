@@ -199,6 +199,65 @@ def test_governor_routes_independent_shadow_evidence_through_current_safety_gate
         promote.assert_not_called()
 
 
+@pytest.mark.parametrize("shadow_available", [False, True])
+def test_replay_below_v2_bar_falls_through_to_shadow_and_reports_reasons(
+    monkeypatch: pytest.MonkeyPatch, shadow_available: bool,
+) -> None:
+    """Autopilot v2: a QUALIFIED replay below the docs/19 section 6 bar never promotes."""
+    factory = MagicMock()
+    source = MagicMock()
+    shadow = _verified_shadow() if shadow_available else None
+    source.qualified_for_promotion.return_value = shadow
+    active = {"action": "BASELINE", "version": "1.3.0"}
+    bar = ("REPLAY_CHALLENGER_TRADES_INSUFFICIENT", "CLEAN_UNIVERSE_GATE_EVIDENCE_MISSING")
+    _patch_autopilot_reads(monkeypatch)
+    monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
+    monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    monkeypatch.setattr(
+        strategy_promotion, "_next_qualified_challenger",
+        lambda *_args, **_kwargs: {"trial_hash": "c" * 64, "promotion_bar_reasons": bar},
+    )
+    monkeypatch.setattr(strategy_promotion, "_switch_safety_reasons", lambda *_a, **_k: ())
+    promote = MagicMock(side_effect=AssertionError("replay must not promote"))
+    monkeypatch.setattr(strategy_promotion, "_promote", promote)
+    promoted = StrategyActivationCycleResult("COMPLETE", (), action="PROMOTED")
+    promote_shadow = MagicMock(return_value=promoted)
+    monkeypatch.setattr(strategy_promotion, "_promote_shadow", promote_shadow)
+
+    result = PostgresPaperStrategyGovernor(factory, shadow_repository=source).reconcile(now=NOW)
+
+    promote.assert_not_called()
+    source.qualified_for_promotion.assert_called_once()
+    if shadow_available:
+        assert result == promoted
+    else:
+        assert result.status == "IDLE"
+        assert result.reason_codes == bar
+        promote_shadow.assert_not_called()
+
+
+def test_replay_promotion_reasons_read_persisted_all_periods_metrics() -> None:
+    periods = {"trades": 260, "average_r": "0.30", "profit_factor": "1.3",
+               "winning_trades": 90, "losing_trades": 170}
+    gate = {"schema_version": "clean-universe-gate-v1",
+            "universes": {"etf": {"passed": True}, "largecap": {"passed": True}}}
+    row = {
+        "status": "QUALIFIED", "reason_codes": [],
+        "metrics": {"governance": {"clean_universe_gate": gate},
+                    "challenger": {"all_periods": periods},
+                    "base": {"all_periods": {**periods, "average_r": "0.10"}}},
+    }
+    assert strategy_promotion._replay_promotion_reasons(row) == ()
+    without_gate = {**row, "metrics": {**row["metrics"], "governance": {}}}
+    assert strategy_promotion._replay_promotion_reasons(without_gate) == (
+        "CLEAN_UNIVERSE_GATE_EVIDENCE_MISSING",
+    )
+    with pytest.raises(RuntimeError, match="incomplete"):
+        strategy_promotion._replay_promotion_reasons({**row, "metrics": {"governance": {}}})
+    with pytest.raises(RuntimeError, match="malformed"):
+        strategy_promotion._replay_promotion_reasons({**row, "metrics": None})
+
+
 @pytest.mark.skipif(
     os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
     reason="requires the local PostgreSQL integration service",

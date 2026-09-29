@@ -52,17 +52,21 @@ from swing_trading_assistant.portfolio_policy import (
 )
 from swing_trading_assistant.strategy.champion_v1.models import TrendPullbackParameters
 from swing_trading_assistant.strategy.paper_autopilot import (
+    AUTOPILOT_POLICY_VERSION,
+    CORE_SYMBOL,
+    SHADOW_MINIMUM_TRADES,
     ShadowComparison,
     maximum_drawdown_fraction,
     shadow_rejection_reasons,
 )
 
 SHADOW_SCHEMA_VERSION = "prospective-shadow-challenger-v1"
-SHADOW_EVALUATOR_VERSION = "trend-pullback-prospective-shadow-v3"
+# v4 (T14): section 6 evidence bar and the core-only standing challenger.
+SHADOW_EVALUATOR_VERSION = "trend-pullback-prospective-shadow-v4"
 SHADOW_NAMESPACE = uuid.UUID("ea762b3d-dc18-4f36-beb8-ab8505e6d2bb")
 MAX_OBSERVATION_GAP = timedelta(minutes=6)
 MAX_CHECKPOINT_AGE = timedelta(minutes=10)
-MINIMUM_CHALLENGER_TRADES = 12
+MINIMUM_CHALLENGER_TRADES = SHADOW_MINIMUM_TRADES
 MINIMUM_CHALLENGER_EXIT_SESSIONS = 5
 FIXED_HOLDOUT_SESSIONS = 15
 RESEARCH_STARTING_CAPITAL = Decimal("100000")
@@ -1710,6 +1714,10 @@ class ShadowPromotionContext:
     base_equity_curve: tuple[ShadowEquityPoint, ...]
     challenger_equity_curve: tuple[ShadowEquityPoint, ...]
     concurrency_ambiguous: bool = False
+    # Buy-and-hold return of the core ETF (QQQ) from the program freeze to the
+    # evidence cutoff, from stored complete closes; None keeps the verdict
+    # INCOMPLETE (the standing challenger cannot be scored).
+    core_only_return: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1776,6 +1784,13 @@ def assess_shadow_promotion(
         "current_risk_envelope_hash": context.current_risk_envelope_hash,
         "source_outcome_hashes": list(source_hashes),
         "historical_evidence_role": "NOMINATION_ONLY_NON_PROMOTABLE",
+        "autopilot_policy_version": AUTOPILOT_POLICY_VERSION,
+        "core_only": {
+            "symbol": CORE_SYMBOL,
+            "return": (
+                None if context.core_only_return is None else str(context.core_only_return)
+            ),
+        },
         "paper_authority": False,
         "live_authority": False,
     }
@@ -1875,26 +1890,34 @@ def assess_shadow_promotion(
     if context.circuit_breaker_open:
         promotion_blocked.append("SHADOW_PROMOTION_BLOCKED_BY_CIRCUIT_BREAKER")
 
-    # Paper autopilot envelope (docs/18 T5): >= 12 trades (above), average R
-    # not below Base over the same window, drawdown not worse by > 2pp.
-    challenger_average = challenger["average_r"]
-    base_average = base["average_r"]
+    # Paper autopilot envelope v2 (docs/19 section 6): >= 250 trades (above),
+    # average R >= +0.15 and >= Base + 0.10 over the same window, profit factor
+    # >= 1.0, drawdown not worse by > 2pp, and not below holding the core ETF.
     envelope = shadow_rejection_reasons(
         ShadowComparison(
             challenger_trades=challenger_trades,
-            challenger_average_r=(
-                None if challenger_average is None else Decimal(str(challenger_average))
-            ),
-            base_average_r=None if base_average is None else Decimal(str(base_average)),
+            challenger_average_r=_optional_decimal(challenger["average_r"]),
+            base_average_r=_optional_decimal(base["average_r"]),
             challenger_drawdown=Decimal(str(challenger["portfolio_drawdown_fraction"])),
             base_drawdown=Decimal(str(base["portfolio_drawdown_fraction"])),
+            challenger_profit_factor=_optional_decimal(challenger["profit_factor"]),
+            challenger_profit_factor_unbounded=bool(challenger["profit_factor_unbounded"]),
+            challenger_return=_optional_decimal(challenger["portfolio_return"]),
+            core_only_return=context.core_only_return,
         )
     )
     for reason in envelope:
         if reason == "SHADOW_CHALLENGER_TRADES_INSUFFICIENT":
             continue  # Classified above (incomplete until the window completes).
-        if reason == "SHADOW_CHALLENGER_AVERAGE_R_UNAVAILABLE":
+        if reason in {
+            "SHADOW_CHALLENGER_AVERAGE_R_UNAVAILABLE",
+            "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE",
+        }:
             (rejected if session_window_complete else incomplete).append(reason)
+        elif reason == "SHADOW_CHALLENGER_CORE_ONLY_BENCHMARK_UNAVAILABLE":
+            # Missing core closes can delay a passing Challenger (never a
+            # pass), but must not keep a rejected generation active.
+            promotion_blocked.append(reason)
         else:
             rejected.append(reason)
 
@@ -2025,6 +2048,10 @@ def shadow_portfolio_drawdown_r(
         peak = max(peak, point.equity)
         maximum = max(maximum, (peak - point.equity) / risk_unit)
     return maximum
+
+
+def _optional_decimal(value: object) -> Decimal | None:
+    return None if value is None else Decimal(str(value))
 
 
 def _integer_metric(metrics: Mapping[str, object], key: str) -> int:

@@ -15,6 +15,10 @@ from swing_trading_assistant.strategy.exit_policy import (
     max_holding_sessions,
     time_exit_due,
 )
+from swing_trading_assistant.strategy.hypothesis import (
+    HYPOTHESIS_INSTRUCTIONS,
+    PARAMETER_PROPERTIES,
+)
 
 D = Decimal
 POLICY = TRAILING_V2_POLICY
@@ -93,3 +97,12 @@ def test_time_exit_is_cap_only_at_1545_on_day_60():
     assert not time_exit_due(policy=POLICY, holding_day=60, observed_at=early)
     assert time_exit_due(policy=POLICY, holding_day=60, observed_at=cutoff)
     assert time_exit_due(policy=POLICY, holding_day=61, observed_at=early)
+
+
+def test_v2_is_in_the_hypothesis_space_but_stays_non_executable():
+    """T14: the loop may propose v2; activation, planner and worker still refuse it."""
+    assert POLICY in PARAMETER_PROPERTIES["exit_policy"]["enum"]
+    assert POLICY in EXIT_POLICIES and POLICY not in EXECUTABLE_EXIT_POLICIES
+    assert "trailing-dead-money-v2" in HYPOTHESIS_INSTRUCTIONS
+    assert "4 ATR14" in HYPOTHESIS_INSTRUCTIONS and "60 sessions" in HYPOTHESIS_INSTRUCTIONS
+    assert "250 trades" in HYPOTHESIS_INSTRUCTIONS

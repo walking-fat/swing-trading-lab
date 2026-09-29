@@ -72,6 +72,14 @@ from swing_trading_assistant.scorecard import (
     due_scorecard_slot,
     render_scorecard_email,
 )
+from swing_trading_assistant.strategy.paper_autopilot import (
+    AUTOPILOT_POLICY_VERSION,
+    CORE_SYMBOL,
+    PROMOTION_MINIMUM_AVERAGE_R,
+    PROMOTION_MINIMUM_AVERAGE_R_IMPROVEMENT,
+    PROMOTION_MINIMUM_PROFIT_FACTOR,
+    PROMOTION_MINIMUM_TRADES,
+)
 from swing_trading_assistant.weekly_digest import (
     collect_digest_facts,
     due_slot,
@@ -425,8 +433,18 @@ class PostgresNotificationRepository:
                            trial.metrics->'base'->'all_periods' AS trial_base_all_periods,
                            shadow_assessment.metrics->'challenger' AS shadow_challenger,
                            shadow_assessment.metrics->'base' AS shadow_base,
+                           shadow_assessment.metrics->'core_only' AS shadow_core_only,
                            parameters.parameters AS parameters,
-                           prior_parameters.parameters AS prior_parameters
+                           prior_parameters.parameters AS prior_parameters,
+                           (SELECT count(*) FROM strategy_trials tried
+                            WHERE tried.created_at <= activation.occurred_at
+                              AND tried.created_at > COALESCE((
+                                SELECT max(previous.occurred_at)
+                                FROM paper_strategy_activation_events previous
+                                WHERE previous.action IN ('PROMOTED', 'EXPERIMENTAL')
+                                  AND previous.occurred_at < activation.occurred_at),
+                                '-infinity'::timestamptz)
+                           ) AS variants_tried_since_last_promotion
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
                       ON strategy.id = activation.strategy_version_id
@@ -1426,11 +1444,44 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
     ]
     if reason_text and why != reason_text[:200]:
         lines.append(f"Codes: {reason_text[:200]}")
+    bar = _activation_bar_text(row)
+    if bar is not None:
+        lines.append(bar)
     return (
         f"{SHORT_SUBJECT_PREFIX} Strategy {action}: {version}",
         "\n".join(lines[:ACTIVATION_MAX_LINES]),
         priority,
     )
+
+
+def _activation_bar_text(row: Mapping[str, Any]) -> str | None:
+    """Evidence bar, multiplicity (docs/19 section 6 Bonferroni note), core-only challenger."""
+    tried = row.get("variants_tried_since_last_promotion")
+    if isinstance(tried, bool) or not isinstance(tried, int) or tried < 0:
+        return None
+    parts = [
+        f"Bar: {AUTOPILOT_POLICY_VERSION} (>={PROMOTION_MINIMUM_TRADES} trades, "
+        f"avg R >=+{PROMOTION_MINIMUM_AVERAGE_R} and "
+        f"base+{PROMOTION_MINIMUM_AVERAGE_R_IMPROVEMENT}, "
+        f"PF >={PROMOTION_MINIMUM_PROFIT_FACTOR}, clean-universe gate)",
+        f"variants tried since last promotion: {tried}"
+        + (f" (Bonferroni 0.05/{tried} = {Decimal('0.05') / tried:.4f})" if tried else ""),
+    ]
+    core = row.get("shadow_core_only")
+    challenger = row.get("shadow_challenger")
+    if isinstance(core, Mapping) and isinstance(challenger, Mapping):
+        parts.append(
+            f"core-only {core.get('symbol', CORE_SYMBOL)} {_percent(core.get('return'))}"
+            f" vs challenger {_percent(challenger.get('portfolio_return'))}"
+        )
+    return "; ".join(parts)[:400]
+
+
+def _percent(value: object) -> str:
+    try:
+        return f"{Decimal(str(value)) * 100:+.1f}%"
+    except (ArithmeticError, ValueError):
+        return "n/a"
 
 
 def _activation_diff_text(row: Mapping[str, Any]) -> str:

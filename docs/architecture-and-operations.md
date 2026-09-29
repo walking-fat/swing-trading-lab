@@ -24,7 +24,8 @@ There is one Lightsail Ubuntu 24.04 host (`us-west-2`), and the app lives in `/o
 Strategy and risk: [Champion strategy](../backend/docs/07-champion-v1-strategy.md) and [trading and risk policy](../backend/docs/02-trading-and-risk-policy.md). The key points:
 - Sizing is `champion-paper-research-15-v2` for new plans.
 - The exit policy is bound per plan at publish time: `fixed-10-v1` for legacy plans, `conditional-hold-v1` for new ones.
-- The autopilot envelope is in `strategy/paper_autopilot.py`.
+- The autopilot envelope is in `strategy/paper_autopilot.py` (`paper-auto-promotion-v2`: docs/19 §6 bar — ≥ 250 trades, avg R ≥ +0.15 and ≥ base + 0.10, PF ≥ 1.0, DD ≤ base + 2 pp, not below holding QQQ; replay promotion also needs a clean-universe gate record, which nothing produces yet, so only Shadow evidence can promote).
+- The hypothesis space (`strategy/hypothesis.py`) includes the design-only exits `trailing-dead-money-v1`/`-v2`; they are never activatable until an exit-engine runner exists.
 
 Execution invariants:
 - Intents commit before any broker call.

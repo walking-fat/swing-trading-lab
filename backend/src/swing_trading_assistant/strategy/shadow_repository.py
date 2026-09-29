@@ -26,6 +26,7 @@ from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.planning.champion import plan_snapshot
 from swing_trading_assistant.portfolio_policy import PortfolioPolicyEvidence
 from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.strategy.paper_autopilot import CORE_SYMBOL, core_only_return
 from swing_trading_assistant.strategy.shadow_challenger import (
     PRODUCTION_PLANNING_POLICY_HASH,
     PRODUCTION_RISK_ENVELOPE_HASH,
@@ -1828,6 +1829,9 @@ class PostgresShadowChallengerRepository:
                 cutoff=current,
                 session=session,
             )
+            core_only = _core_only_return(
+                session, start_at=program.frozen_at, end_at=current,
+            )
         outcomes = tuple(_outcome_from_row(dict(row)) for row in outcome_rows)
         complete_sessions = tuple(
             session_date
@@ -1876,6 +1880,7 @@ class PostgresShadowChallengerRepository:
             circuit_breaker_open=breaker_open,
             base_equity_curve=base_curve,
             challenger_equity_curve=challenger_curve,
+            core_only_return=core_only,
         )
         return outcomes, context
 
@@ -2771,6 +2776,39 @@ def _hash_json(value: object) -> str:
     import hashlib
 
     return hashlib.sha256(_json(value).encode()).hexdigest()
+
+
+def _core_only_return(
+    session: Session, *, start_at: datetime, end_at: datetime
+) -> Decimal | None:
+    """Buy-and-hold return of the core ETF between the last completed closes.
+
+    The "hold the core only" standing challenger is priced from stored VALID
+    complete daily bars at the last session close at or before each instant.
+    Any missing close returns None, which keeps the assessment INCOMPLETE.
+    """
+    closes: list[Decimal] = []
+    for at in (start_at, end_at):
+        close = session.execute(
+            text(
+                """
+                SELECT bar.close
+                FROM daily_bars bar
+                JOIN instruments instrument ON instrument.id = bar.instrument_id
+                JOIN market_sessions market ON market.session_date = bar.session_date
+                WHERE instrument.symbol = :symbol
+                  AND bar.quality_status = 'VALID' AND bar.is_complete = true
+                  AND market.close_at <= :at
+                ORDER BY bar.session_date DESC, bar.ingested_at DESC
+                LIMIT 1
+                """
+            ),
+            {"symbol": CORE_SYMBOL, "at": at.astimezone(UTC)},
+        ).scalars().one_or_none()
+        if close is None:
+            return None
+        closes.append(Decimal(str(close)))
+    return core_only_return(closes[0], closes[1])
 
 
 def _program_from_row(row: dict[str, Any]) -> FrozenShadowProgram:

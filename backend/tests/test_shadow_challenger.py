@@ -579,9 +579,11 @@ def _equity_curve(
 
 
 def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
+    # Autopilot v2 bar (docs/19 section 6): >= 250 trades, avg R >= +0.15 and
+    # >= Base + 0.10, not below holding the core ETF over the same window.
     outcomes = (
         *_outcomes(ShadowCohort.BASE, 10, "0.4"),
-        *_outcomes(ShadowCohort.CHALLENGER, 12, "0.6"),
+        *_outcomes(ShadowCohort.CHALLENGER, 250, "0.6"),
     )
     context = ShadowPromotionContext(
         holdout_sessions=15,
@@ -604,11 +606,14 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
         circuit_breaker_open=False,
         base_equity_curve=_equity_curve(ShadowCohort.BASE),
         challenger_equity_curve=_equity_curve(ShadowCohort.CHALLENGER),
+        core_only_return=Decimal("0.001"),  # equal to the challenger's +0.1%
     )
     result = assess_shadow_promotion(
         program=_program(), outcomes=outcomes, context=context, now=NOW
     )
-    assert result.status == "QUALIFIED"
+    assert result.status == "QUALIFIED", result.reason_codes
+    assert result.metrics["autopilot_policy_version"] == "paper-auto-promotion-v2"
+    assert result.metrics["core_only"] == {"symbol": "QQQ", "return": "0.001"}
     assert result.promotable
     assert result.complete
     assert not result.paper_authority
@@ -631,7 +636,7 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
 
     insufficient_outcomes = (
         *_outcomes(ShadowCohort.BASE, 10, "0.4"),
-        *_outcomes(ShadowCohort.CHALLENGER, 11, "0.6"),
+        *_outcomes(ShadowCohort.CHALLENGER, 249, "0.6"),
     )
     mature_insufficient = assess_shadow_promotion(
         program=_program(),
@@ -655,10 +660,11 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
     assert mature_insufficient.complete
     assert "SHADOW_CHALLENGER_TRADES_INSUFFICIENT" in mature_insufficient.reason_codes
 
-    # Envelope: portfolio return alone no longer rejects; average R below Base does.
+    # Envelope: portfolio return alone no longer rejects; average R less than
+    # Base + 0.10 does (v2 improvement bar).
     weaker_outcomes = (
-        *_outcomes(ShadowCohort.BASE, 10, "0.8"),
-        *_outcomes(ShadowCohort.CHALLENGER, 12, "0.6"),
+        *_outcomes(ShadowCohort.BASE, 10, "0.55"),
+        *_outcomes(ShadowCohort.CHALLENGER, 250, "0.6"),
     )
     below_base = assess_shadow_promotion(
         program=_program(),
@@ -673,7 +679,23 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
         now=NOW,
     )
     assert below_base.status == "REJECTED"
-    assert below_base.reason_codes == ("SHADOW_CHALLENGER_AVERAGE_R_BELOW_BASE",)
+    assert below_base.reason_codes == ("SHADOW_CHALLENGER_AVERAGE_R_IMPROVEMENT_INSUFFICIENT",)
+
+    # Standing challenger: losing to "hold the core ETF only" rejects; a missing
+    # core benchmark keeps the verdict incomplete (never a pass).
+    below_core = assess_shadow_promotion(
+        program=_program(), outcomes=outcomes,
+        context=replace(context, core_only_return=Decimal("0.0011")), now=NOW,
+    )
+    assert below_core.status == "REJECTED"
+    assert below_core.reason_codes == ("SHADOW_CHALLENGER_BELOW_CORE_ONLY",)
+    no_core = assess_shadow_promotion(
+        program=_program(), outcomes=outcomes,
+        context=replace(context, core_only_return=None), now=NOW,
+    )
+    assert no_core.status == "INCOMPLETE"
+    assert no_core.reason_codes == ("SHADOW_CHALLENGER_CORE_ONLY_BENCHMARK_UNAVAILABLE",)
+    assert no_core.metrics["core_only"] == {"symbol": "QQQ", "return": None}
 
     synchronized_times = (
         _program().frozen_at,
@@ -719,7 +741,10 @@ def test_only_complete_prospective_evidence_can_qualify_for_paper() -> None:
     assert stressed.metrics["challenger"]["portfolio_drawdown_r"] == "12"
     # 103,000 -> 97,000 is a 5.8% drawdown vs a flat Base: worse by > 2pp.
     assert stressed.metrics["challenger"]["portfolio_drawdown_fraction"].startswith("0.0582")
-    assert stressed.reason_codes == ("SHADOW_CHALLENGER_DRAWDOWN_DEGRADED",)
+    # 100,000 -> 97,000 also loses to the flat core-only benchmark.
+    assert stressed.reason_codes == (
+        "SHADOW_CHALLENGER_BELOW_CORE_ONLY", "SHADOW_CHALLENGER_DRAWDOWN_DEGRADED",
+    )
 
 
 def test_missing_or_ambiguous_prospective_evidence_is_incomplete() -> None:
@@ -793,6 +818,7 @@ def _zero_trade_promotion_context(*, sessions: int = 15) -> ShadowPromotionConte
         circuit_breaker_open=False,
         base_equity_curve=curve,
         challenger_equity_curve=curve,
+        core_only_return=Decimal("0"),  # flat core over a flat window
     )
 
 
@@ -862,7 +888,7 @@ def test_switch_safety_blocks_promotion_but_not_completed_rejected_generation(
     otherwise_qualified: bool, blocker: str
 ) -> None:
     context = _zero_trade_promotion_context()
-    outcomes = _outcomes(ShadowCohort.CHALLENGER, 12, "0.6") if otherwise_qualified else ()
+    outcomes = _outcomes(ShadowCohort.CHALLENGER, 250, "0.6") if otherwise_qualified else ()
     context = replace(
         context,
         expected_challenger_plan_ids=tuple(item.plan_id for item in outcomes),
@@ -889,7 +915,7 @@ def test_switch_safety_blocks_promotion_but_not_completed_rejected_generation(
 
 def test_complete_all_breakeven_window_without_base_rejects_non_positive_r() -> None:
     context = _zero_trade_promotion_context()
-    outcomes = _outcomes(ShadowCohort.CHALLENGER, 12, "0")
+    outcomes = _outcomes(ShadowCohort.CHALLENGER, 250, "0")
     context = replace(
         context,
         expected_challenger_plan_ids=tuple(item.plan_id for item in outcomes),
@@ -900,7 +926,30 @@ def test_complete_all_breakeven_window_without_base_rejects_non_positive_r() -> 
         program=_program(), outcomes=outcomes, context=context, now=NOW + timedelta(days=30)
     )
     assert result.status == "REJECTED" and result.complete
-    assert "SHADOW_CHALLENGER_AVERAGE_R_NOT_POSITIVE" in result.reason_codes
+    assert "SHADOW_CHALLENGER_AVERAGE_R_BELOW_MINIMUM" in result.reason_codes
+    assert "SHADOW_CHALLENGER_PROFIT_FACTOR_UNAVAILABLE" in result.reason_codes
+
+
+def test_missing_core_benchmark_delays_a_passing_challenger_only() -> None:
+    """A missing QQQ close can never pass, but must not keep a rejected generation alive."""
+    context = replace(_zero_trade_promotion_context(), core_only_return=None)
+    rejected = assess_shadow_promotion(
+        program=_program(), outcomes=(), context=context, now=NOW + timedelta(days=30)
+    )
+    assert rejected.status == "REJECTED" and rejected.complete
+    assert "SHADOW_CHALLENGER_CORE_ONLY_BENCHMARK_UNAVAILABLE" not in rejected.reason_codes
+    outcomes = _outcomes(ShadowCohort.CHALLENGER, 250, "0.6")
+    passing = replace(
+        context,
+        expected_challenger_plan_ids=tuple(item.plan_id for item in outcomes),
+        expected_outcome_plan_ids=tuple(item.plan_id for item in outcomes),
+        terminal_plan_ids=tuple(item.plan_id for item in outcomes),
+    )
+    delayed = assess_shadow_promotion(
+        program=_program(), outcomes=outcomes, context=passing, now=NOW + timedelta(days=30)
+    )
+    assert delayed.status == "INCOMPLETE" and not delayed.complete and not delayed.promotable
+    assert delayed.reason_codes == ("SHADOW_CHALLENGER_CORE_ONLY_BENCHMARK_UNAVAILABLE",)
 
 
 def test_shadow_program_and_plan_cannot_receive_execution_authority() -> None:

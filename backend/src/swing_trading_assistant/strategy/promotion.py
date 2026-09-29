@@ -283,6 +283,13 @@ class PostgresPaperStrategyGovernor:
                 # invariant failures were already frozen above.
 
             challenger = _next_qualified_challenger(session, active=active)
+            replay_bar: tuple[str, ...] = ()
+            if challenger is not None:
+                replay_bar = tuple(challenger.get("promotion_bar_reasons") or ())
+                if replay_bar:
+                    # Below the section 6 bar or without a clean-universe gate
+                    # record: the replay stays nomination-only; consult Shadow.
+                    challenger = None
             shadow = (
                 self._shadow_repository.qualified_for_promotion(
                     session=session, active=active, now=occurred_at,
@@ -294,7 +301,7 @@ class PostgresPaperStrategyGovernor:
                 reasons = (
                     assessment.reason_codes
                     if assessment is not None
-                    else ("NO_QUALIFIED_CHALLENGER",)
+                    else replay_bar or ("NO_QUALIFIED_CHALLENGER",)
                 )
                 return StrategyActivationCycleResult(
                     "IDLE",
@@ -433,7 +440,8 @@ def _next_qualified_challenger(
                 SELECT trial.id AS trial_id, trial.trial_hash,
                        trial.evaluator_version, trial.source_set_hash,
                        trial.status, trial.promotable, trial.complete,
-                       trial.metrics, trial.data_cutoff, trial.created_at,
+                       trial.reason_codes, trial.metrics, trial.data_cutoff,
+                       trial.created_at,
                        hypothesis.id AS hypothesis_id,
                        hypothesis.hypothesis_hash,
                        hypothesis.base_strategy_id,
@@ -445,11 +453,7 @@ def _next_qualified_challenger(
                 FROM strategy_trials trial
                 JOIN strategy_hypotheses hypothesis
                   ON hypothesis.id = trial.hypothesis_id
-                WHERE (
-                    (trial.status = 'QUALIFIED' AND trial.promotable = true)
-                    OR (trial.status = 'INCOMPLETE' AND trial.promotable = false
-                        AND trial.reason_codes = CAST(:replay_only_gap AS jsonb))
-                  )
+                WHERE trial.status = 'QUALIFIED' AND trial.promotable = true
                   AND trial.complete = true
                   AND trial.evaluator_version = :evaluator_version
                   AND hypothesis.complete = true
@@ -498,13 +502,43 @@ def _next_qualified_challenger(
                 "strategy_version": active["version"],
                 "parameter_hash": active["parameter_hash"],
                 "evaluator_version": EVALUATOR_VERSION,
-                "replay_only_gap": _json([paper_autopilot.REPLAY_ONLY_GAP]),
             },
         )
         .mappings()
         .one_or_none()
     )
-    return None if row is None else dict(row)
+    if row is None:
+        return None
+    challenger = dict(row)
+    # Autopilot v2 (docs/19 section 6): a QUALIFIED replay is nomination
+    # evidence; it promotes only past the evidence bar and the clean-universe
+    # gate. The reasons travel with the row so the cycle can report them.
+    challenger["promotion_bar_reasons"] = _replay_promotion_reasons(challenger)
+    return challenger
+
+
+def _replay_promotion_reasons(challenger: Mapping[str, Any]) -> tuple[str, ...]:
+    metrics = challenger["metrics"]
+    if not isinstance(metrics, dict):
+        raise RuntimeError("Qualified Challenger evidence is malformed.")
+    governance = metrics.get("governance")
+    challenger_periods = metrics.get("challenger")
+    base_periods = metrics.get("base")
+    if not (
+        isinstance(governance, dict)
+        and isinstance(challenger_periods, dict)
+        and isinstance(base_periods, dict)
+        and isinstance(challenger_periods.get("all_periods"), dict)
+        and isinstance(base_periods.get("all_periods"), dict)
+    ):
+        raise RuntimeError("Qualified Challenger evidence is incomplete.")
+    return paper_autopilot.replay_promotion_reasons(
+        status=str(challenger["status"]),
+        reason_codes=tuple(challenger.get("reason_codes") or ()),
+        challenger=challenger_periods["all_periods"],
+        base=base_periods["all_periods"],
+        clean_universe_gate=governance.get("clean_universe_gate"),
+    )
 
 
 def _promote(
@@ -531,8 +565,10 @@ def _promote(
     ):
         raise RuntimeError("Qualified Challenger evidence is incomplete.")
     evidence_mode = governance.get("evidence_mode")
-    # Paper autopilot envelope: bounded research replay that passed every replay gate.
-    envelope = challenger["status"] != "QUALIFIED"
+    # Autopilot v2: the section 6 bar is re-verified here from the raw metrics
+    # so a caller can never promote a row that skipped the cycle's check.
+    if _replay_promotion_reasons(challenger):
+        raise RuntimeError("Qualified Challenger evidence is below the promotion bar.")
     comparison = governance.get("challenger_paper_shadow_comparison")
     calibration = governance.get("current_champion_calibration")
     parameters = TrendPullbackParameters.from_mapping(proposed)
@@ -579,14 +615,10 @@ def _promote(
         or not paper_autopilot.replay_qualified(
             str(decision.get("status")), tuple(decision.get("reason_codes") or ())
         )
-        or decision.get("promotable") is not (not envelope)
+        or decision.get("promotable") is not True
         or governance.get("schema_version") != TRIAL_GOVERNANCE_SCHEMA_VERSION
         or governance.get("family") != "trend_pullback_v1"
-        or not (
-            evidence_mode == paper_autopilot.REPLAY_ONLY_MODE
-            if envelope
-            else _promotion_evidence_mode_is_valid(evidence_mode)
-        )
+        or not _promotion_evidence_mode_is_valid(evidence_mode)
         or (
             evidence_mode == "ELAPSED_EVIDENCE"
             and not _current_champion_calibration_is_valid(calibration)
@@ -599,8 +631,8 @@ def _promote(
         or governance.get("paper_authority") is not False
         or governance.get("live_authority") is not False
         or not _optional_challenger_comparison_is_valid(comparison)
-        or challenger["status"] != ("INCOMPLETE" if envelope else "QUALIFIED")
-        or challenger["promotable"] is not (not envelope)
+        or challenger["status"] != "QUALIFIED"
+        or challenger["promotable"] is not True
         or challenger["complete"] is not True
         or challenger["hypothesis_complete"] is not True
         or challenger["hypothesis_executable"] is not False
@@ -614,10 +646,7 @@ def _promote(
         hypothesis_id=challenger["hypothesis_id"],
         source_trial_id=challenger["trial_id"],
         evidence_hash=str(challenger["trial_hash"]),
-        reason_code=(
-            "PAPER_AUTOPILOT_REPLAY_QUALIFIED" if envelope
-            else "DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED"
-        ),
+        reason_code="DETERMINISTIC_CHALLENGER_TRIAL_QUALIFIED",
         now=now,
         assessment=assessment,
     )

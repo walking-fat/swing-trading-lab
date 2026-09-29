@@ -94,7 +94,7 @@ def test_openai_hypothesis_is_no_tool_bounded_and_identity_checked() -> None:
     assert payload["tool_choice"] == "none"
     assert payload["store"] is False
     assert payload["text"]["format"]["strict"] is True
-    assert HYPOTHESIS_PROMPT_VERSION == "bounded-trend-pullback-hypothesis-v4"
+    assert HYPOTHESIS_PROMPT_VERSION == "bounded-trend-pullback-hypothesis-v5"
     assert hypothesis.parameters.pullback_depth_max.as_tuple().exponent == -2
     assert hypothesis.changes[0].field == "pullback_depth_max"
     assert hypothesis.hypothesis_hash == hypothesis.hypothesis_hash
