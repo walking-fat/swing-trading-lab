@@ -71,9 +71,17 @@ Use `.claude/skills/swing-release` and [authority](../tools/release/authority.md
 9. back up, then deploy affected roles only, outside US market hours
 10. update the per-role `/opt/swing-trading-assistant/.<role>-revision` markers
 11. `accept_window.py --minutes 5`
-12. tag `deployed/<date>-<task>` and record a one-line entry in HISTORY.md
+12. tag `deployed/<date>-<task>`, move `production` to the deployed commit, record a one-line entry in HISTORY.md, then `git push origin main production deployed/<date>-<task>`
 
 Host release guard and baseline collector: `deploy/contract-o/recovery-tools/`.
+
+## Remote and backup
+- Remote `origin` = `github.com/walking-fat/swing-trading-assistant`, **private**: owner is the only collaborator, no deploy keys, no Actions secrets. GitHub secret scanning is not available on this plan, so the local pre-push guard below is the check. `gh` authenticates over HTTPS.
+- Pushed: `main`, `production`, tags `deployed/*` and `archive/*`. Session branches (`claude/*`) stay local.
+- Never pushed: `.env*` (except `.env.example` with empty values), `backups/`, DB dumps, `.release/`, `*.pem`/keys, `.claude/settings.local.json`, account data or receipts that contain it. No force-push or history rewrite without the owner. History is kept as committed (no squashing): `deployed/*` tags and host revision markers point at these SHAs.
+- Guard: `tools/git-hooks/pre-push` refuses forbidden paths and high-confidence key/token patterns in any commit not yet on the remote. Enable it in every clone: `git config core.hooksPath tools/git-hooks`.
+- Keep in sync: push `main` after every merge; after a deploy, push `production` and the new `deployed/*` tag (release flow step 12). Check: `git fetch origin && git rev-parse production origin/production` equal to the release marker from `capture_baseline.py --cache`.
+- The server IP, SSH key filename and the Mac-local author email are in history; accepted by the owner for a private repo (2026-09-29).
 
 ## Restore drill (local, isolated)
 Take one completed host backup. Copy it read-only to a mode-700 local directory, verify its SHA256 against the host, and record the PostgreSQL image. Then restore it into a scratch container with **no network, no ports, no production credentials or volumes**:

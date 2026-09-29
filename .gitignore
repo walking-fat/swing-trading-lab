@@ -3,6 +3,13 @@
 .env.*
 !.env.example
 secrets/
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+*.bundle
 
 # Python
 __pycache__/
@@ -19,6 +26,7 @@ coverage/
 data/
 backups/
 *.dump
+*.sql.gz
 *.parquet
 *.log
 .coverage

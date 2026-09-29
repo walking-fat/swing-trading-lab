@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""Refuse a push that would publish secrets or local-only files.
+
+Install once per clone: git config core.hooksPath tools/git-hooks
+Checks every commit not yet on the remote: paths (.env*, backups/, keys, dumps)
+and added lines (high-confidence key/token patterns). Values are never printed.
+"""
+import re
+import subprocess
+import sys
+
+ZERO = "0" * 40
+FORBIDDEN_PATH = re.compile(
+    r"(^|/)(\.env(\.(?!example$)[^/]+)?|backups/.*|secrets/.*|\.claude/settings\.local\.json"
+    r"|[^/]+\.(pem|key|p12|pfx|dump|sql\.gz|bundle)|id_(rsa|ed25519)[^/]*)$"
+)
+SECRET = {
+    "aws-key": r"\b(AKIA|ASIA)[0-9A-Z]{16}\b",
+    "openai/anthropic-key": r"\bsk-(ant-|proj-)?[A-Za-z0-9_\-]{24,}",
+    "github-token": r"\b(ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]{20,}",
+    "slack-token": r"\bxox[abprs]-[A-Za-z0-9-]{10,}",
+    "private-key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    "google-key": r"\bAIza[0-9A-Za-z_\-]{35}\b",
+    "alpaca-key-id": r"\b(PK|AK|CK)[A-Z0-9]{18}\b",
+    "healthchecks-url": r"hc-ping\.com/[0-9a-f]{8}-[0-9a-f]{4}-",
+    "jwt": r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}",
+}
+SECRET_RE = {k: re.compile(v) for k, v in SECRET.items()}
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout
+
+
+def main():
+    remote = sys.argv[1] if len(sys.argv) > 1 else "origin"
+    problems = []
+    for line in sys.stdin:
+        parts = line.split()
+        if len(parts) != 4 or parts[1] == ZERO:
+            continue  # deletion
+        local_sha, remote_sha = parts[1], parts[3]
+        if remote_sha != ZERO:
+            revs = [f"{remote_sha}..{local_sha}"]
+        else:
+            revs = [local_sha, "--not", f"--remotes={remote}"]
+        for path in git("log", "--format=", "--name-only", "--diff-filter=AMR", *revs).splitlines():
+            if path and FORBIDDEN_PATH.search(path):
+                problems.append(f"forbidden path: {path}")
+        current = "?"
+        for text in git("log", "-p", "--no-color", "--no-ext-diff", "--format=", *revs).splitlines():
+            if text.startswith("+++ b/"):
+                current = text[6:]
+            elif text.startswith("+") and not text.startswith("+++"):
+                for name, rx in SECRET_RE.items():
+                    if rx.search(text):
+                        problems.append(f"{name} in {current}")
+    if problems:
+        print("pre-push: refusing push (values not shown):", file=sys.stderr)
+        for p in sorted(set(problems)):
+            print(f"  - {p}", file=sys.stderr)
+        print("Remove it from the commits (do not force-push without the owner).", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
