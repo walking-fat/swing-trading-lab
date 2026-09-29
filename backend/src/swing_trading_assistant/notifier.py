@@ -87,6 +87,8 @@ MAX_BODY_CHARACTERS = 24_000
 MAX_ADVISOR_EMAIL_CHARACTERS = 4_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
 SHORT_SUBJECT_PREFIX = "[swing]"
+# Legacy Paper mail and T3b owner-action mail (owner_advice, scorecard, strategy).
+OWNER_SUBJECT_PREFIXES = (EMAIL_SUBJECT_PREFIX, SHORT_SUBJECT_PREFIX)
 SIGNAL_COHORT_SCOPE_NOTICE = (
     "Signal-cohort activity covers plans originating on the signal date, not trades "
     "executed that day. Zero cohort fills does not mean no trading today; older plans "
@@ -939,6 +941,17 @@ class PostgresNotificationRepository:
         )
 
 
+class OwnerSubjectRejected(ValueError):
+    """Subject lacks a product prefix; raised before any network I/O."""
+
+
+def require_owner_subject_prefix(subject: str) -> None:
+    if not subject.startswith(tuple(f"{prefix} " for prefix in OWNER_SUBJECT_PREFIXES)):
+        raise OwnerSubjectRejected(
+            "Owner email subject is missing the required product prefix."
+        )
+
+
 class SmtpEmailSender:
     def __init__(self, settings: Settings) -> None:
         assert settings.smtp_username
@@ -953,8 +966,7 @@ class SmtpEmailSender:
         self._recipient = settings.notification_email_to
 
     def send(self, *, subject: str, body: str) -> None:
-        if not subject.startswith(f"{EMAIL_SUBJECT_PREFIX} "):
-            raise ValueError("Owner email subject is missing the required product prefix.")
+        require_owner_subject_prefix(subject)
         message = EmailMessage()
         message["Subject"] = subject
         message["From"] = self._sender
@@ -1700,6 +1712,20 @@ def run_notification_cycle(
             )
         try:
             sender.send(subject=notification.subject, body=notification.body)
+        except OwnerSubjectRejected:
+            # A template defect: record it (bounded retries) instead of leaving
+            # the row in SENDING to be silently reclaimed.
+            repository.mark_failed(
+                notification=notification,
+                error_class="SUBJECT_PREFIX_REJECTED",
+                now=now,
+            )
+            return NotificationCycleResult(
+                "FAILED_CLOSED",
+                ("SUBJECT_PREFIX_REJECTED", *digest_codes),
+                enqueued,
+                str(notification.id),
+            )
         except (OSError, smtplib.SMTPException) as error:
             repository.mark_failed(
                 notification=notification,
