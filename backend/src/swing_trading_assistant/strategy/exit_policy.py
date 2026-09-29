@@ -9,10 +9,14 @@ FIXED_EXIT_POLICY = "fixed-10-v1"
 CONDITIONAL_EXIT_POLICY = "conditional-hold-v1"
 # Design-only (T6): research/replay hypothesis space, never executable by default.
 TRAILING_DEAD_MONEY_POLICY = "trailing-dead-money-v1"
+# T9 D2 (docs/19 section 5): no half-sell, 4 x ATR14 chandelier after a +1R
+# close, dead-money rule removed, hard exit at 60 sessions. Name kept per spec.
+TRAILING_V2_POLICY = "trailing-dead-money-v2"
+TRAILING_POLICIES = frozenset((TRAILING_DEAD_MONEY_POLICY, TRAILING_V2_POLICY))
 # Policies the Paper exit engine can run for a real (or Shadow) position.
 EXECUTABLE_EXIT_POLICIES = frozenset((FIXED_EXIT_POLICY, CONDITIONAL_EXIT_POLICY))
 # Every policy a parameter set may name (hypotheses, trials, replay).
-EXIT_POLICIES = EXECUTABLE_EXIT_POLICIES | {TRAILING_DEAD_MONEY_POLICY}
+EXIT_POLICIES = EXECUTABLE_EXIT_POLICIES | TRAILING_POLICIES
 
 # trailing-dead-money-v1 contract.
 TRAILING_MAX_SESSIONS = 20
@@ -22,12 +26,31 @@ DEAD_MONEY_SMA_SESSIONS = 10
 CHANDELIER_ACTIVATION_R = Decimal("1")
 CHANDELIER_ATR_MULTIPLE = Decimal("3")
 
+# trailing-dead-money-v2 contract (immutable once plans record it).
+TRAILING_V2_MAX_SESSIONS = 60
+TRAILING_V2_ATR_MULTIPLE = Decimal("4")
+
+
+def chandelier_atr_multiple(policy: str) -> Decimal:
+    """Per-policy trail width; v1 reads the module constant at call time."""
+    if policy == TRAILING_V2_POLICY:
+        return TRAILING_V2_ATR_MULTIPLE
+    if policy == TRAILING_DEAD_MONEY_POLICY:
+        return CHANDELIER_ATR_MULTIPLE
+    raise ValueError("Policy has no chandelier trail")
+
+
+def dead_money_rule_enabled(policy: str) -> bool:
+    return policy == TRAILING_DEAD_MONEY_POLICY
+
 
 def max_holding_sessions(policy: str) -> int:
     if policy not in EXIT_POLICIES:
         raise ValueError("Unsupported immutable exit policy")
     if policy == TRAILING_DEAD_MONEY_POLICY:
         return TRAILING_MAX_SESSIONS
+    if policy == TRAILING_V2_POLICY:
+        return TRAILING_V2_MAX_SESSIONS
     return 15 if policy == CONDITIONAL_EXIT_POLICY else 10
 
 
@@ -53,17 +76,20 @@ def dead_money_exit_due(
 def chandelier_stop(
     *, initial_stop: Decimal, previous_stop: Decimal, highest_close: Decimal,
     entry: Decimal, initial_risk: Decimal, atr14: Decimal,
+    atr_multiple: Decimal | None = None,
 ) -> Decimal:
-    """Ratcheting stop: after a +1R close, highest close - 3 x ATR14.
+    """Ratcheting stop: after a +1R close, highest close - k x ATR14.
 
-    Never below the initial stop and never lowered.
+    k defaults to the v1 multiple (3); v2 passes 4. Never below the initial
+    stop and never lowered.
     """
     floor = max(initial_stop, previous_stop)
     if not _positive(highest_close, entry, initial_risk, atr14):
         return floor
     if highest_close < entry + CHANDELIER_ACTIVATION_R * initial_risk:
         return floor
-    return max(floor, highest_close - CHANDELIER_ATR_MULTIPLE * atr14)
+    multiple = CHANDELIER_ATR_MULTIPLE if atr_multiple is None else atr_multiple
+    return max(floor, highest_close - multiple * atr14)
 
 
 def extension_conditions_met(
@@ -106,6 +132,9 @@ def time_exit_due(
                 and complete_at == expected_complete_at and complete_at < observed_at
                 and complete_at.astimezone(ZoneInfo("America/New_York")).date()
                 < observed_at.astimezone(ZoneInfo("America/New_York")).date())
+    if policy == TRAILING_V2_POLICY:
+        # Stop and hard cap only: no dead-money, extension or regime exit.
+        return holding_day > maximum or holding_day == maximum and at_cutoff
     if policy == TRAILING_DEAD_MONEY_POLICY:
         # Hard maximum keeps the 15:45 boundary; the dead-money check uses the
         # completed day-7 close, so it can only fire on holding day 8.

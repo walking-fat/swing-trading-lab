@@ -39,9 +39,11 @@ from swing_trading_assistant.strategy.exit_policy import (
     DEAD_MONEY_CHECK_DAY,
     DEAD_MONEY_SMA_SESSIONS,
     EXECUTABLE_EXIT_POLICIES,
-    TRAILING_DEAD_MONEY_POLICY,
+    TRAILING_POLICIES,
+    chandelier_atr_multiple,
     chandelier_stop,
     dead_money_exit_due,
+    dead_money_rule_enabled,
     extension_conditions_met,
     max_holding_sessions,
 )
@@ -815,12 +817,14 @@ def _simulate_trade(
     if exit_index >= len(bars):
         raise ValueError("Replay requires the full policy forward horizon.")
     exit_reason = "TIME_EXIT"
-    trailing = exit_policy == TRAILING_DEAD_MONEY_POLICY
+    trailing = exit_policy in TRAILING_POLICIES
+    dead_money_rule = trailing and dead_money_rule_enabled(exit_policy)
+    trail_multiple = chandelier_atr_multiple(exit_policy) if trailing else None
     for index in range(entry_index, exit_index + 1):
         bar = bars[index]
         holding_day = index - entry_index + 1
         if (
-            trailing
+            dead_money_rule
             and holding_day == DEAD_MONEY_CHECK_DAY + 1
             and index >= DEAD_MONEY_SMA_SESSIONS
             and dead_money_exit_due(
@@ -867,7 +871,7 @@ def _simulate_trade(
             active_stop = round_down_cent(chandelier_stop(
                 initial_stop=initial_stop, previous_stop=active_stop,
                 highest_close=highest_complete_close, entry=entry_price,
-                initial_risk=initial_risk, atr14=atr14,
+                initial_risk=initial_risk, atr14=atr14, atr_multiple=trail_multiple,
             ))
             mark_exit = _price(bar.close * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
             mark_to_market_pnl.append(
