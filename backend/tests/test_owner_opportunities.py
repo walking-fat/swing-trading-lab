@@ -21,7 +21,10 @@ from swing_trading_assistant.owner_opportunities import (
     render_reference_section,
 )
 
-NOW = datetime(2026, 9, 28, 14, tzinfo=UTC)
+# prepare_references floors `now` to PostgreSQL clock_timestamp(), so a fixed test clock
+# must stay ahead of the real one or allocations are stamped with wall-clock time.
+# A far-future Monday keeps every PostgreSQL test deterministic.
+NOW = datetime(2099, 9, 28, 14, tzinfo=UTC)
 
 
 def opportunity(symbol="TEST", **changes):
