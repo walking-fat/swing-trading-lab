@@ -77,7 +77,8 @@ Host release guard and baseline collector: `deploy/contract-o/recovery-tools/`.
 
 ## Remote and backup
 - Remote `origin` = `github.com/walking-fat/swing-trading-assistant`, **private**: owner is the only collaborator, no deploy keys, no Actions secrets. GitHub secret scanning is not available on this plan, so the local pre-push guard below is the check. `gh` authenticates over HTTPS.
-- Pushed: `main`, `production`, tags `deployed/*` and `archive/*`. Session branches (`claude/*`) stay local.
+- Pushed: `main`, `production`, tags `deployed/*` and `archive/*`, and `refs/notes/commits` (Codex attribution for old commits; GitHub does not display notes, `git log --notes` does). Session branches (`claude/*`) stay local.
+- Hooks in `tools/git-hooks/`: `pre-push` (secret guard, below) and `commit-msg` (co-author trailer required, see owner-decisions "Working style").
 - Never pushed: `.env*` (except `.env.example` with empty values), `backups/`, DB dumps, `.release/`, `*.pem`/keys, `.claude/settings.local.json`, account data or receipts that contain it. No force-push or history rewrite without the owner. History is kept as committed (no squashing): `deployed/*` tags and host revision markers point at these SHAs.
 - Guard: `tools/git-hooks/pre-push` refuses forbidden paths and high-confidence key/token patterns in any commit not yet on the remote. Enable it in every clone: `git config core.hooksPath tools/git-hooks`.
 - Keep in sync: push `main` after every merge; after a deploy, push `production` and the new `deployed/*` tag (release flow step 12). Check: `git fetch origin && git rev-parse production origin/production` equal to the release marker from `capture_baseline.py --cache`.

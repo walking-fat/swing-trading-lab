@@ -1,0 +1,10 @@
+#!/bin/sh
+# Every commit names the AI that co-authored it (owner rule, docs/owner-decisions.md "Working style").
+# Enabled by: git config core.hooksPath tools/git-hooks
+if git interpret-trailers --parse "$1" | grep -qiE '^Co-authored-by: .+ <[^>]+@[^>]+>$'; then
+  exit 0
+fi
+echo "commit-msg: add a co-author trailer with an email, e.g." >&2
+echo "  Co-Authored-By: Claude <model> <noreply@anthropic.com>" >&2
+echo "  Co-authored-by: Codex <noreply@openai.com>" >&2
+exit 1
