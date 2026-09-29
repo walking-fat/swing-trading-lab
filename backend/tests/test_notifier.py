@@ -4,17 +4,20 @@ import os
 import smtplib
 import uuid
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant import notifier
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution_starvation import PostgresExecutionDiagnosticFailureSink
 from swing_trading_assistant.notification_policy import NotificationPolicy
 from swing_trading_assistant.notifier import (
     EMAIL_SUBJECT_PREFIX,
+    SHORT_SUBJECT_PREFIX,
     PendingNotification,
     PostgresNotificationRepository,
     SmtpEmailSender,
@@ -28,11 +31,18 @@ from swing_trading_assistant.notifier import (
     render_strategy_diagnostic_email,
     run_notification_cycle,
 )
+from swing_trading_assistant.owner_advice import (
+    AdviceEvent,
+    render_buy_email,
+    render_exit_email,
+    render_withdrawal_email,
+)
 from swing_trading_assistant.recommendations import (
     canonical_positions_hash,
     parse_recommendation_snapshot,
     recommendation_snapshot_is_current,
 )
+from swing_trading_assistant.scorecard import UNKNOWN, ScorecardFacts, render_scorecard_email
 
 
 def test_evidence_failure_email_is_sanitized_and_not_an_execution_instruction() -> None:
@@ -830,9 +840,85 @@ def test_delivery_revalidation_rejects_buy_after_plan_lifecycle_changes() -> Non
 
 def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> None:
     sender = SmtpEmailSender(_settings())
-    with pytest.raises(ValueError, match="required product prefix"):
-        sender.send(subject="Daily evidence", body="Must not be delivered")
+    for subject in ("Daily evidence", "[swing]BUY", "[Swing Paper]x", "[SWING] BUY"):
+        with pytest.raises(ValueError, match="required product prefix"):
+            sender.send(subject=subject, body="Must not be delivered")
     assert EMAIL_SUBJECT_PREFIX == "[Swing Paper]"
+    assert SHORT_SUBJECT_PREFIX == "[swing]"
+
+
+class _FakeSmtp:
+    sent: list[str] = []
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None: ...
+    def __enter__(self) -> _FakeSmtp:
+        return self
+
+    def __exit__(self, *args: Any) -> None: ...
+    def login(self, username: str, password: str) -> None: ...
+    def send_message(self, message: Any) -> None:
+        _FakeSmtp.sent.append(str(message["Subject"]))
+
+
+def _immediate_subjects() -> dict[str, str]:
+    """Rendered subjects of every T3b IMMEDIATE owner email source."""
+    opportunity = {
+        "symbol": "NVDA", "entry_trigger": "100", "maximum_entry": "101",
+        "initial_stop": "96", "pullback_low": "95.5", "fixed_signal_atr14": "2",
+        "exit_policy": "trend-pullback-v1-conditional-exits",
+        "strategy_version": "paper-v5", "signal_session": "2026-10-01",
+        "entry_windows": [{"opens_at": "2026-10-02T13:30:00+00:00",
+                           "closes_at": "2026-10-02T20:00:00+00:00"}],
+        "expires_at": "2026-10-02T20:00:00+00:00",
+    }
+    allocation = {
+        "id": uuid.uuid4(), "symbol": "NVDA", "reserved_cash": Decimal("2525"),
+        "reserved_risk": Decimal("125"), "state": "RESERVED",
+        "source": {"opportunity": opportunity, "quantity": 25},
+    }
+    subjects = {
+        "buy": render_buy_email(allocation)[0],
+        "withdrawn": render_withdrawal_email(allocation, "EVIDENCE_OR_BUDGET_CHANGED")[0],
+        "expired": render_withdrawal_email(allocation, "EXPIRED_EXECUTION_UNKNOWN")[0],
+        "exit": render_exit_email(
+            "NVDA", AdviceEvent("STOP_HIT", date(2026, 10, 5), Decimal("96"), 25, 0, None, "x"),
+            current_price=Decimal("95"), allocation_id=allocation["id"],
+        )[0],
+        "scorecard": render_scorecard_email(
+            ScorecardFacts(datetime(2026, 10, 1, tzinfo=UTC), (), UNKNOWN, "n/a"),
+            month="2026-09",
+        )[0],
+    }
+    for action in ("PROMOTED", "ROLLED_BACK", "FROZEN"):
+        subjects[action] = render_strategy_activation_email({
+            "action": action, "version": "paper-abc", "prior_version": "1.3.0",
+            "reason_codes": [], "occurred_at": datetime(2042, 1, 3, tzinfo=UTC),
+            "trial_hash": "a" * 64, "paper_authority": action != "FROZEN",
+            "live_authority": False,
+        })[0]
+    return subjects
+
+
+def test_every_immediate_owner_subject_passes_the_smtp_sender(monkeypatch) -> None:
+    monkeypatch.setattr(notifier.smtplib, "SMTP_SSL", _FakeSmtp)
+    _FakeSmtp.sent = []
+    sender = SmtpEmailSender(_settings())
+    subjects = _immediate_subjects()
+    assert all(s.startswith(f"{SHORT_SUBJECT_PREFIX} ") for s in subjects.values())
+    for subject in subjects.values():
+        sender.send(subject=subject, body="body")
+    assert _FakeSmtp.sent == list(subjects.values())
+
+
+def test_rejected_subject_is_recorded_as_retry_not_left_sending() -> None:
+    repository = _Repository(PendingNotification(uuid.uuid4(), "subject", "body", 1))
+    result = run_notification_cycle(
+        settings=_settings(), repository=repository, sender=SmtpEmailSender(_settings()),
+        now=datetime(2042, 1, 2, tzinfo=UTC),
+    )
+    assert result.status == "FAILED_CLOSED"
+    assert result.reason_codes == ("SUBJECT_PREFIX_REJECTED",)
+    assert repository.failed == "SUBJECT_PREFIX_REJECTED" and not repository.sent
 
 
 def test_email_html_is_readable_bounded_markup_and_escapes_content() -> None:
