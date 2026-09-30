@@ -46,6 +46,10 @@ def _planner_report(*, coverage=True, task="COMPLETE", status="PLAN_ONLY_COMPLET
 _IDLE_ROLE = {"mode": "PLAN_ONLY", "status": "IDLE"}
 
 
+_IN_SESSION = datetime(2042, 1, 3, 15, tzinfo=UTC)  # Friday 10:00 New York
+_CLOSED = datetime(2042, 1, 2, 3, tzinfo=UTC)
+
+
 def _route(worker_reports, **role_reports):
     """Fake per-container report history: worker cycles vs other role reports."""
     def recent(name, **kwargs):
@@ -96,13 +100,13 @@ def test_planner_degraded_completion_is_distinct_from_full_and_failure(monkeypat
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         _runtime_report_healthy(role, value) if role in {"worker", "planner"} else True
     ))
-    report = cloud_healthcheck.collect_health()
+    report = cloud_healthcheck.collect_health(now=_CLOSED)
     assert report["status"] == "degraded"
     assert report["failed"] == ["planner_coverage"]
     assert report["warnings"] == ["planner_coverage"]
     assert report["checks"]["planner_heartbeat"] is True
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: False)
-    critical = cloud_healthcheck.collect_health()
+    critical = cloud_healthcheck.collect_health(now=_CLOSED)
     assert critical["status"] == "unhealthy"
     # Readiness must stay down for its 10-minute sustain window before paging.
     assert [(c["key"], c["sustain_seconds"]) for c in critical["conditions"]
@@ -403,8 +407,9 @@ def test_missing_or_malformed_cycle_is_not_a_heartbeat(report):
         "reason_codes": ["NO_TRIGGERED_PLAN"],
     }, []),
 ))
+@pytest.mark.parametrize("at", (_CLOSED, _IN_SESSION), ids=("closed", "in_session"))
 def test_collect_health_separates_liveness_without_clearing_data_failure(
-    monkeypatch, running, report, expected_failed,
+    monkeypatch, running, report, expected_failed, at,
 ):
     worker = cloud_healthcheck.CONTAINERS["worker"]
     original_runtime_check = _runtime_report_healthy
@@ -422,10 +427,14 @@ def test_collect_health_separates_liveness_without_clearing_data_failure(
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         original_runtime_check(role, value) if role == "worker" else True
     ))
-    result = cloud_healthcheck.collect_health()
+    result = cloud_healthcheck.collect_health(now=at)
     assert result["failed"] == expected_failed
+    # A blocked required exit pages only while the regular session is open.
+    exit_blocked_in_session = at == _IN_SESSION and report is not None and (
+        "EXIT_FACTS_UNAVAILABLE" in report["reason_codes"]
+    )
     assert result["status"] == (
-        "unhealthy" if "worker_heartbeat" in expected_failed
+        "unhealthy" if "worker_heartbeat" in expected_failed or exit_blocked_in_session
         else "degraded" if expected_failed else "healthy"
     )
     assert result["worker_execution_status"] == (
@@ -746,10 +755,6 @@ def test_worker_failure_summary_handles_malformed_report_fields(malformed):
     assert summary["exit_application_statuses"] == []
     assert summary["status"] == "UNKNOWN"
     assert "revision" not in summary and "cycle_id" not in summary
-
-
-_IN_SESSION = datetime(2042, 1, 3, 15, tzinfo=UTC)  # Friday 10:00 New York
-_CLOSED = datetime(2042, 1, 2, 3, tzinfo=UTC)
 
 
 def _classify(report, now):
