@@ -26,6 +26,7 @@ from swing_trading_assistant.execution import (
     new_paper_exit,
 )
 from swing_trading_assistant.execution_starvation import (
+    PlanActivationObservation,
     PlanExecutionEvidenceCollector,
     PlanExecutionObservationBucket,
 )
@@ -497,6 +498,9 @@ class BatchQuoteSource(PerSymbolQuoteSource):
 
     def activation_snapshots(self, symbols: tuple[str, ...]) -> dict[str, AlpacaActivationSnapshot]:
         self.batch_calls.append(symbols)
+        if len(set(symbols)) != len(symbols):
+            # Mirrors AlpacaMarketDataClient.activation_snapshots.
+            raise ValueError("Batch activation symbols must be 1-24 unique equities.")
         return {
             symbol: self.activation_snapshot(symbol)
             for symbol in symbols
@@ -1129,6 +1133,56 @@ def test_partial_batch_evidence_fails_closed_without_head_of_line_blocking() -> 
     assert result.candidate_plan == triggered
     assert quotes.batch_calls == [("TEST", "NEXT")]
     assert quotes.symbols == ["NEXT", "TEST", "NEXT"]
+
+
+def test_pending_plans_sharing_a_symbol_use_one_batch_snapshot_for_each_plan() -> None:
+    class Recorder:
+        def __init__(self) -> None:
+            self.items: list[PlanActivationObservation] = []
+
+        def begin_cycle(self, *, started_at: datetime) -> None:
+            del started_at
+
+        def observe(self, observation: PlanActivationObservation) -> None:
+            self.items.append(observation)
+
+    class Context:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs:
+            return _inputs(
+                plan, market_session_open_at=NOW - timedelta(minutes=30),
+                market_session_close_at=NOW + timedelta(hours=6),
+            )
+
+    plan = _plan()
+    first = _pending(plan)
+    second = replace(first, trade_plan_id=UUID("dddddddd-dddd-4ddd-8ddd-dddddddddddd"))
+    repository = FakeRepository()
+    repository.pending = (first, second)
+    quotes = BatchQuoteSource({plan.symbol: Decimal("99.50")})
+    recorder = Recorder()
+
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=Context(),
+        quote_source=quotes,
+        evidence=recorder,  # type: ignore[arg-type]
+        clock=lambda: NOW,
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == plan
+    assert quotes.batch_calls == [(plan.symbol,)]
+    # No single-symbol fallback: the batch read was the only quote read.
+    assert quotes.symbols == [plan.symbol]
+    assert [item.trade_plan_id for item in recorder.items] == [
+        first.trade_plan_id,
+        second.trade_plan_id,
+    ]
+    for item in recorder.items:
+        assert "BATCH_ACTIVATION_QUOTE_UNAVAILABLE" not in item.reason_codes
+        assert item.last_trade == Decimal("99.50")
 
 
 def test_execution_diagnostic_failure_is_observable_without_blocking_worker() -> None:
