@@ -86,7 +86,28 @@ swing-healthcheck.timer loaded active waiting Swing health timer
 @@@env
 abc123  -
 @@@health
-2026-09-28T05:21:42+00:00 host python3[1]: """ + json.dumps(health())
+""" + json.dumps({"__REALTIME_TIMESTAMP": "1759036902000000", "_PID": "1",
+                  "MESSAGE": json.dumps(health())})
+
+
+def split_entries(payload: dict, ts: float, pid: str, size: int = 1000) -> list[str]:
+    """Journal entries as journald writes a line longer than LineMax: byte fragments."""
+    raw = json.dumps(payload, ensure_ascii=False).encode()
+    out = []
+    for i in range(0, len(raw), size):
+        chunk = raw[i:i + size]
+        try:
+            message: object = chunk.decode()
+        except UnicodeDecodeError:
+            message = list(chunk)  # journald's encoding of a non-UTF-8 field
+        out.append(json.dumps({"__REALTIME_TIMESTAMP": str(int(ts * 1e6)), "_PID": pid,
+                               "MESSAGE": message}))
+    return out
+
+
+def big_health(status="healthy"):
+    return health(status, protection_status="all_protected",
+                  events=[{"note": f"événement-{i}-" + "é" * 20} for i in range(400)])
 
 
 class BaselineTests(unittest.TestCase):
@@ -115,6 +136,24 @@ class BaselineTests(unittest.TestCase):
         self.assertEqual(snap["timers"]["swing-healthcheck.timer"]["active"], "active")
         self.assertEqual(snap["health"]["status"], "healthy")
         self.assertEqual(snap["env_sha256"], "abc123")
+        self.assertEqual(snap["health"]["line_time"], "2025-09-28T05:21:42+00:00")
+
+    def test_parse_rejoins_split_health_payload(self):
+        head = RAW.split("@@@health")[0]
+        lines = (split_entries(health("degraded"), 1.0, "7")
+                 + [json.dumps({"__REALTIME_TIMESTAMP": "2000000", "_PID": "1",
+                                "MESSAGE": "Starting healthcheck"})]
+                 + split_entries(big_health(), 2.0, "9"))
+        self.assertGreater(len(lines), 5)
+        snap = capture_baseline.parse(head + "@@@health\n" + "\n".join(lines))
+        self.assertEqual(snap["health"]["status"], "healthy")
+        self.assertEqual(snap["health"]["failed"], [])
+
+    def test_parse_truncated_payload_is_missing(self):
+        head = RAW.split("@@@health")[0]
+        lines = split_entries(big_health(), 2.0, "9")[:-1]
+        snap = capture_baseline.parse(head + "@@@health\n" + "\n".join(lines))
+        self.assertEqual(snap["health"]["status"], "missing")
 
     def test_cache_reused_when_markers_unchanged(self):
         self.fake(".worker-revision\t4b8391c662ec2447482219b4b7a4c3b8fab744a3\n"
@@ -164,6 +203,21 @@ class AcceptWindowTests(unittest.TestCase):
         now, sleep = self.install(["healthy"] * 2, step=200)
         result = accept_window.run(5, 60, 150, clock=now, sleep=sleep)
         self.assertFalse(result["accepted"])
+
+    def test_split_payloads_rejoined_per_pid(self):
+        start = 1000.0
+        entries = []
+        for i in range(5):
+            entries += split_entries(big_health(), start + 60 * (i + 1), str(100 + i))
+        # A run whose last fragment was lost must not bleed into the next run.
+        entries[:0] = split_entries(big_health("degraded"), start + 1, "99")[:-1]
+        _common.ssh = lambda cmd, timeout=60: "\n".join(entries)
+        clock = {"t": start}
+        result = accept_window.run(5, 60, 150, clock=lambda: clock["t"],
+                                   sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+        self.assertTrue(result["accepted"], result)
+        self.assertEqual(result["samples"], 5)
+        self.assertEqual(result["protection_reconciliation"], {"health.protection_status": "all_protected"})
 
     def test_find_keys(self):
         found = accept_window.find_keys({"a": {"reconciliation_ok": True, "x": 1},

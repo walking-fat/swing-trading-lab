@@ -63,3 +63,57 @@ def parse_health_line(line: str) -> dict | None:
 def health_status(payload: dict) -> str:
     health = payload.get("health") if isinstance(payload.get("health"), dict) else {}
     return str(health.get("status") or payload.get("incident_status") or "unknown")
+
+
+# Fields to request from `journalctl -o json`. --all is required: without it fields
+# > 4096 bytes come back as null. _PID lets us rejoin payloads that journald split.
+HEALTH_JOURNAL_ARGS = "--no-pager -o json --all --output-fields=MESSAGE,_PID"
+
+
+def _message_bytes(message: Any) -> bytes | None:
+    if isinstance(message, str):
+        return message.encode()
+    if isinstance(message, list):  # journald emits non-UTF-8 fields as a byte array
+        try:
+            return bytes(message)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def health_samples(journal_json: str) -> list[tuple[float, dict]]:
+    """Parse `journalctl -o json` output into (timestamp, payload) samples.
+
+    journald splits lines longer than LineMax (48 KB by default) into several entries,
+    possibly mid UTF-8 sequence, so consecutive MESSAGE fragments from the same _PID are
+    concatenated until they parse as JSON. The timestamp is the first fragment's.
+    """
+    samples: list[tuple[float, dict]] = []
+    buffer = b""
+    started = 0.0
+    pid: Any = object()
+    for line in journal_json.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        message = _message_bytes(entry.get("MESSAGE"))
+        if message is None:
+            continue
+        if entry.get("_PID") != pid:
+            pid, buffer = entry.get("_PID"), b""
+        if not buffer:
+            if b"{" not in message:
+                continue
+            try:
+                started = int(entry["__REALTIME_TIMESTAMP"]) / 1e6
+            except (KeyError, TypeError, ValueError):
+                continue
+        buffer += message
+        payload = parse_health_line(buffer.decode(errors="replace"))
+        if payload is not None:
+            samples.append((started, payload))
+            buffer = b""
+    return samples

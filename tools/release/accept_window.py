@@ -18,29 +18,15 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common  # noqa: E402
-from _common import HEALTH_UNIT, health_status  # noqa: E402
+from _common import HEALTH_JOURNAL_ARGS, HEALTH_UNIT, health_status  # noqa: E402
 
 KEYWORDS = ("protect", "reconcil")
 
 
 def fetch_samples(since_epoch: int) -> list[tuple[float, dict]]:
-    # --all: journalctl -o json encodes fields > 4096 bytes as null without it, and the
-    # health payload is 7-19 KB, so every sample would silently be dropped.
     raw = _common.ssh(f"sudo journalctl -u {HEALTH_UNIT} --since @{since_epoch} "
-                      "--no-pager -o json --all --output-fields=MESSAGE")
-    samples = []
-    for line in raw.splitlines():
-        try:
-            entry = json.loads(line)
-        except ValueError:
-            continue
-        message = entry.get("MESSAGE")
-        if not isinstance(message, str):
-            continue
-        payload = _common.parse_health_line(message)
-        if payload is not None:
-            samples.append((int(entry["__REALTIME_TIMESTAMP"]) / 1e6, payload))
-    return samples
+                      f"{HEALTH_JOURNAL_ARGS}")
+    return _common.health_samples(raw)
 
 
 def find_keys(value: Any, path: str = "") -> dict[str, Any]:

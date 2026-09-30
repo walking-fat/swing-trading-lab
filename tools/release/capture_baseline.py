@@ -15,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import _common  # noqa: E402
-from _common import REMOTE_ROOT, HEALTH_UNIT, REPO, canonical, parse_health_line, health_status, sha256_bytes, write_json  # noqa: E402,E501
+from _common import REMOTE_ROOT, HEALTH_JOURNAL_ARGS, HEALTH_UNIT, REPO, canonical, health_status, sha256_bytes, write_json  # noqa: E402,E501
 
 SEP = "@@@"
 MARKERS_CMD = (f"for f in {REMOTE_ROOT}/.*-revision; do [ -f \"$f\" ] && "
@@ -36,7 +36,7 @@ FULL_CMD = "; ".join([
     f"echo {SEP}env",
     f"sudo sh -c 'cat {REMOTE_ROOT}/.env {REMOTE_ROOT}/.env.* 2>/dev/null' | sha256sum",
     f"echo {SEP}health",
-    f"sudo journalctl -u {HEALTH_UNIT} -n 50 --no-pager -o short-iso | grep '{{' | tail -1",
+    f"sudo journalctl -u {HEALTH_UNIT} -n 20 {HEALTH_JOURNAL_ARGS}",
     "true",
 ])
 
@@ -80,9 +80,10 @@ def parse(raw: str) -> dict:
         cols = line.split()
         if len(cols) >= 4:
             timers[cols[0]] = {"load": cols[1], "active": cols[2], "sub": cols[3]}
-    health_line = (s.get("health") or [""])[-1]
-    payload = parse_health_line(health_line)
-    health = {"line_time": health_line.split(" ", 1)[0] if health_line else None,
+    samples = _common.health_samples("\n".join(s.get("health", [])))
+    at, payload = samples[-1] if samples else (None, None)
+    health = {"line_time": (datetime.fromtimestamp(at, timezone.utc).isoformat(timespec="seconds")
+                            if at is not None else None),
               "status": health_status(payload) if payload else "missing"}
     if payload:
         inner = payload.get("health") or {}
