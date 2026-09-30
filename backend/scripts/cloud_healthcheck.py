@@ -181,7 +181,9 @@ _SYMBOL = re.compile(r"(?:[A-Z][A-Z0-9.-]{0,14}|UNKNOWN)\Z")
 def _diagnostic_envelope(value: Mapping[str, Any]) -> bool:
     if (
         not isinstance(value.get("event_type"), str)
-        or value["event_type"] not in {"execution_diagnostic", "worker_cycle_started"}
+        or value["event_type"] not in {
+            "execution_diagnostic", "worker_cycle_started", "worker_cycle_exception",
+        }
         or type(value.get("schema_version")) is not int or value["schema_version"] != 1
         # Never allow an event marker to hide an actual (possibly failed) cycle.
         or any(key in value for key in ("mode", "status", "reason_codes", "submission_attempted"))
@@ -351,6 +353,7 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
     return bool(
         allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
         and report.get("degraded_exit_symbols", []) == []
+        and report.get("data_limited_exit_symbols", []) == []
         and report.get("protected_exit_assessment") is None
         and report.get("capability_assessment") is None
         and report.get("required_exit_actions", []) == []
@@ -437,7 +440,7 @@ def _worker_degradation(report: Mapping[str, Any]) -> dict[str, Any] | None:
     normal = dict(report)
     normal.update(
         reason_codes=[reason for reason in reasons if reason != "PROTECTED_EXIT_TRADE_STALE"],
-        degraded_exit_symbols=[], protected_exit_assessment=None,
+        degraded_exit_symbols=[], data_limited_exit_symbols=[], protected_exit_assessment=None,
         exit_application_statuses=["APPLIED"] * len(statuses),
     )
     if not _runtime_report_healthy("worker", normal):
@@ -572,7 +575,10 @@ def _recent_reports(
                 if diagnostics is not None:
                     diagnostics.append(diagnostic)
                 continue
-            if value.get("event_type") == "worker_cycle_started" and _diagnostic_envelope(value):
+            if value.get("event_type") in {
+                "worker_cycle_started", "worker_cycle_exception",
+            } and _diagnostic_envelope(value):
+                # Markers, not cycles: the failed cycle still emits its own report.
                 continue
             reports.append(value)
     return tuple(reports)
@@ -824,16 +830,16 @@ def _worker_signals(
     other_failure = False
     stale_only_cycles = 0
     for failure in failures:
-        reasons = [code for code in failure.get("reason_codes", []) if isinstance(code, str)]
+        reasons = _string_codes(failure.get("reason_codes"))
         codes.update(reasons)
-        for action in failure.get("required_exit_actions", []) or []:
+        actions = failure.get("required_exit_actions")
+        for action in actions if isinstance(actions, list) else ():
             if isinstance(action, Mapping) and isinstance(action.get("symbol"), str):
                 required.append(f"{action['symbol']}:{action.get('required_action')}")
         abnormal = set(reasons) - BENIGN_WORKER_REASONS
         quarantine.update(abnormal & QUARANTINE_REASONS)
         quarantine.update(
-            status for status in failure.get("exit_application_statuses", []) or []
-            if status in QUARANTINE_STATUSES
+            set(_string_codes(failure.get("exit_application_statuses"))) & QUARANTINE_STATUSES
         )
         if failure.get("status") == "FAILED_CLOSED" or "UNKNOWN" in abnormal:
             other_failure = True
@@ -864,11 +870,22 @@ def _worker_signals(
     }
 
 
+def _string_codes(value: object) -> list[str]:
+    """String members of a report code list; anything else is not evidence.
+
+    Reports come from container logs, so a malformed list must never raise
+    (e.g. an unhashable member in a set) and crash the health collector.
+    """
+    return [code for code in value if isinstance(code, str)] if isinstance(value, list) else []
+
+
 def _stale_skip_only(report: Mapping[str, Any]) -> bool:
     """A cycle that only skipped on stale data: counted by the worker, not health."""
     reasons = report.get("reason_codes")
     if not isinstance(reasons, list) or report.get("status") == "FAILED_CLOSED":
         return False
+    if len(_string_codes(reasons)) != len(reasons):
+        return False  # Malformed evidence is never a benign skip.
     abnormal = set(reasons) - BENIGN_WORKER_REASONS
     return "SKIPPED_STALE_DATA" in abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
         report.get("required_exit_actions", []) == []
@@ -881,15 +898,95 @@ def _exit_data_unavailable(report: Mapping[str, Any]) -> bool:
     Stale-tagged or not, failed-closed or not: a non-stale loss of exit facts
     must count toward the page too, and must not reset the sustain window.
     """
-    reasons = report.get("reason_codes")
-    return isinstance(reasons, list) and bool(set(reasons) & EXIT_DATA_REASONS)
+    return bool(set(_string_codes(report.get("reason_codes"))) & EXIT_DATA_REASONS)
 
 
-def _exit_data_unavailable_sustained(name: str, at: datetime) -> bool:
-    """Every worker cycle for > 15 min lacked required exit data.
+# A cycle whose exit-data loss cannot be fully attributed to named symbols
+# (e.g. the whole exit read failed) is taken to affect every held symbol: it
+# can never break a run, whatever other symbols it also names.
+EXIT_DATA_ALL_SYMBOLS = "*"
+# Only these reasons are per-holding (one DATA_LIMITED / DEGRADED exit status
+# each); every other exit-data reason is a loss the cycle cannot attribute.
+ATTRIBUTABLE_EXIT_DATA_REASONS = frozenset({"PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE"})
+# The worker names the holding behind each per-holding status, one symbol per
+# status, in these report fields.
+_PER_HOLDING_EXIT_SYMBOL_FIELDS = (
+    ("DATA_LIMITED", "data_limited_exit_symbols"), ("DEGRADED", "degraded_exit_symbols"),
+)
+_SYMBOL_PATTERN = re.compile(r"[A-Z][A-Z0-9.\-]{0,14}")
 
-    One skip stays out of health (owner decision 2). Persistence is proven from
-    the worker's own cycle log: the whole sustain window plus a cycle before it.
+
+def _exit_data_missing_symbols(report: Mapping[str, Any]) -> frozenset[str]:
+    """Held symbols whose required exit data was unavailable in this cycle.
+
+    Evidence is the worker's own per-symbol record for the cycle: EXIT stale
+    skips, capability holdings with a missing observation, and the symbols of
+    its DATA_LIMITED / DEGRADED exits. Empty when the cycle carries no
+    exit-data reason. Includes the wildcard when any loss in the cycle is not
+    attributed to a named symbol (reports from a worker that predates
+    ``data_limited_exit_symbols`` therefore count for every symbol).
+    """
+    if not _exit_data_unavailable(report):
+        return frozenset()
+    candidates: list[object] = []
+    stale = report.get("stale_data")
+    skips = stale.get("cycle_skips") if isinstance(stale, Mapping) else None
+    for item in skips if isinstance(skips, list) else ():
+        if isinstance(item, Mapping) and item.get("kind") == "EXIT":
+            candidates.append(item.get("symbol"))
+    assessment = report.get("capability_assessment")
+    holdings = assessment.get("holdings") if isinstance(assessment, Mapping) else None
+    for item in holdings if isinstance(holdings, list) else ():
+        if isinstance(item, Mapping) and item.get("missing_observation_since") is not None:
+            candidates.append(item.get("symbol"))
+    statuses = report.get("exit_application_statuses")
+    # Identity, not a count: every DATA_LIMITED / DEGRADED holding must be named
+    # by the worker for that status. A symbol named only elsewhere (e.g. an EXIT
+    # stale skip) cannot stand in for an unnamed limited holding.
+    attributed = isinstance(statuses, list) and len(_string_codes(statuses)) == len(statuses)
+    per_holding = 0
+    for status, field in _PER_HOLDING_EXIT_SYMBOL_FIELDS:
+        named = report.get(field)
+        expected = statuses.count(status) if attributed else 0
+        per_holding += expected
+        if named is None and expected == 0:
+            continue  # Field absent and nothing to name.
+        if not isinstance(named, list) or len(named) != expected or not all(
+            isinstance(value, str) and _SYMBOL_PATTERN.fullmatch(value) for value in named
+        ):
+            attributed = False
+            continue
+        candidates.extend(named)
+    symbols = frozenset(
+        value for value in candidates
+        if isinstance(value, str) and _SYMBOL_PATTERN.fullmatch(value)
+    )
+    reasons = set(_string_codes(report.get("reason_codes"))) & EXIT_DATA_REASONS
+    if (not symbols or not attributed or reasons - ATTRIBUTABLE_EXIT_DATA_REASONS
+            or (reasons & ATTRIBUTABLE_EXIT_DATA_REASONS and not per_holding)):
+        return symbols | {EXIT_DATA_ALL_SYMBOLS}
+    return symbols
+
+
+def _latest_classified_report(
+    reports: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Newest PAPER cycle; failed-closed cycles carry no exit-data evidence."""
+    return next((value for value in reversed(reports) if _worker_heartbeat_current(value)), None)
+
+
+def _exit_data_unavailable_sustained(name: str, at: datetime) -> list[str]:
+    """Held symbols whose required exit data was unavailable for > 15 min.
+
+    A symbol is sustained only if every classified (PAPER) worker cycle in the
+    sustain window, plus one before it, lacked that same symbol's exit data.
+    Brief staleness rotating across symbols therefore never pages.
+
+    Failed-closed cycles (mode DISABLED, e.g. WORKER_CYCLE_FAILED) observed no
+    exit data at all. They are neutral: they neither break a run (a failure
+    cannot prove the data came back) nor extend one (the run must still be
+    proven by classified cycles at both ends). An all-failed window is left to
+    the worker liveness check, which pages on its own.
     """
     start = at - EXIT_DATA_UNAVAILABLE_SUSTAIN
     before = [value for value in _recent_reports(
@@ -897,9 +994,19 @@ def _exit_data_unavailable_sustained(name: str, at: datetime) -> bool:
     ) if _worker_heartbeat_current(value)]
     during = [value for value in _recent_reports(name, since=start.isoformat())
               if _worker_heartbeat_current(value)]
-    return bool(before) and bool(during) and all(
-        _exit_data_unavailable(value) for value in (*before, *during)
-    )
+    if not before or not during:
+        return []
+    common: frozenset[str] | None = None
+    for value in (*before, *during):
+        missing = _exit_data_missing_symbols(value)
+        if not missing:
+            return []
+        if EXIT_DATA_ALL_SYMBOLS in missing:
+            continue
+        common = missing if common is None else common & missing
+        if not common:
+            return []
+    return sorted(common) if common is not None else [EXIT_DATA_ALL_SYMBOLS]
 
 
 def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]]:
@@ -936,7 +1043,8 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
     session_open = report.get("session_open")
     if not isinstance(session_open, bool):
         session_open = regular_session_clock_open(now) and not any(
-            "MARKET_SESSION_CLOSED" in item.get("reason_codes", []) for item in failures[-1:]
+            "MARKET_SESSION_CLOSED" in _string_codes(item.get("reason_codes"))
+            for item in failures[-1:]
         )
     if signals["unprotected"]:
         conditions.append(condition("unprotected_position", SEVERITY_CRITICAL,
@@ -961,10 +1069,17 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
         # Stale skips stay out of health, but required exit facts missing for
         # > 15 min (measured by the collector) is critical in session and then
         # debounced like every root cause; outside the session it only degrades.
+        symbols = report.get("worker_exit_data_symbols")
+        named = ",".join(
+            "unattributed" if symbol == EXIT_DATA_ALL_SYMBOLS else symbol
+            for symbol in (symbols if isinstance(symbols, list) else [])
+            if isinstance(symbol, str)
+        )[:120]
         conditions.append(condition(
             "exit_data_unavailable" if session_open else "exit_data_unavailable_closed",
             SEVERITY_CRITICAL if session_open else SEVERITY_DEGRADED,
-            detail="required exit data unavailable or stale > 15 min",
+            detail="required exit data unavailable or stale > 15 min"
+            + (f": {named}" if named else ""),
         ))
     if report.get("notifier_auth_failed") is True:
         conditions.append(condition("auth_failure:smtp", SEVERITY_CRITICAL))
@@ -1027,7 +1142,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     notifier_auth_failed = False
     stale: dict[str, Any] | None = None
     session_open: bool | None = None
-    worker_exit_data_unavailable = False
+    worker_exit_data_symbols: list[str] = []
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -1062,8 +1177,9 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
             checks["worker_execution_health"] = checks["worker_heartbeat"] and not failures
             worker_failure_count = len(failures)
             worker_failures = [_worker_failure_summary(value) for value in failures[-8:]]
-            if reports and _exit_data_unavailable(reports[-1]):
-                worker_exit_data_unavailable = _exit_data_unavailable_sustained(
+            latest_classified = _latest_classified_report(reports)
+            if latest_classified is not None and _exit_data_unavailable(latest_classified):
+                worker_exit_data_symbols = _exit_data_unavailable_sustained(
                     CONTAINERS[role], at)
             if reports:
                 stale = _sanitized_stale_data(reports[-1])
@@ -1101,7 +1217,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "worker_failure_report_count": worker_failure_count,
         "notifier_auth_failed": notifier_auth_failed,
         "session_open": session_open,
-        "worker_exit_data_unavailable": worker_exit_data_unavailable,
+        "worker_exit_data_unavailable": bool(worker_exit_data_symbols),
+        "worker_exit_data_symbols": worker_exit_data_symbols,
         "stale_data": stale,
         # Kept for the per-role deploy tooling's acceptance check.
         "worker_execution_status": (

@@ -9,7 +9,7 @@ from test_broker_protection_readiness import _facts
 from test_exit_capability_producer import _limited
 from test_worker import NOW, FakeFactory, _preflight, _runtime, _settings
 
-from scripts.cloud_healthcheck import _worker_capability
+from scripts.cloud_healthcheck import _exit_data_missing_symbols, _worker_capability
 from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
 from swing_trading_assistant.exit_capabilities import ProtectionReportingContext
 from swing_trading_assistant.worker import (
@@ -71,9 +71,13 @@ def test_stale_trade_application_reports_limited_status_host_accepts():
     assert report.status == "BLOCKED" and not report.submission_attempted
     assert report.reason_codes == ("PROTECTED_DATA_LIMITED",)
     assert report.exit_application_statuses == ("DATA_LIMITED",)
+    assert report.data_limited_exit_symbols == (work.plan.symbol,)
     assert report.capability_assessment is not None
     assert report.capability_assessment.holdings[0].unavailable_actions
     assert _worker_capability(wire, now=completed) is not None
+    # The host attributes the limited holding by identity from the wire report.
+    assert _exit_data_missing_symbols(wire) == {work.plan.symbol}
+    assert "*" in _exit_data_missing_symbols({**wire, "data_limited_exit_symbols": []})
 
     wire["exit_application_statuses"] = ["APPLIED"]
     assert _worker_capability(wire, now=completed) is None

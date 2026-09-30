@@ -84,3 +84,53 @@ def test_phase_finalizes_on_exception_without_replacing_it(monkeypatch):
         "stage"
     ] == "orders"
     assert "original error" not in "".join(lines)
+
+
+class _ClaimConflict(RuntimeError):
+    pass
+
+
+def test_swallowed_cycle_exception_is_logged_without_message_and_stays_fail_closed(
+    monkeypatch,
+):
+    events, lines = [], []
+    runtime, _ = _runtime(events)
+
+    def conflict(*args, **kwargs):
+        try:
+            raise KeyError("private cause https://paper-api.example/secret-token")
+        except KeyError as cause:
+            raise _ClaimConflict("private claim text secret-token") from cause
+
+    monkeypatch.setattr(runtime.claims, "claim_next", conflict)
+    with d.cycle(lambda line: lines.append(json.loads(line))):
+        report = run_worker_cycle(settings=_settings(provider=True, paper=True),
+                                  factory=FakeFactory(paper=runtime), now=NOW,
+                                  clock=lambda: NOW)
+    assert (report.mode, report.status, report.reason_codes) == (
+        "DISABLED", "FAILED_CLOSED", ("WORKER_CYCLE_FAILED",))
+    [record] = [item for item in lines if item["event_type"] == "worker_cycle_exception"]
+    assert record["phase"] == "cycle_entry_claim"
+    assert record["exception_type"].endswith("test_worker_phase_timing._ClaimConflict")
+    chain = record["exception_chain"]
+    assert [item["exception_type"] for item in chain] == [
+        record["exception_type"], "builtins.KeyError"]
+    assert chain[0]["traceback"][-1].endswith(":conflict")
+    assert any(frame.startswith("swing_trading_assistant/worker.py:")
+               and frame.endswith(":_run_paper_cycle") for frame in chain[0]["traceback"])
+    assert record["cycle_id"] == lines[0]["cycle_id"]
+    # Emitted at once, before the buffered cycle records, and never the message text.
+    assert lines.index(record) == 1
+    text = json.dumps(lines)
+    assert "private" not in text and "secret" not in text and "example" not in text
+
+
+def test_cycle_exception_logging_is_inert_without_a_cycle_and_never_raises(monkeypatch):
+    d.worker_cycle_exception(ValueError("outside any cycle"))
+
+    def broken(record):
+        raise OSError("sink down")
+
+    with d.cycle(lambda line: None), monkeypatch.context() as patch:
+        patch.setattr(d, "_write", broken)
+        d.worker_cycle_exception(ValueError("x"))
