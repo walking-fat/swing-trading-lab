@@ -45,6 +45,8 @@ MIN_LISTING_SESSIONS = 252
 STRATEGY_INPUT_SESSIONS = 210
 MIN_PRICE = Decimal("10")
 MIN_MEDIAN_DOLLAR_VOLUME_20 = Decimal("50000000")
+# Selected, but the symbol already has an ACTIVE Champion Paper plan: no new plan.
+SAME_SYMBOL_ACTIVE_PLAN = "SAME_SYMBOL_ACTIVE_PLAN"
 
 
 class DailyBarsSource(Protocol):
@@ -127,7 +129,13 @@ class ChampionDailyWorkflow:
         portfolio: PortfolioSnapshot,
         now: datetime,
         portfolio_selection_seed: PortfolioSelectionSeed | None = None,
+        held_symbols: frozenset[str] = frozenset(),
     ) -> ChampionRunSummary:
+        """Evaluate and publish plans; ``held_symbols`` already have an ACTIVE plan.
+
+        A held symbol is evaluated and ranked exactly as before (so no other
+        symbol's selection changes), but no new plan is published for it.
+        """
         if len(history_sessions) < MIN_LISTING_SESSIONS:
             raise ValueError(
                 "Champion workflow requires at least 252 complete market sessions."
@@ -323,20 +331,29 @@ class ChampionDailyWorkflow:
                 )
             ),
         )
-        selected_plans = {
-            symbol: plans_by_symbol[symbol] for symbol in selection.selected_symbols
-        }
+        held = frozenset(symbol.strip().upper() for symbol in held_symbols)
+        published_symbols = tuple(
+            symbol for symbol in selection.selected_symbols if symbol not in held
+        )
+        selected_plans = {symbol: plans_by_symbol[symbol] for symbol in published_symbols}
 
         for symbol, result in tuple(evaluated.items()):
             if result.candidate is None:
                 continue
             snapshot = dict(result.decision_snapshot)
+            held_skip = symbol in held and symbol in selection.selection_ranks
             snapshot["portfolio_selection"] = {
                 "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
                 "bucket": buckets[symbol],
                 "selected": symbol in selected_plans,
-                "selection_rank": selection.selection_ranks.get(symbol),
-                "reason_codes": list(selection.skipped_reasons.get(symbol, ())),
+                "selection_rank": (
+                    None if held_skip else selection.selection_ranks.get(symbol)
+                ),
+                "reason_codes": (
+                    [SAME_SYMBOL_ACTIVE_PLAN]
+                    if held_skip
+                    else list(selection.skipped_reasons.get(symbol, ()))
+                ),
                 "pairwise_correlations": selection.pairwise_correlations.get(symbol, {}),
                 "limits": CURRENT_SIZING_POLICY.limits_snapshot(),
             }
@@ -385,15 +402,15 @@ class ChampionDailyWorkflow:
             rejected=rejected,
             capacity_skipped=capacity_skipped,
             quarantined=quarantined,
-            published_plan_symbol=(selection.selected_symbols[0] if selected_plans else None),
+            published_plan_symbol=(published_symbols[0] if published_symbols else None),
             published_plan_hash=(
-                selected_plans[selection.selected_symbols[0]].decision_hash
-                if selected_plans
+                selected_plans[published_symbols[0]].decision_hash
+                if published_symbols
                 else None
             ),
             shadow_outcomes_matured=shadow_outcomes_matured,
-            published_plan_symbols=selection.selected_symbols,
+            published_plan_symbols=published_symbols,
             published_plan_hashes=tuple(
-                selected_plans[symbol].decision_hash for symbol in selection.selected_symbols
+                selected_plans[symbol].decision_hash for symbol in published_symbols
             ),
         )

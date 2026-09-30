@@ -11,6 +11,7 @@ from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.champion_v1 import Evaluation
 from swing_trading_assistant.workflows import ChampionDailyWorkflow
+from swing_trading_assistant.workflows.champion_daily import ChampionRunSummary
 
 NEW_YORK = ZoneInfo("America/New_York")
 
@@ -174,6 +175,64 @@ class ChampionWorkflowTest(unittest.TestCase):
                 )
                 self.assertIn("portfolio_selection", persisted_snapshot)
                 self.assertNotIn("portfolio_selection", persisted_snapshot["features"])
+
+    def _run_with_held(
+        self, held: frozenset[str]
+    ) -> tuple[ChampionRunSummary, FakeRepository]:
+        all_sessions = _sessions()
+        history = all_sessions[:252]
+        source = FakeSource(
+            {
+                "SPY": _sensor_response("SPY", history),
+                "QQQ": _sensor_response("QQQ", history),
+                "XLK": _sensor_response("XLK", history),
+                "TEST": _candidate_response("TEST", history),
+                "TWIN": _candidate_response("TWIN", history),
+            }
+        )
+        repository = FakeRepository()
+        summary = ChampionDailyWorkflow(source, repository).run(
+            symbols=("TWIN", "TEST"),
+            universe_version="core-test-v1",
+            history_sessions=history,
+            activation_sessions=(all_sessions[252], all_sessions[253]),
+            portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+            now=history[-1].close_at + timedelta(minutes=20),
+            held_symbols=held,
+        )
+        return summary, repository
+
+    def test_symbol_with_active_plan_is_not_published_again(self) -> None:
+        summary, repository = self._run_with_held(frozenset({"TEST"}))
+
+        self.assertIsNone(summary.published_plan_symbol)
+        self.assertEqual(summary.published_plan_symbols, ())
+        self.assertEqual([o for o in repository.outcomes if o["plan"] is not None], [])
+        by_symbol = {str(o["symbol"]): o for o in repository.outcomes}
+        # The evaluation record is kept; only the plan is withheld.
+        self.assertEqual(by_symbol["TEST"]["evaluation_status"], "CAPACITY_SKIPPED")
+        test_evaluation = by_symbol["TEST"]["evaluation"]
+        assert isinstance(test_evaluation, Evaluation)
+        selection = test_evaluation.decision_snapshot["portfolio_selection"]
+        self.assertIs(selection["selected"], False)
+        self.assertIsNone(selection["selection_rank"])
+        self.assertEqual(selection["reason_codes"], ["SAME_SYMBOL_ACTIVE_PLAN"])
+        # A non-held symbol's selection outcome is unchanged by the hold.
+        twin_evaluation = by_symbol["TWIN"]["evaluation"]
+        assert isinstance(twin_evaluation, Evaluation)
+        twin = twin_evaluation.decision_snapshot["portfolio_selection"]
+        self.assertEqual(by_symbol["TWIN"]["evaluation_status"], "CAPACITY_SKIPPED")
+        self.assertNotIn("SAME_SYMBOL_ACTIVE_PLAN", twin["reason_codes"])
+        self.assertEqual(summary.capacity_skipped, 2)
+
+    def test_non_held_symbol_is_still_published(self) -> None:
+        baseline, _ = self._run_with_held(frozenset())
+        summary, repository = self._run_with_held(frozenset({"TWIN", "OTHER"}))
+
+        self.assertEqual(summary.published_plan_symbols, ("TEST",))
+        self.assertEqual(summary.published_plan_hashes, baseline.published_plan_hashes)
+        plans = [o["plan"] for o in repository.outcomes if o["plan"] is not None]
+        self.assertEqual([getattr(plan, "symbol", None) for plan in plans], ["TEST"])
 
     def test_core_universe_price_and_liquidity_admission_fail_closed(self) -> None:
         all_sessions = _sessions()

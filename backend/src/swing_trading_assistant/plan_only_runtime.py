@@ -240,6 +240,7 @@ class ChampionWorkflowRunner(Protocol):
         activation_sessions: tuple[MarketSession, MarketSession],
         portfolio: PortfolioSnapshot,
         now: datetime,
+        held_symbols: frozenset[str] = ...,
     ) -> ChampionRunSummary: ...
 
 
@@ -264,6 +265,8 @@ class ChampionRepositoryBuilder(Protocol):
 
 class PlanOnlyRepository(ChampionRepository, Protocol):
     def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None: ...
+
+    def active_champion_plan_symbols(self) -> frozenset[str]: ...
 
     def persist_plan_only_runtime_state(self, *, state: PlanOnlyRuntimeState) -> None: ...
 
@@ -675,6 +678,7 @@ class ChampionPlanOnlyRunner:
                     activation_sessions=activation,
                     portfolio=self._inputs.portfolio,
                     now=now,
+                    held_symbols=repository.active_champion_plan_symbols(),
                 )
                 _validate_champion_summary(
                     summary,

@@ -206,9 +206,13 @@ class FakeRepository:
         self.calendar_records: list[dict[str, object]] = []
         self.runtime_state: PlanOnlyRuntimeState | None = None
         self.completed_sessions: dict[date, frozenset[str]] = {}
+        self.active_symbols: frozenset[str] = frozenset()
 
     def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None:
         return self.runtime_state
+
+    def active_champion_plan_symbols(self) -> frozenset[str]:
+        return self.active_symbols
 
     def persist_plan_only_runtime_state(self, *, state: PlanOnlyRuntimeState) -> None:
         self.runtime_state = state

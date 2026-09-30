@@ -171,6 +171,18 @@ class PostgresChampionRepository:
                           idempotency_key=f"market-calendar-range:{digest}", data=data,
                           occurred_at=recorded_at.astimezone(UTC))
 
+    def active_champion_plan_symbols(self) -> frozenset[str]:
+        """Symbols that already hold an ACTIVE Champion Paper plan."""
+        with self._factory() as session:
+            rows: Sequence[object] = session.execute(text("""
+                SELECT DISTINCT instrument.symbol
+                FROM trade_plans plan
+                JOIN signals signal ON signal.id = plan.signal_id
+                JOIN instruments instrument ON instrument.id = signal.instrument_id
+                WHERE plan.portfolio = 'CHAMPION_PAPER' AND plan.state = 'ACTIVE'
+            """)).scalars().all()
+        return frozenset(str(symbol).strip().upper() for symbol in rows)
+
     def has_processed_signal_session(
         self, *, signal_session: date, symbols: tuple[str, ...]
     ) -> bool:

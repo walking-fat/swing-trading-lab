@@ -9,6 +9,7 @@ from sqlalchemy import create_engine, text
 from test_paper_research_activation import _seed_checkpoint
 
 from swing_trading_assistant.execution import new_paper_execution
+from swing_trading_assistant.persistence import PostgresChampionRepository
 from swing_trading_assistant.persistence.paper_execution import (
     CLAIM_TRIGGERED_ENTRY_PLAN_SQL,
     LIST_CLAIMABLE_ENTRY_PLANS_SQL,
@@ -126,6 +127,10 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
     assert connection.execute(text(
         "SELECT state FROM trade_plans WHERE id=:id"
     ), {"id": claimable.trade_plan_id}).scalar_one() == "ACTIVE"
+    # The planner sees the now-ACTIVE plan's symbol and will not publish it again.
+    assert PostgresChampionRepository(database_factory).active_champion_plan_symbols() == (
+        frozenset({claimable.paper_trade_plan.symbol})
+    )
     assert connection.execute(text("SELECT count(*) FROM broker_orders")).scalar_one() == 0
     # Outer rollback fixture cannot begin the reader's standalone read-only
     # transaction. Exercise its actual SQL projection and concrete hydrators.
