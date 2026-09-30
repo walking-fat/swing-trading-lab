@@ -1007,3 +1007,41 @@ def test_worker_cycle_exception_marker_is_not_a_cycle_report(monkeypatch):
     assert cloud_healthcheck._recent_reports("worker") == (report,)
     # A marker can never hide a real report that carries cycle fields.
     assert not cloud_healthcheck._diagnostic_envelope({**marker, "status": "FAILED_CLOSED"})
+
+
+def test_unattributed_loss_is_not_hidden_by_a_named_symbol_in_the_same_cycle(monkeypatch):
+    # Reviewer case: A's exit facts are missing without a symbol every cycle,
+    # while other holdings go briefly stale in turn. A must still page.
+    lost = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+            "reason_codes": ["EXIT_FACTS_UNAVAILABLE"]}
+
+    def mixed(symbol):
+        cycle = _stale_cycle(symbol)
+        cycle["reason_codes"] = ["EXIT_FACTS_UNAVAILABLE", *cycle["reason_codes"]]
+        return cycle
+
+    report = _sustain_run(monkeypatch, [lost], [lost, mixed("SNOW"), lost, mixed("ANET"), lost])
+    assert report["worker_exit_data_symbols"] == ["*"]
+    report = _sustain_run(monkeypatch, [lost], [lost, mixed("SNOW"), lost, lost])
+    assert report["worker_exit_data_symbols"] == ["*"]
+    assert cloud_healthcheck._exit_data_missing_symbols(mixed("SNOW")) == {"SNOW", "*"}
+
+
+def test_more_limited_holdings_than_named_symbols_is_partly_unattributed():
+    cycle = _stale_cycle("TMO")
+    cycle["exit_application_statuses"] = ["APPLIED", "DATA_LIMITED", "DATA_LIMITED"]
+    assert cloud_healthcheck._exit_data_missing_symbols(cycle) == {"TMO", "*"}
+    cycle["exit_application_statuses"] = ["APPLIED", "DATA_LIMITED"]
+    assert cloud_healthcheck._exit_data_missing_symbols(cycle) == {"TMO"}
+
+
+@pytest.mark.parametrize("bad", [["TMO"], {"s": "TMO"}, 7, None, "tmo", "TOO-LONG-SYMBOL-X"])
+def test_malformed_symbol_evidence_never_crashes_or_attributes(bad):
+    cycle = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": ["PROTECTED_DATA_LIMITED", ["x"], {"y": 1}],
+             "stale_data": {"cycle_skips": [{"kind": "EXIT", "symbol": bad}, "junk"]},
+             "capability_assessment": {"holdings": [
+                 {"symbol": bad, "missing_observation_since": "x"}, 3]},
+             "degraded_exit_symbols": [bad],
+             "exit_application_statuses": [["DATA_LIMITED"], "DATA_LIMITED"]}
+    assert cloud_healthcheck._exit_data_missing_symbols(cycle) == {"*"}

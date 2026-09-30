@@ -887,12 +887,19 @@ def _exit_data_unavailable(report: Mapping[str, Any]) -> bool:
     must count toward the page too, and must not reset the sustain window.
     """
     reasons = report.get("reason_codes")
-    return isinstance(reasons, list) and bool(set(reasons) & EXIT_DATA_REASONS)
+    return isinstance(reasons, list) and bool(
+        {code for code in reasons if isinstance(code, str)} & EXIT_DATA_REASONS
+    )
 
 
-# A cycle that lost exit facts but names no symbol (e.g. the whole exit read
-# failed) is taken to affect every held symbol: it can never break a run.
+# A cycle whose exit-data loss cannot be fully attributed to named symbols
+# (e.g. the whole exit read failed) is taken to affect every held symbol: it
+# can never break a run, whatever other symbols it also names.
 EXIT_DATA_ALL_SYMBOLS = "*"
+# Only these reasons are per-holding (one DATA_LIMITED / DEGRADED exit status
+# each); every other exit-data reason is a loss the cycle cannot attribute.
+ATTRIBUTABLE_EXIT_DATA_REASONS = frozenset({"PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE"})
+_PER_HOLDING_EXIT_STATUSES = frozenset({"DATA_LIMITED", "DEGRADED"})
 _SYMBOL_PATTERN = re.compile(r"[A-Z][A-Z0-9.\-]{0,14}")
 
 
@@ -901,28 +908,40 @@ def _exit_data_missing_symbols(report: Mapping[str, Any]) -> frozenset[str]:
 
     Evidence is the worker's own per-symbol record for the cycle: EXIT stale
     skips, capability holdings with a missing observation, and degraded exits.
-    Empty when the cycle carries no exit-data reason.
+    Empty when the cycle carries no exit-data reason. Includes the wildcard
+    when any loss in the cycle is not attributed to a named symbol.
     """
     if not _exit_data_unavailable(report):
         return frozenset()
-    symbols: set[str] = set()
+    candidates: list[object] = []
     stale = report.get("stale_data")
     skips = stale.get("cycle_skips") if isinstance(stale, Mapping) else None
     for item in skips if isinstance(skips, list) else ():
         if isinstance(item, Mapping) and item.get("kind") == "EXIT":
-            symbols.add(item.get("symbol"))
+            candidates.append(item.get("symbol"))
     assessment = report.get("capability_assessment")
     holdings = assessment.get("holdings") if isinstance(assessment, Mapping) else None
     for item in holdings if isinstance(holdings, list) else ():
         if isinstance(item, Mapping) and item.get("missing_observation_since") is not None:
-            symbols.add(item.get("symbol"))
+            candidates.append(item.get("symbol"))
     degraded = report.get("degraded_exit_symbols")
-    symbols.update(degraded if isinstance(degraded, list) else ())
-    valid = frozenset(
-        value for value in symbols
+    candidates.extend(degraded if isinstance(degraded, list) else ())
+    symbols = frozenset(
+        value for value in candidates
         if isinstance(value, str) and _SYMBOL_PATTERN.fullmatch(value)
     )
-    return valid or frozenset({EXIT_DATA_ALL_SYMBOLS})
+    statuses = report.get("exit_application_statuses")
+    per_holding = sum(
+        status in _PER_HOLDING_EXIT_STATUSES
+        for status in (statuses if isinstance(statuses, list) else ())
+        if isinstance(status, str)
+    )
+    unattributable = {
+        code for code in report["reason_codes"] if isinstance(code, str)
+    } & EXIT_DATA_REASONS - ATTRIBUTABLE_EXIT_DATA_REASONS
+    if not symbols or unattributable or len(symbols) < per_holding:
+        return symbols | {EXIT_DATA_ALL_SYMBOLS}
+    return symbols
 
 
 def _latest_classified_report(
