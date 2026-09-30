@@ -472,6 +472,8 @@ class PaperExitSupervisorResult:
     clean_entry_placeholder_hashes: tuple[str, ...] = ()
     entry_valid_until: datetime | None = None
     degraded_symbols: tuple[str, ...] = ()
+    # One symbol per DATA_LIMITED application status, in the same order.
+    data_limited_symbols: tuple[str, ...] = ()
     protected_exit_assessment: ProtectedExitAssessmentReport | None = None
     required_exit_actions: tuple[RequiredExitActionReport, ...] = ()
     protection_observations: tuple[ProtectionObservation, ...] = ()
@@ -551,6 +553,7 @@ class WorkerCycleReport:
     exit_application_statuses: tuple[str, ...] = ()
     exit_broker_calls: int = 0
     degraded_exit_symbols: tuple[str, ...] = ()
+    data_limited_exit_symbols: tuple[str, ...] = ()
     protected_exit_assessment: ProtectedExitAssessmentReport | None = None
     required_exit_actions: tuple[RequiredExitActionReport, ...] = ()
     capability_assessment: ExitCapabilityAssessment | None = None
@@ -1324,6 +1327,7 @@ def _run_exit_supervision(
     stable_plans: set[str] = set()
     clean_placeholders: set[str] = set()
     degraded_symbols: list[str] = []
+    data_limited_symbols: list[str] = []
     degraded_observed_at: list[datetime] = []
     entry_deadlines: list[datetime] = []
     required_exit_actions: list[RequiredExitActionReport] = []
@@ -1412,6 +1416,7 @@ def _run_exit_supervision(
                 codes.extend(journal_codes)
             else:
                 statuses.append("DATA_LIMITED")
+                data_limited_symbols.append(work.plan.symbol)
                 codes.append("PROTECTED_DATA_LIMITED")
                 protection_observations.append(proof)
             continue
@@ -1429,6 +1434,7 @@ def _run_exit_supervision(
                     codes.extend(journal_codes)
                 else:
                     statuses.append("DATA_LIMITED")
+                    data_limited_symbols.append(work.plan.symbol)
                     codes.append("PROTECTED_DATA_LIMITED")
                     protection_observations.append(reporting_proof)
                 continue
@@ -1583,6 +1589,7 @@ def _run_exit_supervision(
         ):
             # Broker/runner work is not full trade-dependent entry evidence.
             statuses[-1] = "DATA_LIMITED"
+            data_limited_symbols.append(work.plan.symbol)
             all_stable = False
             codes.append("PROTECTED_DATA_LIMITED")
             if (
@@ -1638,6 +1645,7 @@ def _run_exit_supervision(
         stable=all_stable,
         entry_valid_until=min(entry_deadlines) if entry_deadlines else None,
         degraded_symbols=tuple(degraded_symbols),
+        data_limited_symbols=tuple(data_limited_symbols),
         protected_exit_assessment=assessment,
         required_exit_actions=tuple(required_exit_actions),
         protection_observations=tuple(protection_observations),
@@ -2150,6 +2158,7 @@ def _with_exit_result(
         exit_application_statuses=result.application_statuses,
         exit_broker_calls=result.broker_calls,
         degraded_exit_symbols=result.degraded_symbols,
+        data_limited_exit_symbols=result.data_limited_symbols,
         protected_exit_assessment=result.protected_exit_assessment,
         required_exit_actions=result.required_exit_actions,
         reason_codes=tuple(dict.fromkeys((*report.reason_codes, *result.reason_codes))),

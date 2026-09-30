@@ -52,6 +52,7 @@ def test_limited_report_after_eight_second_cycle_never_reaches_claim(verified):
     assert not report.submission_attempted and "claim" not in events
     assert report.reason_codes == ("PROTECTED_DATA_LIMITED",)
     assert report.exit_application_statuses == ("DATA_LIMITED",)
+    assert report.data_limited_exit_symbols == (work.plan.symbol,)
     assert work.exit.last_observed_at == NOW - timedelta(seconds=144)
     assert _degraded_exit_assessment(work, facts, NOW)[0] is None
     verifier.verify.assert_called_once()

@@ -108,6 +108,8 @@ def test_broker_only_path_never_applies_or_claims_and_requires_final_portfolio_p
     assert report.status == "BLOCKED" and not report.claimed_new_intent
     assert not report.submission_attempted and report.exit_broker_calls == 0
     assert "claim" not in events and report.exit_application_statuses == ("DATA_LIMITED",)
+    assert report.data_limited_exit_symbols == (work.plan.symbol,)
+    assert report.degraded_exit_symbols == ()
     assert (report.capability_assessment is not None) is verified
     if verified:
         assert report.capability_assessment.reporting_valid_until == (

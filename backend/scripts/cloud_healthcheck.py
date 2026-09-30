@@ -353,6 +353,7 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
     return bool(
         allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
         and report.get("degraded_exit_symbols", []) == []
+        and report.get("data_limited_exit_symbols", []) == []
         and report.get("protected_exit_assessment") is None
         and report.get("capability_assessment") is None
         and report.get("required_exit_actions", []) == []
@@ -439,7 +440,7 @@ def _worker_degradation(report: Mapping[str, Any]) -> dict[str, Any] | None:
     normal = dict(report)
     normal.update(
         reason_codes=[reason for reason in reasons if reason != "PROTECTED_EXIT_TRADE_STALE"],
-        degraded_exit_symbols=[], protected_exit_assessment=None,
+        degraded_exit_symbols=[], data_limited_exit_symbols=[], protected_exit_assessment=None,
         exit_application_statuses=["APPLIED"] * len(statuses),
     )
     if not _runtime_report_healthy("worker", normal):
@@ -829,16 +830,16 @@ def _worker_signals(
     other_failure = False
     stale_only_cycles = 0
     for failure in failures:
-        reasons = [code for code in failure.get("reason_codes", []) if isinstance(code, str)]
+        reasons = _string_codes(failure.get("reason_codes"))
         codes.update(reasons)
-        for action in failure.get("required_exit_actions", []) or []:
+        actions = failure.get("required_exit_actions")
+        for action in actions if isinstance(actions, list) else ():
             if isinstance(action, Mapping) and isinstance(action.get("symbol"), str):
                 required.append(f"{action['symbol']}:{action.get('required_action')}")
         abnormal = set(reasons) - BENIGN_WORKER_REASONS
         quarantine.update(abnormal & QUARANTINE_REASONS)
         quarantine.update(
-            status for status in failure.get("exit_application_statuses", []) or []
-            if status in QUARANTINE_STATUSES
+            set(_string_codes(failure.get("exit_application_statuses"))) & QUARANTINE_STATUSES
         )
         if failure.get("status") == "FAILED_CLOSED" or "UNKNOWN" in abnormal:
             other_failure = True
@@ -869,11 +870,22 @@ def _worker_signals(
     }
 
 
+def _string_codes(value: object) -> list[str]:
+    """String members of a report code list; anything else is not evidence.
+
+    Reports come from container logs, so a malformed list must never raise
+    (e.g. an unhashable member in a set) and crash the health collector.
+    """
+    return [code for code in value if isinstance(code, str)] if isinstance(value, list) else []
+
+
 def _stale_skip_only(report: Mapping[str, Any]) -> bool:
     """A cycle that only skipped on stale data: counted by the worker, not health."""
     reasons = report.get("reason_codes")
     if not isinstance(reasons, list) or report.get("status") == "FAILED_CLOSED":
         return False
+    if len(_string_codes(reasons)) != len(reasons):
+        return False  # Malformed evidence is never a benign skip.
     abnormal = set(reasons) - BENIGN_WORKER_REASONS
     return "SKIPPED_STALE_DATA" in abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
         report.get("required_exit_actions", []) == []
@@ -886,10 +898,7 @@ def _exit_data_unavailable(report: Mapping[str, Any]) -> bool:
     Stale-tagged or not, failed-closed or not: a non-stale loss of exit facts
     must count toward the page too, and must not reset the sustain window.
     """
-    reasons = report.get("reason_codes")
-    return isinstance(reasons, list) and bool(
-        {code for code in reasons if isinstance(code, str)} & EXIT_DATA_REASONS
-    )
+    return bool(set(_string_codes(report.get("reason_codes"))) & EXIT_DATA_REASONS)
 
 
 # A cycle whose exit-data loss cannot be fully attributed to named symbols
@@ -899,7 +908,11 @@ EXIT_DATA_ALL_SYMBOLS = "*"
 # Only these reasons are per-holding (one DATA_LIMITED / DEGRADED exit status
 # each); every other exit-data reason is a loss the cycle cannot attribute.
 ATTRIBUTABLE_EXIT_DATA_REASONS = frozenset({"PROTECTED_DATA_LIMITED", "PROTECTED_EXIT_TRADE_STALE"})
-_PER_HOLDING_EXIT_STATUSES = frozenset({"DATA_LIMITED", "DEGRADED"})
+# The worker names the holding behind each per-holding status, one symbol per
+# status, in these report fields.
+_PER_HOLDING_EXIT_SYMBOL_FIELDS = (
+    ("DATA_LIMITED", "data_limited_exit_symbols"), ("DEGRADED", "degraded_exit_symbols"),
+)
 _SYMBOL_PATTERN = re.compile(r"[A-Z][A-Z0-9.\-]{0,14}")
 
 
@@ -907,9 +920,11 @@ def _exit_data_missing_symbols(report: Mapping[str, Any]) -> frozenset[str]:
     """Held symbols whose required exit data was unavailable in this cycle.
 
     Evidence is the worker's own per-symbol record for the cycle: EXIT stale
-    skips, capability holdings with a missing observation, and degraded exits.
-    Empty when the cycle carries no exit-data reason. Includes the wildcard
-    when any loss in the cycle is not attributed to a named symbol.
+    skips, capability holdings with a missing observation, and the symbols of
+    its DATA_LIMITED / DEGRADED exits. Empty when the cycle carries no
+    exit-data reason. Includes the wildcard when any loss in the cycle is not
+    attributed to a named symbol (reports from a worker that predates
+    ``data_limited_exit_symbols`` therefore count for every symbol).
     """
     if not _exit_data_unavailable(report):
         return frozenset()
@@ -924,22 +939,31 @@ def _exit_data_missing_symbols(report: Mapping[str, Any]) -> frozenset[str]:
     for item in holdings if isinstance(holdings, list) else ():
         if isinstance(item, Mapping) and item.get("missing_observation_since") is not None:
             candidates.append(item.get("symbol"))
-    degraded = report.get("degraded_exit_symbols")
-    candidates.extend(degraded if isinstance(degraded, list) else ())
+    statuses = report.get("exit_application_statuses")
+    # Identity, not a count: every DATA_LIMITED / DEGRADED holding must be named
+    # by the worker for that status. A symbol named only elsewhere (e.g. an EXIT
+    # stale skip) cannot stand in for an unnamed limited holding.
+    attributed = isinstance(statuses, list) and len(_string_codes(statuses)) == len(statuses)
+    per_holding = 0
+    for status, field in _PER_HOLDING_EXIT_SYMBOL_FIELDS:
+        named = report.get(field)
+        expected = statuses.count(status) if attributed else 0
+        per_holding += expected
+        if named is None and expected == 0:
+            continue  # Field absent and nothing to name.
+        if not isinstance(named, list) or len(named) != expected or not all(
+            isinstance(value, str) and _SYMBOL_PATTERN.fullmatch(value) for value in named
+        ):
+            attributed = False
+            continue
+        candidates.extend(named)
     symbols = frozenset(
         value for value in candidates
         if isinstance(value, str) and _SYMBOL_PATTERN.fullmatch(value)
     )
-    statuses = report.get("exit_application_statuses")
-    per_holding = sum(
-        status in _PER_HOLDING_EXIT_STATUSES
-        for status in (statuses if isinstance(statuses, list) else ())
-        if isinstance(status, str)
-    )
-    unattributable = {
-        code for code in report["reason_codes"] if isinstance(code, str)
-    } & EXIT_DATA_REASONS - ATTRIBUTABLE_EXIT_DATA_REASONS
-    if not symbols or unattributable or len(symbols) < per_holding:
+    reasons = set(_string_codes(report.get("reason_codes"))) & EXIT_DATA_REASONS
+    if (not symbols or not attributed or reasons - ATTRIBUTABLE_EXIT_DATA_REASONS
+            or (reasons & ATTRIBUTABLE_EXIT_DATA_REASONS and not per_holding)):
         return symbols | {EXIT_DATA_ALL_SYMBOLS}
     return symbols
 
@@ -1019,7 +1043,8 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
     session_open = report.get("session_open")
     if not isinstance(session_open, bool):
         session_open = regular_session_clock_open(now) and not any(
-            "MARKET_SESSION_CLOSED" in item.get("reason_codes", []) for item in failures[-1:]
+            "MARKET_SESSION_CLOSED" in _string_codes(item.get("reason_codes"))
+            for item in failures[-1:]
         )
     if signals["unprotected"]:
         conditions.append(condition("unprotected_position", SEVERITY_CRITICAL,
