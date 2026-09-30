@@ -181,7 +181,9 @@ _SYMBOL = re.compile(r"(?:[A-Z][A-Z0-9.-]{0,14}|UNKNOWN)\Z")
 def _diagnostic_envelope(value: Mapping[str, Any]) -> bool:
     if (
         not isinstance(value.get("event_type"), str)
-        or value["event_type"] not in {"execution_diagnostic", "worker_cycle_started"}
+        or value["event_type"] not in {
+            "execution_diagnostic", "worker_cycle_started", "worker_cycle_exception",
+        }
         or type(value.get("schema_version")) is not int or value["schema_version"] != 1
         # Never allow an event marker to hide an actual (possibly failed) cycle.
         or any(key in value for key in ("mode", "status", "reason_codes", "submission_attempted"))
@@ -572,7 +574,10 @@ def _recent_reports(
                 if diagnostics is not None:
                     diagnostics.append(diagnostic)
                 continue
-            if value.get("event_type") == "worker_cycle_started" and _diagnostic_envelope(value):
+            if value.get("event_type") in {
+                "worker_cycle_started", "worker_cycle_exception",
+            } and _diagnostic_envelope(value):
+                # Markers, not cycles: the failed cycle still emits its own report.
                 continue
             reports.append(value)
     return tuple(reports)
@@ -885,11 +890,60 @@ def _exit_data_unavailable(report: Mapping[str, Any]) -> bool:
     return isinstance(reasons, list) and bool(set(reasons) & EXIT_DATA_REASONS)
 
 
-def _exit_data_unavailable_sustained(name: str, at: datetime) -> bool:
-    """Every worker cycle for > 15 min lacked required exit data.
+# A cycle that lost exit facts but names no symbol (e.g. the whole exit read
+# failed) is taken to affect every held symbol: it can never break a run.
+EXIT_DATA_ALL_SYMBOLS = "*"
+_SYMBOL_PATTERN = re.compile(r"[A-Z][A-Z0-9.\-]{0,14}")
 
-    One skip stays out of health (owner decision 2). Persistence is proven from
-    the worker's own cycle log: the whole sustain window plus a cycle before it.
+
+def _exit_data_missing_symbols(report: Mapping[str, Any]) -> frozenset[str]:
+    """Held symbols whose required exit data was unavailable in this cycle.
+
+    Evidence is the worker's own per-symbol record for the cycle: EXIT stale
+    skips, capability holdings with a missing observation, and degraded exits.
+    Empty when the cycle carries no exit-data reason.
+    """
+    if not _exit_data_unavailable(report):
+        return frozenset()
+    symbols: set[str] = set()
+    stale = report.get("stale_data")
+    skips = stale.get("cycle_skips") if isinstance(stale, Mapping) else None
+    for item in skips if isinstance(skips, list) else ():
+        if isinstance(item, Mapping) and item.get("kind") == "EXIT":
+            symbols.add(item.get("symbol"))
+    assessment = report.get("capability_assessment")
+    holdings = assessment.get("holdings") if isinstance(assessment, Mapping) else None
+    for item in holdings if isinstance(holdings, list) else ():
+        if isinstance(item, Mapping) and item.get("missing_observation_since") is not None:
+            symbols.add(item.get("symbol"))
+    degraded = report.get("degraded_exit_symbols")
+    symbols.update(degraded if isinstance(degraded, list) else ())
+    valid = frozenset(
+        value for value in symbols
+        if isinstance(value, str) and _SYMBOL_PATTERN.fullmatch(value)
+    )
+    return valid or frozenset({EXIT_DATA_ALL_SYMBOLS})
+
+
+def _latest_classified_report(
+    reports: Sequence[Mapping[str, Any]],
+) -> Mapping[str, Any] | None:
+    """Newest PAPER cycle; failed-closed cycles carry no exit-data evidence."""
+    return next((value for value in reversed(reports) if _worker_heartbeat_current(value)), None)
+
+
+def _exit_data_unavailable_sustained(name: str, at: datetime) -> list[str]:
+    """Held symbols whose required exit data was unavailable for > 15 min.
+
+    A symbol is sustained only if every classified (PAPER) worker cycle in the
+    sustain window, plus one before it, lacked that same symbol's exit data.
+    Brief staleness rotating across symbols therefore never pages.
+
+    Failed-closed cycles (mode DISABLED, e.g. WORKER_CYCLE_FAILED) observed no
+    exit data at all. They are neutral: they neither break a run (a failure
+    cannot prove the data came back) nor extend one (the run must still be
+    proven by classified cycles at both ends). An all-failed window is left to
+    the worker liveness check, which pages on its own.
     """
     start = at - EXIT_DATA_UNAVAILABLE_SUSTAIN
     before = [value for value in _recent_reports(
@@ -897,9 +951,19 @@ def _exit_data_unavailable_sustained(name: str, at: datetime) -> bool:
     ) if _worker_heartbeat_current(value)]
     during = [value for value in _recent_reports(name, since=start.isoformat())
               if _worker_heartbeat_current(value)]
-    return bool(before) and bool(during) and all(
-        _exit_data_unavailable(value) for value in (*before, *during)
-    )
+    if not before or not during:
+        return []
+    common: frozenset[str] | None = None
+    for value in (*before, *during):
+        missing = _exit_data_missing_symbols(value)
+        if not missing:
+            return []
+        if EXIT_DATA_ALL_SYMBOLS in missing:
+            continue
+        common = missing if common is None else common & missing
+        if not common:
+            return []
+    return sorted(common) if common is not None else [EXIT_DATA_ALL_SYMBOLS]
 
 
 def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]]:
@@ -961,10 +1025,17 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
         # Stale skips stay out of health, but required exit facts missing for
         # > 15 min (measured by the collector) is critical in session and then
         # debounced like every root cause; outside the session it only degrades.
+        symbols = report.get("worker_exit_data_symbols")
+        named = ",".join(
+            "unattributed" if symbol == EXIT_DATA_ALL_SYMBOLS else symbol
+            for symbol in (symbols if isinstance(symbols, list) else [])
+            if isinstance(symbol, str)
+        )[:120]
         conditions.append(condition(
             "exit_data_unavailable" if session_open else "exit_data_unavailable_closed",
             SEVERITY_CRITICAL if session_open else SEVERITY_DEGRADED,
-            detail="required exit data unavailable or stale > 15 min",
+            detail="required exit data unavailable or stale > 15 min"
+            + (f": {named}" if named else ""),
         ))
     if report.get("notifier_auth_failed") is True:
         conditions.append(condition("auth_failure:smtp", SEVERITY_CRITICAL))
@@ -1027,7 +1098,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     notifier_auth_failed = False
     stale: dict[str, Any] | None = None
     session_open: bool | None = None
-    worker_exit_data_unavailable = False
+    worker_exit_data_symbols: list[str] = []
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -1062,8 +1133,9 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
             checks["worker_execution_health"] = checks["worker_heartbeat"] and not failures
             worker_failure_count = len(failures)
             worker_failures = [_worker_failure_summary(value) for value in failures[-8:]]
-            if reports and _exit_data_unavailable(reports[-1]):
-                worker_exit_data_unavailable = _exit_data_unavailable_sustained(
+            latest_classified = _latest_classified_report(reports)
+            if latest_classified is not None and _exit_data_unavailable(latest_classified):
+                worker_exit_data_symbols = _exit_data_unavailable_sustained(
                     CONTAINERS[role], at)
             if reports:
                 stale = _sanitized_stale_data(reports[-1])
@@ -1101,7 +1173,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "worker_failure_report_count": worker_failure_count,
         "notifier_auth_failed": notifier_auth_failed,
         "session_open": session_open,
-        "worker_exit_data_unavailable": worker_exit_data_unavailable,
+        "worker_exit_data_unavailable": bool(worker_exit_data_symbols),
+        "worker_exit_data_symbols": worker_exit_data_symbols,
         "stale_data": stale,
         # Kept for the per-role deploy tooling's acceptance check.
         "worker_execution_status": (

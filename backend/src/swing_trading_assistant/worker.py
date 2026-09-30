@@ -831,7 +831,8 @@ def run_worker_cycle(
             return report
         finally:
             runtime.close()
-    except Exception:
+    except Exception as error:
+        diagnostics.worker_cycle_exception(error)
         return _report(
             WorkerMode.DISABLED,
             WorkerCycleStatus.FAILED_CLOSED,

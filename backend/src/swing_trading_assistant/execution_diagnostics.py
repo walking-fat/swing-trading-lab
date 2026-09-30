@@ -11,6 +11,7 @@ import math
 import os
 import re
 import time
+import traceback
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, suppress
 from contextvars import ContextVar
@@ -183,6 +184,7 @@ class _Context:
     started: float = field(default_factory=lambda: time.monotonic())
     stage_started: float = field(default_factory=lambda: time.monotonic())
     rejected: bool = False
+    phase: str = "cycle"
     records: list[dict[str, object]] = field(default_factory=list)
     dropped: list[int] = field(default_factory=lambda: [0])
 
@@ -195,7 +197,7 @@ def _write(record: dict[str, object]) -> None:
     if context is None:
         return
     try:
-        if record.get("event_type") == "worker_cycle_started":
+        if record.get("event_type") in {"worker_cycle_started", "worker_cycle_exception"}:
             context.emit(json.dumps(record, sort_keys=True, allow_nan=False))
         elif len(context.records) < 256 or record.get("reason") == "CYCLE_COMPLETE":
             context.records.append(record)
@@ -273,6 +275,9 @@ def worker_phases() -> Iterator[Callable[[str], None]]:
     def advance(next_name: str) -> None:
         nonlocal name, started
         try:
+            context = _current.get()
+            if context is not None and next_name in STAGES:
+                context.phase = next_name
             ended = time.monotonic()
             if name is not None and started is not None:
                 with collection("PORTFOLIO"):
@@ -295,6 +300,71 @@ def reject(reason: str, **metrics: float | None) -> None:
     if context is not None:
         context.rejected = True
     event(reason, **metrics)
+
+
+_MAX_EXCEPTION_CHAIN = 4
+_MAX_TRACEBACK_FRAMES = 24
+_TYPE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.]{0,159}")
+_FRAME_NAME = re.compile(r"[A-Za-z_<>][A-Za-z0-9_.<>]{0,79}")
+
+
+def _exception_type(error: BaseException) -> str:
+    kind = type(error)
+    name = f"{kind.__module__}.{kind.__qualname__}"
+    return name if _TYPE_NAME.fullmatch(name) else "UNKNOWN"
+
+
+def _traceback_frames(error: BaseException) -> list[str]:
+    """Code locations only (file:line:function); no message, locals or source text."""
+    frames: list[str] = []
+    for frame in traceback.extract_tb(error.__traceback__)[-_MAX_TRACEBACK_FRAMES:]:
+        path = frame.filename.replace("\\", "/")
+        marker = "swing_trading_assistant/"
+        path = (
+            path[path.rindex(marker):] if marker in path else path.rsplit("/", 1)[-1]
+        )[-120:]
+        function = frame.name if _FRAME_NAME.fullmatch(frame.name) else "UNKNOWN"
+        frames.append(f"{path}:{frame.lineno}:{function}")
+    return frames
+
+
+def worker_cycle_exception(error: BaseException) -> None:
+    """Emit one structured record for an exception that failed a worker cycle closed.
+
+    Exception messages can carry provider URLs, payloads or credentials, so only the
+    exception class, its cause/context chain and code locations are recorded.
+    """
+    context = _current.get()
+    if context is None:
+        return
+    try:
+        chain: list[dict[str, object]] = []
+        seen: set[int] = set()
+        current: BaseException | None = error
+        while current is not None and id(current) not in seen:
+            if len(chain) >= _MAX_EXCEPTION_CHAIN:
+                break
+            seen.add(id(current))
+            chain.append({
+                "exception_type": _exception_type(current),
+                "traceback": _traceback_frames(current),
+            })
+            current = current.__cause__ or (
+                None if current.__suppress_context__ else current.__context__
+            )
+        _write({
+            "event_type": "worker_cycle_exception",
+            "schema_version": 1,
+            "observed_at": datetime.now(UTC).isoformat(),
+            "cycle_id": context.cycle_id,
+            "revision": context.revision,
+            "phase": context.phase,
+            "exception_type": chain[0]["exception_type"],
+            "exception_chain": chain,
+        })
+    except Exception:
+        # Failure to log must not change the fail-closed cycle result.
+        pass
 
 
 def exception_reason(error: Exception) -> str:

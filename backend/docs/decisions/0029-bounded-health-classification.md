@@ -3,6 +3,8 @@
 - Status: Superseded in part by T2 (2026-09-27) and T12 (2026-09-28) ([HISTORY](../../../docs/upgrade/HISTORY.md))
 
 > Note (2026-09-28): No degraded (P2) mail is sent. Any missing required exit data, including `PROTECTED_DATA_LIMITED`, stale or not, sustained over 15 min in the regular session is critical and pages (`backend/scripts/cloud_healthcheck.py` `_exit_data_unavailable`).
+>
+> Note (2026-09-30, measurement refined; **owner to confirm**): "sustained" is measured per held symbol. The rule pages only when the **same** symbol's required exit data was unavailable in every classified worker cycle for > 15 min, plus the cycle before (`_exit_data_unavailable_sustained`). Per-symbol evidence comes from EXIT stale skips, capability holdings with `missing_observation_since`, and degraded exit symbols. A cycle that loses exit data without naming a symbol counts against every held symbol. Brief staleness that rotates across symbols (each < ~140 s) no longer pages. Failed-closed cycles (e.g. `WORKER_CYCLE_FAILED`) are neutral: they neither break a run nor extend or prove one, and the page is decided from the newest classified cycle, so a failure cannot hide it. An all-failed worker is paged by liveness instead. The intent (missing required exit data > 15 min in session pages) is unchanged; the old measurement also paged when different symbols were stale in turn.
 
 - Date: 2026-09-14
 - Authority: Owner-authorized task07 decision; task03 implements, task08 coordinates maintenance

@@ -422,7 +422,7 @@ def test_collect_health_separates_liveness_without_clearing_data_failure(
     monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
         original_runtime_check(role, value) if role == "worker" else True
     ))
-    result = cloud_healthcheck.collect_health()
+    result = cloud_healthcheck.collect_health(now=_CLOSED)  # closed session: no exit-data page
     assert result["failed"] == expected_failed
     assert result["status"] == (
         "unhealthy" if "worker_heartbeat" in expected_failed
@@ -887,3 +887,123 @@ def test_t12_mixed_stale_and_non_stale_exit_loss_is_sustained(monkeypatch):
     assert report["worker_exit_data_unavailable"] is True
     assert "exit_data_unavailable" in {c["key"] for c in report["conditions"]
                                        if c["severity"] == "critical"}
+
+
+def _stale_cycle(*symbols, source="skips", failed=False):
+    """A PAPER cycle whose listed holdings lacked required exit data."""
+    if failed:
+        return {"mode": "DISABLED", "status": "FAILED_CLOSED", "submission_attempted": False,
+                "reason_codes": ["WORKER_CYCLE_FAILED"]}
+    cycle = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+             "reason_codes": ["PROTECTED_DATA_LIMITED", "SKIPPED_STALE_DATA"]
+             if symbols else ["NO_TRIGGERED_PLAN"]}
+    if source == "skips":
+        cycle["stale_data"] = {"schema_version": 1, "day": "2042-01-03", "cycle_skips": [
+            {"kind": "EXIT", "symbol": symbol, "reason": "QUOTE_STALE"} for symbol in symbols
+        ] + [{"kind": "ENTRY", "symbol": "FTNT", "reason": "QUOTE_STALE"}]}
+    elif source == "holdings":
+        cycle["capability_assessment"] = {"holdings": [
+            {"symbol": symbol, "missing_observation_since": "2042-01-03T14:40:00+00:00"}
+            for symbol in symbols
+        ] + [{"symbol": "IGV", "missing_observation_since": None}]}
+    else:
+        cycle["degraded_exit_symbols"] = list(symbols)
+    return cycle
+
+
+def _sustain_run(monkeypatch, before, during):
+    def recent(name, *, since="2m", diagnostics=None, until=None):
+        if name != cloud_healthcheck.CONTAINERS["worker"]:
+            return (_IDLE_ROLE,)
+        if until is not None:
+            return tuple(before)
+        # The collector's own 2-minute window is the tail of the sustain window.
+        return tuple(during)
+
+    _collect_worker_reports(monkeypatch, [_stale_cycle("TMO")])
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", recent)
+    return cloud_healthcheck.collect_health(now=_IN_SESSION)
+
+
+def test_rotating_brief_staleness_across_symbols_does_not_page(monkeypatch):
+    rotation = [_stale_cycle(symbol) for symbol in (
+        "TMO", "ANET", "SNOW", "PANW", "TMO", "XOM", "ANET", "SNOW", "TMO")]
+    report = _sustain_run(monkeypatch, [_stale_cycle("ANET")], rotation)
+    assert report["worker_exit_data_unavailable"] is False
+    assert report["worker_exit_data_symbols"] == []
+    assert "exit_data_unavailable" not in {c["key"] for c in report["conditions"]}
+    assert report["status"] == "healthy"
+
+
+@pytest.mark.parametrize("source", ["skips", "holdings", "degraded"])
+def test_one_symbol_stale_for_the_whole_window_pages(monkeypatch, source):
+    during = [_stale_cycle("TMO", other, source=source)
+              for other in ("ANET", "SNOW", "PANW", "XOM")] + [_stale_cycle("TMO", source=source)]
+    report = _sustain_run(monkeypatch, [_stale_cycle("TMO", "SNOW", source=source)], during)
+    assert report["worker_exit_data_unavailable"] is True
+    assert report["worker_exit_data_symbols"] == ["TMO"]
+    [item] = [c for c in report["conditions"] if c["key"] == "exit_data_unavailable"]
+    assert item["severity"] == "critical"
+    assert item["detail"] == "required exit data unavailable or stale > 15 min: TMO"
+    from scripts import cloud_health_alert
+    assert cloud_health_alert.SAFE_DETAIL.fullmatch(item["detail"])
+
+
+def test_one_recovered_cycle_breaks_the_symbol_run(monkeypatch):
+    during = [_stale_cycle("TMO"), _stale_cycle("TMO", "ANET"), _stale_cycle("ANET"),
+              _stale_cycle("TMO")]
+    report = _sustain_run(monkeypatch, [_stale_cycle("TMO")], during)
+    assert report["worker_exit_data_unavailable"] is False
+
+
+def test_failed_closed_cycles_neither_mask_nor_break_a_sustained_symbol(monkeypatch):
+    failed = _stale_cycle(failed=True)
+    during = [_stale_cycle("TMO"), failed, failed, _stale_cycle("TMO", "ANET"), failed,
+              _stale_cycle("TMO"), failed]
+    # The newest cycle failed closed: the page is still decided from the newest
+    # classified cycle instead of being hidden by the failure.
+    report = _sustain_run(monkeypatch, [failed, _stale_cycle("TMO")], during)
+    assert report["worker_exit_data_symbols"] == ["TMO"]
+    assert "exit_data_unavailable" in {c["key"] for c in report["conditions"]
+                                       if c["severity"] == "critical"}
+
+
+def test_failed_closed_cycles_cannot_extend_or_stand_in_for_a_run(monkeypatch):
+    failed = _stale_cycle(failed=True)
+    # Nothing classified before the window: the run is not proven > 15 min.
+    report = _sustain_run(monkeypatch, [failed, failed], [failed, _stale_cycle("TMO"), failed])
+    assert report["worker_exit_data_unavailable"] is False
+    # Rotating staleness interleaved with failures (the 2026-09-30 pattern) never pages.
+    during = [_stale_cycle("SNOW"), failed, _stale_cycle("TMO"), failed, failed,
+              _stale_cycle("ANET"), failed, _stale_cycle("PANW")]
+    report = _sustain_run(monkeypatch, [_stale_cycle("TMO"), failed], during)
+    assert report["worker_exit_data_unavailable"] is False
+    assert report["status"] != "unhealthy"
+
+
+def test_unattributed_exit_data_loss_counts_for_every_held_symbol(monkeypatch):
+    unattributed = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+                    "reason_codes": ["EXIT_FACTS_UNAVAILABLE"]}
+    report = _sustain_run(monkeypatch, [unattributed],
+                          [unattributed, _stale_cycle("TMO"), unattributed])
+    assert report["worker_exit_data_symbols"] == ["TMO"]
+    report = _sustain_run(monkeypatch, [unattributed], [unattributed, unattributed])
+    assert report["worker_exit_data_symbols"] == ["*"]
+    [item] = [c for c in report["conditions"] if c["key"] == "exit_data_unavailable"]
+    assert item["detail"].endswith(": unattributed")
+
+
+def test_worker_cycle_exception_marker_is_not_a_cycle_report(monkeypatch):
+    marker = {"event_type": "worker_cycle_exception", "schema_version": 1,
+              "observed_at": "2042-01-02T03:00:00Z",
+              "cycle_id": "c6d8aaf4-43f0-45c5-a2ef-eec3ae034a22", "revision": "abcdef1",
+              "phase": "cycle_entry_claim", "exception_type": "builtins.ValueError",
+              "exception_chain": []}
+    report = {"mode": "PAPER", "status": "IDLE", "submission_attempted": False,
+              "reason_codes": ["NO_TRIGGERED_PLAN"]}
+    import json as _json
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "\n".join(
+        _json.dumps(value) for value in (marker, report)))
+    assert cloud_healthcheck._recent_reports("worker") == (report,)
+    # A marker can never hide a real report that carries cycle fields.
+    assert not cloud_healthcheck._diagnostic_envelope({**marker, "status": "FAILED_CLOSED"})
