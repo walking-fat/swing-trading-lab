@@ -131,7 +131,6 @@ def test_cycle_exception_logging_is_inert_without_a_cycle_and_never_raises(monke
     def broken(record):
         raise OSError("sink down")
 
-    with d.cycle(lambda line: None):
-        with monkeypatch.context() as patch:
-            patch.setattr(d, "_write", broken)
-            d.worker_cycle_exception(ValueError("x"))
+    with d.cycle(lambda line: None), monkeypatch.context() as patch:
+        patch.setattr(d, "_write", broken)
+        d.worker_cycle_exception(ValueError("x"))
