@@ -36,7 +36,8 @@ FULL_CMD = "; ".join([
     f"echo {SEP}env",
     f"sudo sh -c 'cat {REMOTE_ROOT}/.env {REMOTE_ROOT}/.env.* 2>/dev/null' | sha256sum",
     f"echo {SEP}health",
-    f"sudo journalctl -u {HEALTH_UNIT} -n 50 --no-pager -o short-iso | grep '{{' | tail -1",
+    # journald splits lines over 48 KiB; keep several candidates and parse the newest whole one.
+    f"sudo journalctl -u {HEALTH_UNIT} -n 50 --no-pager -o short-iso | grep '{{' | tail -8",
     "true",
 ])
 
@@ -80,10 +81,18 @@ def parse(raw: str) -> dict:
         cols = line.split()
         if len(cols) >= 4:
             timers[cols[0]] = {"load": cols[1], "active": cols[2], "sub": cols[3]}
-    health_line = (s.get("health") or [""])[-1]
-    payload = parse_health_line(health_line)
+    candidates = s.get("health") or []
+    health_line, payload = "", None
+    for line in reversed(candidates):
+        payload = parse_health_line(line)
+        if payload is not None:
+            health_line = line
+            break
     health = {"line_time": health_line.split(" ", 1)[0] if health_line else None,
               "status": health_status(payload) if payload else "missing"}
+    if candidates and health_line != candidates[-1]:
+        # The newest line was split or malformed; report it instead of hiding it.
+        health["newest_line_unparsed"] = candidates[-1].split(" ", 1)[0]
     if payload:
         inner = payload.get("health") or {}
         health.update({"incident_status": payload.get("incident_status"),

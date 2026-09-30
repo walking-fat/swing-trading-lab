@@ -73,6 +73,9 @@ MAX_CHECK_GAP = timedelta(minutes=3)
 DELIVERY_BACKOFF = timedelta(minutes=15)
 DIAGNOSTIC_RETENTION = timedelta(days=30)
 DIAGNOSTIC_MAX_BYTES = 10 * 1024 * 1024
+# journald splits lines longer than LineMax (48 KiB), which breaks every reader of the
+# health line; the full diagnostics stay in execution-diagnostics.jsonl.
+JOURNAL_DIAGNOSTIC_LIMIT = 16
 SAFE_KEY = re.compile(r"^[A-Za-z0-9_:.-]{1,128}$")
 SAFE_DETAIL = re.compile(r"^[A-Za-z0-9_:.,/ >-]{0,200}$")
 REQUIRED_EMAIL_VALUES = (
@@ -600,6 +603,28 @@ def append_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
     path.chmod(0o600)
 
 
+def journal_report(report: Mapping[str, Any]) -> dict[str, Any]:
+    """Return the report as printed: diagnostics reduced to counts plus the auth errors.
+
+    Classification reads diagnostics only for HTTP 401/403 auth errors, so offline
+    replay of the printed line still classifies what the host classified.
+    """
+    records = report.get("execution_diagnostics")
+    if not isinstance(records, list):
+        return dict(report)
+    by_reason: dict[str, int] = {}
+    kept: list[Any] = []
+    for item in records:
+        reason = item.get("reason") if isinstance(item, Mapping) else None
+        key = reason if isinstance(reason, str) else "INVALID"
+        by_reason[key] = by_reason.get(key, 0) + 1
+        if reason == "HTTP_ERROR" and item.get("http_status") in (401, 403):
+            kept.append(item)
+    return {**report, "execution_diagnostics": kept[-JOURNAL_DIAGNOSTIC_LIMIT:],
+            "execution_diagnostics_summary": {
+                "count": len(records), "by_reason": dict(sorted(by_reason.items()))}}
+
+
 def _runtime_failure(error: Exception) -> dict[str, Any]:
     report: dict[str, Any] = {
         "checks": {}, "failed": [f"healthcheck_runtime:{type(error).__name__}"],
@@ -691,7 +716,7 @@ def run(
         save_state(state_file, current)
         output = {
             "deadman_ping": deadman,
-            "health": report,
+            "health": journal_report(report),
             "incident_status": current.status,
             "open_incidents": sorted(
                 key for key, value in current.conditions.items() if value.incident_id
@@ -705,7 +730,7 @@ def run(
         return output, 1 if current.status == "unhealthy" else 0
     except (OSError, ValueError, json.JSONDecodeError, smtplib.SMTPException) as error:
         output = {
-            "health": report,
+            "health": journal_report(report),
             "notification_action": "FAILED",
             "delivery_diagnostic": smtp_failure_diagnostic(error),
             "reason": f"health_alert_runtime:{type(error).__name__}",
