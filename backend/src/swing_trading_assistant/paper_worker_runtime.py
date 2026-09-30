@@ -512,6 +512,9 @@ class PaperBootstrapInputs:
     checkpoint_refresh_due: bool = True
     portfolio_commitment_complete: bool = True
     entry_context_unavailable: bool = False
+    # The candidate's symbol already has an ACTIVE plan: an entry gate, not a
+    # missing context. Such a plan is never an entry candidate this cycle.
+    same_symbol_active_plan: bool = False
 
     @property
     def checkpoint_complete(self) -> bool:
@@ -579,6 +582,7 @@ class VerifiedCandidateDatabaseContext:
     exposure_eligible: bool
     aggregate_breaker_state_complete: bool
     kill_switch_engaged: bool
+    same_symbol_active_plan: bool = False
 
     def __post_init__(self) -> None:
         _require_aware(self.evaluated_at)
@@ -595,9 +599,12 @@ class VerifiedCandidateDatabaseContext:
             self.exposure_eligible,
             self.aggregate_breaker_state_complete,
             self.kill_switch_engaged,
+            self.same_symbol_active_plan,
         )
         if any(not isinstance(value, bool) for value in flags):
             raise ValueError("Candidate database flags must be boolean.")
+        if self.same_symbol_active_plan and self.exposure_eligible:
+            raise ValueError("A same-symbol ACTIVE plan cannot be exposure eligible.")
         normalized_symbols = tuple(symbol.strip().upper() for symbol in self.instrument_ids)
         if (
             len(normalized_symbols) != len(set(normalized_symbols))
@@ -1048,6 +1055,7 @@ class VerifiedPaperCandidateContextSource:
             research_eligible=database.research_eligible,
             exposure_eligible=database.exposure_eligible,
             kill_switch_engaged=database.kill_switch_engaged,
+            same_symbol_active_plan=database.same_symbol_active_plan,
         )
 
 
@@ -1104,11 +1112,24 @@ class PostgresPendingPlanInputSource:
             return None if self._idle is None else self._idle.inputs_for_cycle(now=now)
         first_verified: PaperBootstrapInputs | None = None
         first_gate_eligible: PaperBootstrapInputs | None = None
+        context_unavailable = False
         verified: list[tuple[PendingEntryPlan, PaperBootstrapInputs]] = []
         for candidate in pending:
             plan = candidate.paper_trade_plan
             inputs = self._context.inputs_for_candidate(plan=plan, now=now)
             if inputs is not None and inputs.candidate_plan == plan:
+                if inputs.same_symbol_active_plan:
+                    # Held symbol: the plan stays pending but gate-blocked. It
+                    # is not an entry candidate and not a context failure.
+                    self._record_observation(
+                        candidate=candidate,
+                        inputs=inputs,
+                        snapshot=None,
+                        received_at=now,
+                        outcome="BLOCKED",
+                        reason_codes=("PLAN_CONTEXT_GATES_BLOCKED",),
+                    )
+                    continue
                 first_verified = first_verified or inputs
                 if not _entry_refresh_requires_broker(inputs):
                     self._record_observation(
@@ -1123,6 +1144,7 @@ class PostgresPendingPlanInputSource:
                 first_gate_eligible = first_gate_eligible or inputs
                 verified.append((candidate, inputs))
             else:
+                context_unavailable = True
                 self._record_observation(
                     candidate=candidate,
                     inputs=None,
@@ -1131,6 +1153,10 @@ class PostgresPendingPlanInputSource:
                     outcome="ERROR",
                     reason_codes=("PLAN_CONTEXT_UNAVAILABLE",),
                 )
+        if first_verified is None and not context_unavailable:
+            # Every pending plan is for a symbol that already has an ACTIVE
+            # plan: no entry candidate exists, exactly as with no pending plan.
+            return None if self._idle is None else self._idle.inputs_for_cycle(now=now)
         actionable: PaperBootstrapInputs | None = None
         if (
             verified
@@ -2398,7 +2424,7 @@ def _candidate_context_from_rows(
             return None
         if not _bar_lineage_is_verified(plan, evaluation_snapshot, bars):
             return None
-        lifecycle_clear = _lifecycle_allows_candidate(
+        lifecycle_exposure = _lifecycle_allows_candidate(
             lifecycle, plan_snapshot, reserved_entry=reserved_entry,
         )
         breaker_complete, kill_switch_engaged = _verified_breaker_state(breakers, evaluated_at)
@@ -2408,7 +2434,9 @@ def _candidate_context_from_rows(
         research_gate = evaluation_snapshot["research_gate"]
         research_complete = research_gate == "NOT_REQUIRED_RESEARCH_DISABLED"
         research_eligible = research_complete and plan["research_packet_id"] is None
-        exposure_eligible = lifecycle_clear and _plan_exposure_is_eligible(plan_snapshot)
+        exposure_eligible = lifecycle_exposure.allowed and _plan_exposure_is_eligible(
+            plan_snapshot
+        )
         valid_from = _snapshot_datetime(plan_snapshot["valid_from"])
         expires_at = _snapshot_datetime(plan_snapshot["expires_at"])
         data_fresh = valid_from <= evaluated_at < expires_at
@@ -2425,10 +2453,11 @@ def _candidate_context_from_rows(
             data_lineage_fresh=data_fresh,
             research_policy_complete=research_complete,
             research_eligible=research_eligible,
-            exposure_snapshot_complete=lifecycle_clear,
+            exposure_snapshot_complete=lifecycle_exposure.complete,
             exposure_eligible=exposure_eligible,
             aggregate_breaker_state_complete=True,
             kill_switch_engaged=kill_switch_engaged,
+            same_symbol_active_plan=lifecycle_exposure.same_symbol_active,
         )
     except (KeyError, TypeError, ValueError, ArithmeticError):
         return None
@@ -2715,9 +2744,19 @@ def _bar_lineage_is_verified(
     return bool(input_hash == plan["evaluation_input_hash"])
 
 
+@dataclass(frozen=True)
+class _LifecycleExposure:
+    """Parsed exposure facts: completeness is separate from the entry gate."""
+
+    complete: bool
+    allowed: bool
+    same_symbol_active: bool = False
+
+
 def _lifecycle_allows_candidate(
     row: RowMapping, plan_snapshot: Mapping[str, object], *, reserved_entry: bool = False,
-) -> bool:
+) -> _LifecycleExposure:
+    unavailable = _LifecycleExposure(complete=False, allowed=False)
     try:
         active_count = _nonnegative_int(row["active_plan_count"])
         same_symbol = _nonnegative_int(row["active_same_symbol_count"])
@@ -2728,11 +2767,11 @@ def _lifecycle_allows_candidate(
         candidate_notional = Decimal(str(plan_snapshot["maximum_notional"]))
         equity = Decimal(str(plan_snapshot["portfolio_equity"]))
     except (ArithmeticError, KeyError, TypeError, ValueError):
-        return False
+        return unavailable
     values = (active_risk, active_notional, candidate_risk, candidate_notional, equity)
     if any(not value.is_finite() or value < 0 for value in values) or equity <= 0:
-        return False
-    return all(
+        return unavailable
+    allowed = all(
         (
             0 <= active_count - int(reserved_entry) < MAX_ACTIVE_OR_PENDING_POSITIONS,
             same_symbol == int(reserved_entry),
@@ -2745,6 +2784,17 @@ def _lifecycle_allows_candidate(
                 active_risk >= candidate_risk and active_notional >= candidate_notional
             ),
         )
+    )
+    if reserved_entry:
+        # Recovery of an already reserved entry must match its reservation
+        # exactly; any disagreement is missing context, never a mere gate.
+        return _LifecycleExposure(complete=allowed, allowed=allowed)
+    # A fresh candidate whose counts parsed has a complete exposure snapshot.
+    # Capacity limits and an ACTIVE plan on the same symbol are entry gates.
+    return _LifecycleExposure(
+        complete=True,
+        allowed=allowed,
+        same_symbol_active=same_symbol > 0,
     )
 
 

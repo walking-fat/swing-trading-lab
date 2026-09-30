@@ -1822,7 +1822,7 @@ def test_candidate_context_marks_expired_lineage_stale() -> None:
     assert result.data_lineage_fresh is False
 
 
-def test_candidate_context_rejects_same_symbol_active_lifecycle() -> None:
+def test_candidate_context_gates_same_symbol_active_lifecycle() -> None:
     rows = _candidate_database_rows()
     lifecycle = dict(rows["lifecycle"])  # type: ignore[arg-type]
     lifecycle["active_plan_count"] = 1
@@ -1831,9 +1831,158 @@ def test_candidate_context_rejects_same_symbol_active_lifecycle() -> None:
 
     result = _context_from_candidate_rows(rows)
 
+    # A held symbol is a complete exposure snapshot with a closed entry gate.
+    assert result is not None
+    assert result.exposure_snapshot_complete is True
+    assert result.exposure_eligible is False
+    assert result.same_symbol_active_plan is True
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("active_same_symbol_count", "corrupt"),
+        ("active_plan_count", -1),
+        ("active_planned_risk", Decimal("NaN")),
+        ("active_maximum_notional", None),
+    ),
+)
+def test_candidate_context_marks_unparseable_lifecycle_incomplete(
+    field: str, value: object,
+) -> None:
+    rows = _candidate_database_rows()
+    lifecycle = dict(rows["lifecycle"])  # type: ignore[arg-type]
+    lifecycle[field] = value
+    rows["lifecycle"] = lifecycle
+
+    result = _context_from_candidate_rows(rows)
+
     assert result is not None
     assert result.exposure_snapshot_complete is False
     assert result.exposure_eligible is False
+    assert result.same_symbol_active_plan is False
+
+
+def _held_or_incomplete_context(
+    plan: PaperTradePlan, *, held: bool
+) -> VerifiedPaperCandidateContextSource:
+    database = VerifiedCandidateDatabaseContext(
+        portfolio_id=PORTFOLIO_ID,
+        decision_hash=plan.decision_hash,
+        symbol=plan.symbol,
+        evaluated_at=NOW,
+        instrument_ids={},
+        instrument_mapping_complete=True,
+        expected_positions={},
+        expected_positions_complete=True,
+        data_lineage_complete=True,
+        data_lineage_fresh=True,
+        research_policy_complete=True,
+        research_eligible=True,
+        exposure_snapshot_complete=held,
+        exposure_eligible=False,
+        aggregate_breaker_state_complete=True,
+        kill_switch_engaged=False,
+        same_symbol_active_plan=held,
+    )
+    return VerifiedPaperCandidateContextSource(
+        database=FixedDatabaseContext(database),
+        provider=FixedProviderContext(  # type: ignore[arg-type]
+            VerifiedCandidateProviderContext(
+                symbol=plan.symbol,
+                observed_at=NOW,
+                complete=True,
+                market_session_open=True,
+                event_eligible=True,
+                market_session_open_at=NOW - timedelta(hours=1),
+                market_session_close_at=NOW + timedelta(hours=1),
+            )
+        ),
+        commitments=FixedCommitment(
+            PortfolioCommitment(
+                PORTFOLIO_ID, {}, 0, (), (), (), Decimal("0"), Decimal("0"), True,
+                PORTFOLIO_COMMITMENT_HASH,
+            )
+        ),
+    )
+
+
+@pytest.mark.parametrize("held", (True, False))
+def test_same_symbol_held_pending_plan_is_not_a_context_failure(held: bool) -> None:
+    plan = _plan()
+    repository = FakeRepository()
+    repository.pending = (_pending(plan),)
+    broker = FakeBootstrapBroker()
+    source = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=_held_or_incomplete_context(plan, held=held),
+        idle=FixedInputs(replace(_inputs(plan), candidate_plan=None)),
+    )
+
+    result = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=source,
+    ).run_preflight(now=NOW)
+
+    # Either way the plan is never an entry candidate and is never claimed.
+    assert result.candidate_plan is None
+    assert not result.safe_for_new_entry
+    assert repository.claim_values is None
+    if held:
+        # Only held-symbol plans pending: same outcome as no pending plan.
+        assert result.reason_codes == ("NO_PENDING_PLAN",)
+    else:
+        # Genuinely incomplete exposure data stays a visible context failure.
+        assert "PLAN_CONTEXT_UNAVAILABLE" in result.reason_codes
+        assert "NO_PENDING_PLAN" not in result.reason_codes
+
+
+def test_held_plan_does_not_mask_another_plans_missing_context() -> None:
+    held_plan = _plan()
+    other = replace(held_plan, symbol="NEXT", decision_hash="b" * 64)
+
+    class Mixed:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs | None:
+            if plan == held_plan:
+                return _inputs(plan, exposure_eligible=False, same_symbol_active_plan=True)
+            return None
+
+    repository = FakeRepository()
+    repository.pending = (_pending(held_plan), _pending(other))
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=Mixed(),
+        idle=FixedInputs(replace(_inputs(held_plan), candidate_plan=None)),
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan is None
+    assert result.entry_context_unavailable is True
+
+
+def test_held_plan_is_skipped_in_favor_of_an_eligible_plan() -> None:
+    held_plan = _plan()
+    other = replace(held_plan, symbol="NEXT", decision_hash="b" * 64)
+
+    class Mixed:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs:
+            if plan == held_plan:
+                return _inputs(plan, exposure_eligible=False, same_symbol_active_plan=True)
+            return _inputs(plan)
+
+    repository = FakeRepository()
+    repository.pending = (_pending(held_plan), _pending(other))
+    result = PostgresPendingPlanInputSource(
+        repository=repository, context=Mixed(),
+    ).inputs_for_cycle(now=NOW)
+
+    assert result is not None
+    assert result.candidate_plan == other
 
 
 def test_ps_054_candidate_context_allows_bounded_positions_from_prior_sessions() -> None:
