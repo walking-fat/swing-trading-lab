@@ -610,6 +610,26 @@ def test_worker_health_distinguishes_expected_idle_from_p1_freeze() -> None:
     assert not _runtime_report_healthy("worker", {**base, "reason_codes": ["KILL_SWITCH_ENGAGED"]})
 
 
+def test_worker_health_capacity_gate_is_healthy_only_as_sole_reason() -> None:
+    base = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False}
+    assert _runtime_report_healthy("worker", {**base, "reason_codes": ["EXPOSURE_INELIGIBLE"]})
+    for combined in (
+        ["EXPOSURE_INELIGIBLE", "PLAN_CONTEXT_UNAVAILABLE"],
+        ["PLAN_CONTEXT_UNAVAILABLE", "EXPOSURE_INELIGIBLE"],
+        ["EXPOSURE_INELIGIBLE", "DATA_INELIGIBLE"],
+        ["EXPOSURE_INELIGIBLE", "SKIPPED_STALE_DATA"],
+        ["EXPOSURE_INELIGIBLE", "PREFLIGHT_SNAPSHOT_NOT_FRESH"],
+        ["EXPOSURE_INELIGIBLE", "PROTECTED_EXIT_TRADE_STALE"],
+    ):
+        assert not _runtime_report_healthy("worker", {**base, "reason_codes": combined})
+    assert not _runtime_report_healthy(
+        "worker", {**base, "reason_codes": ["PLAN_CONTEXT_UNAVAILABLE"]}
+    )
+    assert not _runtime_report_healthy(
+        "worker", {**base, "status": "IDLE", "reason_codes": ["EXPOSURE_INELIGIBLE"]}
+    )
+
+
 def test_worker_health_allows_only_explicit_normal_and_recovery_states() -> None:
     common = {
         "mode": "PAPER",

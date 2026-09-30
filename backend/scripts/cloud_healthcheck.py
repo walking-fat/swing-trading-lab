@@ -70,6 +70,10 @@ HEALTHY_WORKER_STATUS_REASONS = {
             ("MARKET_SESSION_CLOSED",),
             ("NO_PENDING_PLAN",),
             ("NO_TRIGGERED_PLAN",),
+            # Pending plans blocked only by capacity gates (slots, risk,
+            # notional): a normal trading state. Healthy only as the sole code;
+            # with any data/context failure the report stays unhealthy.
+            ("EXPOSURE_INELIGIBLE",),
         }
     ),
     "IDLE": frozenset({("NO_TRIGGERED_PLAN",)}),
