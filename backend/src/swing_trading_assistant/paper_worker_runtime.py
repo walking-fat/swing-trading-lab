@@ -1140,7 +1140,13 @@ class PostgresPendingPlanInputSource:
             received_at = self._clock()
             batch_failed = False
             try:
-                symbols = tuple(candidate.paper_trade_plan.symbol for candidate, _ in verified)
+                # Several pending plans may share a symbol; the provider batch
+                # requires unique symbols, and each snapshot serves every plan.
+                symbols = tuple(
+                    dict.fromkeys(
+                        candidate.paper_trade_plan.symbol for candidate, _ in verified
+                    )
+                )
                 snapshots = self._quote_source.activation_snapshots(symbols)
                 received_at = self._clock()
                 receive_delay = received_at - now
