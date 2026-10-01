@@ -13,6 +13,7 @@ from swing_trading_assistant.scorecard import (
     ON_TRACK,
     STOP_OR_PIVOT,
     UNKNOWN,
+    ScorecardFacts,
     SeriesMetrics,
     WindowScore,
     collect_scorecard_facts,
@@ -141,6 +142,88 @@ def test_collect_and_render_email_is_at_most_twelve_lines() -> None:
     assert mtd.series["Paper"].total_return == pytest.approx(102000 / 101000 - 1)
     assert facts.verdict == BEHIND  # not strictly above SPY
     subject, body = render_scorecard_email(facts, month="2026-10")
-    assert subject == "[swing] Monthly scorecard 2026-10: BEHIND"
-    assert len(body.splitlines()) <= 12
-    assert "EXCLUDED" in body and "Paper" in body.splitlines()[1]
+    # Paper +2.0% vs QQQ +2.0%: level with the owner's bar.
+    assert subject == "[Swing] Monthly scorecard Oct 2026: Paper level with QQQ"
+    lines = body.splitlines()
+    assert len(lines) <= 14
+    assert lines[0] == "Paper lab, Sep 10 \u2013 Oct 1 (3 weeks, simulated money):"
+    assert "This month: Paper +1.0%, QQQ +1.0%" in lines
+    assert "Sharpe" not in body and "UNKNOWN" not in body
+    assert "Verdict: LEVEL with QQQ. Too early to judge" in body
+
+
+SEPTEMBER_PREVIEW = """\
+Paper lab, Sep 10 \u2013 Sep 30 (3 weeks, simulated money):
+  Paper       -0.7%
+  QQQ         +3.3%   (the bar to beat)
+  SPY          0.0%
+  60/40       -1.1%   (60% SPY, 40% bonds)
+  Cash        +0.2%   (T-bills)
+  Same risk as Paper, in SPY: -0.1%
+Biggest drop: Paper 1.1%, QQQ 1.6%
+Trades closed: 8, won 2 (25%), average -0.68R (R = the planned loss per trade)
+Exit rules: no difference yet (all 8 trades used the 10-day exit)
+Verdict: BEHIND QQQ by 4.0 pts. Too early to judge; first checkpoint Dec 10, 2026.
+Real account: not connected yet."""
+
+
+def _september_facts(**extra: Any) -> ScorecardFacts:
+    def m(total: float | None, dd: float | None = None) -> SeriesMetrics:
+        return SeriesMetrics(total, dd, 1.23)
+
+    series = {"Paper": m(-0.007, 0.011), "SPY": m(0.0, 0.012), "QQQ": m(0.033, 0.016),
+              "60/40": m(-0.011, 0.013), "T-bill": m(0.002, 0.0), "ExpMatch": m(-0.001, 0.004)}
+    windows = (WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30), series),
+               WindowScore("MTD 2026-09", date(2026, 9, 9), date(2026, 9, 30), series))
+    trades = {"closed": 8, "won": 2, "average_r": "-0.6812", "paired": 8,
+              "fixed_actual": 8, "conditional_actual": 0,
+              "fixed_average_r": "-0.6812", "conditional_average_r": "-0.6812"}
+    return ScorecardFacts(datetime(2026, 10, 1, 15, tzinfo=UTC), windows, BEHIND,
+                          "insufficient time (vs SPY +0.0%)",
+                          extra={"exit_comparison": "Exit A/B n=8", "closed_trades": trades,
+                                 **extra})
+
+
+def test_september_plain_english_preview() -> None:
+    subject, body = render_scorecard_email(_september_facts(), month="2026-09")
+    assert subject == "[Swing] Monthly scorecard Sep 2026: Paper behind QQQ by 4.0 pts"
+    assert body == SEPTEMBER_PREVIEW
+    assert len(body.splitlines()) <= 14
+
+
+def test_plain_english_missing_values_and_exit_difference() -> None:
+    facts = _september_facts()
+    since = facts.windows[0]
+    series = dict(since.series)
+    series["QQQ"] = SeriesMetrics(None, None, None)
+    series["T-bill"] = SeriesMetrics(None, None, None)
+    trades = dict(facts.extra["closed_trades"])
+    trades.update(conditional_actual=2, fixed_actual=6, conditional_average_r="-0.41")
+    facts = ScorecardFacts(facts.as_of, (WindowScore(since.label, since.start, since.end,
+                                                     series),),
+                           UNKNOWN, "n/a", ("BIL bars missing",),
+                           extra={"closed_trades": trades})
+    subject, body = render_scorecard_email(facts, month="2026-09")
+    assert subject.endswith("Paper vs QQQ not available yet")
+    assert "  QQQ       not available yet   (the bar to beat)" in body
+    assert "  Cash      not available yet   (T-bills)" in body
+    assert "Biggest drop: Paper 1.1%, QQQ not available yet" in body
+    assert ("Exit rules: 10-day exit -0.68R vs flexible exit (may hold past day 10) -0.41R "
+            "per trade (6 used the 10-day exit, 2 the flexible exit; the other is replayed)"
+            ) in body
+    assert "Verdict: QQQ comparison not available yet." in body
+    assert body.splitlines()[-1].startswith("Note: some market data was missing")
+    assert "UNKNOWN" not in body
+    _, empty = render_scorecard_email(
+        ScorecardFacts(facts.as_of, (), UNKNOWN, "n/a"), month="2026-09")
+    assert "Paper lab results: not available yet." in empty
+    assert "Trades closed: not available yet" in empty
+    assert "Exit rules: not available yet" in empty
+
+
+def test_six_month_stop_or_pivot_wording() -> None:
+    facts = _september_facts()
+    late = tuple(WindowScore(w.label, w.start, date(2027, 3, 31), w.series)
+                 for w in facts.windows)
+    stop = ScorecardFacts(facts.as_of, late, STOP_OR_PIVOT, "x", extra=facts.extra)
+    assert "Stop or change the strategy." in render_scorecard_email(stop, month="2027-03")[1]

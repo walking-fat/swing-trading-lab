@@ -21,6 +21,12 @@ Running costs: field present, excluded (owner decision 2026-09-28).
 T6: one extra line compares fixed-10-v1 vs conditional-hold-v1 on closed Paper
 trades (actual vs replayed counterfactual; see ``exit_comparison.py``).
 
+The email (2026-10-01 owner request) is plain English for a non-expert: since-start
+returns of Paper vs QQQ (the owner's bar), SPY, 60/40, cash and the same-risk SPY
+mix, the biggest drop, closed trades, the exit-rule comparison and a verdict worded
+against QQQ in percentage points. Sharpe, flags and the raw exit line stay in the
+computed facts only.
+
 Pre-registered checkpoints: 3 and 6 months from the Paper start (first fill
 2026-09-10). Before 6 months the verdict is ON_TRACK/BEHIND; from 6 months, if
 Paper does not beat the better of SPY or 60/40 and its max drawdown is not
@@ -52,7 +58,7 @@ TRADING_DAYS = 252
 # "Clearly lower" risk: at least 25% lower max drawdown and at least 2pp lower.
 CLEARLY_LOWER_RATIO = 0.75
 CLEARLY_LOWER_POINTS = 0.02
-MAX_BODY_LINES = 12
+MAX_BODY_LINES = 14
 SUBJECT_PREFIX = "[Swing]"
 UNKNOWN = "UNKNOWN"
 ON_TRACK, BEHIND, STOP_OR_PIVOT = "ON_TRACK", "BEHIND", "STOP_OR_PIVOT"
@@ -203,9 +209,6 @@ class ScorecardFacts:
     flags: tuple[str, ...] = ()
     running_costs: str = "EXCLUDED (owner decision 2026-09-28)"
     extra: Mapping[str, Any] = field(default_factory=dict)
-
-
-COLUMNS = ("Paper", "SPY", "QQQ", "60/40", "T-bill", "ExpMatch")
 
 
 def _metrics(path: Sequence[float] | None, rf: Sequence[float] | None) -> SeriesMetrics:
@@ -409,56 +412,196 @@ def collect_scorecard_facts(
             if message not in flags:
                 flags.append(message)
     code, note = verdict(windows[0], as_of=last)
+    exit_line, trade_summary = _exit_comparison(run, as_of)
     return ScorecardFacts(as_of, tuple(windows), code, note, tuple(flags),
                           extra={"generated_at": generated_at.astimezone(UTC).isoformat(),
-                                 "exit_comparison": _exit_comparison_line(run, as_of)})
+                                 "exit_comparison": exit_line,
+                                 "closed_trades": trade_summary})
 
 
-def _exit_comparison_line(run: QueryRunner, as_of: datetime) -> str:
-    """T6 paired fixed-10 vs conditional-hold line; never blocks the scorecard."""
+def _exit_comparison(run: QueryRunner, as_of: datetime) -> tuple[str, dict[str, Any] | None]:
+    """T6 paired fixed-10 vs conditional-hold line plus closed-trade counts for the
+    email; never blocks the scorecard (``None`` = not available)."""
     from swing_trading_assistant.exit_comparison import collect_exit_comparison
+    from swing_trading_assistant.strategy.exit_policy import (
+        CONDITIONAL_EXIT_POLICY,
+        FIXED_EXIT_POLICY,
+    )
 
     try:
-        return collect_exit_comparison(run, as_of=as_of).summary_line()
+        comparison = collect_exit_comparison(run, as_of=as_of)
     except Exception:  # read-only research evidence: degrade, never fail the email
-        return "Exit A/B: UNKNOWN"
+        return "Exit A/B: UNKNOWN", None
+    trades = comparison.trades
+    paired = [t for t in trades if t.counterfactual is not None]
+    averages = {a.policy: a.average_r for a in comparison.aggregates}
+    total_r = sum((t.actual.realized_r for t in trades), Decimal(0))
+    summary: dict[str, Any] = {
+        "closed": len(trades),
+        "won": sum(t.actual.realized_r > 0 for t in trades),
+        "average_r": str(total_r / len(trades)) if trades else None,
+        "paired": len(paired),
+        "fixed_actual": sum(t.actual_policy == FIXED_EXIT_POLICY for t in paired),
+        "conditional_actual": sum(t.actual_policy == CONDITIONAL_EXIT_POLICY for t in paired),
+        "fixed_average_r": _decimal_text(averages.get(FIXED_EXIT_POLICY)),
+        "conditional_average_r": _decimal_text(averages.get(CONDITIONAL_EXIT_POLICY)),
+    }
+    return comparison.summary_line(), summary
+
+
+def _decimal_text(value: Decimal | None) -> str | None:
+    return None if value is None else str(value)
 
 
 # ---------------------------------------------------------------------------
 # Rendering
+
+NOT_AVAILABLE = "not available yet"
+EMAIL_ROWS = (  # (series, label, note)
+    ("Paper", "Paper", ""),
+    ("QQQ", "QQQ", "(the bar to beat)"),
+    ("SPY", "SPY", ""),
+    ("60/40", "60/40", "(60% SPY, 40% bonds)"),
+    ("T-bill", "Cash", "(T-bills)"),
+)
 
 
 def _pct(value: float | None) -> str:
     return UNKNOWN if value is None else f"{value * 100:+.1f}%"
 
 
-def _dd(value: float | None) -> str:
-    return UNKNOWN if value is None else f"{value * 100:.1f}%"
+def _signed(value: float | None) -> str:
+    """Plain-English percent: '+3.3%', '-0.7%', '0.0%'; missing is 'not available yet'."""
+    if value is None:
+        return NOT_AVAILABLE
+    rounded = round(value * 100, 1)
+    return "0.0%" if rounded == 0 else f"{rounded:+.1f}%"
 
 
-def _sr(value: float | None) -> str:
-    return UNKNOWN if value is None else f"{value:.2f}"
+def _drop(value: float | None) -> str:
+    return NOT_AVAILABLE if value is None else f"{value * 100:.1f}%"
+
+
+def _day(value: date) -> str:
+    return f"{value:%b} {value.day}"
+
+
+def _long_day(value: date) -> str:
+    return f"{_day(value)}, {value.year}"
+
+
+def _span(start: date, end: date) -> str:
+    days = (end - start).days + 1
+    if days < 7:
+        return f"{days} day{'s' if days != 1 else ''}"
+    if days < 56:
+        weeks = round(days / 7)
+        return f"{weeks} week{'s' if weeks != 1 else ''}"
+    return f"{round(days / 30.44)} months"
+
+
+def _qqq_gap(window: WindowScore | None) -> float | None:
+    """Paper minus QQQ since start, in percentage points of the displayed values."""
+    if window is None:
+        return None
+    paper = window.series["Paper"].total_return
+    qqq = window.series["QQQ"].total_return
+    if paper is None or qqq is None:
+        return None
+    return round(round(paper * 100, 1) - round(qqq * 100, 1), 1)
+
+
+def _versus_qqq(gap: float | None) -> str:
+    if gap is None:
+        return "Paper vs QQQ not available yet"
+    if gap == 0:
+        return "Paper level with QQQ"
+    return f"Paper {'ahead of' if gap > 0 else 'behind'} QQQ by {abs(gap):.1f} pts"
+
+
+def _stage(facts: ScorecardFacts, end: date | None) -> str:
+    if facts.verdict == STOP_OR_PIVOT:
+        return ("6-month checkpoint: Paper did not beat SPY or 60/40 and was not clearly "
+                "safer. Stop or change the strategy.")
+    if end is None or end < CHECKPOINT_3M:
+        return f"Too early to judge; first checkpoint {_long_day(CHECKPOINT_3M)}."
+    if end < CHECKPOINT_6M:
+        return f"3-month checkpoint reached; decision at 6 months, {_long_day(CHECKPOINT_6M)}."
+    return "6-month checkpoint passed."
+
+
+def _trades_line(summary: Mapping[str, Any] | None) -> str:
+    if summary is None:
+        return f"Trades closed: {NOT_AVAILABLE}"
+    closed, won = int(summary["closed"]), int(summary["won"])
+    if closed == 0:
+        return "Trades closed: none yet"
+    average = Decimal(str(summary["average_r"]))
+    return (f"Trades closed: {closed}, won {won} ({won / closed:.0%}), average "
+            f"{average:+.2f}R (R = the planned loss per trade)")
+
+
+def _exit_rules_line(summary: Mapping[str, Any] | None) -> str:
+    if summary is None:
+        return f"Exit rules: {NOT_AVAILABLE}"
+    paired = int(summary["paired"])
+    if paired == 0:
+        return "Exit rules: no finished trades to compare yet"
+    fixed, flexible = int(summary["fixed_actual"]), int(summary["conditional_actual"])
+    if flexible == 0:
+        used = f"all {paired} trades used the 10-day exit"
+    elif fixed == 0:
+        used = f"all {paired} trades used the flexible exit"
+    else:
+        used = f"{fixed} used the 10-day exit, {flexible} the flexible exit"
+    fixed_r, flexible_r = summary["fixed_average_r"], summary["conditional_average_r"]
+    if fixed_r is None or flexible_r is None:
+        return f"Exit rules: {NOT_AVAILABLE}"
+    fixed_value, flexible_value = Decimal(str(fixed_r)), Decimal(str(flexible_r))
+    if round(fixed_value, 2) == round(flexible_value, 2):
+        return f"Exit rules: no difference yet ({used})"
+    return (f"Exit rules: 10-day exit {fixed_value:+.2f}R vs flexible exit (may hold "
+            f"past day 10) {flexible_value:+.2f}R per trade ({used}; the other is replayed)")
 
 
 def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, str]:
-    subject = f"{SUBJECT_PREFIX} Monthly scorecard {month}: {facts.verdict}"
-    lines = [f"Verdict: {facts.verdict} - {facts.verdict_note}"]
-    header = f"{'':<12}" + "".join(f"{name:>9}" for name in COLUMNS)
-    lines.append(header)
-    for window in facts.windows:
-        lines.append(f"{window.label:<12}" + "".join(
-            f"{_pct(window.series[name].total_return):>9}" for name in COLUMNS))
-    if facts.windows:
-        since = facts.windows[0]
-        lines.append(f"{'MaxDD since':<12}" + "".join(
-            f"{_dd(since.series[name].max_drawdown):>9}" for name in COLUMNS))
-        lines.append(f"{'Sharpe since':<12}" + "".join(
-            f"{_sr(since.series[name].sharpe):>9}" for name in COLUMNS))
-        lines.append(f"Window: {since.start} close -> {since.end} close; costs "
-                     f"{facts.running_costs}.")
-    exit_line = facts.extra.get("exit_comparison")
-    if isinstance(exit_line, str) and exit_line:
-        lines.append(exit_line[:200])
+    year, number = (int(part) for part in month.split("-"))
+    since = facts.windows[0] if facts.windows else None
+    gap = _qqq_gap(since)
+    subject = (f"{SUBJECT_PREFIX} Monthly scorecard {date(year, number, 1):%b} {year}: "
+               f"{_versus_qqq(gap)}")
+    lines: list[str] = []
+    end = since.end if since is not None else None
+    if since is not None and since.start is not None and end is not None:
+        start = max(since.start, PAPER_START)
+        lines.append(f"Paper lab, {_day(start)} \u2013 {_day(end)} "
+                     f"({_span(start, end)}, simulated money):")
+        for key, label, note in EMAIL_ROWS:
+            value = _signed(since.series[key].total_return)
+            lines.append(f"  {label:<10}{value:>7}" + (f"   {note}" if note else ""))
+        lines.append("  Same risk as Paper, in SPY: "
+                     + _signed(since.series["ExpMatch"].total_return))
+        lines.append(f"Biggest drop: Paper {_drop(since.series['Paper'].max_drawdown)}, "
+                     f"QQQ {_drop(since.series['QQQ'].max_drawdown)}")
+        month_window = facts.windows[1] if len(facts.windows) > 1 else None
+        if month_window is not None and month_window.start != since.start:
+            lines.append(
+                f"This month: Paper {_signed(month_window.series['Paper'].total_return)}, "
+                f"QQQ {_signed(month_window.series['QQQ'].total_return)}")
+    else:
+        lines.append(f"Paper lab results: {NOT_AVAILABLE}.")
+    summary = facts.extra.get("closed_trades")
+    summary = summary if isinstance(summary, Mapping) else None
+    lines.append(_trades_line(summary))
+    lines.append(_exit_rules_line(summary))
+    if gap is None:
+        position = "QQQ comparison not available yet."
+    elif gap == 0:
+        position = "LEVEL with QQQ."
+    else:
+        position = f"{'AHEAD of' if gap > 0 else 'BEHIND'} QQQ by {abs(gap):.1f} pts."
+    lines.append(f"Verdict: {position} {_stage(facts, end)}")
+    lines.append(str(facts.extra.get("live_account_line") or "Real account: not connected yet."))
     if facts.flags:
-        lines.append("Data: " + "; ".join(facts.flags)[:300])
+        lines.append("Note: some market data was missing; those numbers may be rough.")
     return subject, "\n".join(lines[:MAX_BODY_LINES])
