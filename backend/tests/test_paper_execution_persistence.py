@@ -712,8 +712,11 @@ class PaperExecutionPersistenceContractTest(unittest.TestCase):
         self.assertIn("intent.purpose = 'ENTRY'", EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL)
         self.assertIn("RETURNING plan.id", EXPIRE_UNSUBMITTED_ENTRY_PLANS_SQL)
 
-    def test_portfolio_commitment_reads_the_twelve_slot_policy_plus_overflow(self) -> None:
-        self.assertIn("LIMIT 13", PORTFOLIO_COMMITMENT_SQL)
+    def test_portfolio_commitment_reads_the_current_slot_policy_plus_overflow(self) -> None:
+        # A literal legacy cap (LIMIT 13) silently truncated 14+ ACTIVE plans
+        # under the 15-slot policy; the bound is now the current limit + 1.
+        self.assertIn("LIMIT :row_limit", PORTFOLIO_COMMITMENT_SQL)
+        self.assertNotIn("LIMIT 13", PORTFOLIO_COMMITMENT_SQL)
         self.assertNotIn("LIMIT 4", PORTFOLIO_COMMITMENT_SQL)
         self.assertIn("signal.decision_snapshot", PORTFOLIO_COMMITMENT_SQL)
         self.assertIn("UNION ALL", PORTFOLIO_POLICY_BARS_SQL)
