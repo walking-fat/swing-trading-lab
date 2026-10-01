@@ -140,6 +140,21 @@ class PlanOnlyCycleResult:
             raise ValueError("An idle plan-only cycle cannot report work or submission.")
 
 
+class EntryClaimGateBlocked(RuntimeError):
+    """The atomic ENTRY claim rejected the plan under the portfolio policy.
+
+    Nothing was claimed or submitted (the claim transaction rolled back). This
+    is an entry gate block for this cycle, not a worker failure; any other
+    claim conflict (identity, checkpoint, concurrency) still fails closed.
+    """
+
+    def __init__(self, reason_codes: tuple[str, ...]) -> None:
+        if not reason_codes:
+            raise ValueError("An entry claim gate block requires reason codes.")
+        super().__init__("Triggered ENTRY was gate-blocked by the portfolio policy.")
+        self.reason_codes = reason_codes
+
+
 @dataclass(frozen=True, slots=True)
 class PaperCyclePreflight:
     """Sanitized readiness facts collected before recovery, claim, or activation."""
@@ -1176,21 +1191,32 @@ def _run_paper_cycle(
                 ),
                 exit_result,
             )
-    claimed = runtime.claims.claim_next(
-        now=now,
-        submission_enabled=settings.paper_order_submission_enabled,
-        account=account,
-        checkpoint_id=checkpoint_id,
-        known_terminal_recent_orders_snapshot_hash=known_orders_hash,
-        recent_order_semantic_snapshot_hash=recent_orders_hash,
-        known_open_orders_snapshot_hash=known_open_orders_hash,
-        portfolio_commitment_snapshot_hash=portfolio_commitment_hash,
-        candidate_plan=candidate_plan,
-        gates=gates,
-        approval=approval,
-        regular_session_open=preflight.market_session_open,
-        regular_session_close_at=preflight.market_session_close_at,
-    )
+    try:
+        claimed = runtime.claims.claim_next(
+            now=now,
+            submission_enabled=settings.paper_order_submission_enabled,
+            account=account,
+            checkpoint_id=checkpoint_id,
+            known_terminal_recent_orders_snapshot_hash=known_orders_hash,
+            recent_order_semantic_snapshot_hash=recent_orders_hash,
+            known_open_orders_snapshot_hash=known_open_orders_hash,
+            portfolio_commitment_snapshot_hash=portfolio_commitment_hash,
+            candidate_plan=candidate_plan,
+            gates=gates,
+            approval=approval,
+            regular_session_open=preflight.market_session_open,
+            regular_session_close_at=preflight.market_session_close_at,
+        )
+    except EntryClaimGateBlocked:
+        # Gate-blocked plan: no claim, no order; exits already ran this cycle.
+        return _with_exit_result(
+            _report(
+                WorkerMode.PAPER,
+                WorkerCycleStatus.BLOCKED,
+                ("EXPOSURE_INELIGIBLE",),
+            ),
+            exit_result,
+        )
     if claimed is None:
         return _with_exit_result(
             _report(

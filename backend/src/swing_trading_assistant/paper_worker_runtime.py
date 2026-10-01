@@ -78,7 +78,10 @@ from swing_trading_assistant.persistence import (
     RecoverablePaperWork,
 )
 from swing_trading_assistant.persistence.paper_execution import (
+    PortfolioPolicyClaimBlocked,
     canonical_hash,
+    entry_portfolio_claim_reasons,
+    entry_portfolio_policy_reasons,
     validate_circuit_transition,
     verified_unsent_entry_reservation,
 )
@@ -89,6 +92,7 @@ from swing_trading_assistant.portfolio_policy import (
     MAX_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
     MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+    PortfolioPolicyEvidence,
     sizing_policy,
 )
 from swing_trading_assistant.providers import (
@@ -132,6 +136,7 @@ from swing_trading_assistant.strategy.shadow_runtime import (
     ShadowWorkerEvidence,
 )
 from swing_trading_assistant.worker import (
+    EntryClaimGateBlocked,
     PaperCyclePreflight,
     PaperExecutionWork,
     PaperExitObservationSource,
@@ -515,6 +520,12 @@ class PaperBootstrapInputs:
     # The candidate's symbol already has an ACTIVE plan: an entry gate, not a
     # missing context. Such a plan is never an entry candidate this cycle.
     same_symbol_active_plan: bool = False
+    # The exact commitment and claim-side policy evidence the atomic claim
+    # re-checks; preflight applies the full claim rules with fresh account facts.
+    portfolio_commitment: PortfolioCommitment | None = None
+    candidate_policy_evidence: PortfolioPolicyEvidence | None = None
+    # Account-independent claim-rule violations (bucket, correlation, slots...).
+    portfolio_policy_reasons: tuple[str, ...] = ()
 
     @property
     def checkpoint_complete(self) -> bool:
@@ -637,6 +648,10 @@ class CandidateDatabaseContextSource(Protocol):
 
 class PortfolioCommitmentSource(Protocol):
     def portfolio_commitment(self, *, portfolio_id: UUID) -> PortfolioCommitment: ...
+
+
+class PendingPolicyEvidenceSource(Protocol):
+    def entry_policy_evidence(self, *, decision_hash: str) -> PortfolioPolicyEvidence | None: ...
 
 
 class PostgresCandidateDatabaseContextSource:
@@ -1003,10 +1018,14 @@ class VerifiedPaperCandidateContextSource:
         database: CandidateDatabaseContextSource,
         provider: ProviderPaperCandidateContextSource,
         commitments: PortfolioCommitmentSource,
+        policy_evidence: PendingPolicyEvidenceSource | None = None,
     ) -> None:
         self._database = database
         self._provider = provider
         self._commitments = commitments
+        # None only where the plan is already ACTIVE (unsent-reservation
+        # recovery): it is part of the commitment and is not re-admitted.
+        self._policy_evidence = policy_evidence
 
     def inputs_for_candidate(
         self, *, plan: PaperTradePlan, now: datetime
@@ -1041,6 +1060,20 @@ class VerifiedPaperCandidateContextSource:
             )
         ):
             return None
+        candidate_evidence: PortfolioPolicyEvidence | None = None
+        policy_reasons: tuple[str, ...] = ()
+        if self._policy_evidence is not None:
+            candidate_evidence = self._policy_evidence.entry_policy_evidence(
+                decision_hash=plan.decision_hash
+            )
+            if candidate_evidence is None:
+                return None
+            # The same account-independent rules the atomic claim enforces.
+            policy_reasons = entry_portfolio_policy_reasons(
+                plan=plan,
+                commitment=commitment,
+                candidate_policy_evidence=candidate_evidence,
+            )
         return PaperBootstrapInputs(
             portfolio_id=database.portfolio_id,
             candidate_plan=plan,
@@ -1053,9 +1086,12 @@ class VerifiedPaperCandidateContextSource:
             data_eligible=database.data_lineage_fresh,
             event_eligible=provider.event_eligible,
             research_eligible=database.research_eligible,
-            exposure_eligible=database.exposure_eligible,
+            exposure_eligible=database.exposure_eligible and not policy_reasons,
             kill_switch_engaged=database.kill_switch_engaged,
             same_symbol_active_plan=database.same_symbol_active_plan,
+            portfolio_commitment=(commitment if candidate_evidence is not None else None),
+            candidate_policy_evidence=candidate_evidence,
+            portfolio_policy_reasons=policy_reasons,
         )
 
 
@@ -1132,13 +1168,18 @@ class PostgresPendingPlanInputSource:
                     continue
                 first_verified = first_verified or inputs
                 if not _entry_refresh_requires_broker(inputs):
+                    # Includes plans the atomic claim would reject under the
+                    # portfolio policy: skipped here, never triggered.
                     self._record_observation(
                         candidate=candidate,
                         inputs=inputs,
                         snapshot=None,
                         received_at=now,
                         outcome="BLOCKED",
-                        reason_codes=("PLAN_CONTEXT_GATES_BLOCKED",),
+                        reason_codes=(
+                            "PLAN_CONTEXT_GATES_BLOCKED",
+                            *inputs.portfolio_policy_reasons,
+                        ),
                     )
                     continue
                 first_gate_eligible = first_gate_eligible or inputs
@@ -1913,6 +1954,22 @@ class PostgresPaperPreflightAdapter:
             account.cash >= plan.maximum_notional
             and account.non_marginable_buying_power >= plan.maximum_notional
         )
+        if (
+            plan is not None
+            and inputs.portfolio_commitment is not None
+            and inputs.candidate_policy_evidence is not None
+            and entry_portfolio_claim_reasons(
+                plan=plan,
+                commitment=inputs.portfolio_commitment,
+                candidate_policy_evidence=inputs.candidate_policy_evidence,
+                # Exactly the account facts this checkpoint records and the
+                # atomic claim reads back (checkpoint equity/cash/buying power).
+                equity=account.equity,
+                cash=account.cash,
+                buying_power=account.non_marginable_buying_power,
+            )
+        ):
+            exposure_eligible = False
         if record_cycle_evidence and self._evidence is not None:
             self._evidence.mark_cycle_health(
                 CycleExecutionHealth(
@@ -2064,19 +2121,41 @@ class PostgresTriggeredClaimAdapter:
             return None
         if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
             return None
-        claimed = self._repository.claim_triggered_entry_intent(
-            decision_hash=candidate_plan.decision_hash,
-            checkpoint_id=checkpoint_id,
-            known_terminal_recent_orders_snapshot_hash=(known_terminal_recent_orders_snapshot_hash),
-            recent_order_semantic_snapshot_hash=recent_order_semantic_snapshot_hash,
-            known_open_orders_snapshot_hash=known_open_orders_snapshot_hash,
-            portfolio_commitment_snapshot_hash=portfolio_commitment_snapshot_hash,
-            activation_evidence_hash=evidence_hash,
-            initial_execution=execution,
-            activated_at=received_at,
-            submission_enabled=submission_enabled,
-            reconciliation_max_age_seconds=self._reconciliation_max_age_seconds,
-        )
+        try:
+            claimed = self._repository.claim_triggered_entry_intent(
+                decision_hash=candidate_plan.decision_hash,
+                checkpoint_id=checkpoint_id,
+                known_terminal_recent_orders_snapshot_hash=(
+                    known_terminal_recent_orders_snapshot_hash
+                ),
+                recent_order_semantic_snapshot_hash=recent_order_semantic_snapshot_hash,
+                known_open_orders_snapshot_hash=known_open_orders_snapshot_hash,
+                portfolio_commitment_snapshot_hash=portfolio_commitment_snapshot_hash,
+                activation_evidence_hash=evidence_hash,
+                initial_execution=execution,
+                activated_at=received_at,
+                submission_enabled=submission_enabled,
+                reconciliation_max_age_seconds=self._reconciliation_max_age_seconds,
+            )
+        except PortfolioPolicyClaimBlocked as blocked:
+            # Only the portfolio-policy rule outcome is a gate block; every
+            # other PersistenceConflict propagates and fails the cycle closed.
+            reason_codes = ("PLAN_CONTEXT_GATES_BLOCKED", *blocked.reason_codes)
+            if self._evidence is not None:
+                with suppress(ValueError):
+                    self._evidence.replace_with_authoritative(
+                        plan_decision_hash=candidate_plan.decision_hash,
+                        cycle_received_at=received_at,
+                        provider_quote_at=snapshot.quote_at,
+                        provider_trade_at=snapshot.trade_at,
+                        feed=snapshot.feed,
+                        bid=snapshot.bid,
+                        ask=snapshot.ask,
+                        last_trade=snapshot.last_trade,
+                        outcome="BLOCKED",
+                        reason_codes=reason_codes,
+                    )
+            raise EntryClaimGateBlocked(reason_codes) from blocked
         if claimed is None:
             return None
         _validate_claim(claimed, candidate_plan, checkpoint_id, execution)
@@ -2257,6 +2336,7 @@ class PostgresPaperRuntimeFactory:
                 database=candidate_database,
                 provider=provider_context,
                 commitments=repository,
+                policy_evidence=repository,
             )
             reconciliation_inputs = PostgresPaperReconciliationInputSource(
                 factory=factory,

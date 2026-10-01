@@ -20,8 +20,11 @@ from swing_trading_assistant.persistence.paper_execution import (
     _hydrate_paper_execution,
     _known_open_orders_from_session,
     _known_terminal_recent_orders_from_session,
+    _pending_entry_policy_evidence_from_session,
     _portfolio_commitment_from_session,
+    _portfolio_policy_evidence_from_row,
     canonical_hash,
+    entry_portfolio_policy_reasons,
 )
 
 
@@ -90,6 +93,19 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
         claimable = _claimable_plan(rows[0])
         assert claimable.decision_hash == decision_hash
         assert rows[0]["checkpoint_portfolio_id"] == portfolio_id
+        # The candidate gate reads exactly the claim's policy evidence.
+        candidate_evidence = _pending_entry_policy_evidence_from_session(
+            session, decision_hash=decision_hash
+        )
+        assert candidate_evidence is not None
+        assert candidate_evidence == _portfolio_policy_evidence_from_row(
+            session, row=rows[0], plan=claimable.paper_trade_plan
+        )
+        assert entry_portfolio_policy_reasons(
+            plan=claimable.paper_trade_plan,
+            commitment=commitment,
+            candidate_policy_evidence=candidate_evidence,
+        ) == ()
 
     _assert_daily_entry_sql_windows(database_factory, claimable.paper_trade_plan, {
         "known": known.snapshot_hash, "opened": opened.snapshot_hash,
@@ -127,6 +143,11 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
     assert connection.execute(text(
         "SELECT state FROM trade_plans WHERE id=:id"
     ), {"id": claimable.trade_plan_id}).scalar_one() == "ACTIVE"
+    with database_factory.begin() as session:
+        # Now ACTIVE: no longer a pending candidate for the policy gate.
+        assert _pending_entry_policy_evidence_from_session(
+            session, decision_hash=decision_hash
+        ) is None
     # The planner sees the now-ACTIVE plan's symbol and will not publish it again.
     assert PostgresChampionRepository(database_factory).active_champion_plan_symbols() == (
         frozenset({claimable.paper_trade_plan.symbol})

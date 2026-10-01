@@ -242,8 +242,15 @@ LEFT JOIN LATERAL (
 WHERE plan.portfolio = 'CHAMPION_PAPER'
   AND plan.state = 'ACTIVE'
 ORDER BY plan.published_at, plan.id
-LIMIT 13
+LIMIT :row_limit
 """
+
+# The exact claim-side bucket/daily-bar lineage of one still-pending plan, so
+# the candidate gate evaluates the same evidence the atomic claim will.
+PENDING_ENTRY_POLICY_EVIDENCE_SQL = PORTFOLIO_COMMITMENT_SQL.replace(
+    "  AND plan.state = 'ACTIVE'\n",
+    "  AND plan.state = 'PUBLISHED_NO_SUBMISSION'\n  AND plan.decision_hash = :decision_hash\n",
+)
 
 PORTFOLIO_POLICY_BARS_SQL = """
 WITH available AS (
@@ -567,6 +574,20 @@ ORDER BY dispatch.created_at, dispatch.id
 
 class PersistenceConflict(RuntimeError):
     """Raised when an idempotency key is reused for different immutable content."""
+
+
+class PortfolioPolicyClaimBlocked(PersistenceConflict):
+    """The exact ENTRY claim is a portfolio-policy gate block, not a conflict.
+
+    Raised only after every identity, checkpoint and concurrency check of the
+    claim passed; the claim transaction rolls back, so nothing was claimed.
+    """
+
+    def __init__(self, reason_codes: tuple[str, ...]) -> None:
+        if not reason_codes:
+            raise ValueError("A portfolio-policy claim block requires reason codes.")
+        super().__init__("Triggered ENTRY violates the Paper research portfolio policy.")
+        self.reason_codes = reason_codes
 
 
 @dataclass(frozen=True, slots=True)
@@ -1624,6 +1645,15 @@ class PostgresPaperExecutionRepository:
             session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
             return _portfolio_commitment_from_session(session, portfolio_id=portfolio_id)
 
+    def entry_policy_evidence(self, *, decision_hash: str) -> PortfolioPolicyEvidence | None:
+        """Claim-identical portfolio-policy evidence for one pending plan, or None."""
+        _decision_hash(decision_hash)
+        with self._factory.begin() as session:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            return _pending_entry_policy_evidence_from_session(
+                session, decision_hash=decision_hash
+            )
+
     def list_pending_entry_plans(
         self, *, now: datetime, limit: int = 25
     ) -> tuple[PendingEntryPlan, ...]:
@@ -2338,6 +2368,73 @@ def _semantic_identities_from_snapshot(
     return identities
 
 
+def entry_portfolio_policy_reasons(
+    *,
+    plan: PaperTradePlan,
+    commitment: PortfolioCommitment,
+    candidate_policy_evidence: PortfolioPolicyEvidence,
+) -> tuple[str, ...]:
+    """Account-independent portfolio rules of the atomic ENTRY claim.
+
+    The candidate gate and the claim gate both call this exact function (the
+    claim through ``entry_portfolio_claim_reasons``), so a pending plan that
+    the claim would reject is skipped as gate-blocked instead of triggered.
+    """
+    reasons: list[str] = []
+    if not commitment.complete:
+        reasons.append("PORTFOLIO_COMMITMENT_INCOMPLETE")
+    if candidate_policy_evidence.symbol != plan.symbol:
+        reasons.append("PORTFOLIO_POLICY_EVIDENCE_SYMBOL_MISMATCH")
+    if plan.portfolio_policy_version not in ACCEPTED_PLAN_POLICY_VERSIONS:
+        reasons.append("PORTFOLIO_PLAN_POLICY_VERSION_UNACCEPTED")
+    if plan.symbol in commitment.symbols:
+        reasons.append("PORTFOLIO_SYMBOL_DUPLICATE")
+    if commitment.active_plan_count >= MAX_ACTIVE_OR_PENDING_POSITIONS:
+        reasons.append("PORTFOLIO_SLOT_LIMIT")
+    try:
+        reasons.extend(
+            incremental_portfolio_policy_reasons(
+                commitment.policy_evidence, candidate_policy_evidence
+            )
+        )
+    except ValueError:
+        reasons.append("PORTFOLIO_POLICY_EVIDENCE_INVALID")
+    return tuple(dict.fromkeys(reasons))
+
+
+def entry_portfolio_claim_reasons(
+    *,
+    plan: PaperTradePlan,
+    commitment: PortfolioCommitment,
+    candidate_policy_evidence: PortfolioPolicyEvidence,
+    equity: Decimal,
+    cash: Decimal,
+    buying_power: Decimal,
+) -> tuple[str, ...]:
+    """Every portfolio rule of the atomic ENTRY claim, given exact account facts."""
+    return tuple(
+        dict.fromkeys(
+            (
+                *entry_portfolio_policy_reasons(
+                    plan=plan,
+                    commitment=commitment,
+                    candidate_policy_evidence=candidate_policy_evidence,
+                ),
+                *portfolio_capacity_reasons(
+                    active_plan_count=commitment.active_plan_count,
+                    committed_risk=commitment.planned_risk,
+                    committed_notional=commitment.maximum_notional,
+                    candidate_risk=plan.planned_risk,
+                    candidate_notional=plan.maximum_notional,
+                    equity=equity,
+                    cash=cash,
+                    buying_power=buying_power,
+                ),
+            )
+        )
+    )
+
+
 def _validate_portfolio_claim(
     row: RowMapping,
     plan: PaperTradePlan,
@@ -2351,28 +2448,16 @@ def _validate_portfolio_claim(
         buying_power = Decimal(row["checkpoint_buying_power"])
     except (ArithmeticError, KeyError, TypeError, ValueError) as error:
         raise PersistenceConflict("Portfolio claim account facts are invalid.") from error
-    policy_reasons = incremental_portfolio_policy_reasons(
-        commitment.policy_evidence, candidate_policy_evidence
-    )
-    capacity_reasons = portfolio_capacity_reasons(
-        active_plan_count=commitment.active_plan_count,
-        committed_risk=commitment.planned_risk,
-        committed_notional=commitment.maximum_notional,
-        candidate_risk=plan.planned_risk,
-        candidate_notional=plan.maximum_notional,
+    reasons = entry_portfolio_claim_reasons(
+        plan=plan,
+        commitment=commitment,
+        candidate_policy_evidence=candidate_policy_evidence,
         equity=equity,
         cash=cash,
         buying_power=buying_power,
     )
-    if (
-        not commitment.complete
-        or candidate_policy_evidence.symbol != plan.symbol
-        or plan.portfolio_policy_version not in ACCEPTED_PLAN_POLICY_VERSIONS
-        or plan.symbol in commitment.symbols
-        or capacity_reasons
-        or policy_reasons
-    ):
-        raise PersistenceConflict("Triggered ENTRY violates the Paper research portfolio policy.")
+    if reasons:
+        raise PortfolioPolicyClaimBlocked(reasons)
 
 
 def stable_id(name: str) -> uuid.UUID:
@@ -2848,7 +2933,16 @@ def _portfolio_commitment_from_session(
         codes.append("PAPER_PORTFOLIO_POLICY_INVALID")
         rows: list[RowMapping] = []
     else:
-        rows = list(session.execute(text(PORTFOLIO_COMMITMENT_SQL)).mappings().all())
+        # One row beyond the current slot limit so an over-limit set is
+        # detected instead of silently truncated (was a legacy 12+1 cap).
+        rows = list(
+            session.execute(
+                text(PORTFOLIO_COMMITMENT_SQL),
+                {"row_limit": MAX_ACTIVE_OR_PENDING_POSITIONS + 1},
+            )
+            .mappings()
+            .all()
+        )
     if len(rows) > MAX_ACTIVE_OR_PENDING_POSITIONS:
         codes.append("PORTFOLIO_ACTIVE_PLAN_LIMIT_EXCEEDED")
 
@@ -2976,6 +3070,28 @@ def _portfolio_commitment_from_session(
         discrepancy_codes=unique_codes,
         policy_evidence=tuple(policy_evidence),
     )
+
+
+def _pending_entry_policy_evidence_from_session(
+    session: Session, *, decision_hash: str
+) -> PortfolioPolicyEvidence | None:
+    """Verify one pending plan's claim-side policy evidence; None if unverifiable."""
+    try:
+        rows = (
+            session.execute(
+                text(PENDING_ENTRY_POLICY_EVIDENCE_SQL),
+                {"decision_hash": decision_hash, "row_limit": 2},
+            )
+            .mappings()
+            .all()
+        )
+        if len(rows) != 1:
+            return None
+        plan = _hydrate_paper_trade_plan(rows[0])
+        _validate_hydrated_plan_columns(rows[0], plan)
+        return _portfolio_policy_evidence_from_row(session, row=rows[0], plan=plan)
+    except (ArithmeticError, KeyError, TypeError, ValueError, PersistenceConflict):
+        return None
 
 
 def _portfolio_policy_evidence_from_row(
