@@ -1006,3 +1006,30 @@ def test_default_factory_rejects_false_or_mismatched_paper_gates(
 
     assert massive == []
     assert alpaca == []
+
+
+def test_ps_071_planner_stores_enough_future_sessions_for_shadow_nomination() -> None:
+    """The provider request covers well over the 25 future sessions Shadow freezes."""
+
+    class _Calendar:
+        def __init__(self) -> None:
+            self.calls: list[tuple[date, date]] = []
+
+        def calendar(self, start: date, end: date) -> list[dict[str, Any]]:
+            self.calls.append((start, end))
+            rows = _calendar()[:252]
+            day = NOW.date()
+            while day < end:
+                day += timedelta(days=1)
+                if day.weekday() < 5:
+                    rows.append({"date": day.isoformat(), "open": "09:30", "close": "16:00"})
+            return rows
+
+    source = _Calendar()
+    stored: list[dict[str, Any]] = []
+    _calendar_windows(source, NOW, persist_future=lambda **values: stored.append(values))
+
+    assert source.calls[0][1] == (NOW + timedelta(days=60)).date()
+    assert len(stored) == 1 and stored[0]["recorded_at"] == NOW
+    future = [item for item in stored[0]["sessions"] if item.open_at > NOW]
+    assert len(future) >= 30

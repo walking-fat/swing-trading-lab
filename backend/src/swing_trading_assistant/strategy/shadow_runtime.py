@@ -54,6 +54,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowIntervalSettlementFacts,
     ShadowLifecycle,
     ShadowNomination,
+    ShadowNominationDeferred,
     ShadowObservationPlan,
     ShadowOutcome,
     ShadowPendingSettlement,
@@ -1584,6 +1585,7 @@ class ShadowGovernanceCycleResult:
     nominated: bool = False
     expired_plans: int = 0
     assessed: bool = False
+    nomination_skipped_reason: str | None = None
 
 
 class ShadowGovernanceRunner:
@@ -1595,7 +1597,13 @@ class ShadowGovernanceRunner:
 
     def run(self, *, now: datetime) -> ShadowGovernanceCycleResult:
         current = _aware(now, "now")
-        nomination = self._repository.next_nomination(now=current)
+        skipped_reason: str | None = None
+        try:
+            nomination = self._repository.next_nomination(now=current)
+        except ShadowNominationDeferred as deferred:
+            # A data gap skips nomination this cycle; nothing is frozen or promoted.
+            nomination = None
+            skipped_reason = deferred.reason_code
         nominated = (
             nomination is not None and self._repository.nominate_program(nomination) is not None
         )
@@ -1606,4 +1614,5 @@ class ShadowGovernanceRunner:
             nominated=nominated,
             expired_plans=expired,
             assessed=assessed,
+            nomination_skipped_reason=skipped_reason,
         )

@@ -291,7 +291,7 @@ def test_study_is_disabled_by_default_and_explicit_environment_enables_only_stud
     assert not settings.paper_order_submission_enabled and not settings.live_execution_enabled
 
 
-def test_calendar_extends_same_request_only_when_study_enabled():
+def test_calendar_study_and_ordinary_planning_share_one_forward_request():
     class Calendar:
         def __init__(self):
             self.calls = []
@@ -304,9 +304,9 @@ def test_calendar_extends_same_request_only_when_study_enabled():
     captured = []
     _calendar_windows(source, PLANNER_NOW, study_calendar=captured.append)
     assert len(source.calls) == 1
-    assert source.calls[0][1] == (PLANNER_NOW + timedelta(days=35)).date()
+    assert source.calls[0][1] == (PLANNER_NOW + timedelta(days=60)).date()
     assert len(captured) == 1
     ordinary = Calendar()
     _calendar_windows(ordinary, PLANNER_NOW)
     assert len(ordinary.calls) == 1
-    assert ordinary.calls[0][1] == (PLANNER_NOW + timedelta(days=14)).date()
+    assert ordinary.calls[0][1] == (PLANNER_NOW + timedelta(days=60)).date()

@@ -171,6 +171,21 @@ class PostgresChampionRepository:
                           idempotency_key=f"market-calendar-range:{digest}", data=data,
                           occurred_at=recorded_at.astimezone(UTC))
 
+    def persist_future_calendar(
+        self, *, sessions: tuple[MarketSession, ...], recorded_at: datetime,
+    ) -> None:
+        """Store the provider's upcoming sessions so Shadow can freeze its future calendar."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("Calendar recorded_at must be timezone-aware")
+        future = tuple(item for item in sessions if item.open_at > recorded_at)
+        if any(item.source != "alpaca" or item.calendar_version != "alpaca-v2"
+               for item in future):
+            raise ValueError("Future calendar lacks attributable sessions")
+        if not future:
+            return
+        with self._factory.begin() as session:
+            _store_sessions(session, future, recorded_at.astimezone(UTC))
+
     def active_champion_plan_symbols(self) -> frozenset[str]:
         """Symbols that already hold an ACTIVE Champion Paper plan."""
         with self._factory() as session:

@@ -26,12 +26,14 @@ from swing_trading_assistant.providers.massive import (
 from swing_trading_assistant.strategy.champion_v1 import Regime
 from swing_trading_assistant.strategy.champion_v1.models import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.shadow_challenger import (
+    CALENDAR_COVERAGE_INSUFFICIENT,
     FrozenShadowProgram,
     ShadowCohort,
     ShadowCycleCursor,
     ShadowEvaluation,
     ShadowIntervalSettlementFacts,
     ShadowLifecycle,
+    ShadowNominationDeferred,
     ShadowPendingSettlement,
     ShadowPlan,
     ShadowPlanningRun,
@@ -42,6 +44,9 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_interval_evidence_hash,
     shadow_plan_id,
     shadow_program_id,
+)
+from swing_trading_assistant.strategy.shadow_repository import (
+    PostgresShadowChallengerRepository,
 )
 from swing_trading_assistant.strategy.shadow_runtime import (
     ProviderShadowIntervalSource,
@@ -958,6 +963,73 @@ def test_shadow_governance_runs_expiry_without_any_execution_adapter() -> None:
     assert result.nominated is False
     assert result.expired_plans == 2
     assert result.assessed is False
+
+
+class _ShortCalendarRepository(_Repository):
+    def next_nomination(self, *, now: datetime) -> None:
+        del now
+        raise ShadowNominationDeferred(
+            CALENDAR_COVERAGE_INSUFFICIENT,
+            "Future Shadow planning/maturation calendar is incomplete.",
+        )
+
+    def nominate_program(self, nomination: object) -> FrozenShadowProgram | None:
+        raise AssertionError("A skipped nomination must never freeze a program.")
+
+
+def test_ps_071_short_future_calendar_skips_nomination_but_keeps_governance() -> None:
+    repository = _ShortCalendarRepository((_plan(),), expired_plans=1)
+
+    result = ShadowGovernanceRunner(repository).run(now=NOW)
+
+    assert result.status == "COMPLETE"
+    assert result.nominated is False
+    assert result.expired_plans == 1
+    assert result.nomination_skipped_reason == CALENDAR_COVERAGE_INSUFFICIENT
+    idle = ShadowGovernanceRunner(_ShortCalendarRepository(())).run(now=NOW)
+    assert idle.status == "IDLE"
+    assert idle.nomination_skipped_reason == CALENDAR_COVERAGE_INSUFFICIENT
+
+
+def test_ps_071_repository_raises_retryable_deferral_for_short_future_calendar() -> None:
+    def nomination_row(count: int) -> dict[str, object]:
+        return {
+            "hypothesis": {"parameters": {}},
+            "calendar_sessions": [
+                {"session_date": (date(2026, 10, 2) + timedelta(days=day)).isoformat()}
+                for day in range(count)
+            ],
+        }
+
+    class _Session:
+        def __init__(self, row: dict[str, object]) -> None:
+            self.row = row
+
+        def __enter__(self) -> _Session:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def execute(self, *_: object, **__: object) -> _Session:
+            return self
+
+        def mappings(self) -> _Session:
+            return self
+
+        def one_or_none(self) -> dict[str, object]:
+            return self.row
+
+    for count in (0, 6, 24):
+        repository = PostgresShadowChallengerRepository(
+            lambda count=count: _Session(nomination_row(count))  # type: ignore[arg-type,misc]
+        )
+        try:
+            repository.next_nomination(now=NOW)
+        except ShadowNominationDeferred as deferred:
+            assert deferred.reason_code == CALENDAR_COVERAGE_INSUFFICIENT
+        else:
+            raise AssertionError("A short future calendar must defer nomination.")
 
 
 def test_interval_source_uses_iex_only_for_post_decision_entry_marketability() -> None:

@@ -28,6 +28,7 @@ from swing_trading_assistant.portfolio_policy import PortfolioPolicyEvidence
 from swing_trading_assistant.strategy.champion_v1 import Regime
 from swing_trading_assistant.strategy.paper_autopilot import CORE_SYMBOL, core_only_return
 from swing_trading_assistant.strategy.shadow_challenger import (
+    CALENDAR_COVERAGE_INSUFFICIENT,
     PRODUCTION_PLANNING_POLICY_HASH,
     PRODUCTION_RISK_ENVELOPE_HASH,
     FrozenShadowProgram,
@@ -38,6 +39,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowIntervalSettlementFacts,
     ShadowLifecycle,
     ShadowNomination,
+    ShadowNominationDeferred,
     ShadowOutcome,
     ShadowPendingSettlement,
     ShadowPlan,
@@ -742,9 +744,15 @@ class PostgresShadowChallengerRepository:
             raise RuntimeError("Shadow source hypothesis is malformed.")
         calendar_sessions = row["calendar_sessions"]
         if not isinstance(calendar_sessions, list) or not calendar_sessions:
-            raise RuntimeError("Future market calendar evidence is unavailable.")
+            raise ShadowNominationDeferred(
+                CALENDAR_COVERAGE_INSUFFICIENT,
+                "Future market calendar evidence is unavailable.",
+            )
         if len(calendar_sessions) < 25:
-            raise RuntimeError("Future Shadow planning/maturation calendar is incomplete.")
+            raise ShadowNominationDeferred(
+                CALENDAR_COVERAGE_INSUFFICIENT,
+                "Future Shadow planning/maturation calendar is incomplete.",
+            )
         return ShadowNomination(
             hypothesis_id=row["hypothesis_id"],
             source_trial_id=row["source_trial_id"],
