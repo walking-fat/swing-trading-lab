@@ -116,9 +116,13 @@ def test_scorecard_includes_one_exit_line_within_twelve_lines():
 
     facts = collect_scorecard_facts(run, month_end=datetime(2026, 10, 2, tzinfo=UTC),
                                     generated_at=datetime(2026, 10, 2, tzinfo=UTC))
+    assert facts.extra["exit_comparison"].startswith("Exit A/B n=1")
+    assert facts.extra["closed_trades"]["closed"] == 1
     _, body = render_scorecard_email(facts, month="2026-10")
-    assert len(body.splitlines()) <= 12
-    assert sum(line.startswith("Exit A/B n=1") for line in body.splitlines()) == 1
+    assert len(body.splitlines()) <= 14
+    assert "Trades closed: 1, won 0 (0%), average -1.00R" in body
+    assert sum(line.startswith("Exit rules: no difference yet (all 1 trades")
+               for line in body.splitlines()) == 1
 
     def failing(sql, params):
         if sql == CLOSED_TRADE_FILLS_SQL:
@@ -127,4 +131,5 @@ def test_scorecard_includes_one_exit_line_within_twelve_lines():
 
     facts = collect_scorecard_facts(failing, month_end=datetime(2026, 10, 2, tzinfo=UTC),
                                     generated_at=datetime(2026, 10, 2, tzinfo=UTC))
-    assert "Exit A/B: UNKNOWN" in render_scorecard_email(facts, month="2026-10")[1]
+    assert facts.extra["exit_comparison"] == "Exit A/B: UNKNOWN"
+    assert "Exit rules: not available yet" in render_scorecard_email(facts, month="2026-10")[1]

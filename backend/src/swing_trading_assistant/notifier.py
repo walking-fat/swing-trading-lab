@@ -94,9 +94,15 @@ EXIT_ADVICE_MAX_AGE_DAYS = 3
 MAX_BODY_CHARACTERS = 24_000
 MAX_ADVISOR_EMAIL_CHARACTERS = 4_000
 EMAIL_SUBJECT_PREFIX = "[Swing Paper]"
-SHORT_SUBJECT_PREFIX = "[swing]"
+SHORT_SUBJECT_PREFIX = "[Swing]"
+# Lower-case prefix used before 2026-10-01; still accepted for in-flight outbox rows.
+LEGACY_SHORT_SUBJECT_PREFIX = "[swing]"
 # Legacy Paper mail and T3b owner-action mail (owner_advice, scorecard, strategy).
-OWNER_SUBJECT_PREFIXES = (EMAIL_SUBJECT_PREFIX, SHORT_SUBJECT_PREFIX)
+OWNER_SUBJECT_PREFIXES = (
+    EMAIL_SUBJECT_PREFIX,
+    SHORT_SUBJECT_PREFIX,
+    LEGACY_SHORT_SUBJECT_PREFIX,
+)
 SIGNAL_COHORT_SCOPE_NOTICE = (
     "Signal-cohort activity covers plans originating on the signal date, not trades "
     "executed that day. Zero cohort fills does not mean no trading today; older plans "

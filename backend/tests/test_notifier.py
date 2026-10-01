@@ -840,11 +840,11 @@ def test_delivery_revalidation_rejects_buy_after_plan_lifecycle_changes() -> Non
 
 def test_smtp_sender_fails_closed_before_network_without_product_prefix() -> None:
     sender = SmtpEmailSender(_settings())
-    for subject in ("Daily evidence", "[swing]BUY", "[Swing Paper]x", "[SWING] BUY"):
+    for subject in ("Daily evidence", "[swing]BUY", "[Swing]BUY", "[Swing Paper]x", "[SWING] BUY"):
         with pytest.raises(ValueError, match="required product prefix"):
             sender.send(subject=subject, body="Must not be delivered")
     assert EMAIL_SUBJECT_PREFIX == "[Swing Paper]"
-    assert SHORT_SUBJECT_PREFIX == "[swing]"
+    assert SHORT_SUBJECT_PREFIX == "[Swing]"
 
 
 class _FakeSmtp:
@@ -908,6 +908,13 @@ def test_every_immediate_owner_subject_passes_the_smtp_sender(monkeypatch) -> No
     for subject in subjects.values():
         sender.send(subject=subject, body="body")
     assert _FakeSmtp.sent == list(subjects.values())
+
+
+def test_smtp_sender_still_accepts_legacy_lowercase_prefix(monkeypatch) -> None:
+    monkeypatch.setattr(notifier.smtplib, "SMTP_SSL", _FakeSmtp)
+    _FakeSmtp.sent = []
+    SmtpEmailSender(_settings()).send(subject="[swing] BUY NVDA \u2264 1", body="body")
+    assert _FakeSmtp.sent == ["[swing] BUY NVDA \u2264 1"]
 
 
 def test_rejected_subject_is_recorded_as_retry_not_left_sending() -> None:
@@ -994,7 +1001,7 @@ def test_strategy_activation_email_is_paper_only_and_freeze_is_urgent() -> None:
             "live_authority": False,
         }
     )
-    assert subject == "[swing] Strategy FROZEN: paper-abc"
+    assert subject == "[Swing] Strategy FROZEN: paper-abc"
     assert priority == "P1"
     assert "Paper authority: FROZEN" in body
     assert "real-account authority: DISABLED" in body
@@ -1032,7 +1039,7 @@ def test_promotion_email_carries_hypothesis_evidence_and_parameter_diff() -> Non
             "prior_parameters": {"pullback_depth_min": "0.03", "exit_policy": "fixed-10-v1"},
         }
     )
-    assert subject == "[swing] Strategy PROMOTED: paper-abc"
+    assert subject == "[Swing] Strategy PROMOTED: paper-abc"
     assert priority == "P2"
     lines = body.splitlines()
     assert len(lines) <= 8
