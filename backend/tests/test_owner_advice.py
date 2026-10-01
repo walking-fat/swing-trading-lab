@@ -48,7 +48,7 @@ def _bar(day: str, o: str, h: str, low: str, c: str) -> Bar:
 
 def test_buy_email_subject_and_at_most_ten_lines_with_full_exit_plan() -> None:
     subject, body = render_buy_email(_allocation())
-    assert subject == "[swing] BUY NVDA ≤ 101"
+    assert subject == "[Swing] BUY NVDA ≤ 101"
     lines = body.splitlines()
     assert len(lines) <= 10
     assert lines[0].startswith("Entry: 100-101 USD")
@@ -66,10 +66,10 @@ def test_conditional_hold_buy_email_names_reassess_and_hard_exit() -> None:
 
 def test_withdrawal_is_one_line() -> None:
     subject, body = render_withdrawal_email(_allocation(), "EXPIRED_EXECUTION_UNKNOWN")
-    assert subject == "[swing] EXPIRED NVDA"
+    assert subject == "[Swing] EXPIRED NVDA"
     assert len(body.splitlines()) == 1
     subject, _ = render_withdrawal_email(_allocation(), "EVIDENCE_OR_BUDGET_CHANGED")
-    assert subject == "[swing] WITHDRAWN NVDA"
+    assert subject == "[Swing] WITHDRAWN NVDA"
 
 
 def test_nth_session_skips_weekends_and_holidays() -> None:
@@ -126,14 +126,14 @@ def test_exit_email_is_short_and_says_ignore_if_not_bought() -> None:
                         Decimal("100"), "high 106.8 >= +1.5R 106")
     subject, body = render_exit_email("NVDA", event, current_price=Decimal("106.2"),
                                       allocation_id=ALLOCATION_ID)
-    assert subject == "[swing] EXIT NVDA: partial-profit level reached"
+    assert subject == "[Swing] EXIT NVDA: partial-profit level reached"
     assert "Sell half (12 shares) and move the GTC stop to 100.00" in body
     assert "Current price: 106.20" in body
     assert "ignore if you didn't buy" in body and "ASSUMED" in body
     assert len(body.splitlines()) <= 6
     stop = AdviceEvent("STOP_HIT", date(2026, 10, 5), Decimal("96"), 25, 0, None, "x")
     assert render_exit_email("NVDA", stop, current_price=Decimal("95"),
-                             allocation_id=ALLOCATION_ID)[0] == "[swing] EXIT NVDA: stop hit"
+                             allocation_id=ALLOCATION_ID)[0] == "[Swing] EXIT NVDA: stop hit"
 
 
 def test_exit_advice_is_deduplicated_per_allocation_and_event(monkeypatch) -> None:

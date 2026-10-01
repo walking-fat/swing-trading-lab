@@ -138,7 +138,7 @@ def test_decision_is_status_only_four_lines() -> None:
     state, pages, _ = _drive([report] * 3, start=NOW - timedelta(minutes=2))
     decision = build_decision(report, state, pages[-1], now=NOW)
     assert decision is not None and decision.priority == "P1"
-    assert decision.subject == "[swing] UNHEALTHY \u2014 auth_failure:alpaca_paper"
+    assert decision.subject == "[Swing] UNHEALTHY \u2014 auth_failure:alpaca_paper"
     lines = decision.body.splitlines()
     assert lines[0] == "Status: UNHEALTHY"
     assert lines[1].startswith("Root cause: auth_failure:alpaca_paper (")
@@ -279,7 +279,7 @@ def test_state_round_trip_and_pre_t2_state_is_reset(tmp_path: Path) -> None:
 
 
 def test_host_alert_uses_the_short_owner_prefix() -> None:
-    assert EMAIL_SUBJECT_PREFIX == "[swing]"
+    assert EMAIL_SUBJECT_PREFIX == "[Swing]"
     assert NOTIFIER_PREFIX == "[Swing Paper]"  # Paper lifecycle mail (OFF by default).
 
 

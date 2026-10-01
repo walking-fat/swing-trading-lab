@@ -173,7 +173,7 @@ than 26 h, required exits outside the session) is `degraded`: logged, not mailed
 the worker records `SKIPPED_STALE_DATA` and retries next cycle.
 `scripts.cloud_health_alert` pages only after a root cause persists for three
 consecutive checks (gaps over three minutes restart the count) and its sustain
-window. It sends one `[swing] UNHEALTHY — <cause>` email per incident (`HEALTH_INCIDENT`
+window. It sends one `[Swing] UNHEALTHY — <cause>` email per incident (`HEALTH_INCIDENT`
 is IMMEDIATE-only): no hourly repeat, no degraded, no restored mail. Incidents (critical and degraded) open and resolve (five clear checks) in the
 append-only `health-incidents.jsonl`, which also receives one `STALE_DATA_DAILY`
 counter row per trading day. SMTP authentication failures and disconnects set a
@@ -255,12 +255,11 @@ delivery in both the mailbox and the append-only
 `notification_delivery_events` journal. SMTP is at-least-once, so a crash in
 the narrow remote-accept/local-commit interval may produce a duplicate email.
 
-Application subjects start with `[swing]` (owner mail, host health) or the
-legacy `[Swing Paper]`. The SMTP boundary (`SmtpEmailSender.send`) fails closed
-before connecting if the prefix is absent. As of 2026-09-28 it accepts only
-`[Swing Paper] `, so application `[swing]` mail is rejected at send time (suspected
-bug, found in T13; fix tracked separately). Host health mail is sent by
-`cloud_health_alert.py`, not by this sender.
+Application subjects start with `[Swing]` (owner mail, host health; lower-case
+`[swing]` before 2026-10-01) or the legacy `[Swing Paper]`. The SMTP boundary
+(`SmtpEmailSender.send`) fails closed before connecting if the prefix is absent;
+it accepts `[Swing] `, `[swing] ` (in-flight outbox rows) and `[Swing Paper] `.
+Host health mail is sent by `cloud_health_alert.py`, not by this sender.
 
 ## Paper fill and performance evidence
 

@@ -33,7 +33,7 @@ from sqlalchemy.orm import Session
 
 from swing_trading_assistant.strategy.exit_policy import extension_conditions_met
 
-SUBJECT_PREFIX = "[swing]"
+SUBJECT_PREFIX = "[Swing]"
 NEW_YORK = ZoneInfo("America/New_York")
 LOS_ANGELES = ZoneInfo("America/Los_Angeles")
 PARTIAL_R = Decimal("1.5")

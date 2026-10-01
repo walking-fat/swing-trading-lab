@@ -54,7 +54,7 @@ from scripts.cloud_healthcheck import (
     sanitize_execution_diagnostic,
 )
 
-EMAIL_SUBJECT_PREFIX = "[swing]"
+EMAIL_SUBJECT_PREFIX = "[Swing]"
 DEFAULT_ENV_FILE = Path("/opt/swing-trading-assistant/.env.notification")
 DEFAULT_STATE_FILE = Path("/var/lib/swing-trading-assistant/health-alert-state.json")
 DEFAULT_EVENT_FILE = Path("/var/lib/swing-trading-assistant/health-alert-events.jsonl")

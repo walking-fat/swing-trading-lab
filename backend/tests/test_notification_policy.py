@@ -276,7 +276,7 @@ def _advisor(
     monkeypatch.setattr(notifier, "prepare_references",
                         lambda session, snapshot, now: (references, "OK"))
     monkeypatch.setattr(notifier, "render_buy_email",
-                        lambda reference: (f"[swing] BUY {reference['symbol']} \u2264 1", "b"))
+                        lambda reference: (f"[Swing] BUY {reference['symbol']} \u2264 1", "b"))
     monkeypatch.setattr(notifier, "render_advisor_email",
                         lambda row: (f"[Swing Paper] Daily brief — {row['report_hash']}", "b"))
     return _repo([
@@ -308,7 +308,7 @@ def test_daily_brief_with_qualified_opportunity_is_p2_and_also_sends_reference(
     kinds = sorted((call["source_type"], call["priority"], call["subject"]) for call in inserted)
     assert kinds == [
         ("ADVISOR_REPORT", "P2", "[Swing Paper] Daily brief — latest"),
-        ("OWNER_REFERENCE", "P2", "[swing] BUY NVDA \u2264 1"),
+        ("OWNER_REFERENCE", "P2", "[Swing] BUY NVDA \u2264 1"),
     ]
 
 
