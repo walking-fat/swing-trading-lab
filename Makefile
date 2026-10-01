@@ -1,6 +1,6 @@
 .PHONY: check-env config docker-up docker-down env health migrate test test-host test-integration
 .PHONY: lint lint-host smoke plan verify-host
-.PHONY: release-classify release-test
+.PHONY: release-classify release-test sync-check
 
 export PYTHONDONTWRITEBYTECODE := 1
 
@@ -61,3 +61,6 @@ release-classify:
 release-test:
 	@if python3 -c 'import pytest' 2>/dev/null; then python3 -m pytest tools/release/tests -q -p no:cacheprovider; \
 	else python3 -m unittest discover -s tools/release/tests; fi
+
+sync-check:
+	python3 tools/release/sync_check.py

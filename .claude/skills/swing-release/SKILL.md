@@ -5,7 +5,8 @@ description: Check swing-trading-assistant Paper host health (read-only), or shi
 
 # Swing release (tiered)
 
-Rules: [tools/release/authority.md](../../../tools/release/authority.md). Read it once; do not restate it. Scripts live in `tools/release/` (stdlib, py3.9); outputs go to `.release/` (gitignored).
+Rules: [tools/release/authority.md](../../../tools/release/authority.md). Read it once; do not restate it.
+Roles (only the coordinator releases; a task worker deploys only if its prompt says so), close-out and the read-only `make sync-check` before and after a release: [CLAUDE.md](../../../CLAUDE.md). Scripts live in `tools/release/` (stdlib, py3.9); outputs go to `.release/` (gitignored).
 
 ## Health-only requests
 Read-only. `python3 tools/release/capture_baseline.py --cache` (markers, images, schema, timers, env hash, last health line). Report; do not repair or deploy unless separately authorized.
@@ -30,6 +31,7 @@ Read-only. `python3 tools/release/capture_baseline.py --cache` (markers, images,
 8. **Accept**: `python3 tools/release/accept_window.py --minutes 5` must exit 0 (continuous healthy samples; prints protection/reconciliation fields). On failure: roll back the role to the baseline image, report, stop.
 9. Record: commit the manifest summary + gate output + accept result to `docs/` in one short status note.
 10. Sync the remote: tag `deployed/<date>-<task>` on the deployed commit, `git push origin main deployed/<date>-<task>` (never force; the pre-push guard must pass). See "Remote and backup" in docs/architecture-and-operations.md.
+11. Close out per [CLAUDE.md](../../../CLAUDE.md); `make sync-check` must print `RESULT: IN SYNC`.
 
 ## Blocked
 Missing authority, a safety incident, or market hours without an active incident -> stop with a precise blocked note; do not work around it.

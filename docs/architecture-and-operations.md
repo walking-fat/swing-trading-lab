@@ -105,6 +105,9 @@ Record the exit code, duration, schema and counts, then remove only that contain
 
 The last successful drill was 2026-09-27, on the 2026-09-26 dump. Repeat it after schema or backup-format changes and before a high-risk migration. A dump restore does not verify snapshot recovery, credentials, mail or broker reconciliation.
 
+## Working across sessions
+Several Claude Code and Codex sessions may work on this repo. One coordinator thread owns the board, releases and cleanup; task workers stay in their own worktree and report back. The roles, the pointers to each source of truth and the close-out definition are in [CLAUDE.md](../CLAUDE.md) (Codex reads it through `AGENTS.md`). `make sync-check` is the read-only check that main, origin, the deployed tag, the host and the worktrees agree.
+
 ## Documentation rules
 - Current docs hold current rules and state. Superseded material is deleted (git keeps it) and indexed in HISTORY.md.
 - Durable owner decisions go in owner-decisions.md. To-dos go in handoff notes. Design rationale goes in ADRs (`backend/docs/decisions/`), which owner-decisions may supersede.
