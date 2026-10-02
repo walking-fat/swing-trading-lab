@@ -372,3 +372,89 @@ class ChampionWorkflowTest(unittest.TestCase):
         }
         self.assertEqual(reasons["LOW"], ("CORE_PRICE_BELOW_MINIMUM",))
         self.assertEqual(reasons["THIN"], ("CORE_LIQUIDITY_BELOW_MINIMUM",))
+
+
+def _sessions_ending(last: date, count: int = 254) -> tuple[MarketSession, ...]:
+    """Consecutive synthetic sessions whose 252nd (signal) session is ``last``."""
+    start = last - timedelta(days=251)
+    days = tuple(start + timedelta(days=index) for index in range(count))
+    return tuple(
+        MarketSession(
+            day,
+            datetime.combine(day, time(9, 30), NEW_YORK).astimezone(UTC),
+            datetime.combine(day, time(16, 0), NEW_YORK).astimezone(UTC),
+        )
+        for day in days
+    )
+
+
+class BenchmarkSensorExclusionTest(unittest.TestCase):
+    """PS-084: benchmark and regime-sensor symbols are never Champion candidates."""
+
+    def _run(self, signal_session: date) -> tuple[ChampionRunSummary, FakeRepository]:
+        all_sessions = _sessions_ending(signal_session)
+        history = all_sessions[:252]
+        source = FakeSource(
+            {
+                "SPY": _sensor_response("SPY", history),
+                "QQQ": _sensor_response("QQQ", history),
+                "XLK": _sensor_response("XLK", history),
+                # IEF carries a valid pullback setup: only the exclusion rejects it.
+                "IEF": _candidate_response("IEF", history),
+                "TEST": _candidate_response("TEST", history),
+            }
+        )
+        repository = FakeRepository()
+        summary = ChampionDailyWorkflow(source, repository).run(
+            symbols=("IEF", "QQQ", "TEST"),
+            universe_version="core-test-v1",
+            history_sessions=history,
+            activation_sessions=(all_sessions[252], all_sessions[253]),
+            portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+            now=history[-1].close_at + timedelta(minutes=20),
+        )
+        return summary, repository
+
+    def test_excluded_symbols_are_rejected_at_admission_and_never_published(self) -> None:
+        summary, repository = self._run(date(2026, 10, 5))
+        by_symbol = {str(outcome["symbol"]): outcome for outcome in repository.outcomes}
+
+        # Sensors are still fetched and persisted for the regime.
+        self.assertEqual(repository.sensors, ["SPY", "QQQ", "XLK"])
+        self.assertEqual(summary.evaluated, 3)
+        self.assertEqual(summary.excluded_candidate_symbols, ("IEF", "QQQ"))
+        self.assertEqual(summary.published_plan_symbols, ("TEST",))
+        for symbol in ("IEF", "QQQ"):
+            outcome = by_symbol[symbol]
+            evaluation = outcome["evaluation"]
+            assert isinstance(evaluation, Evaluation)
+            self.assertEqual(outcome["evaluation_status"], "REJECTED")
+            self.assertIsNone(outcome["plan"])
+            self.assertIsNone(evaluation.candidate)
+            self.assertEqual(
+                evaluation.rejection_reasons, ("BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED",)
+            )
+            self.assertEqual(
+                evaluation.decision_snapshot["candidate_exclusion"],
+                {
+                    "policy_version": "benchmark-sensor-exclusion-v1",
+                    "reason_code": "BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED",
+                    "effective_signal_session": "2026-10-05",
+                },
+            )
+        test_evaluation = by_symbol["TEST"]["evaluation"]
+        assert isinstance(test_evaluation, Evaluation)
+        self.assertNotIn("candidate_exclusion", test_evaluation.decision_snapshot)
+
+    def test_sessions_before_the_effective_session_replay_unchanged(self) -> None:
+        # A partial Champion recompute or a Shadow replay of an earlier session
+        # must reproduce the decisions recorded under the previous code.
+        summary, repository = self._run(date(2026, 10, 2))
+        by_symbol = {str(outcome["symbol"]): outcome for outcome in repository.outcomes}
+
+        self.assertEqual(summary.excluded_candidate_symbols, ())
+        ief = by_symbol["IEF"]["evaluation"]
+        assert isinstance(ief, Evaluation)
+        self.assertIsNotNone(ief.candidate)
+        self.assertNotIn("candidate_exclusion", ief.decision_snapshot)
+        self.assertIn(by_symbol["IEF"]["evaluation_status"], {"ACCEPTED", "CAPACITY_SKIPPED"})

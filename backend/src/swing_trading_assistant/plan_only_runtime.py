@@ -34,6 +34,7 @@ from swing_trading_assistant.history_backfill import (
 )
 from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
 from swing_trading_assistant.paper_universe import (
+    CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS,
     PAPER_RESEARCH_UNIVERSE_SIZE,
     PaperResearchUniverse,
 )
@@ -461,12 +462,36 @@ def parse_plan_only_inputs(env: Mapping[str, str]) -> ChampionPlanOnlyInputs:
                 "Configure either CORE_UNIVERSE_MANIFEST or CORE_UNIVERSE_SYMBOLS, not both."
             )
         symbols, universe_version, universe_buckets = _load_universe_manifest(Path(manifest_path))
+        kept = tuple(symbol for symbol in symbols if symbol in CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS)
+        if kept:
+            # The reviewed manifest keeps its size and universe-release identity
+            # (54 core members, trials/Shadow evidence); the Champion workflow
+            # rejects these members at admission, so they are never candidates.
+            _LOGGER.warning(
+                "CORE_UNIVERSE_MANIFEST lists benchmark/sensor symbols %s; they stay "
+                "universe members but are never Champion candidates.",
+                ",".join(kept),
+            )
     else:
         if not raw_symbols:
             raise ConfigurationError(
                 "CORE_UNIVERSE_MANIFEST or CORE_UNIVERSE_SYMBOLS is required for PLAN_ONLY mode."
             )
         symbols = tuple(part.strip().upper() for part in raw_symbols.split(","))
+        stripped = tuple(
+            symbol for symbol in symbols if symbol in CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS
+        )
+        if stripped:
+            # Benchmarks and regime sensors are never Champion candidates; the
+            # workflow fetches the sensors itself, so the legacy list drops them.
+            _LOGGER.warning(
+                "CORE_UNIVERSE_SYMBOLS lists benchmark/sensor symbols %s; removed from "
+                "the Champion universe (never candidates).",
+                ",".join(stripped),
+            )
+            symbols = tuple(
+                symbol for symbol in symbols if symbol not in CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS
+            )
         universe_version = "environment-legacy"
         universe_buckets = tuple((symbol, "legacy_unclassified") for symbol in symbols)
     if (
@@ -807,6 +832,13 @@ class ChampionPlanOnlyRunner:
                         "instrument type is not executable by the Paper worker.",
                         signal_session.isoformat(),
                         ",".join(summary.non_executable_plan_symbols),
+                    )
+                if summary.excluded_candidate_symbols:
+                    _LOGGER.info(
+                        "CHAMPION_CANDIDATE_EXCLUDED signal_session=%s symbols=%s; "
+                        "benchmark/sensor symbols rejected at admission, no plan.",
+                        signal_session.isoformat(),
+                        ",".join(summary.excluded_candidate_symbols),
                     )
                 evaluated = summary.evaluated
                 published = (

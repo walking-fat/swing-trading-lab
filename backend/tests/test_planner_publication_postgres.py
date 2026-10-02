@@ -2,15 +2,25 @@
 
 import json
 import os
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
-from test_champion_workflow import FakeSource, _candidate_response, _sensor_response, _sessions
+from test_champion_workflow import (
+    FakeSource,
+    _candidate_response,
+    _sensor_response,
+    _sessions,
+    _sessions_ending,
+)
 
-from swing_trading_assistant.persistence import PostgresChampionRepository
+from swing_trading_assistant.paper_worker_runtime import PostgresPendingPlanInputSource
+from swing_trading_assistant.persistence import (
+    PostgresChampionRepository,
+    PostgresPaperExecutionRepository,
+)
 from swing_trading_assistant.persistence.champion import _id
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.strategy.release import BASELINE_RELEASE
@@ -177,6 +187,83 @@ def test_ps_080_executable_instrument_plan_has_no_not_executable_record():
                     "SELECT count(*) FROM audit_events "
                     "WHERE action = 'CHAMPION_PLAN_NOT_EXECUTABLE'"
                 )
+            ).scalar_one() == 0
+            transaction.rollback()
+    finally:
+        engine.dispose()
+
+
+def test_ps_084_excluded_symbol_is_rejected_at_admission_from_the_effective_session():
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection, connection.begin() as transaction:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            repository = PostgresChampionRepository(factory)
+            sessions = _sessions_ending(date(2026, 10, 5))
+            summary = _run(repository, sessions, symbol="IEF")
+
+            assert summary.published_plan_symbols == ()
+            assert summary.excluded_candidate_symbols == ("IEF",)
+            row = connection.execute(
+                text(
+                    "SELECT evaluation.status, evaluation.rejection_reasons, "
+                    "evaluation.decision_snapshot "
+                    "FROM strategy_evaluations evaluation "
+                    "JOIN instruments instrument ON instrument.id = evaluation.instrument_id "
+                    "WHERE instrument.symbol = 'IEF'"
+                )
+            ).mappings().one()
+            assert row["status"] == "REJECTED"
+            assert row["rejection_reasons"] == ["BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED"]
+            assert "BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED" in json.dumps(row["decision_snapshot"])
+            assert connection.execute(text("SELECT count(*) FROM trade_plans")).scalar_one() == 0
+            transaction.rollback()
+    finally:
+        engine.dispose()
+
+
+def test_ps_084_worker_retires_a_published_excluded_plan_with_an_audit_row():
+    """The 2026-10-01 QQQ case: a plan published before the exclusion is retired."""
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection, connection.begin() as transaction:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            sessions = _sessions(267)
+            # Before the effective session the symbol is still published.
+            summary = _run(PostgresChampionRepository(factory), sessions, symbol="IEF")
+            assert summary.published_plan_symbols == ("IEF",)
+            decision_hash = summary.published_plan_hash
+
+            class NeverAsked:
+                def inputs_for_candidate(self, *, plan, now):
+                    raise AssertionError("An excluded plan is never verified.")
+
+            source = PostgresPendingPlanInputSource(
+                repository=PostgresPaperExecutionRepository(factory),
+                context=NeverAsked(),
+            )
+            now = sessions[252].open_at + timedelta(hours=1)
+            assert source.inputs_for_cycle(now=now) is None
+            assert source.inputs_for_cycle(now=now + timedelta(minutes=1)) is None
+
+            state = connection.execute(
+                text("SELECT state FROM trade_plans WHERE decision_hash = :hash"),
+                {"hash": decision_hash},
+            ).scalar_one()
+            assert state == "CANCELED"
+            audit = connection.execute(
+                text(
+                    "SELECT event_data FROM audit_events "
+                    "WHERE action = 'PAPER_TRADE_PLAN_CANCELED_BEFORE_SUBMISSION'"
+                )
+            ).scalars().all()
+            assert len(audit) == 1  # The second cycle appends nothing.
+            assert audit[0]["decision_hash"] == decision_hash
+            assert audit[0]["reason_codes"] == ["BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED"]
+            assert audit[0]["activation_evidence"]["source"] == "CHAMPION_CANDIDATE_EXCLUSION"
+            assert audit[0]["activation_evidence"]["symbol"] == "IEF"
+            assert connection.execute(
+                text("SELECT count(*) FROM order_intents")
             ).scalar_one() == 0
             transaction.rollback()
     finally:
