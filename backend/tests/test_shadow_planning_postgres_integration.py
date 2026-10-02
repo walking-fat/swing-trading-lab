@@ -141,3 +141,65 @@ def test_paired_planning_is_atomic_and_retries_with_original_sources(monkeypatch
         assert counts() == (2, 2, 2)
         transaction.rollback()
     engine.dispose()
+
+
+def test_ps_072_program_frozen_after_signal_close_plans_nothing_for_that_session(monkeypatch):
+    """Production 2026-10-02: the first program froze after the 2026-10-01 close
+    (holdout from 2026-10-02) while the planner cut was still 2026-10-01. The real
+    planner path raised ValueError in ShadowPlan; the session must be IDLE instead."""
+    engine = create_engine(os.environ["DATABASE_URL"])
+    with engine.connect() as connection, connection.begin() as transaction:
+        plan, _ = _execution_fixture()
+        evaluation = _seed_plan(connection, plan)
+        repository = PostgresShadowChallengerRepository(
+            sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+        )
+        days = tuple(
+            replace(
+                session,
+                session_date=session.session_date + timedelta(days=365),
+                open_at=session.open_at + timedelta(days=365),
+                close_at=session.close_at + timedelta(days=365),
+            )
+            for session in _sessions()
+        )
+        history = days[:252]
+        program = replace(
+            plan.program,
+            holdout_started_on=days[252].session_date,
+            holdout_planning_ends_on=days[252].session_date + timedelta(days=20),
+            frozen_at=history[-1].close_at + timedelta(hours=4, minutes=17),
+        )
+        monkeypatch.setattr(repository, "active_program", lambda: program)
+        source = FakeSource({
+            symbol: _sensor_response(symbol, history) for symbol in ("SPY", "QQQ", "XLK")
+        })
+        source.responses["XYZ"] = _candidate_response("XYZ", history)
+        inputs = ShadowClosePlanInputs(
+            source=source,
+            base_release=replace(
+                BASELINE_RELEASE, strategy_id=program.strategy_id,
+                version=program.base_strategy_version,
+            ),
+            symbols=("XYZ",), universe_version="test",
+            universe_buckets={"XYZ": "core_technology"},
+            universe_release_hash=plan.universe_release_hash,
+            source_evaluations={"XYZ": ShadowSourceEvaluation(
+                evaluation_id=evaluation.id, instrument_id=evaluation.instrument_id,
+                decision_hash=evaluation.decision_hash,
+            )},
+            history_sessions=history, activation_sessions=(days[252], days[253]),
+            portfolio=PortfolioSnapshot(program.initial_equity, program.initial_cash),
+            now=history[-1].close_at + timedelta(hours=4, minutes=19),
+        )
+
+        result = ShadowClosePlanner(repository).run(inputs)
+
+        assert result.status == "IDLE"
+        assert tuple(connection.execute(text(
+            f"SELECT count(*) FROM paper_shadow_challenger_{table} WHERE program_id=:id"
+        ), {"id": program.id}).scalar_one() for table in (
+            "evaluations", "plans", "session_runs"
+        )) == (0, 0, 0)
+        transaction.rollback()
+    engine.dispose()

@@ -747,7 +747,12 @@ class ShadowClosePlanner:
         ):
             return ShadowClosePlanResult(status="FAILED_CLOSED")
         signal_session = inputs.history_sessions[-1].session_date
-        if signal_session > program.holdout_planning_ends_on:
+        # A program frozen after this session's close (but before the planner's
+        # cut) holds out only later sessions; this one is pre-holdout, not evidence.
+        if (
+            signal_session < program.holdout_started_on
+            or signal_session > program.holdout_planning_ends_on
+        ):
             return ShadowClosePlanResult(status="IDLE")
         completed = self._repository.completed_planning_pair(
             program_id=program.id, signal_session=signal_session
