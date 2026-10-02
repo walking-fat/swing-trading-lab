@@ -1454,3 +1454,66 @@ def test_journal_action_mismatch_quarantines_before_sent_boundary() -> None:
     assert not any(event.startswith("sent:") for event in events)
     assert broker.cancel_calls == []
     assert broker.submissions == []
+
+
+def _stamped_first_reduction(plan: PaperTradePlan) -> PaperExit:
+    return replace(_transition(plan).exit, last_observed_at=NOW - timedelta(seconds=40))
+
+
+def test_ps_078_unrecordable_state_machine_quarantine_is_blocked_not_journaled() -> None:
+    plan = _plan()
+    events: list[str] = []
+    workflow, _, broker = _workflow(events)
+    previous = _stamped_first_reduction(plan)
+    # The state machine quarantines without advancing the observation time.
+    quarantined = replace(
+        previous,
+        phase=PaperExitPhase.QUARANTINED,
+        discrepancy_codes=("UNPROTECTED_POSITION",),
+    )
+
+    result = workflow.apply(
+        plan=plan,
+        previous_exit=previous,
+        transition=PaperExitTransition(quarantined, discrepancy_codes=("UNPROTECTED_POSITION",)),
+        broker_snapshot=_snapshot(protective_orders=(_protective(quantity=3),)),
+        gates=OPEN_GATES,
+        now=NOW,
+    )
+
+    assert result.status is ExitApplicationStatus.BLOCKED
+    assert result.exit == previous
+    assert result.broker_calls == 0
+    assert "UNPROTECTED_POSITION" in result.discrepancy_codes
+    assert "EXIT_TRANSITION_NOT_ACTIONABLE" in result.discrepancy_codes
+    assert result.discrepancy_codes[-1] == "EXIT_DISCREPANCY_NOT_RECORDED"
+    assert events == []  # Nothing journaled, nothing sent to the broker.
+    assert broker.submissions == [] and broker.cancel_calls == []
+
+
+def test_ps_078_quarantine_with_a_newer_observation_is_still_journaled() -> None:
+    plan = _plan()
+    events: list[str] = []
+    workflow, _, _ = _workflow(events)
+    previous = _stamped_first_reduction(plan)
+    quarantined = replace(
+        previous,
+        phase=PaperExitPhase.QUARANTINED,
+        discrepancy_codes=("FIRST_REDUCTION_POSITION_MISMATCH",),
+        last_observed_at=NOW,
+    )
+
+    result = workflow.apply(
+        plan=plan,
+        previous_exit=previous,
+        transition=PaperExitTransition(
+            quarantined, discrepancy_codes=("FIRST_REDUCTION_POSITION_MISMATCH",)
+        ),
+        broker_snapshot=_snapshot(),
+        gates=OPEN_GATES,
+        now=NOW,
+    )
+
+    assert result.status is ExitApplicationStatus.QUARANTINED
+    assert result.exit.phase is PaperExitPhase.QUARANTINED
+    assert events == ["journal:0"]

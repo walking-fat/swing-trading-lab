@@ -552,3 +552,97 @@ def test_real_journal_persists_evidence_and_compensation(rejected):
             outer.rollback()
     finally:
         engine.dispose()
+
+
+@pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
+def test_ps_078_real_journal_rejects_unstamped_quarantine_and_cycle_blocks_instead():
+    """The 13:32:08Z PersistenceConflict: a quarantine without a newer observation."""
+    from swing_trading_assistant.persistence.paper_execution import PersistenceConflict
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    assert engine.url.database.startswith("swing_ui_positions_")
+    try:
+        with engine.connect() as connection, connection.begin() as outer:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            PostgresPaperExecutionRepository(factory).ensure_champion_portfolio(created_at=NOW)
+            plan = _plan()
+            inputs = {
+                k: v
+                for k, v in asdict(plan).items()
+                if k
+                not in {
+                    "decision_hash", "state", "pullback_low", "planned_risk", "maximum_notional",
+                }
+            }
+            plan = replace(plan, decision_hash=canonical_hash(inputs))
+            with factory.begin() as session:
+                plan_id = _seed_unsubmitted_plan(session, _seed_baseline(session))
+                session.execute(
+                    text("UPDATE instruments SET symbol='AAPL' WHERE symbol='RESEARCHTEST'")
+                )
+                session.execute(
+                    text(
+                        "UPDATE trade_plans SET state='ACTIVE',"
+                        "decision_snapshot=CAST(:snapshot AS jsonb),"
+                        "decision_hash=:hash,entry_trigger=:entry,maximum_entry=:maximum,"
+                        "initial_stop=:stop,quantity=:quantity,valid_from=:start,"
+                        "expires_at=:end,published_at=:start WHERE id=:id"
+                    ),
+                    {
+                        "id": plan_id,
+                        "snapshot": canonical_json(asdict(plan)),
+                        "hash": plan.decision_hash,
+                        "entry": plan.entry_trigger,
+                        "maximum": plan.maximum_entry,
+                        "stop": plan.initial_stop,
+                        "quantity": plan.quantity,
+                        "start": plan.valid_from,
+                        "end": plan.expires_at,
+                    },
+                )
+            journal = PostgresPaperExitJournal(factory)
+            journaled = replace(_frozen_exit(plan), last_observed_at=NOW - timedelta(seconds=40))
+            journal.journal_transition(
+                plan=plan,
+                transition=PaperExitTransition(journaled),
+                actions=(),
+                recorded_at=NOW - timedelta(seconds=40),
+            )
+            unstamped = PaperExitTransition(
+                replace(
+                    journaled,
+                    phase=PaperExitPhase.QUARANTINED,
+                    discrepancy_codes=("UNPROTECTED_POSITION",),
+                ),
+                discrepancy_codes=("UNPROTECTED_POSITION",),
+            )
+            with factory.begin() as session:
+                before = _latest_exit_event(session, plan_id)
+            # Root cause: the journal can never record this quarantine.
+            with pytest.raises(PersistenceConflict, match="advance monotonically"):
+                journal.journal_transition(
+                    plan=plan, transition=unstamped, actions=(), recorded_at=NOW,
+                )
+            workflow = PaperExitApplicationWorkflow(
+                journal=journal, broker=SimpleNamespace(), clock=lambda: NOW
+            )
+            result = workflow.apply(
+                plan=plan,
+                previous_exit=journaled,
+                transition=unstamped,
+                broker_snapshot=_snapshot(),
+                gates=PaperExitApplicationGates(True, True),
+                now=NOW,
+            )
+            assert result.status is ExitApplicationStatus.BLOCKED
+            assert result.exit == journaled
+            assert "UNPROTECTED_POSITION" in result.discrepancy_codes
+            assert "EXIT_DISCREPANCY_NOT_RECORDED" in result.discrepancy_codes
+            with factory.begin() as session:
+                after = _latest_exit_event(session, plan_id)
+            assert after is not None and before is not None
+            assert after["event_version"] == before["event_version"]
+            assert after["phase"] == "INITIAL_PROTECTION"
+            outer.rollback()
+    finally:
+        engine.dispose()

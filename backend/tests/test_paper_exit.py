@@ -608,3 +608,48 @@ def test_commands_and_state_are_immutable() -> None:
         transition.commands[0].quantity = 99  # type: ignore[misc]
     with pytest.raises(FrozenInstanceError):
         transition.exit.phase = PaperExitPhase.CLOSED  # type: ignore[misc]
+
+
+def test_ps_078_working_first_reduction_sell_derives_an_unstamped_quarantine() -> None:
+    """2026-10-02 NVDA race: the reduction market sell was still NEW one cycle later.
+
+    After cancel/replace the runner stop covers only the runner; the reduction
+    quantity is covered by a working market sell, not a stop. The generic
+    protection check reports UNPROTECTED_POSITION and the state machine derives
+    a quarantine that keeps the prior observation time, which the append-only
+    journal can never record (observations must advance).
+    """
+    plan = _plan()
+    frozen = _frozen_exit(plan)
+    reduction = apply_exit_observation(
+        frozen,
+        plan,
+        _observation(
+            plan=plan,
+            observed_at=NOW + timedelta(seconds=1),
+            last_trade=Decimal("114"),
+            open_sells=5,
+            protected=5,
+        ),
+    )
+    assert reduction.exit.phase is PaperExitPhase.FIRST_REDUCTION_PENDING
+    command = reduction.commands[0]
+
+    working = apply_exit_observation(
+        reduction.exit,
+        plan,
+        _observation(
+            plan=plan,
+            observed_at=NOW + timedelta(seconds=40),
+            position=5,
+            open_sells=5,
+            protected=3,
+            reduction_filled=0,
+            reduction_id=command.command_id,
+        ),
+    )
+
+    assert working.exit.phase is PaperExitPhase.QUARANTINED
+    assert "UNPROTECTED_POSITION" in working.discrepancy_codes
+    assert working.exit.last_observed_at == reduction.exit.last_observed_at
+    assert working.commands == ()

@@ -49,6 +49,10 @@ from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnaps
 _BROKER_FACT_MAX_AGE = timedelta(seconds=5)
 
 
+# A discrepancy that could not be journaled as a quarantine this cycle.
+EXIT_DISCREPANCY_NOT_RECORDED = "EXIT_DISCREPANCY_NOT_RECORDED"
+
+
 class ExitApplicationStatus(StrEnum):
     APPLIED = "APPLIED"
     BLOCKED = "BLOCKED"
@@ -389,7 +393,9 @@ class PaperExitApplicationWorkflow:
             )
             codes.extend(action_codes)
         if codes:
-            return self._quarantine(plan, transition.exit, codes, now, 0)
+            return self._quarantine(
+                plan, transition.exit, codes, now, 0, replaces=previous_exit
+            )
 
         dispatches = self._journal.journal_transition(
             plan=plan,
@@ -838,7 +844,10 @@ class PaperExitApplicationWorkflow:
         )
         codes.extend(_recovery_chain_codes(transition, dispatches))
         if codes:
-            return self._quarantine(plan, transition.exit, codes, now, 0)
+            # The recovered transition is already the latest journaled exit.
+            return self._quarantine(
+                plan, transition.exit, codes, now, 0, replaces=transition.exit
+            )
         if not gates.open:
             return PaperExitApplicationResult(
                 transition.exit,
@@ -1245,7 +1254,25 @@ class PaperExitApplicationWorkflow:
         codes: list[str],
         now: datetime,
         broker_calls: int,
+        *,
+        replaces: PaperExit | None = None,
     ) -> PaperExitApplicationResult:
+        if replaces is not None and not _observation_advances(replaces, exit):
+            # The discrepancy was derived without a newer observation than the
+            # journaled exit (e.g. a state-machine quarantine keeps the prior
+            # observation time). The append-only journal rejects such an event,
+            # so nothing is written: the exit stays as journaled, nothing is
+            # dispatched, the cycle is unstable (no new entries) and the codes
+            # stay visible. The next cycle re-observes and re-decides.
+            added = tuple(
+                code for code in exit.discrepancy_codes if code not in replaces.discrepancy_codes
+            )
+            return PaperExitApplicationResult(
+                replaces,
+                ExitApplicationStatus.BLOCKED,
+                tuple(dict.fromkeys((*added, *codes, EXIT_DISCREPANCY_NOT_RECORDED))),
+                broker_calls,
+            )
         merged = tuple(dict.fromkeys((*exit.discrepancy_codes, *codes)))
         quarantined = replace(
             exit,
@@ -1264,6 +1291,13 @@ class PaperExitApplicationWorkflow:
             tuple(codes),
             broker_calls,
         )
+
+
+def _observation_advances(journaled: PaperExit, exit: PaperExit) -> bool:
+    """Mirror the journal's monotonic-observation rule for a quarantine event."""
+    previous = journaled.last_observed_at
+    current = exit.last_observed_at
+    return previous is None or current is None or current > previous
 
 
 def _application_codes(
