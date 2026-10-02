@@ -600,7 +600,7 @@ class ChampionPlanOnlyRunner:
                 )
                 # Bounded Shadow-only retry for this session; never Champion.
                 shadow_code, shadow_pending = self._plan_shadow(
-                    release=release, signal_session=signal_session, now=now,
+                    repository, release=release, signal_session=signal_session, now=now,
                     inputs=None, source=None, champion_conflict=champion_conflict,
                 )
                 degraded = _degraded_codes(
@@ -837,7 +837,7 @@ class ChampionPlanOnlyRunner:
                 # failure. A cycle that just computed Champion shares that exact
                 # provider cut; any other cycle rebuilds the published cut.
                 shadow_code, shadow_pending = self._plan_shadow(
-                    release=release, signal_session=signal_session, now=now,
+                    repository, release=release, signal_session=signal_session, now=now,
                     inputs={
                         "symbols": target_symbols,
                         "universe_version": universe_version,
@@ -899,7 +899,8 @@ class ChampionPlanOnlyRunner:
                             self._event_context.close()
 
     def _plan_shadow(
-        self, *, release: StrategyRelease, signal_session: date, now: datetime,
+        self, repository: PlanOnlyRepository, *, release: StrategyRelease,
+        signal_session: date, now: datetime,
         inputs: Mapping[str, Any] | None, source: DailyBarsSource | None,
         champion_conflict: bool,
     ) -> tuple[str | None, bool]:
@@ -912,23 +913,56 @@ class ChampionPlanOnlyRunner:
         the published cut from durable rows. If the session's inputs were revised
         after publication, or that cut cannot be rebuilt exactly, Shadow closes
         for the session instead of planning on different data.
+
+        Attempts, completion and close are append-only audit rows, so a planner
+        restart resumes the same bound instead of resetting it. If that durable
+        progress cannot be read or an attempt cannot be reserved, nothing runs.
         """
         from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
 
         coordinator = self._shadow_coordinator
         if coordinator is None:
             return None, False
+        progress_reader = getattr(repository, "shadow_planning_progress", None)
+        recorder = getattr(repository, "record_shadow_planning_event", None)
+        durable = progress_reader is not None and recorder is not None
         key = (release.strategy_id, release.version, release.parameter_hash, signal_session)
         state = self._cadence.shadow_session(key)
         if state is None:
             if inputs is None:
                 return None, False
+            attempts, outcome = 0, None
+            if durable and progress_reader is not None:
+                try:
+                    attempts, outcome = progress_reader(signal_session=signal_session)
+                except Exception as error:
+                    _LOGGER.error(
+                        "SHADOW_PLANNING_FAILED_CLOSED signal_session=%s "
+                        "reason=PROGRESS_UNREADABLE error=%s; nothing run this cycle.",
+                        signal_session.isoformat(), type(error).__name__,
+                    )
+                    return SHADOW_PLANNING_FAILED_CLOSED, True
             state = _ShadowSessionState(
                 key=key, inputs=dict(inputs),
                 deadline=inputs["activation_sessions"][0].open_at,
                 champion_conflict=champion_conflict,
+                attempts=attempts, outcome=outcome or "PENDING",
             )
             self._cadence.start_shadow_session(state)
+
+        def record(event: str, reason: str | None) -> bool:
+            if not durable or recorder is None:
+                return True
+            try:
+                recorder(signal_session=signal_session, event=event,
+                         attempt=state.attempts, reason=reason, occurred_at=now)
+            except Exception as error:
+                _LOGGER.error(
+                    "SHADOW_PLANNING_PROGRESS_WRITE_FAILED signal_session=%s event=%s error=%s",
+                    signal_session.isoformat(), event, type(error).__name__,
+                )
+                return False
+            return True
         if state.outcome == "COMPLETE":
             return None, False
         if state.outcome == "FAILED_CLOSED":
@@ -937,6 +971,7 @@ class ChampionPlanOnlyRunner:
         def close(reason: str) -> tuple[str, bool]:
             state.outcome = "FAILED_CLOSED"
             state.reasons.append(reason)
+            record("CLOSED", reason)
             _LOGGER.error(
                 "SHADOW_PLANNING_FAILED_CLOSED signal_session=%s attempts=%d reason=%s; "
                 "Shadow session closed, Champion planning unchanged.",
@@ -953,6 +988,10 @@ class ChampionPlanOnlyRunner:
         if now >= state.deadline:
             return close("ACTIVATION_SESSION_OPEN")
         state.attempts += 1
+        # Reserve the attempt durably before running it: a crash mid-attempt counts.
+        if not record("STARTED", None):
+            state.attempts -= 1
+            return SHADOW_PLANNING_FAILED_CLOSED, True
         try:
             if source is not None:
                 result = coordinator.run(source=source, base_release=release,
@@ -981,6 +1020,7 @@ class ChampionPlanOnlyRunner:
                 else SHADOW_PLANNING_FAILED_CLOSED
             ), True
         state.outcome = "COMPLETE"
+        record("COMPLETED", None)
         return None, False
 
     def _record_processed(

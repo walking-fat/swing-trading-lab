@@ -1384,3 +1384,77 @@ def test_ps_075_inconsistent_shadow_inputs_close_the_session_without_planning(ca
                              now=NOW + timedelta(minutes=15))
     assert again.reason_codes[-1] == "SHADOW_PLANNING_FAILED_CLOSED"
     assert len(shadow.calls) == (1 if cause == "cut_unavailable" else 0)
+
+
+class _DurableShadowRepository(_PublishedRepository):
+    """Append-only Shadow planning progress, shared across planner restarts."""
+
+    def __init__(self, status: str = "INCOMPLETE") -> None:
+        super().__init__(status)
+        self.events: list[tuple[date, str, int, str | None]] = []
+        self.fail_writes = False
+
+    def shadow_planning_progress(self, *, signal_session: date) -> tuple[int, str | None]:
+        mine = [event for event in self.events if event[0] == signal_session]
+        kinds = {event[1] for event in mine}
+        return (
+            len({event[2] for event in mine if event[1] == "STARTED"}),
+            "COMPLETE" if "COMPLETED" in kinds else "FAILED_CLOSED" if "CLOSED" in kinds
+            else None,
+        )
+
+    def record_shadow_planning_event(self, *, signal_session: date, event: str, attempt: int,
+                                     reason: str | None, occurred_at: datetime) -> None:
+        if self.fail_writes:
+            raise RuntimeError("audit write unavailable")
+        self.events.append((signal_session, event, attempt, reason))
+
+
+def test_ps_075_shadow_attempt_bound_survives_planner_restarts() -> None:
+    """A restart used to reset the process-local attempt count, so a crash-looping
+    or redeployed planner could retry one Shadow session without bound."""
+    repository = _DurableShadowRepository()
+    shadow = _FlakyShadow(failures=99)
+    workflow = _PopulationWorkflow()
+    settings = replace(_settings(), universe_discovery_enabled=True)
+
+    def restarted():  # type: ignore[no-untyped-def]
+        factory, *_ = _factory(repository=repository, workflow=workflow, shadow=shadow)
+        return factory
+
+    run_worker_cycle(settings=settings, factory=restarted(), now=NOW)
+    run_worker_cycle(settings=settings, factory=restarted(), now=NOW + timedelta(minutes=15))
+    assert len(shadow.calls) == 2
+    assert [event[1:3] for event in repository.events] == [("STARTED", 1), ("STARTED", 2)]
+    third = run_worker_cycle(settings=settings, factory=restarted(),
+                             now=NOW + timedelta(minutes=30))
+    assert third.reason_codes[-1] == "SHADOW_PLANNING_FAILED_CLOSED"
+    assert len(shadow.calls) == 3
+    assert repository.events[-1][1:] == ("CLOSED", 3, "RETRY_LIMIT")
+    closed = run_worker_cycle(settings=settings, factory=restarted(),
+                              now=NOW + timedelta(minutes=45))
+    assert closed.reason_codes[-1] == "SHADOW_PLANNING_FAILED_CLOSED"
+    assert len(shadow.calls) == 3 and workflow.run_count == 1
+
+
+def test_ps_075_durable_completion_and_unwritable_progress() -> None:
+    repository = _DurableShadowRepository()
+    shadow = _FlakyShadow(failures=0)
+    settings = replace(_settings(), universe_discovery_enabled=True)
+    factory, *_ = _factory(repository=repository, workflow=_PopulationWorkflow(), shadow=shadow)
+    assert run_worker_cycle(settings=settings, factory=factory, now=NOW).reason_codes == ()
+    assert [event[1] for event in repository.events] == ["STARTED", "COMPLETED"]
+    # Restart: the completed session is not re-attempted or counted again.
+    restarted, *_ = _factory(repository=repository, workflow=_PopulationWorkflow(), shadow=shadow)
+    run_worker_cycle(settings=settings, factory=restarted, now=NOW + timedelta(minutes=1))
+    assert len(shadow.calls) == 1
+
+    # An attempt that cannot be reserved durably is never run.
+    blocked = _DurableShadowRepository()
+    blocked.fail_writes = True
+    other = _FlakyShadow(failures=0)
+    factory, *_ = _factory(repository=blocked, workflow=_PopulationWorkflow(), shadow=other)
+    report = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.reason_codes[-1] == "SHADOW_PLANNING_FAILED_CLOSED"
+    assert other.calls == [] and blocked.runtime_state.outcome == "SUCCESS"

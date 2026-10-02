@@ -226,3 +226,37 @@ def test_missing_or_invalid_bar_evidence_never_counts_as_completed(completed_out
             WHERE instrument_id=:instrument AND session_date=:day
         """), {"instrument": instrument_id, "day": values["sessions"][0].session_date})
     _assert_complete(repository, values, False)
+
+
+def test_ps_075_shadow_planning_progress_is_durable_append_only_and_release_scoped(
+    completed_output,
+):  # type: ignore[no-untyped-def]
+    repository, factory, connection, _, values = completed_output
+    day = values["sessions"][-1].session_date
+    at = values["recorded_at"]
+    assert repository.shadow_planning_progress(signal_session=day) == (0, None)
+    for attempt in (1, 2, 2):  # A replayed reservation is idempotent.
+        repository.record_shadow_planning_event(
+            signal_session=day, event="STARTED", attempt=attempt, reason=None, occurred_at=at,
+        )
+    restarted = PostgresChampionRepository(factory)
+    assert restarted.shadow_planning_progress(signal_session=day) == (2, None)
+    restarted.record_shadow_planning_event(
+        signal_session=day, event="CLOSED", attempt=2, reason="RETRY_LIMIT", occurred_at=at,
+    )
+    assert repository.shadow_planning_progress(signal_session=day) == (2, "FAILED_CLOSED")
+    assert repository.shadow_planning_progress(
+        signal_session=day - timedelta(days=1),
+    ) == (0, None)
+    other = PostgresChampionRepository(
+        factory, release=replace(repository.release, code_hash="f" * 64),
+    )
+    assert other.shadow_planning_progress(signal_session=day) == (0, None)
+    with pytest.raises(ValueError):
+        repository.record_shadow_planning_event(
+            signal_session=day, event="UPDATED", attempt=1, reason=None, occurred_at=at,
+        )
+    with pytest.raises(Exception, match="append-only"), connection.begin_nested():
+        connection.execute(text(
+            "UPDATE audit_events SET event_data='{}' WHERE entity_type='planner_shadow_session'"
+        ))

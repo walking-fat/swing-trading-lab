@@ -131,6 +131,58 @@ class PostgresChampionRepository:
             if updated is None:
                 raise ValueError("Planner task state cannot move backward in time.")
 
+    def _shadow_planning_entity(self, signal_session: date) -> uuid.UUID:
+        return _id(f"shadow-planning-session:{self._planner_release_key()}:{signal_session}")
+
+    def shadow_planning_progress(self, *, signal_session: date) -> tuple[int, str | None]:
+        """Durable Shadow planning attempts for this release and signal session.
+
+        Returns (attempts started, outcome) where outcome is COMPLETE, FAILED_CLOSED
+        or None. Reads only append-only audit rows (PS-075 retry bound).
+        """
+        with self._factory() as session:
+            rows = session.execute(text("""
+                SELECT action, count(*) AS events FROM audit_events
+                WHERE entity_type = 'planner_shadow_session' AND entity_id = :entity
+                GROUP BY action
+            """), {"entity": self._shadow_planning_entity(signal_session)}).mappings().all()
+        counts = {row["action"]: int(row["events"]) for row in rows}
+        outcome = (
+            "COMPLETE" if counts.get("SHADOW_PLANNING_SESSION_COMPLETED")
+            else "FAILED_CLOSED" if counts.get("SHADOW_PLANNING_SESSION_CLOSED")
+            else None
+        )
+        return counts.get("SHADOW_PLANNING_ATTEMPT_STARTED", 0), outcome
+
+    def record_shadow_planning_event(
+        self, *, signal_session: date, event: str, attempt: int, reason: str | None,
+        occurred_at: datetime,
+    ) -> None:
+        """Append one Shadow planning attempt, completion or close (never updated)."""
+        actions = {
+            "STARTED": "SHADOW_PLANNING_ATTEMPT_STARTED",
+            "COMPLETED": "SHADOW_PLANNING_SESSION_COMPLETED",
+            "CLOSED": "SHADOW_PLANNING_SESSION_CLOSED",
+        }
+        if event not in actions or attempt < 0 or occurred_at.tzinfo is None:
+            raise ValueError("Invalid Shadow planning event.")
+        entity = self._shadow_planning_entity(signal_session)
+        with self._factory.begin() as session:
+            _append_audit(
+                session, action=actions[event], entity_type="planner_shadow_session",
+                entity_id=entity,
+                idempotency_key=(
+                    f"shadow-planning:{entity}:{event}:{attempt if event == 'STARTED' else 0}"
+                ),
+                data={
+                    "strategy_id": self._release.strategy_id,
+                    "strategy_version": self._release.version,
+                    "signal_session": signal_session.isoformat(),
+                    "attempt": attempt, "reason": reason,
+                },
+                occurred_at=occurred_at,
+            )
+
     def persist_activation_calendar(
         self, *, sessions: tuple[MarketSession, MarketSession], recorded_at: datetime,
     ) -> None:
