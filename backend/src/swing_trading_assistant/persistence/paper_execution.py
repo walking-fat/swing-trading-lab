@@ -417,7 +417,8 @@ LIMIT :limit
 LIST_PENDING_ENTRY_PLANS_SQL = """
 SELECT plan.id, plan.decision_hash, plan.quantity, plan.entry_trigger,
        plan.maximum_entry, plan.initial_stop, plan.valid_from, plan.expires_at,
-       plan.published_at, plan.decision_snapshot, instrument.symbol
+       plan.published_at, plan.decision_snapshot, instrument.symbol,
+       instrument.asset_type AS instrument_asset_type
 FROM trade_plans plan
 JOIN signals signal ON signal.id = plan.signal_id
 JOIN instruments instrument ON instrument.id = signal.instrument_id
@@ -766,6 +767,8 @@ class PendingEntryPlan:
     decision_hash: str
     published_at: datetime
     paper_trade_plan: PaperTradePlan
+    # Stored instrument type; None when the reader did not project it.
+    instrument_asset_type: str | None = None
 
     def __post_init__(self) -> None:
         _decision_hash(self.decision_hash)
@@ -2515,11 +2518,13 @@ def _claimable_plan(row: RowMapping) -> ClaimableEntryPlan:
 def _pending_plan(row: RowMapping) -> PendingEntryPlan:
     try:
         plan = _hydrate_paper_trade_plan(row)
+        asset_type = row.get("instrument_asset_type")
         pending = PendingEntryPlan(
             trade_plan_id=row["id"],
             decision_hash=str(row["decision_hash"]),
             published_at=row["published_at"],
             paper_trade_plan=plan,
+            instrument_asset_type=None if asset_type is None else str(asset_type),
         )
     except (KeyError, TypeError, ValueError) as error:
         raise PersistenceConflict("Stored Paper Trade Plan snapshot is invalid.") from error

@@ -795,6 +795,14 @@ class ChampionPlanOnlyRunner:
                     signal_session=signal_session,
                     expected_evaluations=len(target_symbols),
                 )
+                if summary.non_executable_plan_symbols:
+                    # Recorded per plan as CHAMPION_PLAN_NOT_EXECUTABLE audit rows.
+                    _LOGGER.warning(
+                        "CHAMPION_PLAN_NOT_EXECUTABLE signal_session=%s symbols=%s; "
+                        "instrument type is not executable by the Paper worker.",
+                        signal_session.isoformat(),
+                        ",".join(summary.non_executable_plan_symbols),
+                    )
                 evaluated = summary.evaluated
                 published = (
                     len(summary.published_plan_hashes)

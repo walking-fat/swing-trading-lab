@@ -2009,6 +2009,43 @@ def test_held_plan_does_not_mask_another_plans_missing_context() -> None:
     assert result.entry_context_unavailable is True
 
 
+def test_ps_080_non_executable_instrument_plan_is_gate_blocked_not_a_context_failure() -> None:
+    """2026-10-02: the QQQ plan is stored on a MARKET_SENSOR instrument row."""
+    sensor_plan = replace(_plan(), symbol="QQQ", decision_hash="d" * 64)
+    other = replace(_plan(), symbol="NEXT", decision_hash="b" * 64)
+    asked: list[str] = []
+
+    class Context:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs | None:
+            asked.append(plan.symbol)
+            return None if plan == sensor_plan else _inputs(plan)
+
+    repository = FakeRepository()
+    repository.pending = (
+        replace(_pending(sensor_plan), instrument_asset_type="MARKET_SENSOR"),
+        replace(_pending(other), instrument_asset_type="EQUITY_OR_ETF"),
+    )
+    result = PostgresPendingPlanInputSource(
+        repository=repository, context=Context(),
+    ).inputs_for_cycle(now=NOW)
+
+    assert asked == ["NEXT"]  # The sensor plan is never verified or triggered.
+    assert result is not None
+    assert result.candidate_plan == other
+    assert result.entry_context_unavailable is False
+
+    # Alone, it is the same as no pending plan (no PLAN_CONTEXT_UNAVAILABLE).
+    repository.pending = (replace(_pending(sensor_plan), instrument_asset_type="MARKET_SENSOR"),)
+    idle = replace(_inputs(sensor_plan), candidate_plan=None)
+    alone = PostgresPendingPlanInputSource(
+        repository=repository, context=Context(), idle=FixedInputs(idle),
+    ).inputs_for_cycle(now=NOW)
+    assert alone == idle
+    assert asked == ["NEXT"]
+
+
 def test_held_plan_is_skipped_in_favor_of_an_eligible_plan() -> None:
     held_plan = _plan()
     other = replace(held_plan, symbol="NEXT", decision_hash="b" * 64)

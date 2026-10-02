@@ -66,6 +66,8 @@ CODE_HASH = BASELINE_RELEASE.code_hash
 NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")
 PRICE_STORAGE_QUANTUM = Decimal("0.00000001")
 VOLUME_STORAGE_QUANTUM = Decimal("0.0001")
+# The only instrument type the Paper worker executes (CANDIDATE_ACTIVE_INSTRUMENTS_SQL).
+EXECUTABLE_ASSET_TYPE = "EQUITY_OR_ETF"
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,6 +78,8 @@ class PersistedOutcome:
     created_evaluation: bool
     created_plan: bool
     quarantined: bool = False
+    # Published, but its instrument type is not one the Paper worker executes.
+    plan_not_executable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1626,6 +1630,38 @@ class PostgresChampionRepository:
                     },
                     occurred_at=now,
                 )
+                asset_type: object = session.execute(
+                    text("SELECT asset_type FROM instruments WHERE id = :id"),
+                    {"id": instrument_id},
+                ).scalar_one()
+                if asset_type != EXECUTABLE_ASSET_TYPE:
+                    # The instrument row was first written with another type
+                    # (e.g. QQQ/XLK as MARKET_SENSOR, never overwritten), so the
+                    # Paper worker can never execute this plan. Publication and
+                    # its decision hash stay unchanged; the mismatch is recorded.
+                    _append_audit(
+                        session,
+                        action="CHAMPION_PLAN_NOT_EXECUTABLE",
+                        entity_type="trade_plan",
+                        entity_id=trade_plan_id,
+                        idempotency_key=f"plan-not-executable:{plan.decision_hash}",
+                        data={
+                            "symbol": symbol,
+                            "decision_hash": plan.decision_hash,
+                            "reason": "INSTRUMENT_ASSET_TYPE_NOT_EXECUTABLE",
+                            "asset_type": str(asset_type),
+                            "executable_asset_type": EXECUTABLE_ASSET_TYPE,
+                        },
+                        occurred_at=now,
+                    )
+                    return PersistedOutcome(
+                        evaluation_id,
+                        signal_id,
+                        trade_plan_id,
+                        created_evaluation,
+                        created_plan,
+                        plan_not_executable=True,
+                    )
             return PersistedOutcome(
                 evaluation_id,
                 signal_id,

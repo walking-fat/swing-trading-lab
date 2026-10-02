@@ -1152,6 +1152,11 @@ class PostgresPendingPlanInputSource:
         verified: list[tuple[PendingEntryPlan, PaperBootstrapInputs]] = []
         for candidate in pending:
             plan = candidate.paper_trade_plan
+            if candidate.instrument_asset_type not in (None, "EQUITY_OR_ETF"):
+                # Never executable here (CANDIDATE_ACTIVE_INSTRUMENTS_SQL): the
+                # planner recorded CHAMPION_PLAN_NOT_EXECUTABLE at publication.
+                # Gate-blocked like a held symbol, not a context failure.
+                continue
             inputs = self._context.inputs_for_candidate(plan=plan, now=now)
             if inputs is not None and inputs.candidate_plan == plan:
                 if inputs.same_symbol_active_plan:

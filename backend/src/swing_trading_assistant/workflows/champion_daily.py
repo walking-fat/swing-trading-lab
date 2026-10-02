@@ -102,6 +102,8 @@ class ChampionRunSummary:
     shadow_outcomes_matured: int = 0
     published_plan_symbols: tuple[str, ...] = ()
     published_plan_hashes: tuple[str, ...] = ()
+    # Published plans whose stored instrument type the Paper worker never executes.
+    non_executable_plan_symbols: tuple[str, ...] = ()
 
 
 class ChampionDailyWorkflow:
@@ -364,6 +366,7 @@ class ChampionDailyWorkflow:
             )
 
         accepted = rejected = capacity_skipped = quarantined = 0
+        non_executable: list[str] = []
         for symbol in normalized_symbols:
             result = evaluated[symbol]
             plan = selected_plans.get(symbol)
@@ -390,6 +393,8 @@ class ChampionDailyWorkflow:
             )
             if persisted.quarantined:
                 quarantined += 1
+            if persisted.plan_not_executable:
+                non_executable.append(symbol)
 
         shadow_outcomes_matured = self._repository.persist_matured_shadow_outcomes(
             recorded_at=now
@@ -413,4 +418,5 @@ class ChampionDailyWorkflow:
             published_plan_hashes=tuple(
                 selected_plans[symbol].decision_hash for symbol in published_symbols
             ),
+            non_executable_plan_symbols=tuple(non_executable),
         )
