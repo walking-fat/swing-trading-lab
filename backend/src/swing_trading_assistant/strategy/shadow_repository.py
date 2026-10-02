@@ -79,6 +79,23 @@ NOMINABLE_REASON_CODES_SQL = """(
 )"""
 
 
+# Non-zero items in the latest CHAMPION_PAPER checkpoint's position snapshot.
+# portfolios.portfolio_key is unique, so one uncorrelated LIMIT 1 picks that
+# checkpoint once. A correlated "checkpoint.id = (latest for this portfolio)"
+# filter re-sorted every checkpoint for each snapshot item row (production
+# 2026-10-02: ~176k items x ~35k checkpoints held the governor's first cycle).
+CHAMPION_OPEN_POSITION_COUNT_SQL = """
+SELECT count(*) FROM paper_position_snapshot_items item
+WHERE item.quantity <> 0
+  AND item.snapshot_id = (
+    SELECT checkpoint.position_snapshot_id
+    FROM paper_broker_checkpoints checkpoint
+    JOIN portfolios portfolio ON portfolio.id=checkpoint.portfolio_id
+    WHERE portfolio.portfolio_key='CHAMPION_PAPER'
+    ORDER BY checkpoint.broker_observed_at DESC, checkpoint.id DESC
+    LIMIT 1)
+"""
+
 @dataclass(frozen=True, slots=True)
 class QualifiedShadowPromotion:
     program: FrozenShadowProgram
@@ -1780,23 +1797,7 @@ class PostgresShadowChallengerRepository:
                 .one_or_none()
             )
             open_positions = int(
-                session.execute(
-                    text(
-                        """
-                        SELECT count(*) FROM paper_broker_checkpoints checkpoint
-                        JOIN portfolios portfolio ON portfolio.id=checkpoint.portfolio_id
-                        JOIN paper_position_snapshot_items item
-                          ON item.snapshot_id=checkpoint.position_snapshot_id
-                        WHERE portfolio.portfolio_key='CHAMPION_PAPER'
-                          AND item.quantity <> 0
-                          AND checkpoint.id = (
-                            SELECT latest.id FROM paper_broker_checkpoints latest
-                            WHERE latest.portfolio_id=checkpoint.portfolio_id
-                            ORDER BY latest.broker_observed_at DESC, latest.id DESC
-                            LIMIT 1)
-                        """
-                    )
-                ).scalar_one()
+                session.execute(text(CHAMPION_OPEN_POSITION_COUNT_SQL)).scalar_one()
             )
             nonterminal = int(
                 session.execute(
