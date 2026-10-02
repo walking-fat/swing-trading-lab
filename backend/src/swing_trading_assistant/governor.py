@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -24,6 +25,9 @@ from swing_trading_assistant.strategy.trials import (
     build_trial_runtime,
     run_trial_batch,
 )
+
+_LOGGER = logging.getLogger(__name__)
+SHADOW_GOVERNANCE_EXCEPTION = "SHADOW_GOVERNANCE_EXCEPTION"
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,7 +54,7 @@ def run_governor_cycle(
     shadow = (
         ShadowGovernanceCycleResult(status="IDLE")
         if shadow_governance is None
-        else shadow_governance.run(now=now)
+        else _run_shadow_governance(shadow_governance, now=now)
     )
     activation = run_strategy_activation_cycle(
         settings=settings, governor=strategy_governor, now=now
@@ -70,6 +74,34 @@ def run_governor_cycle(
         shadow=shadow,
         activation=activation,
     )
+
+
+def _run_shadow_governance(
+    shadow_governance: ShadowGovernanceCycleSource, *, now: datetime,
+) -> ShadowGovernanceCycleResult:
+    """Shadow is research-only: its failure must not stop trials or activation.
+
+    An exception becomes a FAILED_CLOSED Shadow result that nominates and
+    assesses nothing this cycle. Shadow writes are each atomic, so a failed
+    step leaves no partial nomination or assessment for activation to read.
+    """
+    try:
+        shadow = shadow_governance.run(now=now)
+    except Exception as error:
+        _LOGGER.error(
+            "SHADOW_GOVERNANCE_FAILED_CLOSED reason=%s error=%s; "
+            "nothing nominated or assessed, trial and activation governance continue.",
+            SHADOW_GOVERNANCE_EXCEPTION, type(error).__name__, exc_info=True,
+        )
+        return ShadowGovernanceCycleResult(
+            status="FAILED_CLOSED", failure_reason=SHADOW_GOVERNANCE_EXCEPTION,
+        )
+    if shadow.nomination_skipped_reason is not None:
+        _LOGGER.warning(
+            "SHADOW_NOMINATION_SKIPPED reason=%s; nothing frozen or promoted this cycle.",
+            shadow.nomination_skipped_reason,
+        )
+    return shadow
 
 
 def run_governor_loop(

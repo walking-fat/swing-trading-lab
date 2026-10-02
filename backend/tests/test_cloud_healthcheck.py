@@ -159,6 +159,46 @@ def test_ps_073_post_publication_degradation_is_a_warning_not_a_failed_cycle(
     assert all(item["severity"] == "degraded" for item in health["conditions"])
 
 
+def test_ps_074_governor_shadow_failure_is_degraded_and_heartbeat_stays_alive(monkeypatch):
+    governor = {
+        "status": "FAILED_CLOSED",
+        "trial": {"status": "IDLE", "trial_created": False},
+        "activation": {"status": "IDLE"},
+        "shadow": {"status": "FAILED_CLOSED", "nominated": False, "expired_plans": 0,
+                   "assessed": False, "nomination_skipped_reason": None,
+                   "failure_reason": "SHADOW_GOVERNANCE_EXCEPTION"},
+    }
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+                   "reason_codes": ["NO_PENDING_PLAN"]}
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", _route(
+        [full_worker], planner=[_planner_report()], governor=[governor],
+    ))
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        _runtime_report_healthy(role, value)
+        if role in {"worker", "planner", "governor"} else True
+    ))
+    health = cloud_healthcheck.collect_health(now=_IN_SESSION)
+    assert health["status"] == "degraded"
+    assert health["warnings"] == ["governor_shadow"]
+    assert health["checks"]["governor_heartbeat"] is True
+    assert health["checks"]["governor_cycle_healthy"] is True
+    assert [(c["key"], c["severity"], c["detail"]) for c in health["conditions"]] == [
+        ("governor_shadow", "degraded", "SHADOW_GOVERNANCE_EXCEPTION"),
+    ]
+    # Trial or activation failure is still a failed governor cycle.
+    broken = {**governor, "activation": {"status": "FAILED_CLOSED"}}
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", _route(
+        [full_worker], planner=[_planner_report()], governor=[broken],
+    ))
+    assert "cycle:governor" in cloud_healthcheck.collect_health(now=_IN_SESSION)["warnings"]
+
+
 def test_planner_completed_idle_and_progress_are_not_unresolved_failure():
     assert _runtime_report_healthy("planner", _planner_report())
     assert _runtime_report_healthy("planner", _planner_report(

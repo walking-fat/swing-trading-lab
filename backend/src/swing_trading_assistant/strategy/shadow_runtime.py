@@ -1591,6 +1591,8 @@ class ShadowGovernanceCycleResult:
     expired_plans: int = 0
     assessed: bool = False
     nomination_skipped_reason: str | None = None
+    # Set only with status FAILED_CLOSED: a stable reason code, never a message.
+    failure_reason: str | None = None
 
 
 class ShadowGovernanceRunner:
