@@ -1458,3 +1458,62 @@ def test_ps_075_durable_completion_and_unwritable_progress() -> None:
     assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
     assert report.reason_codes[-1] == "SHADOW_PLANNING_FAILED_CLOSED"
     assert other.calls == [] and blocked.runtime_state.outcome == "SUCCESS"
+
+
+@pytest.mark.parametrize("failure", ["unexpected", "failure_record"])
+def test_ps_077_study_calendar_failure_fails_closed_for_the_study_only(
+    monkeypatch, failure: str,
+) -> None:
+    """An unexpected exception while freezing the cancellation-study calendar (or
+    while recording its failure) escaped _calendar_windows and kept the planner
+    FAILED every cycle. It now fails closed for the study only: Champion
+    publishes, the step is retried on the bounded 15-minute cadence, degraded."""
+    from swing_trading_assistant import plan_only_runtime
+
+    class _Study:
+        calendar_failures = 2
+        frozen = 0
+
+        def __init__(self, factory: object) -> None:
+            pass
+
+        def calendar_received(self, **values: object) -> None:
+            if _Study.calendar_failures:
+                _Study.calendar_failures -= 1
+                if failure == "unexpected":
+                    raise TypeError("unexpected study defect")
+                raise ValueError("study calendar rejected")
+            _Study.frozen += 1
+
+        def enroll_published_session(self, **values: object) -> int:
+            return 0
+
+        def record_failure(self, **values: object) -> None:
+            if failure == "failure_record":
+                raise OSError("study failure record unavailable")
+            raise AssertionError("unexpected defects are not study evidence failures")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(plan_only_runtime, "CancellationStudyPlanner", _Study)
+    monkeypatch.setattr(plan_only_runtime, "build_session_factory", lambda settings: None)
+    repository = _PublishedRepository("INCOMPLETE")
+    workflow = _PopulationWorkflow()
+    factory, _, _, _, _ = _factory(repository=repository, workflow=workflow)
+    settings = replace(_settings(), universe_discovery_enabled=True,
+                       cancellation_study_enabled=True)
+
+    first = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+    assert first.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert first.planner_task_status == "COMPLETE"
+    assert first.reason_codes == ("PLAN_ONLY_POST_PUBLICATION_STEP_FAILED",)
+    assert workflow.run_count == 1 and repository.runtime_state.outcome == "SUCCESS"
+    assert repository.runtime_state.retry_after == NOW + timedelta(minutes=15)
+    second = run_worker_cycle(settings=settings, factory=factory,
+                              now=NOW + timedelta(minutes=15))
+    assert second.reason_codes[-1] == "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED"
+    recovered = run_worker_cycle(settings=settings, factory=factory,
+                                 now=NOW + timedelta(minutes=30))
+    assert recovered.reason_codes == ("SIGNAL_SESSION_ALREADY_PROCESSED",)
+    assert _Study.frozen == 1 and workflow.run_count == 1

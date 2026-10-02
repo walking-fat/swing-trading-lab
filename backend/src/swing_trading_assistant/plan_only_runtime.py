@@ -519,6 +519,7 @@ class ChampionPlanOnlyRunner:
         self._shadow_coordinator = shadow_coordinator
         self._cancellation_study = cancellation_study
         self._event_context = event_context
+        self._study_calendar_failed = False
 
     def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult:
         _require_plan_only_settings(self._settings)
@@ -576,7 +577,10 @@ class ChampionPlanOnlyRunner:
             repository.persist_activation_calendar(sessions=activation, recorded_at=now)
             # Idempotent and retried on every non-deferred cycle; a failure is
             # post-publication degradation, never a Champion planner failure.
-            post_step_failed = not self._enroll_study_session(signal_session, now, release)
+            post_step_failed = (
+                not self._enroll_study_session(signal_session, now, release)
+                or self._study_calendar_failed
+            )
             discovery_processed = (
                 not self._settings.universe_discovery_enabled
                 or repository.has_processed_discovery(
@@ -1073,14 +1077,34 @@ class ChampionPlanOnlyRunner:
 
     def _capture_study_calendar(self, sessions: tuple[MarketSession, ...], now: datetime,
                                 release: StrategyRelease) -> None:
+        """Fail closed for the study only; never fail the planner cycle.
+
+        An unexpected exception (or a failed failure record) is a degraded,
+        bounded-retry step like PS-073: the capture runs again on every
+        non-deferred cycle and the planner reports
+        PLAN_ONLY_POST_PUBLICATION_STEP_FAILED until it succeeds.
+        """
         if self._cancellation_study is not None:
             try:
                 self._cancellation_study.calendar_received(sessions=sessions, now=now,
                                                            release=release)
             except (SQLAlchemyError, ValueError, RuntimeError):
-                self._cancellation_study.record_failure(stage="CALENDAR", now=now,
-                                                        signal_session=None)
+                try:
+                    self._cancellation_study.record_failure(stage="CALENDAR", now=now,
+                                                            signal_session=None)
+                except Exception as error:
+                    self._study_calendar_failed = True
+                    _LOGGER.error("Cancellation study failure record failed; error=%s",
+                                  type(error).__name__)
+                    return
                 _LOGGER.error("Cancellation study calendar freeze failed; study not enabled.")
+            except Exception as error:
+                self._study_calendar_failed = True
+                _LOGGER.error(
+                    "POST_PUBLICATION_STEP_FAILED step=study_calendar error=%s; "
+                    "study not enabled, Champion planning unchanged.",
+                    type(error).__name__,
+                )
 
     def _enroll_study_session(self, signal_session: date, now: datetime,
                               release: StrategyRelease) -> bool:
