@@ -82,8 +82,9 @@ _MAX_CORE_UNIVERSE = 80
 _MIN_MANIFEST_CORE_UNIVERSE = 50
 _HISTORY_SESSION_COUNT = 252
 _CALENDAR_LOOKBACK = timedelta(days=500)
-_CALENDAR_LOOKAHEAD = timedelta(days=14)
-_STUDY_CALENDAR_LOOKAHEAD = timedelta(days=35)
+# Covers the 30-session future calendar a Shadow nomination freezes (>= 25 required),
+# with margin for holidays: 60 calendar days hold at least ~38 sessions.
+_CALENDAR_LOOKAHEAD = timedelta(days=60)
 _LOGGER = logging.getLogger(__name__)
 _BAR_CLOSE_DELAY = timedelta(minutes=20)
 _SUCCESS_PROBE_INTERVAL = timedelta(hours=4)
@@ -486,6 +487,7 @@ class ChampionPlanOnlyRunner:
             history, activation = _calendar_windows(
                 alpaca, now,
                 persist_coverage=getattr(repository, "persist_calendar_coverage", None),
+                persist_future=getattr(repository, "persist_future_calendar", None),
                 study_calendar=(
                     None if self._cancellation_study is None else
                     lambda sessions: self._capture_study_calendar(sessions, now, release)
@@ -906,9 +908,10 @@ class DefaultWorkerRuntimeFactory:
 def _calendar_windows(
     source: ReadOnlyCalendarSource, now: datetime,
     *, persist_coverage: Callable[..., None] | None = None,
+    persist_future: Callable[..., None] | None = None,
     study_calendar: Callable[[tuple[MarketSession, ...]], None] | None = None,
 ) -> tuple[tuple[MarketSession, ...], tuple[MarketSession, MarketSession]]:
-    lookahead = _CALENDAR_LOOKAHEAD if study_calendar is None else _STUDY_CALENDAR_LOOKAHEAD
+    lookahead = _CALENDAR_LOOKAHEAD
     calendar = normalize_market_calendar(
         source.calendar(
             (now - _CALENDAR_LOOKBACK).date(),
@@ -927,6 +930,8 @@ def _calendar_windows(
     if persist_coverage is not None:
         persist_coverage(sessions=calendar, requested_start=(now - _CALENDAR_LOOKBACK).date(),
                          requested_end=(now + lookahead).date(), recorded_at=now)
+    if persist_future is not None:
+        persist_future(sessions=calendar, recorded_at=now)
     if study_calendar is not None:
         study_calendar(calendar)
     return completed[-_HISTORY_SESSION_COUNT:], (future[0], future[1])

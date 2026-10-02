@@ -163,6 +163,17 @@ def _aware(value: datetime, name: str) -> datetime:
     return value.astimezone(UTC)
 
 
+CALENDAR_COVERAGE_INSUFFICIENT = "CALENDAR_COVERAGE_INSUFFICIENT"
+
+
+class ShadowNominationDeferred(RuntimeError):
+    """A retryable data condition: skip Shadow nomination this cycle, fail closed."""
+
+    def __init__(self, reason_code: str, message: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
 class ShadowCohort(StrEnum):
     BASE = "BASE"
     CHALLENGER = "CHALLENGER"

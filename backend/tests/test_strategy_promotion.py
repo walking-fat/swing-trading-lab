@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -16,7 +17,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 import swing_trading_assistant.strategy.promotion as strategy_promotion
 from swing_trading_assistant.config import Settings
-from swing_trading_assistant.governor import run_governor_cycle
+from swing_trading_assistant.governor import run_governor_cycle, run_governor_loop
 from swing_trading_assistant.strategy import paper_autopilot
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS
 from swing_trading_assistant.strategy.promotion import (
@@ -43,6 +44,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_promotion_link_hash,
 )
 from swing_trading_assistant.strategy.shadow_repository import QualifiedShadowPromotion
+from swing_trading_assistant.strategy.shadow_runtime import ShadowGovernanceCycleResult
 from swing_trading_assistant.strategy.trials import EVALUATOR_VERSION, TrialCycleResult
 
 NOW = datetime(2026, 9, 4, 16, tzinfo=UTC)
@@ -547,6 +549,35 @@ def test_governor_cycle_runs_trial_before_activation_and_surfaces_promotion() ->
     assert result.status == "COMPLETE"
     assert result.trial == TrialCycleResult("IDLE", ("NO_PENDING_STRATEGY_HYPOTHESIS",))
     assert result.activation.action == "PROMOTED"
+
+
+def test_ps_071_short_shadow_calendar_keeps_governor_cycling_and_healthy() -> None:
+    from scripts.cloud_healthcheck import _runtime_report_healthy
+
+    class _SkippedShadow:
+        def run(self, *, now: datetime) -> ShadowGovernanceCycleResult:
+            del now
+            return ShadowGovernanceCycleResult(
+                status="IDLE", nomination_skipped_reason="CALENDAR_COVERAGE_INSUFFICIENT"
+            )
+
+    reports: list[str] = []
+    run_governor_loop(
+        settings=_settings(),
+        trial_repository=_TrialRepository(),
+        strategy_governor=_Governor(),
+        shadow_governance=_SkippedShadow(),
+        clock=lambda: NOW,
+        sleep=lambda _: None,
+        emit=reports.append,
+        max_cycles=2,
+    )
+    assert len(reports) == 2
+    for raw in reports:
+        report = json.loads(raw)
+        assert report["shadow"]["nomination_skipped_reason"] == "CALENDAR_COVERAGE_INSUFFICIENT"
+        assert report["status"] == "IDLE"
+        assert _runtime_report_healthy("governor", report)
 
 
 def test_governor_cycle_fails_closed_when_activation_fails() -> None:

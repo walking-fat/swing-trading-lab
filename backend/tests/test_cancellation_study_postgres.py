@@ -448,3 +448,43 @@ def test_unknown_prior_entry_path_does_not_release_branch_capacity(factory):
     assert result.state is ShadowPlanState.WAITING
     assert "STUDY_BRANCH_CAPACITY_UNCERTAIN" in result.reason_codes
     assert result.entry_decided_at is None
+
+
+def test_ps_071_future_calendar_persists_only_upcoming_attributable_sessions(factory):
+    with factory.kw["bind"].connect() as connection:
+        transaction = connection.begin()
+        scoped = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+        try:
+            sessions = tuple(
+                MarketSession(
+                    (NOW + timedelta(days=offset)).date(),
+                    (NOW + timedelta(days=offset)).replace(hour=13, minute=30),
+                    (NOW + timedelta(days=offset)).replace(hour=20),
+                )
+                for offset in range(-2, 45)
+            )
+            recorded_at = NOW.replace(hour=21)
+            PostgresChampionRepository(scoped).persist_future_calendar(
+                sessions=sessions, recorded_at=recorded_at
+            )
+            with scoped() as session:
+                rows = session.execute(
+                    text(
+                        "SELECT count(*) FILTER (WHERE open_at > :at), "
+                        "count(*) FILTER (WHERE session_date BETWEEN :start AND :today) "
+                        "FROM market_sessions WHERE ingested_at = :at"
+                    ),
+                    {
+                        "at": recorded_at,
+                        "start": (NOW - timedelta(days=2)).date(),
+                        "today": NOW.date(),
+                    },
+                ).one()
+            assert rows[0] == 44
+            assert rows[1] == 0
+            with pytest.raises(ValueError):
+                PostgresChampionRepository(scoped).persist_future_calendar(
+                    sessions=(replace(sessions[-1], source="other"),), recorded_at=recorded_at
+                )
+        finally:
+            transaction.rollback()
