@@ -638,11 +638,40 @@ def test_ps_078_real_journal_rejects_unstamped_quarantine_and_cycle_blocks_inste
             assert result.exit == journaled
             assert "UNPROTECTED_POSITION" in result.discrepancy_codes
             assert "EXIT_DISCREPANCY_NOT_RECORDED" in result.discrepancy_codes
+            # PS-086: a later cycle with the same discrepancy adds no second row.
+            again = workflow.apply(
+                plan=plan,
+                previous_exit=journaled,
+                transition=unstamped,
+                broker_snapshot=_snapshot(observed_at=NOW + timedelta(seconds=30)),
+                gates=PaperExitApplicationGates(True, True),
+                now=NOW + timedelta(seconds=30),
+            )
+            assert again.discrepancy_codes == result.discrepancy_codes
+            assert "EXIT_DISCREPANCY_AUDIT_FAILED" not in result.discrepancy_codes
             with factory.begin() as session:
                 after = _latest_exit_event(session, plan_id)
+                audits = (
+                    session.execute(
+                        text(
+                            "SELECT entity_id, actor, event_data, occurred_at FROM audit_events "
+                            "WHERE action = 'EXIT_DISCREPANCY_NOT_RECORDED'"
+                        )
+                    )
+                    .mappings()
+                    .all()
+                )
             assert after is not None and before is not None
             assert after["event_version"] == before["event_version"]
             assert after["phase"] == "INITIAL_PROTECTION"
+            assert len(audits) == 1
+            (audit,) = audits
+            assert audit["entity_id"] == plan_id
+            assert audit["occurred_at"] == NOW  # First detection is kept.
+            assert audit["event_data"]["discrepancy_codes"] == sorted(
+                set(result.discrepancy_codes) - {"EXIT_DISCREPANCY_NOT_RECORDED"}
+            )
+            assert audit["event_data"]["journaled_exit_hash"] == before["exit_hash"]
             outer.rollback()
     finally:
         engine.dispose()

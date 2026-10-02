@@ -313,6 +313,8 @@ class FakeJournal:
         self.last_dispatches: tuple[JournaledExitDispatch, ...] = ()
         # Latest journaled exit; tests may seed it with the apply() predecessor.
         self.latest: PaperExit | None = None
+        self.unrecorded_audits: list[tuple[object, ...]] = []
+        self.audit_available = True
 
     def record_broker_observation(self, **values: object) -> None:
         order = values["broker_order"]
@@ -370,6 +372,17 @@ class FakeJournal:
         assert isinstance(outcome, ExitDispatchOutcome)
         self.outcomes.append(outcome)
         self.events.append(f"outcome:{outcome.value}")
+
+    def record_unrecorded_exit_discrepancy(self, **values: object) -> bool:
+        # Same idempotency as the audit row: plan, code set and observation.
+        key = (
+            cast(PaperTradePlan, values["plan"]).decision_hash,
+            tuple(sorted(cast(tuple[str, ...], values["discrepancy_codes"]))),
+            values["observed_at"],
+        )
+        if key not in self.unrecorded_audits:
+            self.unrecorded_audits.append(key)
+        return self.audit_available
 
 
 class FakeBroker:
@@ -1603,3 +1616,56 @@ def test_ps_083_post_dispatch_discrepancy_on_journaled_exit_blocks_instead_of_fa
     assert journal.latest == transition.exit  # Only the original transition.
     assert len([event for event in events if event.startswith("journal:")]) == 1
     assert broker.submissions == []
+
+
+def test_ps_086_unrecorded_discrepancy_is_audited_once_per_plan_codes_and_observation() -> None:
+    plan = _plan()
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    previous = _stamped_first_reduction(plan)
+    quarantined = replace(
+        previous, phase=PaperExitPhase.QUARANTINED, discrepancy_codes=("UNPROTECTED_POSITION",)
+    )
+    transition = PaperExitTransition(quarantined, discrepancy_codes=("UNPROTECTED_POSITION",))
+
+    for _ in range(3):  # Three worker cycles repeat the same non-advancing quarantine.
+        result = workflow.apply(
+            plan=plan,
+            previous_exit=previous,
+            transition=transition,
+            broker_snapshot=_snapshot(protective_orders=(_protective(quantity=3),)),
+            gates=OPEN_GATES,
+            now=NOW,
+        )
+        assert result.status is ExitApplicationStatus.BLOCKED
+        assert "EXIT_DISCREPANCY_AUDIT_FAILED" not in result.discrepancy_codes
+
+    assert journal.unrecorded_audits == [
+        (
+            plan.decision_hash,
+            (
+                "EXIT_PREDECESSOR_OBSERVATION_NOT_ADVANCED",
+                "EXIT_TRANSITION_NOT_ACTIONABLE",
+                "UNPROTECTED_POSITION",
+            ),
+            previous.last_observed_at,
+        )
+    ]
+    assert events == [] and broker.submissions == [] and broker.cancel_calls == []
+
+    journal.audit_available = False
+    result = workflow.apply(
+        plan=plan,
+        previous_exit=previous,
+        transition=transition,
+        broker_snapshot=_snapshot(protective_orders=(_protective(quantity=3),)),
+        gates=OPEN_GATES,
+        now=NOW,
+    )
+    # A failed audit write never fails the cycle; it is named and stays blocked.
+    assert result.status is ExitApplicationStatus.BLOCKED
+    assert result.exit == previous
+    assert result.discrepancy_codes[-2:] == (
+        "EXIT_DISCREPANCY_NOT_RECORDED",
+        "EXIT_DISCREPANCY_AUDIT_FAILED",
+    )

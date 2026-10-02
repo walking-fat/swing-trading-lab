@@ -58,6 +58,8 @@ _POST_CANCEL_REFRESH_PAUSE_SECONDS = 0.5
 
 # A discrepancy that could not be journaled as a quarantine this cycle.
 EXIT_DISCREPANCY_NOT_RECORDED = "EXIT_DISCREPANCY_NOT_RECORDED"
+# Its durable audit row could not be written either; the cycle stays blocked.
+EXIT_DISCREPANCY_AUDIT_FAILED = "EXIT_DISCREPANCY_AUDIT_FAILED"
 
 
 class ExitApplicationStatus(StrEnum):
@@ -232,6 +234,16 @@ class PaperExitJournal(Protocol):
         broker_fill: AlpacaPaperFill,
         observed_at: datetime,
     ) -> None: ...
+
+    def record_unrecorded_exit_discrepancy(
+        self,
+        *,
+        plan: PaperTradePlan,
+        journaled_exit: PaperExit,
+        discrepancy_codes: tuple[str, ...],
+        observed_at: datetime | None,
+        detected_at: datetime,
+    ) -> bool: ...
 
 
 class PaperExitBroker(Protocol):
@@ -1327,10 +1339,32 @@ class PaperExitApplicationWorkflow:
             added = tuple(
                 code for code in exit.discrepancy_codes if code not in replaces.discrepancy_codes
             )
+            found = tuple(dict.fromkeys((*added, *codes)))
+            # The exit journal's rule stays: it is not written. A separate
+            # append-only audit row keeps durable evidence, one per plan, code
+            # set and observation however many cycles repeat it.
+            try:
+                audited = self._journal.record_unrecorded_exit_discrepancy(
+                    plan=plan,
+                    journaled_exit=replaces,
+                    discrepancy_codes=found,
+                    observed_at=exit.last_observed_at,
+                    detected_at=now,
+                )
+            except (RuntimeError, ValueError):
+                audited = False
             return PaperExitApplicationResult(
                 replaces,
                 ExitApplicationStatus.BLOCKED,
-                tuple(dict.fromkeys((*added, *codes, EXIT_DISCREPANCY_NOT_RECORDED))),
+                tuple(
+                    dict.fromkeys(
+                        (
+                            *found,
+                            EXIT_DISCREPANCY_NOT_RECORDED,
+                            *(() if audited else (EXIT_DISCREPANCY_AUDIT_FAILED,)),
+                        )
+                    )
+                ),
                 broker_calls,
             )
         merged = tuple(dict.fromkeys((*exit.discrepancy_codes, *codes)))

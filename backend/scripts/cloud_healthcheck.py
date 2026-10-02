@@ -698,7 +698,8 @@ FAILURE_SUMMARY_REASONS = frozenset({
     "UNPROTECTED_POSITION", "UNPROTECTED_FILLED_QUANTITY", "PROTECTIVE_ORDER_MISMATCH",
     "TERMINAL_FILL_INCREASE_REQUIRES_PROTECTION", "EXIT_PROTECTION_RECOVERY_CRITICAL",
     "RECONCILIATION_MISMATCH", "EXISTING_EXIT_QUARANTINED", "EXISTING_INTENT_REQUIRES_ATTENTION",
-    "PROVIDER_AUTH_FAILED",
+    "PROVIDER_AUTH_FAILED", "EXIT_DISCREPANCY_NOT_RECORDED", "EXIT_DISCREPANCY_AUDIT_FAILED",
+    "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS",
 })
 
 
@@ -768,8 +769,10 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
 # broker/provider auth failure; a required exit blocked > 15 min during the
 # regular session; PostgreSQL down; a quarantined intent/exit or exit
 # discrepancy (authority.md rule 6 safety incident); required exit data
-# unavailable > 15 min during the regular session. Everything else is ``degraded`` for the
-# weekly digest, and stale market data is not a health signal at all.
+# unavailable > 15 min during the regular session; an exit discrepancy the exit
+# journal could not record > 15 min during the regular session (PS-086).
+# Everything else is ``degraded`` for the weekly digest, and stale market data is
+# not a health signal at all.
 # ---------------------------------------------------------------------------
 
 # Liveness window = poll interval + worst-case cycle + margin, never below 10 min.
@@ -786,6 +789,7 @@ REQUIRED_EXIT_SUSTAIN = timedelta(minutes=15)
 API_UNREADY_SUSTAIN = timedelta(minutes=10)
 RUNTIME_FAILURE_SUSTAIN = timedelta(minutes=10)
 EXIT_DATA_UNAVAILABLE_SUSTAIN = timedelta(minutes=15)
+EXIT_DISCREPANCY_SUSTAIN = timedelta(minutes=15)
 
 UNPROTECTED_REASONS = frozenset({
     "UNPROTECTED_POSITION", "UNPROTECTED_FILLED_QUANTITY", "PROTECTIVE_ORDER_MISMATCH",
@@ -796,6 +800,11 @@ RECONCILIATION_REASONS = frozenset({
     "RECONCILIATION_NOT_CLEAR", "BOOTSTRAP_NOT_CLEAR", "RECONCILIATION_MISMATCH",
 })
 REQUIRED_EXIT_REASONS = frozenset({"EXIT_REQUIRED_BLOCKED", "EXIT_REQUIRED_EVIDENCE_INVALID"})
+# An exit discrepancy the append-only exit journal could not record (PS-078/083,
+# audited per PS-086). Sustained in session it is critical, like a required exit.
+UNRECORDED_EXIT_DISCREPANCY_REASONS = frozenset({
+    "EXIT_DISCREPANCY_NOT_RECORDED", "EXIT_DISCREPANCY_AUDIT_FAILED",
+})
 AUTH_FAILURE_REASONS = frozenset({"PROVIDER_AUTH_FAILED"})
 # Quarantined intents/exits and exit discrepancies are safety incidents (rule 6).
 QUARANTINE_REASONS = frozenset({
@@ -905,7 +914,7 @@ def _worker_signals(
             stale_only_cycles += 1
         elif not abnormal or (
             abnormal - UNPROTECTED_REASONS - RECONCILIATION_REASONS - REQUIRED_EXIT_REASONS
-            - QUARANTINE_REASONS
+            - QUARANTINE_REASONS - UNRECORDED_EXIT_DISCREPANCY_REASONS
         ):
             # A failed cycle with no typed cause (or an untyped one) is a warning.
             other_failure = True
@@ -921,6 +930,7 @@ def _worker_signals(
         "required_exit": sorted(set(required)) or sorted(codes & REQUIRED_EXIT_REASONS),
         "auth_providers": auth,
         "quarantine": sorted(quarantine),
+        "exit_discrepancy": sorted(codes & UNRECORDED_EXIT_DISCREPANCY_REASONS),
         "other_failure": other_failure,
         "stale_only_cycles": stale_only_cycles,
     }
@@ -1115,6 +1125,14 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
             SEVERITY_CRITICAL if session_open else SEVERITY_DEGRADED,
             sustain=REQUIRED_EXIT_SUSTAIN if session_open else timedelta(0),
             detail=",".join(signals["required_exit"][:6]),
+        ))
+    if signals["exit_discrepancy"]:
+        conditions.append(condition(
+            "exit_discrepancy_not_recorded" if session_open
+            else "exit_discrepancy_not_recorded_closed",
+            SEVERITY_CRITICAL if session_open else SEVERITY_DEGRADED,
+            sustain=EXIT_DISCREPANCY_SUSTAIN if session_open else timedelta(0),
+            detail=",".join(signals["exit_discrepancy"]),
         ))
     for provider in signals["auth_providers"]:
         conditions.append(condition(f"auth_failure:{provider}", SEVERITY_CRITICAL))

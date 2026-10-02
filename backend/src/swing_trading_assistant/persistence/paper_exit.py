@@ -17,6 +17,7 @@ from typing import Any, cast
 
 from sqlalchemy import text
 from sqlalchemy.engine import RowMapping
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.brokers import (
@@ -897,6 +898,73 @@ class PostgresPaperExitJournal:
         )
         if result.conflict:
             raise PersistenceConflict("Immutable Paper fill content conflicts.")
+
+    def record_unrecorded_exit_discrepancy(
+        self,
+        *,
+        plan: PaperTradePlan,
+        journaled_exit: PaperExit,
+        discrepancy_codes: tuple[str, ...],
+        observed_at: datetime | None,
+        detected_at: datetime,
+    ) -> bool:
+        """Append one audit row for a discrepancy the exit journal cannot record.
+
+        The exit journal is untouched (its monotonic-observation rule refused
+        the quarantine). The row is idempotent per plan, code set and
+        observation, so a discrepancy repeated every cycle is stored once with
+        its first detection time. Returns False when it could not be written.
+        """
+        _aware(detected_at, "detected_at")
+        if observed_at is not None:
+            _aware(observed_at, "observed_at")
+        codes = tuple(sorted(set(discrepancy_codes)))
+        if not codes or any(not isinstance(code, str) or not code for code in codes):
+            raise ValueError("An unrecorded exit discrepancy needs its codes.")
+        observation = "none" if observed_at is None else observed_at.astimezone(UTC).isoformat()
+        code_digest = sha256("\n".join(codes).encode()).hexdigest()[:24]
+        key = (
+            f"exit-discrepancy-not-recorded:{plan.decision_hash}:{code_digest}:{observation}"
+        )
+        journaled_hash = canonical_hash(_exit_snapshot(journaled_exit))
+        data = {
+            "plan_decision_hash": plan.decision_hash,
+            "symbol": plan.symbol,
+            "discrepancy_codes": list(codes),
+            "observed_at": None if observed_at is None else observation,
+            "detected_at": detected_at.astimezone(UTC).isoformat(),
+            "journaled_exit_hash": journaled_hash,
+            "journaled_phase": journaled_exit.phase.value,
+            "journaled_observed_at": None
+            if journaled_exit.last_observed_at is None
+            else journaled_exit.last_observed_at.astimezone(UTC).isoformat(),
+        }
+        try:
+            with self._factory.begin() as session:
+                plan_id = _verified_exit_plan(session, plan, require_active=False)
+                session.execute(
+                    text(
+                        """
+                        INSERT INTO audit_events
+                          (id, actor, action, entity_type, entity_id, event_data,
+                           occurred_at, idempotency_key)
+                        VALUES (:id, 'system:paper-exit-application',
+                                'EXIT_DISCREPANCY_NOT_RECORDED', 'trade_plan', :plan_id,
+                                CAST(:data AS jsonb), :occurred_at, :key)
+                        ON CONFLICT (idempotency_key) DO NOTHING
+                        """
+                    ),
+                    {
+                        "id": stable_id(f"audit:{key}"),
+                        "plan_id": plan_id,
+                        "data": canonical_json(data),
+                        "occurred_at": detected_at.astimezone(UTC),
+                        "key": key,
+                    },
+                )
+        except (SQLAlchemyError, PersistenceConflict):
+            return False
+        return True
 
     def list_recoverable_exits(self, *, limit: int = 100) -> tuple[RecoverablePaperExit, ...]:
         """Return complete nonterminal state or fail closed on any corrupt fact."""

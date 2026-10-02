@@ -97,6 +97,9 @@ ROOT_CAUSE_TEXT = {
     "auth_failure": "broker/provider authentication failure",
     "quarantine": "quarantined intent/exit or exit discrepancy (safety incident)",
     "exit_data_unavailable": "required exit data unavailable for more than 15 minutes in session",
+    "exit_discrepancy_not_recorded": (
+        "exit discrepancy not recordable in the exit journal for more than 15 minutes in session"
+    ),
     "healthcheck_runtime": "host health check itself failing for more than 10 minutes",
 }
 
