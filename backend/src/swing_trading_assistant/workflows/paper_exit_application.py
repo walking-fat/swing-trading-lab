@@ -419,6 +419,7 @@ class PaperExitApplicationWorkflow:
                 ["JOURNALED_EXIT_ACTION_MISMATCH"],
                 now,
                 0,
+                replaces=transition.exit,
             )
         if not actions:
             return PaperExitApplicationResult(transition.exit, ExitApplicationStatus.APPLIED, (), 0)
@@ -471,6 +472,7 @@ class PaperExitApplicationWorkflow:
                         [code],
                         now,
                         broker_calls,
+                        replaces=transition.exit,
                     )
                 return self._blocked(transition.exit, code, broker_calls)
             if dispatch.action.kind is ExitBrokerActionKind.CANCEL_ORDER:
@@ -489,6 +491,7 @@ class PaperExitApplicationWorkflow:
                         ["CONFIRMED_CANCEL_NOT_IN_BROKER_SNAPSHOT"],
                         now,
                         broker_calls,
+                        replaces=transition.exit,
                     )
                 working_snapshot = updated_snapshot
                 protective_cancel_confirmed = True
@@ -928,6 +931,7 @@ class PaperExitApplicationWorkflow:
                         ["RECOVERED_EXIT_SELL_EXCEEDS_CURRENT_CAPACITY"],
                         now,
                         broker_calls,
+                        replaces=transition.exit,
                     )
             if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL and dispatch.should_dispatch:
                 assert request is not None
@@ -938,6 +942,7 @@ class PaperExitApplicationWorkflow:
                         ["RECOVERED_STOP_EXCEEDS_CURRENT_CAPACITY"],
                         now,
                         broker_calls,
+                        replaces=transition.exit,
                     )
 
             ok, calls, code = self._apply_dispatch(dispatch, now)
@@ -963,6 +968,7 @@ class PaperExitApplicationWorkflow:
                         [code],
                         now,
                         broker_calls,
+                        replaces=transition.exit,
                     )
                 return self._blocked(transition.exit, code, broker_calls)
             if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
@@ -1050,6 +1056,7 @@ class PaperExitApplicationWorkflow:
                 ["JOURNALED_EMERGENCY_EXIT_ACTION_MISMATCH"],
                 now,
                 prior_broker_calls,
+                replaces=fallback.exit,
             )
         broker_calls = prior_broker_calls
         for dispatch in dispatches:
@@ -1305,13 +1312,16 @@ class PaperExitApplicationWorkflow:
         now: datetime,
         broker_calls: int,
         *,
-        replaces: PaperExit | None = None,
+        replaces: PaperExit,
     ) -> PaperExitApplicationResult:
-        if replaces is not None and not _observation_advances(replaces, exit):
+        """Quarantine against ``replaces``, the latest journaled exit."""
+        if not _observation_advances(replaces, exit):
             # The discrepancy was derived without a newer observation than the
-            # journaled exit (e.g. a state-machine quarantine keeps the prior
-            # observation time). The append-only journal rejects such an event,
-            # so nothing is written: the exit stays as journaled, nothing is
+            # journaled exit: a state-machine quarantine keeps the prior
+            # observation time, and a discrepancy found after a transition was
+            # journaled (dispatch/lookup mismatch) re-uses that transition's
+            # time. The append-only journal rejects such an event, so nothing
+            # is written: the exit stays as journaled, nothing more is
             # dispatched, the cycle is unstable (no new entries) and the codes
             # stay visible. The next cycle re-observes and re-decides.
             added = tuple(

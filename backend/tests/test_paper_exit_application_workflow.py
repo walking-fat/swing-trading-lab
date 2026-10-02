@@ -29,7 +29,11 @@ from swing_trading_assistant.execution import (
     PaperExitPhase,
     PaperExitTransition,
 )
-from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJournal
+from swing_trading_assistant.persistence.paper_execution import PersistenceConflict
+from swing_trading_assistant.persistence.paper_exit import (
+    PostgresPaperExitJournal,
+    _same_observation_emergency_fallback,
+)
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.strategy.champion_v1 import Regime
 from swing_trading_assistant.workflows.paper_exit_application import (
@@ -266,6 +270,30 @@ def _previous(
     )
 
 
+def _enforce_monotonic_observation(
+    previous: PaperExit | None, transition: PaperExitTransition
+) -> None:
+    """The real journal's append-only observation rule (PS-083), for every fake."""
+    if previous is None or previous.last_observed_at is None:
+        return
+    current = transition.exit.last_observed_at
+    if current is None:
+        return
+    if transition.exit == previous and not transition.commands:
+        return  # Idempotent replay of the latest event.
+    restore = (
+        transition.exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
+        and len(transition.commands) == 1
+        and transition.commands[0].kind is PaperExitCommandKind.RESTORE_PRIOR_PROTECTION
+    )
+    if current < previous.last_observed_at or (
+        current == previous.last_observed_at
+        and not restore
+        and not _same_observation_emergency_fallback(previous, transition)
+    ):
+        raise PersistenceConflict("Paper exit observations must advance monotonically.")
+
+
 class FakeJournal:
     def __init__(
         self,
@@ -283,6 +311,8 @@ class FakeJournal:
         self.observations: list[AlpacaPaperOrder] = []
         self.fill_observations: list[AlpacaPaperFill] = []
         self.last_dispatches: tuple[JournaledExitDispatch, ...] = ()
+        # Latest journaled exit; tests may seed it with the apply() predecessor.
+        self.latest: PaperExit | None = None
 
     def record_broker_observation(self, **values: object) -> None:
         order = values["broker_order"]
@@ -299,6 +329,10 @@ class FakeJournal:
     def journal_transition(self, **values: object) -> tuple[JournaledExitDispatch, ...]:
         actions = values["actions"]
         assert isinstance(actions, tuple)
+        transition = values["transition"]
+        assert isinstance(transition, PaperExitTransition)
+        _enforce_monotonic_observation(self.latest, transition)
+        self.latest = transition.exit
         self.events.append(f"journal:{len(actions)}")
         dispatches = tuple(
             JournaledExitDispatch(
@@ -1517,3 +1551,55 @@ def test_ps_078_quarantine_with_a_newer_observation_is_still_journaled() -> None
     assert result.status is ExitApplicationStatus.QUARANTINED
     assert result.exit.phase is PaperExitPhase.QUARANTINED
     assert events == ["journal:0"]
+
+
+def test_ps_083_fake_journal_rejects_a_non_advancing_quarantine() -> None:
+    plan = _plan()
+    journal = FakeJournal([])
+    stamped = replace(_transition(plan).exit, last_observed_at=NOW)
+    journal.journal_transition(
+        plan=plan, transition=PaperExitTransition(stamped), actions=(), recorded_at=NOW,
+    )
+    quarantined = replace(stamped, phase=PaperExitPhase.QUARANTINED)
+    with pytest.raises(PersistenceConflict, match="advance monotonically"):
+        journal.journal_transition(
+            plan=plan,
+            transition=PaperExitTransition(quarantined, discrepancy_codes=("X",)),
+            actions=(),
+            recorded_at=NOW,
+        )
+
+
+def test_ps_083_post_dispatch_discrepancy_on_journaled_exit_blocks_instead_of_failing() -> None:
+    """A cancel-identity mismatch after the stamped transition was journaled."""
+    plan = _plan()
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    previous = _stamped_first_reduction(plan)
+    journal.latest = previous
+    transition = _transition(plan)
+    transition = replace(transition, exit=replace(transition.exit, last_observed_at=NOW))
+    old_stop = _protective(quantity=5)
+    broker.canceled_orders[old_stop.broker_order_id] = old_stop
+    broker.cancel_confirmation_filled = Decimal(1)
+
+    result = workflow.apply(
+        plan=plan,
+        previous_exit=previous,
+        transition=transition,
+        broker_snapshot=_snapshot(protective_orders=(old_stop,)),
+        gates=OPEN_GATES,
+        now=NOW,
+    )
+
+    # Before PS-083 this re-quarantined the journaled exit with the same
+    # observation time; the journal (and now the fake) raised PersistenceConflict.
+    assert result.status is ExitApplicationStatus.BLOCKED
+    assert result.discrepancy_codes == (
+        "EXIT_CANCEL_IDENTITY_MISMATCH",
+        "EXIT_DISCREPANCY_NOT_RECORDED",
+    )
+    assert result.exit == transition.exit
+    assert journal.latest == transition.exit  # Only the original transition.
+    assert len([event for event in events if event.startswith("journal:")]) == 1
+    assert broker.submissions == []
