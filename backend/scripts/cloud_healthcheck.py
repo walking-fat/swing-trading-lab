@@ -89,7 +89,11 @@ BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
 PLANNER_DEGRADED_REASONS = {
     "PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION": "planner_champion_conflict",
     "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED": "planner_post_publication",
+    # Repeated or session-closing Shadow planning failure (research only).
+    "SHADOW_PLANNING_FAILED_CLOSED": "planner_shadow_planning",
 }
+# A first Shadow planning failure with a bounded retry pending: informational.
+PLANNER_INFORMATIONAL_REASONS = frozenset({"SHADOW_PLANNING_RETRY_PENDING"})
 
 # This host parser intentionally has no application-package dependency. These
 # tokens are a versioned wire contract, not strings copied from provider errors.
@@ -566,7 +570,8 @@ def _governor_shadow_failed(report: Mapping[str, Any] | None) -> bool:
 
 
 def _planner_core_reasons(reason_codes: list[str]) -> list[str]:
-    return [code for code in reason_codes if code not in PLANNER_DEGRADED_REASONS]
+    return [code for code in reason_codes if code not in PLANNER_DEGRADED_REASONS
+            and code not in PLANNER_INFORMATIONAL_REASONS]
 
 
 def _planner_degraded_checks(report: Mapping[str, Any] | None) -> list[str]:

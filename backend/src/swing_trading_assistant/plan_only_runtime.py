@@ -11,7 +11,7 @@ import logging
 import os
 import re
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -43,6 +43,8 @@ from swing_trading_assistant.plan_only_state import (
     CHAMPION_OUTPUT_LATER_CONFLICT,
     CHAMPION_OUTPUT_VERIFIED,
     POST_PUBLICATION_STEP_FAILED,
+    SHADOW_PLANNING_FAILED_CLOSED,
+    SHADOW_PLANNING_RETRY_PENDING,
     PlanOnlyRuntimeState,
 )
 from swing_trading_assistant.planning import PortfolioSnapshot
@@ -100,6 +102,23 @@ _PROGRESS_INTERVAL = timedelta(minutes=1)
 # most this many times per signal session; the session stays processed.
 _POST_PUBLICATION_RETRY_LIMIT = 4
 _PUBLISHED_CHAMPION_OUTPUT = frozenset({CHAMPION_OUTPUT_VERIFIED, CHAMPION_OUTPUT_LATER_CONFLICT})
+# Shadow planning for one signal session: at most this many attempts, and only
+# before the first activation session opens (the plans' entry window and an
+# unchanged cohort ledger); later sessions are never back-filled.
+_SHADOW_PLANNING_MAX_ATTEMPTS = 3
+
+
+@dataclass(slots=True)
+class _ShadowSessionState:
+    """Process-local Shadow planning progress for one release and signal session."""
+
+    key: tuple[str, str, str, date]
+    inputs: Mapping[str, Any]
+    deadline: datetime
+    champion_conflict: bool
+    attempts: int = 0
+    outcome: str = "PENDING"  # PENDING | COMPLETE | FAILED_CLOSED
+    reasons: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True, slots=True)
@@ -133,6 +152,7 @@ class ProcessLocalPlanOnlyCadence:
         self._degraded_reasons: tuple[str, ...] = ()
         self._post_publication_key: tuple[str, str, str, date] | None = None
         self._post_publication_retries = 0
+        self._shadow_session: _ShadowSessionState | None = None
 
     def restore(self, state: PlanOnlyRuntimeState | None, *, release: StrategyRelease) -> None:
         if state is None:
@@ -178,6 +198,17 @@ class ProcessLocalPlanOnlyCadence:
                 return False
             self._post_publication_retries += 1
             return True
+
+    def shadow_session(
+        self, key: tuple[str, str, str, date],
+    ) -> _ShadowSessionState | None:
+        with self._lock:
+            state = self._shadow_session
+            return state if state is not None and state.key == key else None
+
+    def start_shadow_session(self, state: _ShadowSessionState) -> None:
+        with self._lock:
+            self._shadow_session = state
 
     def degraded_reasons(self, *, release: StrategyRelease) -> tuple[str, ...]:
         with self._lock:
@@ -567,13 +598,19 @@ class ChampionPlanOnlyRunner:
                 champion_conflict = CHAMPION_CONFLICT_AFTER_PUBLICATION in (
                     self._cadence.degraded_reasons(release=release)
                 )
+                # Bounded Shadow-only retry for this session; never Champion.
+                shadow_code, shadow_pending = self._plan_shadow(
+                    release=release, signal_session=signal_session, now=now,
+                    inputs=None, source=None, champion_conflict=champion_conflict,
+                )
                 degraded = _degraded_codes(
                     champion_conflict=champion_conflict, post_step_failed=post_step_failed,
+                    shadow_code=shadow_code,
                 )
                 self._record_processed(
                     repository, release=release, signal_session=signal_session, now=now,
                     coverage_complete=coverage_complete, degraded=degraded,
-                    retry_post_publication=post_step_failed,
+                    retry_post_publication=post_step_failed or shadow_pending,
                 )
                 self._collect_event_context(signal_session, release)
                 self._run_history_backfill(alpaca, None, now)
@@ -590,6 +627,7 @@ class ChampionPlanOnlyRunner:
                 if core_processed and not unresolved_failure:
                     degraded = _degraded_codes(
                         champion_conflict=False, post_step_failed=post_step_failed,
+                        shadow_code=None,
                     )
                     self._record_processed(
                         repository, release=release, signal_session=signal_session, now=now,
@@ -786,55 +824,45 @@ class ChampionPlanOnlyRunner:
             self._collect_event_context(signal_session, release)
             # Research replay requires a full population. A smaller independently
             # complete operational selection is usable, not a planner failure.
+            shadow_code = None
+            shadow_pending = False
             if self._shadow_coordinator is not None and len(target_symbols) == (
                 PAPER_RESEARCH_UNIVERSE_SIZE
             ) and (
                 not self._settings.universe_discovery_enabled
                 or universe.nomination_coverage_complete
             ):
-                # Shadow is research-only. Its failure fails closed for the Shadow
-                # program (the missing session run keeps its assessment visibly
-                # incomplete) and must never turn completed Champion output into
-                # an unresolved planner failure: that forces a full recompute,
-                # which conflicts with the immutable evaluations once the
-                # provider revises bars, and wedges the planner for the session.
-                try:
-                    if universe_release_hash is None:
-                        raise RuntimeError(
-                            "Shadow planning requires the complete dynamic universe release."
-                        )
-                    shadow = self._shadow_coordinator.run(
-                        source=source,
-                        base_release=release,
-                        symbols=target_symbols,
-                        universe_version=universe_version,
-                        universe_buckets=target_buckets,
-                        universe_release_hash=universe_release_hash,
-                        history_sessions=history,
-                        activation_sessions=activation,
-                        now=now,
-                    )
-                    if getattr(shadow, "status", None) == "FAILED_CLOSED":
-                        raise RuntimeError("Shadow close planning failed closed.")
-                except Exception as error:
-                    _LOGGER.error(
-                        "SHADOW_PLANNING_FAILED_CLOSED signal_session=%s error=%s; "
-                        "Champion planning unchanged.",
-                        signal_session.isoformat(), type(error).__name__,
-                    )
+                # Shadow is research-only: its failure fails closed for the Shadow
+                # session and never turns completed Champion output into a planner
+                # failure. A cycle that just computed Champion shares that exact
+                # provider cut; any other cycle rebuilds the published cut.
+                shadow_code, shadow_pending = self._plan_shadow(
+                    release=release, signal_session=signal_session, now=now,
+                    inputs={
+                        "symbols": target_symbols,
+                        "universe_version": universe_version,
+                        "universe_buckets": target_buckets,
+                        "universe_release_hash": universe_release_hash,
+                        "history_sessions": history,
+                        "activation_sessions": activation,
+                    },
+                    source=source if unprocessed_symbols else None,
+                    champion_conflict=champion_conflict,
+                )
             coverage_complete = (
                 universe.nomination_coverage_complete
                 if self._settings.universe_discovery_enabled else True
             )
             degraded = _degraded_codes(
                 champion_conflict=champion_conflict, post_step_failed=post_step_failed,
+                shadow_code=shadow_code,
             )
             # A failed state write raises into the FAILURE path below; the next
             # cycle then finds the verified output and still does not recompute.
             self._record_processed(
                 repository, release=release, signal_session=signal_session, now=now,
                 coverage_complete=coverage_complete, degraded=degraded,
-                retry_post_publication=post_step_failed,
+                retry_post_publication=post_step_failed or shadow_pending,
             )
             self._run_history_backfill(alpaca, massive, now)
             return PlanOnlyCycleResult(
@@ -869,6 +897,91 @@ class ChampionPlanOnlyRunner:
                     finally:
                         if self._event_context is not None:
                             self._event_context.close()
+
+    def _plan_shadow(
+        self, *, release: StrategyRelease, signal_session: date, now: datetime,
+        inputs: Mapping[str, Any] | None, source: DailyBarsSource | None,
+        champion_conflict: bool,
+    ) -> tuple[str | None, bool]:
+        """Run or retry Shadow planning once; return (reason code, retry pending).
+
+        Bounded (``_SHADOW_PLANNING_MAX_ATTEMPTS``, and only before the first
+        activation session opens), idempotent (a completed pair is re-validated,
+        never duplicated) and never re-runs Champion. ``source`` is the provider
+        cut Champion used in this same cycle; otherwise the coordinator rebuilds
+        the published cut from durable rows. If the session's inputs were revised
+        after publication, or that cut cannot be rebuilt exactly, Shadow closes
+        for the session instead of planning on different data.
+        """
+        from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
+
+        coordinator = self._shadow_coordinator
+        if coordinator is None:
+            return None, False
+        key = (release.strategy_id, release.version, release.parameter_hash, signal_session)
+        state = self._cadence.shadow_session(key)
+        if state is None:
+            if inputs is None:
+                return None, False
+            state = _ShadowSessionState(
+                key=key, inputs=dict(inputs),
+                deadline=inputs["activation_sessions"][0].open_at,
+                champion_conflict=champion_conflict,
+            )
+            self._cadence.start_shadow_session(state)
+        if state.outcome == "COMPLETE":
+            return None, False
+        if state.outcome == "FAILED_CLOSED":
+            return SHADOW_PLANNING_FAILED_CLOSED, False
+
+        def close(reason: str) -> tuple[str, bool]:
+            state.outcome = "FAILED_CLOSED"
+            state.reasons.append(reason)
+            _LOGGER.error(
+                "SHADOW_PLANNING_FAILED_CLOSED signal_session=%s attempts=%d reason=%s; "
+                "Shadow session closed, Champion planning unchanged.",
+                signal_session.isoformat(), state.attempts, reason,
+            )
+            return SHADOW_PLANNING_FAILED_CLOSED, False
+
+        if source is None and (state.champion_conflict or champion_conflict):
+            return close("CHAMPION_INPUTS_REVISED_SINCE_CUT")
+        if state.inputs["universe_release_hash"] is None:
+            return close("UNIVERSE_RELEASE_MISSING")
+        if state.attempts >= _SHADOW_PLANNING_MAX_ATTEMPTS:
+            return close("RETRY_LIMIT")
+        if now >= state.deadline:
+            return close("ACTIVATION_SESSION_OPEN")
+        state.attempts += 1
+        try:
+            if source is not None:
+                result = coordinator.run(source=source, base_release=release,
+                                         now=now, **state.inputs)
+            else:
+                rebuild = getattr(coordinator, "run_from_published_cut", None)
+                if rebuild is None:
+                    return close("PUBLISHED_CUT_UNSUPPORTED")
+                result = rebuild(base_release=release, now=now, **state.inputs)
+            if getattr(result, "status", None) == "FAILED_CLOSED":
+                raise RuntimeError("Shadow close planning failed closed.")
+        except ShadowEvidenceError:
+            return close("PUBLISHED_CUT_UNAVAILABLE")
+        except Exception as error:
+            state.reasons.append(type(error).__name__)
+            _LOGGER.error(
+                "SHADOW_PLANNING_FAILED_CLOSED signal_session=%s attempt=%d/%d error=%s; "
+                "Champion planning unchanged.",
+                signal_session.isoformat(), state.attempts, _SHADOW_PLANNING_MAX_ATTEMPTS,
+                type(error).__name__,
+            )
+            if state.attempts >= _SHADOW_PLANNING_MAX_ATTEMPTS:
+                return close("RETRY_LIMIT")
+            return (
+                SHADOW_PLANNING_RETRY_PENDING if state.attempts == 1
+                else SHADOW_PLANNING_FAILED_CLOSED
+            ), True
+        state.outcome = "COMPLETE"
+        return None, False
 
     def _record_processed(
         self, repository: PlanOnlyRepository, *, release: StrategyRelease,
@@ -1086,10 +1199,13 @@ def _champion_output_status(
     return status if isinstance(status, str) else None
 
 
-def _degraded_codes(*, champion_conflict: bool, post_step_failed: bool) -> tuple[str, ...]:
+def _degraded_codes(
+    *, champion_conflict: bool, post_step_failed: bool, shadow_code: str | None,
+) -> tuple[str, ...]:
     return tuple(code for code, present in (
         (CHAMPION_CONFLICT_AFTER_PUBLICATION, champion_conflict),
         (POST_PUBLICATION_STEP_FAILED, post_step_failed),
+        (shadow_code or "", shadow_code is not None),
     ) if present)
 
 
@@ -1237,6 +1353,7 @@ def _postgres_shadow_close_coordinator(settings: Settings) -> ShadowCloseCoordin
     return PostgresShadowCloseCoordinator(
         repository=repository,
         sources=PostgresShadowSourceEvaluationReader(factory),
+        factory=factory,
     )
 
 

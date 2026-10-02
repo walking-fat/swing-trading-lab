@@ -1328,3 +1328,61 @@ def test_ps_072_program_frozen_after_signal_close_skips_pre_holdout_session() ->
     )
     with pytest.raises(_PlanningReached):
         ShadowClosePlanner(_HoldoutPlanningRepository(first_session)).run(inputs)
+
+
+def test_ps_075_catch_up_planning_rebuilds_the_cut_lazily_and_closes_it() -> None:
+    """A completed or pre-holdout session never opens the durable cut; any other
+    session reads bars only from it (no provider client exists on this path)."""
+    from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
+    from swing_trading_assistant.strategy.shadow_runtime import (
+        PostgresShadowCloseCoordinator,
+        PublishedChampionCutSource,
+    )
+
+    days = _champion_sessions()
+    program = replace(
+        _plan().program,
+        holdout_started_on=days[252].session_date,
+        holdout_planning_ends_on=days[252].session_date + timedelta(days=20),
+        frozen_at=days[251].close_at + timedelta(hours=4, minutes=17),
+    )
+    inputs = _close_plan_inputs(program)
+    opened: list[object] = []
+
+    class _Sources:
+        def read(self, **values: object) -> dict[str, ShadowSourceEvaluation]:
+            return dict(inputs.source_evaluations)
+
+    def factory() -> object:
+        opened.append(object())
+        raise AssertionError("A pre-holdout session must not open the published cut.")
+
+    coordinator = PostgresShadowCloseCoordinator(
+        repository=_HoldoutPlanningRepository(program),  # type: ignore[arg-type]
+        sources=_Sources(),  # type: ignore[arg-type]
+        factory=factory,  # type: ignore[arg-type]
+    )
+    values = {
+        "base_release": inputs.base_release, "symbols": inputs.symbols,
+        "universe_version": inputs.universe_version,
+        "universe_buckets": inputs.universe_buckets,
+        "universe_release_hash": inputs.universe_release_hash,
+        "history_sessions": inputs.history_sessions,
+        "activation_sessions": inputs.activation_sessions, "now": inputs.now,
+    }
+    assert coordinator.run_from_published_cut(**values) == ShadowClosePlanResult(status="IDLE")
+    assert opened == []
+    with pytest.raises(RuntimeError, match="session factory"):
+        PostgresShadowCloseCoordinator(
+            repository=_HoldoutPlanningRepository(program),  # type: ignore[arg-type]
+            sources=_Sources(),  # type: ignore[arg-type]
+        ).run_from_published_cut(**values)
+    cut = PublishedChampionCutSource(
+        factory=factory,  # type: ignore[arg-type]
+        release=inputs.base_release, symbols=inputs.symbols,
+        history_sessions=inputs.history_sessions,
+    )
+    with pytest.raises(ShadowEvidenceError, match="outside"):
+        cut.daily_bars_response("XYZ", days[0].session_date, days[250].session_date)
+    assert opened == []
+    cut.close()

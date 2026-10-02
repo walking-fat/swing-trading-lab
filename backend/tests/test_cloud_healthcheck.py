@@ -116,6 +116,7 @@ def test_planner_degraded_completion_is_distinct_from_full_and_failure(monkeypat
 @pytest.mark.parametrize("code, check", [
     ("PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION", "planner_champion_conflict"),
     ("PLAN_ONLY_POST_PUBLICATION_STEP_FAILED", "planner_post_publication"),
+    ("SHADOW_PLANNING_FAILED_CLOSED", "planner_shadow_planning"),  # PS-075
 ])
 def test_ps_073_post_publication_degradation_is_a_warning_not_a_failed_cycle(
     monkeypatch, code, check,
@@ -157,6 +158,16 @@ def test_ps_073_post_publication_degradation_is_a_warning_not_a_failed_cycle(
     assert health["checks"]["planner_cycle_healthy"] is True
     assert health["checks"]["planner_heartbeat"] is True
     assert all(item["severity"] == "degraded" for item in health["conditions"])
+
+
+def test_ps_075_first_shadow_planning_failure_with_retry_pending_is_not_a_warning():
+    for status, reasons in (
+        ("PLAN_ONLY_COMPLETE", ["SHADOW_PLANNING_RETRY_PENDING"]),
+        ("IDLE", ["SIGNAL_SESSION_ALREADY_PROCESSED", "SHADOW_PLANNING_RETRY_PENDING"]),
+    ):
+        report = _planner_report(status=status, reasons=reasons)
+        assert _runtime_report_healthy("planner", report)
+        assert cloud_healthcheck._planner_degraded_checks(report) == []
 
 
 def test_ps_074_governor_shadow_failure_is_degraded_and_heartbeat_stays_alive(monkeypatch):
