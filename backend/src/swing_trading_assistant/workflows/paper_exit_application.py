@@ -8,6 +8,7 @@ replacement protection or regular-session market sell is submitted.
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -47,6 +48,12 @@ from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
 
 _BROKER_FACT_MAX_AGE = timedelta(seconds=5)
+# After a protective stop's cancel is confirmed, the replacement leg needs one
+# more complete broker read. A read right after the cancel can be transiently
+# unusable; re-read (read-only, no order call repeated) a few times in the same
+# cycle instead of leaving the position without a broker stop until next cycle.
+_POST_CANCEL_REFRESH_ATTEMPTS = 4
+_POST_CANCEL_REFRESH_PAUSE_SECONDS = 0.5
 
 
 # A discrepancy that could not be journaled as a quarantine this cycle.
@@ -257,9 +264,11 @@ class PaperExitApplicationWorkflow:
         broker: PaperExitBroker,
         clock: Callable[[], datetime] | None = None,
         action_refresher: PaperExitActionRefresher | None = None,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
         self._journal = journal
         self._broker = broker
+        self._sleep = sleep or time.sleep
         self._clock = clock or (lambda: datetime.now(UTC))
         self._action_refresher = action_refresher
 
@@ -517,6 +526,7 @@ class PaperExitApplicationWorkflow:
         template = command.action_evidence
         assert template is not None
         calls = 0
+        protective_cancel_confirmed = False
         if any(item.compensation_required for item in dispatches):
             # Durable abandonment must not hide a sibling whose HTTP result is
             # still unknown. Resolve it before deriving replacement capacity.
@@ -548,22 +558,20 @@ class PaperExitApplicationWorkflow:
                 continue
             if self._action_refresher is None:
                 return self._blocked(transition.exit, "EXIT_ACTION_REFRESH_UNAVAILABLE", calls)
-            refreshed = self._action_refresher.refresh_action_facts(
-                plan=plan,
-                exit=transition.exit,
-                now=now,
+            usable = self._usable_action_facts(
+                plan,
+                transition,
+                now,
+                attempts=(
+                    _POST_CANCEL_REFRESH_ATTEMPTS
+                    if protective_cancel_confirmed
+                    and dispatch.action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
+                    else 1
+                ),
             )
-            if refreshed is None:
+            if usable is None:
                 return self._blocked(transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", calls)
-            snapshot, quote = refreshed
-            checked_at = self._clock()
-            if (
-                not snapshot.complete
-                or snapshot.symbol != plan.symbol
-                or not snapshot.regular_session_open
-                or not timedelta(0) <= checked_at - snapshot.observed_at <= _BROKER_FACT_MAX_AGE
-            ):
-                return self._blocked(transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", calls)
+            snapshot, quote, checked_at = usable
             evidence = replace(
                 template,
                 evaluated_at=checked_at,
@@ -674,7 +682,49 @@ class PaperExitApplicationWorkflow:
                 ):
                     return self._refresh_and_restore(plan, transition, dispatches, gates, calls)
                 return self._blocked(transition.exit, code, calls)
+            if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+                identity = action.cancel_identity
+                assert identity is not None
+                protective_cancel_confirmed = protective_cancel_confirmed or (
+                    identity.side is PaperOrderSide.SELL
+                )
         return PaperExitApplicationResult(transition.exit, ExitApplicationStatus.APPLIED, (), calls)
+
+    def _usable_action_facts(
+        self,
+        plan: PaperTradePlan,
+        transition: PaperExitTransition,
+        now: datetime,
+        *,
+        attempts: int,
+    ) -> tuple[PaperExitBrokerSnapshot, AlpacaExitSnapshot | None, datetime] | None:
+        """One complete, current broker read; bounded read-only re-reads if asked.
+
+        Every re-read applies the same completeness, session and age checks.
+        Nothing is sent to the broker here; an order is never retried.
+        """
+        assert self._action_refresher is not None
+        for attempt in range(attempts):
+            if attempt:
+                self._sleep(_POST_CANCEL_REFRESH_PAUSE_SECONDS)
+                now = self._clock()
+            refreshed = self._action_refresher.refresh_action_facts(
+                plan=plan,
+                exit=transition.exit,
+                now=now,
+            )
+            if refreshed is None:
+                continue
+            snapshot, quote = refreshed
+            checked_at = self._clock()
+            if (
+                snapshot.complete
+                and snapshot.symbol == plan.symbol
+                and snapshot.regular_session_open
+                and timedelta(0) <= checked_at - snapshot.observed_at <= _BROKER_FACT_MAX_AGE
+            ):
+                return snapshot, quote, checked_at
+        return None
 
     def _refresh_and_restore(
         self,

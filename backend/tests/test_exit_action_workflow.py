@@ -445,3 +445,65 @@ def test_reduction_residual_stop_is_preserved_and_only_uncovered_shares_restored
     assert [r.quantity for r in broker.submissions] == [3, 2, 1 if partial else 2]
     assert result.exit.first_reduction_filled_quantity == (1 if partial else 0)
     assert len(broker.cancel_calls) == 1
+
+
+def _flaky_after_cancel(refresher, broker, failures):
+    """The first `failures` refreshes after the confirmed cancel are unusable."""
+    refresh = refresher.refresh_action_facts
+    state = {"left": failures}
+
+    def flaky(**kwargs):
+        if broker.cancel_calls and state["left"]:
+            state["left"] -= 1
+            return None
+        return refresh(**kwargs)
+
+    refresher.refresh_action_facts = flaky
+
+
+@pytest.mark.parametrize("failures", [1, 3])
+def test_ps_082_runner_stop_replacement_rereads_in_the_same_cycle_after_cancel(failures):
+    """2026-10-02 13:33:28Z: the read after the NVDA stop cancel failed and the
+    new runner stop went in one cycle (41 s) later, leaving 15 shares without a
+    broker stop. Re-reads are read-only and happen in the same cycle."""
+    plan, transition, journal, broker, refresher, workflow = setup()
+    sleeps = []
+    workflow._sleep = sleeps.append
+    _flaky_after_cancel(refresher, broker, failures)
+
+    result = apply(plan, transition, workflow)
+
+    assert result.status is ExitApplicationStatus.APPLIED, result.discrepancy_codes
+    assert len(broker.cancel_calls) == 1  # The cancel is never repeated.
+    assert [(r.order_type, r.stop_price) for r in broker.submissions] == [
+        (PaperOrderType.STOP, Decimal("100"))
+    ]
+    assert len(sleeps) == failures
+
+
+def test_ps_082_replacement_reread_is_bounded_and_fails_closed():
+    plan, transition, journal, broker, refresher, workflow = setup()
+    sleeps = []
+    workflow._sleep = sleeps.append
+    _flaky_after_cancel(refresher, broker, 99)
+
+    result = apply(plan, transition, workflow)
+
+    assert result.status is ExitApplicationStatus.BLOCKED
+    assert result.discrepancy_codes == ("EXIT_PROTECTION_RECOVERY_CRITICAL",)
+    assert len(broker.cancel_calls) == 1
+    assert broker.submissions == []  # Nothing is sent on an unverified view.
+    assert len(sleeps) == 3
+
+
+def test_ps_082_no_reread_before_any_protective_cancel():
+    plan, transition, journal, broker, refresher, workflow = setup()
+    sleeps = []
+    workflow._sleep = sleeps.append
+    refresher.refresh_action_facts = lambda **kwargs: None
+
+    result = apply(plan, transition, workflow)
+
+    assert result.status is ExitApplicationStatus.BLOCKED
+    assert broker.cancel_calls == [] and broker.submissions == []
+    assert sleeps == []

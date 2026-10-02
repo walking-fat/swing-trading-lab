@@ -224,6 +224,7 @@ class PostgresPaperExitObservationSource:
         Quote failure never fabricates quote/trade evidence or broker freshness.
         """
         if not _local_identity_valid(plan, exit, now):
+            _refresh_rejected(plan.symbol, "IDENTITY_INVALID")
             return None
         started = self._clock()
         started_monotonic = monotonic()
@@ -234,19 +235,23 @@ class PostgresPaperExitObservationSource:
                           now - timedelta(days=45)), symbols=(plan.symbol,),
             )
             if len(orders) >= _ORDER_LIMIT:
+                _refresh_rejected(plan.symbol, "ORDER_LIMIT_REACHED")
                 return None
             ids = _current_plan_fill_order_ids(plan, exit, orders)
             if ids is None:
+                _refresh_rejected(plan.symbol, "BROKER_FACTS_INVALID")
                 return None
             fills = _complete_order_fill_history(self._broker, symbol=plan.symbol,
                                                 broker_order_ids=ids)
             if fills is None:
+                _refresh_rejected(plan.symbol, "FILL_HISTORY_INVALID")
                 return None
             positions = self._broker.list_positions()
             clock = self._broker.clock()
             received = self._clock()
             raw_clock = clock.get("timestamp")
             if not isinstance(raw_clock, str) or clock.get("is_open") is not True:
+                _refresh_rejected(plan.symbol, "CLOCK_INVALID")
                 return None
             clock_at = datetime.fromisoformat(raw_clock.replace("Z", "+00:00"))
             if (not all(_aware(t) for t in (started, received, clock_at))
@@ -254,9 +259,11 @@ class PostgresPaperExitObservationSource:
                     or not timedelta(0) <= received - started <= _MARKET_MAX_AGE
                     or not timedelta(0) <= received - clock_at <= _MARKET_MAX_AGE
                     or not 0 <= monotonic() - started_monotonic <= 5):
+                _refresh_rejected(plan.symbol, "ASSEMBLY_EXPIRED")
                 return None
             facts = _broker_facts(plan, exit, orders, fills, positions, received)
             if facts is None:
+                _refresh_rejected(plan.symbol, "BROKER_FACTS_INVALID")
                 return None
             snapshot = PaperExitBrokerSnapshot(
                 observed_at=received, complete=True, regular_session_open=True,
@@ -267,6 +274,7 @@ class PostgresPaperExitObservationSource:
                 recent_orders=facts.recent_orders, recent_fills=facts.recent_fills,
             )
         except (ArithmeticError, KeyError, RuntimeError, TypeError, ValueError):
+            _refresh_rejected(plan.symbol, "PROVIDER_ERROR")
             return None
         try:
             market = self._market_data.exit_snapshot(plan.symbol)
@@ -915,6 +923,13 @@ def _required_exit_without_market(
         plan.setup_key, plan.decision_hash, plan.symbol, exit.entry_client_order_id,
         detected_at, action,
     )
+
+
+def _refresh_rejected(symbol: str, reason: str) -> None:
+    """Name the failed check of a dispatch refresh (existing wire tokens only)."""
+    with diagnostics.collection(symbol):
+        diagnostics.stage("broker_validation")
+        diagnostics.reject(reason)
 
 
 def _current_plan_fill_order_ids(
