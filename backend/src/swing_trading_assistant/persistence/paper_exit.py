@@ -773,6 +773,17 @@ class PostgresPaperExitJournal:
                 key=f"paper-exit-outcome:{parsed_id}:{sequence}:{event_type}",
                 observed_at=recorded_at,
             )
+            if action.kind is ExitBrokerActionKind.CANCEL_ORDER and event_type in {
+                "LOOKUP_CONFIRMED_ORDER",
+                "LOOKUP_CONFIRMED_ABSENT",
+            }:
+                _append_confirmed_cancel_intent_facts(
+                    session,
+                    intent_id=cast(uuid.UUID, row["order_intent_id"]),
+                    dispatch_id=parsed_id,
+                    target=broker_order,
+                    observed_at=recorded_at,
+                )
 
     def record_broker_observation(
         self,
@@ -2770,6 +2781,84 @@ def _append_terminal_exit_intent_fact(
                 "intent_id": intent_id,
                 "version": version,
                 "state": state,
+                "event_hash": canonical_hash(
+                    {"intent_id": intent_id, "state": state, "data": data}
+                ),
+                "data": canonical_json(data),
+                "key": key,
+                "occurred_at": observed_at.astimezone(UTC),
+            },
+        )
+        current = state
+
+
+EXIT_CANCEL_CONFIRMED_REASON = "EXIT_CANCEL_CONFIRMED"
+
+
+def _append_confirmed_cancel_intent_facts(
+    session: Session,
+    *,
+    intent_id: uuid.UUID,
+    dispatch_id: uuid.UUID,
+    target: AlpacaPaperOrder | None,
+    observed_at: datetime,
+) -> None:
+    """Terminate a cancel action's own intent once the broker confirms the cancel.
+
+    A cancel intent owns no broker order: the canceled order's terminal fact is
+    appended to that order's intent. Before this, the cancel intent stayed at
+    SUBMITTING forever. Its lifecycle now ends ACKNOWLEDGED -> CANCELED (the
+    target is no longer working). Only a confirmed cancel ends it: the target
+    absent (404) or terminal unfilled/replaced. Appended, never rewritten.
+    """
+    if target is not None and classify_order_status(target.status) not in {
+        AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+        AlpacaOrderStatusClass.REPLACED,
+    }:
+        return
+    _lock(session, f"intent:{intent_id}")
+    current_row = (
+        session.execute(
+            text(
+                "SELECT state, event_version FROM order_intent_events "
+                "WHERE order_intent_id = :intent_id ORDER BY event_version DESC LIMIT 1"
+            ),
+            {"intent_id": intent_id},
+        )
+        .mappings()
+        .one()
+    )
+    current = str(current_row["state"])
+    version = int(current_row["event_version"])
+    if current not in {"SUBMITTING", "UNKNOWN", "ACKNOWLEDGED"}:
+        return
+    data = {
+        "dispatch_id": str(dispatch_id),
+        "target_broker_order_id": None if target is None else target.broker_order_id,
+        "target_broker_status": None if target is None else target.status,
+    }
+    path = ("CANCELED",) if current == "ACKNOWLEDGED" else ("ACKNOWLEDGED", "CANCELED")
+    for state in path:
+        validate_intent_transition(current, state)
+        version += 1
+        key = f"paper-exit-cancel-confirmed:{intent_id}:{state}"
+        session.execute(
+            text(
+                """
+                INSERT INTO order_intent_events
+                  (id, order_intent_id, event_version, state, reason_code,
+                   event_hash, event_data, idempotency_key, occurred_at)
+                VALUES (:id, :intent_id, :version, :state, :reason, :event_hash,
+                        CAST(:data AS jsonb), :key, :occurred_at)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                """
+            ),
+            {
+                "id": stable_id(key),
+                "intent_id": intent_id,
+                "version": version,
+                "state": state,
+                "reason": EXIT_CANCEL_CONFIRMED_REASON,
                 "event_hash": canonical_hash(
                     {"intent_id": intent_id, "state": state, "data": data}
                 ),
