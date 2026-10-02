@@ -1780,6 +1780,20 @@ class PostgresPaperPreflightAdapter:
         if not inputs.portfolio_commitment_complete:
             reasons.append("PORTFOLIO_COMMITMENT_INCOMPLETE")
         if not inputs.checkpoint_refresh_due:
+            # Throttled only for a gate-blocked candidate while the latest
+            # checkpoint is CLEAR and younger than the idle interval. This path
+            # reads no broker facts, so name the candidate gate; otherwise the
+            # worker would infer reconciliation/account failure from the unset
+            # fields. The preflight stays unsafe for entry either way.
+            if plan is not None and market_session_open:
+                for eligible, code in (
+                    (data_eligible, "DATA_INELIGIBLE"),
+                    (event_eligible, "EVENT_INELIGIBLE"),
+                    (research_eligible, "RESEARCH_INELIGIBLE"),
+                    (exposure_eligible, "EXPOSURE_INELIGIBLE"),
+                ):
+                    if not eligible:
+                        reasons.append(code)
             return PaperCyclePreflight(
                 candidate_plan=plan,
                 market_session_open=market_session_open,
