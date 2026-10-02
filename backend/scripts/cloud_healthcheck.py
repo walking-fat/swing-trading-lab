@@ -819,7 +819,8 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
 # regular session; PostgreSQL down; a quarantined intent/exit or exit
 # discrepancy (authority.md rule 6 safety incident); required exit data
 # unavailable > 15 min during the regular session; an exit discrepancy the exit
-# journal could not record > 15 min during the regular session (PS-086).
+# journal could not record > 15 min during the regular session (PS-086); worker
+# cycles failing closed repeatedly during the regular session (W-09a, 2026-09-30).
 # Everything else is ``degraded`` for the weekly digest, and stale market data is
 # not a health signal at all.
 # ---------------------------------------------------------------------------
@@ -839,6 +840,16 @@ API_UNREADY_SUSTAIN = timedelta(minutes=10)
 RUNTIME_FAILURE_SUSTAIN = timedelta(minutes=10)
 EXIT_DATA_UNAVAILABLE_SUSTAIN = timedelta(minutes=15)
 EXIT_DISCREPANCY_SUSTAIN = timedelta(minutes=15)
+# W-09a (2026-09-30): 42 WORKER_CYCLE_FAILED cycles in 72 min never paged because a
+# failed-closed cycle is only the degraded ``worker_execution`` warning. In session
+# the worker completes a cycle every ~44 s (30 s poll + ~14 s cycle), so a 10-minute
+# window holds about 13 cycles. The 09-30 failures were interleaved with healthy
+# cycles (candidate rotation): every 10-minute window from 13:51Z to 15:03Z held
+# 4-7 of them, in runs of at most 3 or 4. Either bound below would have paged by
+# ~14:00Z; three isolated failures in 10 minutes (one transient every ~3 min) do not.
+WORKER_CYCLE_FAILED_WINDOW = timedelta(minutes=10)
+WORKER_CYCLE_FAILED_PAGE_COUNT = 4
+WORKER_CYCLE_FAILED_CONSECUTIVE = 3
 
 UNPROTECTED_REASONS = frozenset({
     "UNPROTECTED_POSITION", "UNPROTECTED_FILLED_QUANTITY", "PROTECTIVE_ORDER_MISMATCH",
@@ -1014,6 +1025,44 @@ def _exit_data_unavailable(report: Mapping[str, Any]) -> bool:
     must count toward the page too, and must not reset the sustain window.
     """
     return bool(set(_string_codes(report.get("reason_codes"))) & EXIT_DATA_REASONS)
+
+
+def _worker_cycle_failed(report: Mapping[str, Any]) -> bool:
+    """A cycle the worker failed closed on an unhandled exception (WORKER_CYCLE_FAILED).
+
+    Such a cycle reports mode DISABLED, so it is neither a heartbeat nor a classified
+    cycle; it carries no exit, entry or reconciliation evidence at all.
+
+    Only the exact untyped shape ``run_worker_cycle``'s catch-all emits counts:
+    mode DISABLED, FAILED_CLOSED, no submission, reason codes exactly
+    ``[WORKER_CYCLE_FAILED]``. Every typed outcome stays with its own rule: a
+    claim-time portfolio block is ``BLOCKED [EXPOSURE_INELIGIBLE]`` (claimgate),
+    an unrecordable exit discrepancy is ``BLOCKED [... EXIT_DISCREPANCY_NOT_RECORDED]``
+    (PS-078/083/086), a deferred preflight is ``BLOCKED`` (PS-079), a refused stop
+    replace is ``BLOCKED`` (PS-087/088), and a PAPER-mode ``FAILED_CLOSED`` such as
+    ``ENTRY_PREFLIGHT_FAILED`` remains the degraded ``worker_execution`` warning.
+    """
+    return bool(
+        report.get("mode") == "DISABLED"
+        and report.get("status") == "FAILED_CLOSED"
+        and report.get("submission_attempted") is False
+        and report.get("reason_codes") == ["WORKER_CYCLE_FAILED"]
+    )
+
+
+def _worker_cycle_failed_counts(reports: Sequence[Mapping[str, Any]]) -> tuple[int, int]:
+    """(failed cycles in the window, failed cycles in a row ending at the newest report).
+
+    Any other report (healthy, blocked, malformed) ends the trailing run; the
+    window count ignores ordering so interleaved failures still add up.
+    """
+    recent = sum(1 for value in reports if _worker_cycle_failed(value))
+    consecutive = 0
+    for value in reversed(reports):
+        if not _worker_cycle_failed(value):
+            break
+        consecutive += 1
+    return recent, consecutive
 
 
 # A cycle whose exit-data loss cannot be fully attributed to named symbols
@@ -1206,6 +1255,25 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
         ))
     if report.get("notifier_auth_failed") is True:
         conditions.append(condition("auth_failure:smtp", SEVERITY_CRITICAL))
+    failed_recent = report.get("worker_cycle_failed_recent")
+    failed_consecutive = report.get("worker_cycle_failed_consecutive")
+    if (
+        type(failed_recent) is int and failed_recent >= WORKER_CYCLE_FAILED_PAGE_COUNT
+    ) or (
+        type(failed_consecutive) is int
+        and failed_consecutive >= WORKER_CYCLE_FAILED_CONSECUTIVE
+    ):
+        # W-09a: a worker that keeps failing closed is not executing entries or
+        # exits; in session that is critical, outside the session it only degrades.
+        conditions.append(condition(
+            "worker_cycle_failed" if session_open else "worker_cycle_failed_closed",
+            SEVERITY_CRITICAL if session_open else SEVERITY_DEGRADED,
+            detail=(
+                f"{failed_recent} WORKER_CYCLE_FAILED cycles in "
+                f"{int(WORKER_CYCLE_FAILED_WINDOW.total_seconds() // 60)} min, "
+                f"{failed_consecutive} in a row"
+            ),
+        ))
     if signals["other_failure"] or (
         checks.get("worker_execution_health") is False and not failures
         and checks.get("worker_heartbeat") is not False
@@ -1276,6 +1344,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     stale: dict[str, Any] | None = None
     session_open: bool | None = None
     worker_exit_data_symbols: list[str] = []
+    worker_cycle_failed_recent = 0
+    worker_cycle_failed_consecutive = 0
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -1310,6 +1380,13 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
             checks["worker_execution_health"] = checks["worker_heartbeat"] and not failures
             worker_failure_count = len(failures)
             worker_failures = [_worker_failure_summary(value) for value in failures[-8:]]
+            # W-09a: repeated WORKER_CYCLE_FAILED cycles over a longer window than
+            # the 2-minute classification overlap, so interleaved failures add up.
+            worker_cycle_failed_recent, worker_cycle_failed_consecutive = (
+                _worker_cycle_failed_counts(_recent_reports(
+                    CONTAINERS[role], since=(at - WORKER_CYCLE_FAILED_WINDOW).isoformat(),
+                ))
+            )
             latest_classified = _latest_classified_report(reports)
             if latest_classified is not None and _exit_data_unavailable(latest_classified):
                 worker_exit_data_symbols = _exit_data_unavailable_sustained(
@@ -1363,6 +1440,9 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "session_open": session_open,
         "worker_exit_data_unavailable": bool(worker_exit_data_symbols),
         "worker_exit_data_symbols": worker_exit_data_symbols,
+        "worker_cycle_failed_recent": worker_cycle_failed_recent,
+        "worker_cycle_failed_consecutive": worker_cycle_failed_consecutive,
+        "worker_cycle_failed_window_seconds": int(WORKER_CYCLE_FAILED_WINDOW.total_seconds()),
         "stale_data": stale,
         # Kept for the per-role deploy tooling's acceptance check.
         "worker_execution_status": (

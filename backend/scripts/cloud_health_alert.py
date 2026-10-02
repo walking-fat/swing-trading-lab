@@ -100,6 +100,7 @@ ROOT_CAUSE_TEXT = {
     "exit_discrepancy_not_recorded": (
         "exit discrepancy not recordable in the exit journal for more than 15 minutes in session"
     ),
+    "worker_cycle_failed": "worker cycles failing closed repeatedly in session (W-09a)",
     "healthcheck_runtime": "host health check itself failing for more than 10 minutes",
 }
 

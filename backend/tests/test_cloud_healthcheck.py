@@ -1,8 +1,8 @@
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from scripts import cloud_healthcheck
+from scripts import cloud_health_alert, cloud_healthcheck
 from scripts.cloud_healthcheck import (
     _gates_match,
     _runtime_report_healthy,
@@ -583,7 +583,11 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
     assert result["checks"]["worker_heartbeat"] is True
     assert result["failed"] == ["worker_execution_health"]
     assert result["status"] == "degraded"
-    assert sum(args[:2] == ("docker", "logs") and args[-1] == worker for args in calls) == 1
+    # One 2-minute classification read, then the W-09a 10-minute failure-count read.
+    assert [args[3] for args in calls if args[:2] == ("docker", "logs")
+            and args[-1] == worker] == [
+        "2042-01-02T02:58:00+00:00", "2042-01-02T02:50:00+00:00",
+    ]
     # Recovery is possible only after the failed cycle leaves the overlap window.
     reports[:] = [healthy, healthy]
     assert cloud_healthcheck.collect_health(now=at)["status"] == "healthy"
@@ -1109,7 +1113,11 @@ def test_failed_closed_cycles_cannot_extend_or_stand_in_for_a_run(monkeypatch):
               _stale_cycle("ANET"), failed, _stale_cycle("PANW")]
     report = _sustain_run(monkeypatch, [_stale_cycle("TMO"), failed], during)
     assert report["worker_exit_data_unavailable"] is False
-    assert report["status"] != "unhealthy"
+    keys = {c["key"] for c in report["conditions"]}
+    assert "exit_data_unavailable" not in keys
+    # The same pattern (four WORKER_CYCLE_FAILED cycles in the window) now pages
+    # through the W-09a rule instead, naming the failed cycles rather than exit data.
+    assert "worker_cycle_failed" in keys
 
 
 def test_unattributed_exit_data_loss_counts_for_every_held_symbol(monkeypatch):
@@ -1253,3 +1261,201 @@ def test_malformed_symbol_evidence_never_crashes_or_attributes(bad):
              "degraded_exit_symbols": [bad],
              "exit_application_statuses": [["DATA_LIMITED"], "DATA_LIMITED"]}
     assert cloud_healthcheck._exit_data_missing_symbols(cycle) == {"*"}
+
+
+# ---------------------------------------------------------------------------
+# W-09a / PS-089 (2026-09-30): repeated WORKER_CYCLE_FAILED cycles page in session.
+# ---------------------------------------------------------------------------
+
+_FAILED_CYCLE = {"mode": "DISABLED", "status": "FAILED_CLOSED", "submission_attempted": False,
+                 "reason_codes": ["WORKER_CYCLE_FAILED"]}
+_HEALTHY_CYCLE = {"mode": "PAPER", "status": "IDLE", "submission_attempted": False,
+                  "reason_codes": ["NO_TRIGGERED_PLAN"]}
+
+
+def test_w09a_failed_cycle_detection_requires_the_exact_fail_closed_shape():
+    assert cloud_healthcheck._worker_cycle_failed(_FAILED_CYCLE)
+    assert not cloud_healthcheck._worker_cycle_failed(_HEALTHY_CYCLE)
+    assert not cloud_healthcheck._worker_cycle_failed(
+        {**_FAILED_CYCLE, "status": "BLOCKED"})
+    assert not cloud_healthcheck._worker_cycle_failed(
+        {**_FAILED_CYCLE, "reason_codes": ["ENTRY_PREFLIGHT_FAILED"]})
+    assert not cloud_healthcheck._worker_cycle_failed(
+        {**_FAILED_CYCLE, "submission_attempted": "no"})
+    assert not cloud_healthcheck._worker_cycle_failed(
+        {**_FAILED_CYCLE, "submission_attempted": True})
+    assert not cloud_healthcheck._worker_cycle_failed({**_FAILED_CYCLE, "mode": "PAPER"})
+    assert not cloud_healthcheck._worker_cycle_failed(
+        {**_FAILED_CYCLE, "reason_codes": ["WORKER_CYCLE_FAILED", "EXPOSURE_INELIGIBLE"]})
+    assert not cloud_healthcheck._worker_cycle_failed(
+        {**_FAILED_CYCLE, "reason_codes": "WORKER_CYCLE_FAILED"})
+    assert not cloud_healthcheck._worker_cycle_failed({"malformed": True})
+
+
+# Typed outcomes main reports since claimgate and PS-078..088: none is the untyped
+# catch-all, so a stream of them never pages through the W-09a rule.
+_W09A_BENIGN_CYCLES = [
+    {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+     "reason_codes": ["EXPOSURE_INELIGIBLE"]},
+    {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+     "reason_codes": ["UNPROTECTED_POSITION", "EXIT_DISCREPANCY_NOT_RECORDED"]},
+    {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+     "reason_codes": ["EXISTING_EXIT_QUARANTINED", "EXIT_DISCREPANCY_NOT_RECORDED",
+                      "EXIT_DISCREPANCY_AUDIT_FAILED"]},
+    {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+     "reason_codes": ["EXISTING_EXIT_ACTION_CHAIN_ADVANCED",
+                      "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"]},
+    {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+     "reason_codes": ["EXIT_REPLACE_NOT_APPLIED_PRIOR_STOP_KEPT"]},
+    {"mode": "PAPER", "status": "PAPER_CYCLE_COMPLETE", "submission_attempted": False,
+     "reason_codes": ["EXIT_REPLACE_REFUSED_1_OF_2"]},
+    {"mode": "PAPER", "status": "FAILED_CLOSED", "submission_attempted": False,
+     "reason_codes": ["ENTRY_PREFLIGHT_FAILED"]},
+    {"mode": "PLAN_ONLY", "status": "FAILED_CLOSED", "submission_attempted": False,
+     "reason_codes": ["PLAN_ONLY_UNRESOLVED_FAILURE"]},
+]
+
+
+@pytest.mark.parametrize("cycle", _W09A_BENIGN_CYCLES)
+def test_w09a_typed_outcomes_never_count_as_failed_cycles(cycle):
+    assert not cloud_healthcheck._worker_cycle_failed(cycle)
+    assert cloud_healthcheck._worker_cycle_failed_counts([cycle] * 13) == (0, 0)
+    # A typed outcome also ends a trailing run of genuine failures.
+    assert cloud_healthcheck._worker_cycle_failed_counts(
+        [_FAILED_CYCLE, _FAILED_CYCLE, cycle]) == (2, 0)
+
+
+def test_w09a_counts_interleaved_failures_and_the_trailing_run():
+    f, h = _FAILED_CYCLE, _HEALTHY_CYCLE
+    assert cloud_healthcheck._worker_cycle_failed_counts([]) == (0, 0)
+    assert cloud_healthcheck._worker_cycle_failed_counts([h, f, h, f, f]) == (3, 2)
+    # A malformed line ends the trailing run but never counts as a failure.
+    assert cloud_healthcheck._worker_cycle_failed_counts([f, f, {"x": 1}, f]) == (3, 1)
+    assert cloud_healthcheck._worker_cycle_failed_counts([f, f, f, h]) == (3, 0)
+
+
+@pytest.mark.parametrize("recent,consecutive,pages", [
+    (0, 0, False), (1, 1, False), (3, 2, False),
+    (cloud_healthcheck.WORKER_CYCLE_FAILED_PAGE_COUNT, 1, True),
+    (3, cloud_healthcheck.WORKER_CYCLE_FAILED_CONSECUTIVE, True),
+    (12, 12, True),
+])
+def test_w09a_repeated_failed_cycles_page_in_session_only(recent, consecutive, pages):
+    in_session = _classify({
+        "worker_cycle_failed_recent": recent, "worker_cycle_failed_consecutive": consecutive,
+        "session_open": True,
+    }, _IN_SESSION)
+    closed = _classify({
+        "worker_cycle_failed_recent": recent, "worker_cycle_failed_consecutive": consecutive,
+        "session_open": False,
+    }, _CLOSED)
+    assert ("worker_cycle_failed" in in_session) is pages
+    assert ("worker_cycle_failed_closed" in closed) is pages
+    if pages:
+        assert in_session["worker_cycle_failed"]["severity"] == "critical"
+        assert in_session["worker_cycle_failed"]["sustain_seconds"] == 0
+        assert closed["worker_cycle_failed_closed"]["severity"] == "degraded"
+        assert f"{recent} WORKER_CYCLE_FAILED cycles in 10 min" in (
+            in_session["worker_cycle_failed"]["detail"])
+    # Malformed counts (journal replay of older rows, or a bad report) never page.
+    assert "worker_cycle_failed" not in _classify({
+        "worker_cycle_failed_recent": "12", "worker_cycle_failed_consecutive": None,
+        "session_open": True,
+    }, _IN_SESSION)
+
+
+def test_w09a_thresholds_are_justified_by_the_0930_cadence():
+    # ~44 s per in-session cycle: a 10-minute window holds about 13 cycles; the
+    # 09-30 failures were 4-7 per 10 minutes, in runs of at most 3 or 4.
+    assert timedelta(minutes=10) == cloud_healthcheck.WORKER_CYCLE_FAILED_WINDOW
+    assert cloud_healthcheck.WORKER_CYCLE_FAILED_PAGE_COUNT == 4
+    assert cloud_healthcheck.WORKER_CYCLE_FAILED_CONSECUTIVE == 3
+    assert (cloud_healthcheck.WORKER_CYCLE_FAILED_WINDOW
+            > cloud_healthcheck.WORKER_CLASSIFICATION_WINDOW)
+    assert "worker_cycle_failed" in cloud_health_alert.ROOT_CAUSE_TEXT
+
+
+def _collect_with_windows(monkeypatch, *, short, long, at):
+    """Route the 2-minute classification window and the 10-minute failure window."""
+    calls = []
+
+    def recent(name, *, since="2m", diagnostics=None, until=None):
+        calls.append(since)
+        if name != cloud_healthcheck.CONTAINERS["worker"]:
+            return (_IDLE_ROLE,)
+        floor = datetime.fromisoformat(since)
+        if at - floor >= cloud_healthcheck.WORKER_CYCLE_FAILED_WINDOW:
+            return tuple(long)
+        return tuple(short)
+
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", recent)
+    original = _runtime_report_healthy
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        original(role, value) if role == "worker" else True
+    ))
+    report = cloud_healthcheck.collect_health(now=at)
+    assert any(
+        datetime.fromisoformat(since) == at - cloud_healthcheck.WORKER_CYCLE_FAILED_WINDOW
+        for since in calls
+    )
+    return report
+
+
+def test_w09a_0930_pattern_pages_from_the_ten_minute_window(monkeypatch):
+    """13:51Z-14:01Z on 2026-09-30: 6 failed cycles interleaved with healthy ones."""
+    f, h = _FAILED_CYCLE, _HEALTHY_CYCLE
+    ten_minutes = [f, f, h, f, h, f, f, h, h, f, h, h, h]  # never 3 in a row
+    report = _collect_with_windows(monkeypatch, short=ten_minutes[-3:], long=ten_minutes,
+                                   at=_IN_SESSION)
+    assert report["worker_cycle_failed_recent"] == 6
+    assert report["worker_cycle_failed_consecutive"] == 0
+    assert report["worker_cycle_failed_window_seconds"] == 600
+    assert report["status"] == "unhealthy"
+    critical = {c["key"]: c for c in report["conditions"] if c["severity"] == "critical"}
+    assert critical["worker_cycle_failed"]["detail"] == (
+        "6 WORKER_CYCLE_FAILED cycles in 10 min, 0 in a row")
+    # The newest two-minute window happened to be healthy: the old rule saw nothing.
+    assert report["checks"]["worker_execution_health"] is True
+
+
+def test_w09a_single_or_sparse_failures_stay_a_warning(monkeypatch):
+    f, h = _FAILED_CYCLE, _HEALTHY_CYCLE
+    report = _collect_with_windows(monkeypatch, short=[h, f, h], long=[h, h, h, f, h, h, h, f, h],
+                                   at=_IN_SESSION)
+    assert report["worker_cycle_failed_recent"] == 2
+    assert report["status"] == "degraded"
+    assert report["warnings"] == ["worker_execution"]
+    assert "worker_cycle_failed" not in {c["key"] for c in report["conditions"]}
+
+
+def test_w09a_three_in_a_row_page_before_the_window_fills(monkeypatch):
+    f, h = _FAILED_CYCLE, _HEALTHY_CYCLE
+    report = _collect_with_windows(monkeypatch, short=[f, f, f], long=[h, h, h, f, f, f],
+                                   at=_IN_SESSION)
+    assert report["worker_cycle_failed_consecutive"] == 3
+    assert report["status"] == "unhealthy"
+    assert "worker_cycle_failed" in {c["key"] for c in report["conditions"]}
+    closed = _collect_with_windows(monkeypatch, short=[f, f, f], long=[h, h, h, f, f, f],
+                                   at=_CLOSED)
+    assert closed["status"] == "degraded"
+    assert "worker_cycle_failed_closed" in closed["warnings"]
+
+
+def test_w09a_the_0930_shape_under_claimgate_never_pages(monkeypatch):
+    """The same FTNT situation today: each claim attempt is BLOCKED [EXPOSURE_INELIGIBLE]."""
+    blocked = _W09A_BENIGN_CYCLES[0]
+    h = _HEALTHY_CYCLE
+    ten_minutes = [blocked, blocked, h, blocked, blocked, blocked, h, blocked,
+                   blocked, h, blocked, blocked, blocked]
+    report = _collect_with_windows(monkeypatch, short=ten_minutes[-3:], long=ten_minutes,
+                                   at=_IN_SESSION)
+    assert report["worker_cycle_failed_recent"] == 0
+    assert report["worker_cycle_failed_consecutive"] == 0
+    assert not {c["key"] for c in report["conditions"]} & {
+        "worker_cycle_failed", "worker_cycle_failed_closed"}
