@@ -83,6 +83,18 @@ HEALTHY_WORKER_STATUS_REASONS = {
 
 BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
 
+# Planner reason codes on a COMPLETE task whose Champion output is durable but a
+# post-publication part is degraded (wire contract with plan_only_state). Each
+# maps to its own degraded health check; none is critical and none is mailed.
+PLANNER_DEGRADED_REASONS = {
+    "PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION": "planner_champion_conflict",
+    "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED": "planner_post_publication",
+    # Repeated or session-closing Shadow planning failure (research only).
+    "SHADOW_PLANNING_FAILED_CLOSED": "planner_shadow_planning",
+}
+# A first Shadow planning failure with a bounded retry pending: informational.
+PLANNER_INFORMATIONAL_REASONS = frozenset({"SHADOW_PLANNING_RETRY_PENDING"})
+
 # This host parser intentionally has no application-package dependency. These
 # tokens are a versioned wire contract, not strings copied from provider errors.
 DIAGNOSTIC_STAGES = frozenset({
@@ -305,8 +317,13 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
         if isinstance(nested_trial, Mapping) and isinstance(
             nested_activation, Mapping
         ):
+            # A fail-closed Shadow step is its own degraded warning
+            # (governor_shadow); trials and activation still decide the cycle.
+            statuses = {"IDLE", "COMPLETE", "DEFERRED"} | (
+                {"FAILED_CLOSED"} if _governor_shadow_failed(report) else set()
+            )
             return bool(
-                report.get("status") in {"IDLE", "COMPLETE", "DEFERRED"}
+                report.get("status") in statuses
                 and nested_trial.get("status") in {"IDLE", "COMPLETE"}
                 and isinstance(nested_trial.get("trial_created"), bool)
                 and nested_activation.get("status")
@@ -337,6 +354,9 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
     if role == "planner":
         task = report.get("planner_task_status")
         coverage = report.get("planner_nomination_coverage_complete")
+        if task == "COMPLETE":
+            # Degraded post-publication parts are separate warnings, not a failed cycle.
+            reason_codes = _planner_core_reasons(reason_codes)
         if task is None and coverage is None:
             # Legacy retry IDLE does not distinguish a failed task from progress.
             return bool(
@@ -539,17 +559,49 @@ def _worker_capability(report: Mapping[str, Any], *, now: datetime) -> dict[str,
     return proof
 
 
+def _governor_shadow_failed(report: Mapping[str, Any] | None) -> bool:
+    """The governor kept cycling; only its research-only Shadow step failed closed."""
+    shadow = report.get("shadow") if report is not None else None
+    return bool(
+        isinstance(shadow, Mapping) and shadow.get("status") == "FAILED_CLOSED"
+        and isinstance(shadow.get("failure_reason"), str)
+        and shadow.get("nominated") is False and shadow.get("assessed") is False
+    )
+
+
+def _planner_core_reasons(reason_codes: list[str]) -> list[str]:
+    return [code for code in reason_codes if code not in PLANNER_DEGRADED_REASONS
+            and code not in PLANNER_INFORMATIONAL_REASONS]
+
+
+def _planner_degraded_checks(report: Mapping[str, Any] | None) -> list[str]:
+    """Degraded post-publication checks of a completed planner task, in wire order."""
+    if (
+        report is None or report.get("mode") != "PLAN_ONLY"
+        or report.get("planner_task_status") != "COMPLETE"
+        or report.get("status") not in {"PLAN_ONLY_COMPLETE", "IDLE"}
+    ):
+        return []
+    codes = report.get("reason_codes")
+    if not isinstance(codes, list):
+        return []
+    return [PLANNER_DEGRADED_REASONS[code] for code in codes
+            if isinstance(code, str) and code in PLANNER_DEGRADED_REASONS]
+
+
 def _planner_coverage_degraded(report: Mapping[str, Any] | None) -> bool:
     if report is None:
         return False
+    codes = report.get("reason_codes")
+    core = _planner_core_reasons(codes) if isinstance(codes, list) else codes
     return bool(
         report.get("mode") == "PLAN_ONLY"
         and report.get("submission_attempted") is False
         and report.get("planner_task_status") == "COMPLETE"
         and report.get("planner_nomination_coverage_complete") is False
         and ((report.get("status") == "PLAN_ONLY_COMPLETE"
-              and report.get("reason_codes") == ["PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE"])
-             or (report.get("status") == "IDLE" and report.get("reason_codes") == [
+              and core == ["PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE"])
+             or (report.get("status") == "IDLE" and core == [
                  "SIGNAL_SESSION_ALREADY_PROCESSED", "PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",
              ]))
     )
@@ -1097,6 +1149,15 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
             conditions.append(condition(f"cycle:{role}", SEVERITY_DEGRADED))
     if checks.get("planner_coverage") is False:
         conditions.append(condition("planner_coverage", SEVERITY_DEGRADED))
+    for key in dict.fromkeys(PLANNER_DEGRADED_REASONS.values()):
+        if checks.get(key) is False:
+            conditions.append(condition(key, SEVERITY_DEGRADED))
+    if checks.get("governor_shadow") is False:
+        reason = report.get("governor_shadow_failure_reason")
+        conditions.append(condition(
+            "governor_shadow", SEVERITY_DEGRADED,
+            detail=reason if isinstance(reason, str) else "",
+        ))
     unique: dict[str, dict[str, Any]] = {}
     for item in conditions:
         unique.setdefault(item["key"], item)
@@ -1143,6 +1204,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     worker_failures: list[dict[str, Any]] = []
     worker_failure_count = 0
     planner_coverage_status = "UNKNOWN"
+    governor_shadow_failure_reason: str | None = None
     notifier_auth_failed = False
     stale: dict[str, Any] | None = None
     session_open: bool | None = None
@@ -1202,7 +1264,17 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         checks[f"{role}_cycle_healthy"] = latest is None or _runtime_report_healthy(role, latest)
         if role == "notifier":
             notifier_auth_failed = _notifier_auth_failed(latest)
+        if role == "governor" and latest is not None and _governor_shadow_failed(latest):
+            checks["governor_shadow"] = False
+            shadow = latest["shadow"]
+            governor_shadow_failure_reason = (
+                shadow["failure_reason"]
+                if re.fullmatch(r"[A-Z0-9_]{1,64}", shadow["failure_reason"]) else "INVALID"
+            )
         if role == "planner":
+            if checks["planner_cycle_healthy"] or _planner_coverage_degraded(latest):
+                for key in _planner_degraded_checks(latest):
+                    checks[key] = False
             if _planner_coverage_degraded(latest):
                 checks["planner_cycle_healthy"] = True
                 checks["planner_coverage"] = False
@@ -1216,6 +1288,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "checks": checks,
         "failed": sorted(name for name, passed in checks.items() if not passed),
         "planner_coverage_status": planner_coverage_status,
+        "governor_shadow_failure_reason": governor_shadow_failure_reason,
         "execution_diagnostics": diagnostics,
         "worker_failure_reports": worker_failures,
         "worker_failure_report_count": worker_failure_count,

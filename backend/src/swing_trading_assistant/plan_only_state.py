@@ -4,6 +4,33 @@ from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Literal
 
+# Durable Champion output status for one signal session and population.
+# VERIFIED: complete, attributable, unquarantined output (the only completion).
+# PUBLISHED_WITH_LATER_INPUT_CONFLICT: the same complete output was published
+#   and verifiable before any EVALUATION_INPUT_CONFLICT_QUARANTINED audit was
+#   recorded for it (a later recompute met revised provider bars). The
+#   published rows and plans are unchanged and the audit stays visible; the
+#   planner reports this as degraded and never recomputes the session.
+# INCOMPLETE: anything else (missing, partial, corrupt or conflicted at publish).
+CHAMPION_OUTPUT_VERIFIED = "VERIFIED"
+CHAMPION_OUTPUT_LATER_CONFLICT = "PUBLISHED_WITH_LATER_INPUT_CONFLICT"
+CHAMPION_OUTPUT_INCOMPLETE = "INCOMPLETE"
+
+# Planner report reason codes for a COMPLETE task with a degraded, non-Champion
+# part. Health classifies them as degraded warnings (never critical, never mailed).
+CHAMPION_CONFLICT_AFTER_PUBLICATION = "PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION"
+POST_PUBLICATION_STEP_FAILED = "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED"
+# Shadow planning for the signal session failed once and a bounded retry is
+# pending (informational), or failed repeatedly / closed for the session (degraded).
+SHADOW_PLANNING_RETRY_PENDING = "SHADOW_PLANNING_RETRY_PENDING"
+SHADOW_PLANNING_FAILED_CLOSED = "SHADOW_PLANNING_FAILED_CLOSED"
+PLANNER_DEGRADED_REASON_CODES = (
+    CHAMPION_CONFLICT_AFTER_PUBLICATION,
+    POST_PUBLICATION_STEP_FAILED,
+    SHADOW_PLANNING_RETRY_PENDING,
+    SHADOW_PLANNING_FAILED_CLOSED,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class PlanOnlyRuntimeState:

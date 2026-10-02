@@ -23,7 +23,12 @@ from swing_trading_assistant.paper_universe import (
     build_paper_research_universe,
     paper_research_universe_snapshot,
 )
-from swing_trading_assistant.plan_only_state import PlanOnlyRuntimeState
+from swing_trading_assistant.plan_only_state import (
+    CHAMPION_OUTPUT_INCOMPLETE,
+    CHAMPION_OUTPUT_LATER_CONFLICT,
+    CHAMPION_OUTPUT_VERIFIED,
+    PlanOnlyRuntimeState,
+)
 from swing_trading_assistant.planning.champion import (
     PaperTradePlan,
     lifecycle_snapshot,
@@ -126,6 +131,58 @@ class PostgresChampionRepository:
             if updated is None:
                 raise ValueError("Planner task state cannot move backward in time.")
 
+    def _shadow_planning_entity(self, signal_session: date) -> uuid.UUID:
+        return _id(f"shadow-planning-session:{self._planner_release_key()}:{signal_session}")
+
+    def shadow_planning_progress(self, *, signal_session: date) -> tuple[int, str | None]:
+        """Durable Shadow planning attempts for this release and signal session.
+
+        Returns (attempts started, outcome) where outcome is COMPLETE, FAILED_CLOSED
+        or None. Reads only append-only audit rows (PS-075 retry bound).
+        """
+        with self._factory() as session:
+            rows = session.execute(text("""
+                SELECT action, count(*) AS events FROM audit_events
+                WHERE entity_type = 'planner_shadow_session' AND entity_id = :entity
+                GROUP BY action
+            """), {"entity": self._shadow_planning_entity(signal_session)}).mappings().all()
+        counts = {row["action"]: int(row["events"]) for row in rows}
+        outcome = (
+            "COMPLETE" if counts.get("SHADOW_PLANNING_SESSION_COMPLETED")
+            else "FAILED_CLOSED" if counts.get("SHADOW_PLANNING_SESSION_CLOSED")
+            else None
+        )
+        return counts.get("SHADOW_PLANNING_ATTEMPT_STARTED", 0), outcome
+
+    def record_shadow_planning_event(
+        self, *, signal_session: date, event: str, attempt: int, reason: str | None,
+        occurred_at: datetime,
+    ) -> None:
+        """Append one Shadow planning attempt, completion or close (never updated)."""
+        actions = {
+            "STARTED": "SHADOW_PLANNING_ATTEMPT_STARTED",
+            "COMPLETED": "SHADOW_PLANNING_SESSION_COMPLETED",
+            "CLOSED": "SHADOW_PLANNING_SESSION_CLOSED",
+        }
+        if event not in actions or attempt < 0 or occurred_at.tzinfo is None:
+            raise ValueError("Invalid Shadow planning event.")
+        entity = self._shadow_planning_entity(signal_session)
+        with self._factory.begin() as session:
+            _append_audit(
+                session, action=actions[event], entity_type="planner_shadow_session",
+                entity_id=entity,
+                idempotency_key=(
+                    f"shadow-planning:{entity}:{event}:{attempt if event == 'STARTED' else 0}"
+                ),
+                data={
+                    "strategy_id": self._release.strategy_id,
+                    "strategy_version": self._release.version,
+                    "signal_session": signal_session.isoformat(),
+                    "attempt": attempt, "reason": reason,
+                },
+                occurred_at=occurred_at,
+            )
+
     def persist_activation_calendar(
         self, *, sessions: tuple[MarketSession, MarketSession], recorded_at: datetime,
     ) -> None:
@@ -202,6 +259,21 @@ class PostgresChampionRepository:
         self, *, signal_session: date, symbols: tuple[str, ...]
     ) -> bool:
         """Require attributable, unquarantined output, not merely existing rows."""
+        return self.champion_output_status(
+            signal_session=signal_session, symbols=symbols,
+        ) == CHAMPION_OUTPUT_VERIFIED
+
+    def champion_output_status(
+        self, *, signal_session: date, symbols: tuple[str, ...]
+    ) -> str:
+        """Classify the durable Champion output of one population (plan_only_state).
+
+        A conflict audit counts as post-publication only when every one of them
+        is strictly later than the newest evaluation row of the population: the
+        whole population was then durable and verifiable before any recompute
+        met revised inputs. A partial crash whose recompute inserts missing rows
+        and conflicts in the same cycle never qualifies.
+        """
         expected = {symbol.strip().upper() for symbol in symbols}
         if not expected or any(not symbol for symbol in expected):
             raise ValueError("At least one non-empty symbol is required.")
@@ -232,10 +304,18 @@ class PostgresChampionRepository:
                     },
                 ).mappings().all()
             if {row["symbol"] for row in rows} != expected or len(rows) != len(expected):
-                return False
-            return all(_usable_planner_evaluation(
-                session, row=dict(row), signal_session=signal_session, release=self._release,
-            ) for row in rows)
+                return CHAMPION_OUTPUT_INCOMPLETE
+            published_at = max(row["created_at"] for row in rows)
+            later_conflict = False
+            for row in rows:
+                usable, later = _planner_evaluation_state(
+                    session, row=dict(row), signal_session=signal_session,
+                    release=self._release, published_at=published_at,
+                )
+                if not usable:
+                    return CHAMPION_OUTPUT_INCOMPLETE
+                later_conflict = later_conflict or later
+            return CHAMPION_OUTPUT_LATER_CONFLICT if later_conflict else CHAMPION_OUTPUT_VERIFIED
 
     def has_processed_discovery(self, *, signal_session: date, discovery_version: str) -> bool:
         if not discovery_version.strip():
@@ -2026,9 +2106,11 @@ def _verify_promoted_release(
         raise ValueError("Promoted Paper strategy authority does not match its release.")
 
 
-def _usable_planner_evaluation(
+def _planner_evaluation_state(
     session: Session, *, row: dict[str, Any], signal_session: date, release: StrategyRelease,
-) -> bool:
+    published_at: datetime,
+) -> tuple[bool, bool]:
+    """Return (usable as published, has an input conflict recorded after publication)."""
     from swing_trading_assistant.ingestion import BarIngestionError, normalize_massive_daily_bars
     from swing_trading_assistant.strategy.shadow_planning_replay import FrozenDailyBarsSource
     from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
@@ -2054,7 +2136,7 @@ def _usable_planner_evaluation(
             "strategy_id": release.strategy_id, "strategy_version": release.version,
         }) != row["input_hash"]
     ):
-        return False
+        return False, False
     calendar = tuple(reversed(tuple(
         MarketSession(**dict(item)) for item in session.execute(text("""
             SELECT session_date, open_at, close_at, source, calendar_version
@@ -2063,22 +2145,28 @@ def _usable_planner_evaluation(
         """), {"signal": signal_session}).mappings()
     )))
     if len(calendar) != 252 or calendar[-1].session_date != signal_session:
-        return False
+        return False, False
     evaluation_key = f"{release.strategy_id}:{release.version}:{row['symbol']}:{signal_session}"
-    quarantined: bool = session.execute(text("""
-        SELECT EXISTS (
-          SELECT 1 FROM audit_events
-          WHERE (action='EVALUATION_INPUT_CONFLICT_QUARANTINED'
-                 AND event_data->>'evaluation_key'=:evaluation_key)
-             OR (action='DAILY_BAR_CONFLICT_QUARANTINED' AND entity_id=:instrument_id
-                 AND event_data->>'symbol'=:symbol AND event_data->>'session'=ANY(:sessions))
-        )
+    # One scan. A daily-bar conflict in the used history always blocks; an
+    # evaluation conflict blocks unless it was recorded after publication.
+    conflicts = session.execute(text("""
+        SELECT
+          COALESCE(bool_or(action='DAILY_BAR_CONFLICT_QUARANTINED'
+                           OR occurred_at <= :published_at), false) AS blocking,
+          COALESCE(bool_or(action='EVALUATION_INPUT_CONFLICT_QUARANTINED'
+                           AND occurred_at > :published_at), false) AS later
+        FROM audit_events
+        WHERE (action='EVALUATION_INPUT_CONFLICT_QUARANTINED'
+               AND event_data->>'evaluation_key'=:evaluation_key)
+           OR (action='DAILY_BAR_CONFLICT_QUARANTINED' AND entity_id=:instrument_id
+               AND event_data->>'symbol'=:symbol AND event_data->>'session'=ANY(:sessions))
     """), {
         "evaluation_key": evaluation_key, "instrument_id": row["instrument_id"],
         "symbol": row["symbol"], "sessions": [item.session_date.isoformat() for item in calendar],
-    }).scalar_one()
-    if quarantined:
-        return False
+        "published_at": published_at,
+    }).mappings().one()
+    if conflicts["blocking"]:
+        return False, False
     try:
         response = FrozenDailyBarsSource(
             session=session, as_of=row["created_at"],
@@ -2087,9 +2175,11 @@ def _usable_planner_evaluation(
         normalized = normalize_massive_daily_bars(
             response, expected_sessions=calendar, ingested_at=row["created_at"],
         )
-        return [item.raw_content_hash for item in normalized] == hashes
+        if [item.raw_content_hash for item in normalized] != hashes:
+            return False, False
     except (ShadowEvidenceError, BarIngestionError, KeyError, TypeError, ValueError, OverflowError):
-        return False
+        return False, False
+    return True, bool(conflicts["later"])
 
 
 def _evaluation_snapshot(

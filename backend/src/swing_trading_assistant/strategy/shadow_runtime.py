@@ -9,6 +9,7 @@ to submit an order.
 from __future__ import annotations
 
 import hashlib
+import json
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -25,7 +26,11 @@ from swing_trading_assistant.execution.paper import (
     ActivationObservation,
     PaperExecutionGates,
 )
-from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
+from swing_trading_assistant.ingestion import (
+    MarketSession,
+    NormalizedDailyBar,
+    normalize_massive_daily_bars,
+)
 from swing_trading_assistant.paper_universe_coverage import research_release_complete
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.planning import PaperTradePlan, PortfolioSnapshot
@@ -41,7 +46,12 @@ from swing_trading_assistant.providers.alpaca_market_data import (
 )
 from swing_trading_assistant.providers.massive import MassiveClient, MassiveError
 from swing_trading_assistant.strategy.backtest import RESEARCH_STARTING_CAPITAL
-from swing_trading_assistant.strategy.champion_v1 import Evaluation, Regime
+from swing_trading_assistant.strategy.champion_v1 import (
+    Evaluation,
+    Regime,
+    effective_regime,
+    regime_observations,
+)
 from swing_trading_assistant.strategy.champion_v1.models import (
     TrendPullbackParameters,
 )
@@ -76,6 +86,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
 )
 from swing_trading_assistant.workflows.champion_daily import (
     SENSORS,
+    STRATEGY_INPUT_SESSIONS,
     ChampionDailyWorkflow,
     DailyBarsSource,
 )
@@ -897,10 +908,48 @@ class PostgresShadowCloseCoordinator:
         *,
         repository: ShadowRepository,
         sources: PostgresShadowSourceEvaluationReader,
+        factory: sessionmaker[Session] | None = None,
     ) -> None:
         self._repository = repository
         self._planner = ShadowClosePlanner(repository)
         self._sources = sources
+        self._factory = factory
+
+    def run_from_published_cut(
+        self,
+        *,
+        base_release: StrategyRelease,
+        symbols: tuple[str, ...],
+        universe_version: str,
+        universe_buckets: Mapping[str, str],
+        universe_release_hash: str,
+        history_sessions: tuple[MarketSession, ...],
+        activation_sessions: tuple[MarketSession, MarketSession],
+        now: datetime,
+    ) -> ShadowClosePlanResult:
+        """Plan a session whose Champion output was published by an earlier cycle.
+
+        The bars are rebuilt from the durable Champion cut, never re-pulled from
+        the provider, so a revision after the cut cannot reach Shadow evidence.
+        A completed pair is only re-validated (idempotent); the cut is built
+        lazily, on the first bar request.
+        """
+        if self._factory is None:
+            raise RuntimeError("Shadow catch-up planning requires a database session factory.")
+        source = PublishedChampionCutSource(
+            factory=self._factory, release=base_release, symbols=symbols,
+            history_sessions=history_sessions,
+        )
+        try:
+            return self.run(
+                source=source, base_release=base_release, symbols=symbols,
+                universe_version=universe_version, universe_buckets=universe_buckets,
+                universe_release_hash=universe_release_hash,
+                history_sessions=history_sessions, activation_sessions=activation_sessions,
+                now=now,
+            )
+        finally:
+            source.close()
 
     def run(
         self,
@@ -945,6 +994,130 @@ class PostgresShadowCloseCoordinator:
                 now=now,
             )
         )
+
+
+class PublishedChampionCutSource:
+    """The exact close-time Champion cut of a published session, from durable rows.
+
+    Every candidate's 252 bars are pinned to the hashes in its published
+    evaluation. Sensor bars are the latest durable rows at the publish time
+    (later provider revisions are excluded) and must reproduce the published
+    regime and regime history. Anything else raises ShadowEvidenceError: Shadow
+    then fails closed for the session instead of planning on different data.
+    """
+
+    def __init__(
+        self,
+        *,
+        factory: sessionmaker[Session],
+        release: StrategyRelease,
+        symbols: tuple[str, ...],
+        history_sessions: tuple[MarketSession, ...],
+    ) -> None:
+        self._factory = factory
+        self._release = release
+        self._symbols = symbols
+        self._history = history_sessions[-252:]
+        self._window = (self._history[0].session_date, self._history[-1].session_date)
+        self._session: Session | None = None
+        self._responses: dict[str, MassiveDailyBarsResponse] = {}
+        self._frozen: DailyBarsSource | None = None
+
+    def daily_bars_response(
+        self, symbol: str, start: date, end: date
+    ) -> MassiveDailyBarsResponse:
+        from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
+
+        if (start, end) != self._window:
+            raise ShadowEvidenceError("Shadow requested bars outside the published Champion cut.")
+        if self._frozen is None:
+            self._frozen = self._load()
+        if symbol not in self._responses:
+            self._responses[symbol] = self._frozen.daily_bars_response(symbol, start, end)
+        return self._responses[symbol]
+
+    def close(self) -> None:
+        if self._session is not None:
+            self._session.close()
+            self._session = None
+
+    def _load(self) -> DailyBarsSource:
+        from swing_trading_assistant.strategy.shadow_planning_replay import FrozenDailyBarsSource
+        from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
+
+        if len(self._history) != 252:
+            raise ShadowEvidenceError("The published Champion cut needs 252 sessions.")
+        self._session = self._factory()
+        rows = self._session.execute(
+            text(
+                """
+                SELECT instrument.symbol, evaluation.decision_snapshot, evaluation.created_at
+                FROM strategy_evaluations evaluation
+                JOIN strategy_versions strategy ON strategy.id=evaluation.strategy_version_id
+                JOIN instruments instrument ON instrument.id=evaluation.instrument_id
+                WHERE strategy.strategy_id=:strategy_id
+                  AND strategy.version=:strategy_version
+                  AND strategy.parameter_hash=:parameter_hash
+                  AND evaluation.signal_session=:signal_session
+                  AND instrument.symbol=ANY(:symbols)
+                """
+            ),
+            {
+                "strategy_id": self._release.strategy_id,
+                "strategy_version": self._release.version,
+                "parameter_hash": self._release.parameter_hash,
+                "signal_session": self._window[1],
+                "symbols": list(self._symbols),
+            },
+        ).mappings().all()
+        expected: dict[str, tuple[str, ...]] = {}
+        regimes: set[object] = set()
+        histories: set[str] = set()
+        for row in rows:
+            snapshot = row["decision_snapshot"]
+            features = snapshot.get("features") if isinstance(snapshot, dict) else None
+            hashes = snapshot.get("bar_content_hashes") if isinstance(snapshot, dict) else None
+            if (
+                not isinstance(features, dict) or not isinstance(hashes, list)
+                or len(hashes) != 252 or any(not isinstance(item, str) for item in hashes)
+                or not isinstance(features.get("regime_history"), list)
+            ):
+                raise ShadowEvidenceError("A published Champion evaluation lacks its cut.")
+            expected[row["symbol"]] = tuple(hashes)
+            regimes.add(snapshot.get("effective_regime"))
+            histories.add(json.dumps(features["regime_history"], sort_keys=True))
+        if (
+            len(rows) != len(self._symbols) or set(expected) != set(self._symbols)
+            or len(regimes) != 1 or len(histories) != 1
+        ):
+            raise ShadowEvidenceError("The published Champion population is incomplete.")
+        cut = max(row["created_at"] for row in rows)
+        frozen = FrozenDailyBarsSource(session=self._session, as_of=cut, expected_hashes=expected)
+        sensors = {
+            symbol: [
+                item.bar for item in normalize_massive_daily_bars(
+                    frozen.daily_bars_response(symbol, *self._window),
+                    expected_sessions=self._history, ingested_at=cut,
+                )
+            ][-STRATEGY_INPUT_SESSIONS:]
+            for symbol in SENSORS
+        }
+        regime = effective_regime(sensors["SPY"], sensors["QQQ"], sensors["XLK"])
+        history = [
+            {
+                "session": observation.session.isoformat(),
+                "predicates": list(observation.predicates),
+                "score": observation.score,
+                "raw_regime": observation.raw_regime.value,
+            }
+            for observation in regime_observations(sensors["SPY"], sensors["QQQ"], sensors["XLK"])
+        ]
+        if (
+            regime is None or {regime.value} != regimes
+            or {json.dumps(history, sort_keys=True)} != histories
+        ):
+            raise ShadowEvidenceError("Rebuilt sensor bars do not reproduce the published regime.")
+        return frozen
 
 
 class ShadowPlanningCollector:
@@ -1591,6 +1764,8 @@ class ShadowGovernanceCycleResult:
     expired_plans: int = 0
     assessed: bool = False
     nomination_skipped_reason: str | None = None
+    # Set only with status FAILED_CLOSED: a stable reason code, never a message.
+    failure_reason: str | None = None
 
 
 class ShadowGovernanceRunner:

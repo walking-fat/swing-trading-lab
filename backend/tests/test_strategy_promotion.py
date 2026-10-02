@@ -580,6 +580,86 @@ def test_ps_071_short_shadow_calendar_keeps_governor_cycling_and_healthy() -> No
         assert _runtime_report_healthy("governor", report)
 
 
+@pytest.fixture
+def governor_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> pytest.LogCaptureFixture:
+    # Migration tests run alembic's fileConfig, which disables existing loggers.
+    import swing_trading_assistant.governor as governor_module
+
+    monkeypatch.setattr(governor_module._LOGGER, "disabled", False)
+    return caplog
+
+
+def test_ps_074_shadow_exception_fails_closed_without_stopping_trial_or_activation(
+    governor_log: pytest.LogCaptureFixture,
+) -> None:
+    """Production 2026-10-01 23:13Z: an exception inside Shadow governance aborted the
+    governor cycle before trials and activation and crash-looped the role (88+
+    restarts). Shadow must fail closed on its own; the governor keeps cycling."""
+    from scripts.cloud_healthcheck import _governor_shadow_failed, _runtime_report_healthy
+
+    class _RaisingShadow:
+        calls = 0
+
+        def run(self, *, now: datetime) -> ShadowGovernanceCycleResult:
+            _RaisingShadow.calls += 1
+            raise ValueError("Shadow detail that must not reach the report")
+
+    governor = _Governor(StrategyActivationCycleResult("IDLE", ("NO_QUALIFIED_CHALLENGER",)))
+    reports: list[str] = []
+    run_governor_loop(
+        settings=_settings(),
+        trial_repository=_TrialRepository(),
+        strategy_governor=governor,
+        shadow_governance=_RaisingShadow(),
+        clock=lambda: NOW,
+        sleep=lambda _: None,
+        emit=reports.append,
+        max_cycles=2,
+    )
+    assert _RaisingShadow.calls == 2 and len(reports) == 2
+    assert governor.called
+    for raw in reports:
+        assert "must not reach" not in raw
+        report = json.loads(raw)
+        assert report["shadow"] == {
+            "status": "FAILED_CLOSED", "nominated": False, "expired_plans": 0,
+            "assessed": False, "nomination_skipped_reason": None,
+            "failure_reason": "SHADOW_GOVERNANCE_EXCEPTION",
+        }
+        assert report["trial"]["status"] == "IDLE"
+        assert report["activation"]["status"] == "IDLE"
+        assert report["status"] == "FAILED_CLOSED"
+        # Degraded Shadow warning, not a failed governor cycle.
+        assert _governor_shadow_failed(report)
+        assert _runtime_report_healthy("governor", report)
+    assert (
+        "SHADOW_GOVERNANCE_FAILED_CLOSED reason=SHADOW_GOVERNANCE_EXCEPTION" in governor_log.text
+    )
+    # A failed trial or activation still makes the cycle unhealthy.
+    report = json.loads(reports[0])
+    report["activation"]["status"] = "FAILED_CLOSED"
+    assert not _runtime_report_healthy("governor", report)
+
+
+def test_ps_074_nomination_skip_reason_is_logged(
+    governor_log: pytest.LogCaptureFixture,
+) -> None:
+    class _SkippedShadow:
+        def run(self, *, now: datetime) -> ShadowGovernanceCycleResult:
+            return ShadowGovernanceCycleResult(
+                status="IDLE", nomination_skipped_reason="CALENDAR_COVERAGE_INSUFFICIENT",
+            )
+
+    result = run_governor_cycle(
+        settings=_settings(), trial_repository=_TrialRepository(),
+        strategy_governor=_Governor(), shadow_governance=_SkippedShadow(), now=NOW,
+    )
+    assert result.status == "IDLE" and result.shadow.failure_reason is None
+    assert "SHADOW_NOMINATION_SKIPPED reason=CALENDAR_COVERAGE_INSUFFICIENT" in governor_log.text
+
+
 def test_governor_cycle_fails_closed_when_activation_fails() -> None:
     result = run_governor_cycle(
         settings=_settings(),
