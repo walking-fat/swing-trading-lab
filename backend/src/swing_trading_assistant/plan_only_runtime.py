@@ -711,23 +711,36 @@ class ChampionPlanOnlyRunner:
                 not self._settings.universe_discovery_enabled
                 or universe.nomination_coverage_complete
             ):
-                if universe_release_hash is None:
-                    raise RuntimeError(
-                        "Shadow planning requires the complete dynamic universe release."
+                # Shadow is research-only. Its failure fails closed for the Shadow
+                # program (the missing session run keeps its assessment visibly
+                # incomplete) and must never turn completed Champion output into
+                # an unresolved planner failure: that forces a full recompute,
+                # which conflicts with the immutable evaluations once the
+                # provider revises bars, and wedges the planner for the session.
+                try:
+                    if universe_release_hash is None:
+                        raise RuntimeError(
+                            "Shadow planning requires the complete dynamic universe release."
+                        )
+                    shadow = self._shadow_coordinator.run(
+                        source=source,
+                        base_release=release,
+                        symbols=target_symbols,
+                        universe_version=universe_version,
+                        universe_buckets=target_buckets,
+                        universe_release_hash=universe_release_hash,
+                        history_sessions=history,
+                        activation_sessions=activation,
+                        now=now,
                     )
-                shadow = self._shadow_coordinator.run(
-                    source=source,
-                    base_release=release,
-                    symbols=target_symbols,
-                    universe_version=universe_version,
-                    universe_buckets=target_buckets,
-                    universe_release_hash=universe_release_hash,
-                    history_sessions=history,
-                    activation_sessions=activation,
-                    now=now,
-                )
-                if getattr(shadow, "status", None) == "FAILED_CLOSED":
-                    raise RuntimeError("Shadow close planning failed closed.")
+                    if getattr(shadow, "status", None) == "FAILED_CLOSED":
+                        raise RuntimeError("Shadow close planning failed closed.")
+                except Exception as error:
+                    _LOGGER.error(
+                        "SHADOW_PLANNING_FAILED_CLOSED signal_session=%s error=%s; "
+                        "Champion planning unchanged.",
+                        signal_session.isoformat(), type(error).__name__,
+                    )
             coverage_complete = (
                 universe.nomination_coverage_complete
                 if self._settings.universe_discovery_enabled else True

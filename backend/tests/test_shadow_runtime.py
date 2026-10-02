@@ -6,8 +6,12 @@ from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+from test_champion_workflow import FakeSource as _ChampionFakeSource
+from test_champion_workflow import _sessions as _champion_sessions
+
 from swing_trading_assistant.paper_worker_runtime import ProviderShadowPlanContextSource
-from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
+from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan, PortfolioSnapshot
 from swing_trading_assistant.portfolio_policy import PortfolioPolicyEvidence
 from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaActivationSnapshot,
@@ -25,6 +29,7 @@ from swing_trading_assistant.providers.massive import (
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime
 from swing_trading_assistant.strategy.champion_v1.models import DEFAULT_PARAMETERS
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE
 from swing_trading_assistant.strategy.shadow_challenger import (
     CALENDAR_COVERAGE_INSUFFICIENT,
     FrozenShadowProgram,
@@ -50,10 +55,14 @@ from swing_trading_assistant.strategy.shadow_repository import (
 )
 from swing_trading_assistant.strategy.shadow_runtime import (
     ProviderShadowIntervalSource,
+    ShadowClosePlanInputs,
+    ShadowClosePlanner,
+    ShadowClosePlanResult,
     ShadowGovernanceRunner,
     ShadowIntervalEvidence,
     ShadowObservationRunner,
     ShadowPlanCycleContext,
+    ShadowSourceEvaluation,
     ShadowWorkerEvidence,
 )
 
@@ -1243,3 +1252,79 @@ def test_shadow_context_writes_nothing_on_holiday_or_after_settlement() -> None:
     assert (
         source.context_for_plan(plan=_plan(), now=datetime(2026, 9, 8, 20, 31, tzinfo=UTC)) is None
     )
+
+
+class _PlanningReached(Exception):
+    pass
+
+
+class _HoldoutPlanningRepository:
+    def __init__(self, program: FrozenShadowProgram) -> None:
+        self.program = program
+
+    def active_program(self) -> FrozenShadowProgram:
+        return self.program
+
+    def completed_planning_pair(self, **values: object) -> None:
+        raise _PlanningReached
+
+    def planning_commitments(self, **values: object) -> None:
+        raise AssertionError("A pre-holdout session must never read a cohort ledger.")
+
+    def persist_planning_pair(self, **values: object) -> None:
+        raise AssertionError("A pre-holdout session must never persist Shadow evidence.")
+
+
+def _close_plan_inputs(program: FrozenShadowProgram) -> ShadowClosePlanInputs:
+    days = _champion_sessions()
+    return ShadowClosePlanInputs(
+        source=_ChampionFakeSource({}),
+        base_release=replace(
+            BASELINE_RELEASE,
+            strategy_id=program.strategy_id,
+            version=program.base_strategy_version,
+            parameter_hash=program.base_parameter_hash,
+        ),
+        symbols=("XYZ",),
+        universe_version="test",
+        universe_buckets={"XYZ": "core_technology"},
+        universe_release_hash=program.universe_release_hash,
+        source_evaluations={
+            "XYZ": ShadowSourceEvaluation(
+                evaluation_id=uuid.uuid4(), instrument_id=uuid.uuid4(), decision_hash="a" * 64
+            )
+        },
+        history_sessions=days[:252],
+        activation_sessions=(days[252], days[253]),
+        portfolio=PortfolioSnapshot(Decimal(1), Decimal(0)),
+        now=days[251].close_at + timedelta(minutes=20),
+    )
+
+
+def test_ps_072_program_frozen_after_signal_close_skips_pre_holdout_session() -> None:
+    """Production 2026-10-02: the first program froze at 00:17 UTC, after the
+    2026-10-01 close, so its holdout starts on 2026-10-02. The planner's cut was
+    still 2026-10-01 and the Shadow planner built plans for it, which the
+    ShadowPlan holdout invariant rejected with ValueError. That session is
+    pre-holdout: Shadow is IDLE and reads or writes nothing."""
+    days = _champion_sessions()
+    signal, activation = days[251], days[252]
+    program = replace(
+        _plan().program,
+        holdout_started_on=activation.session_date,
+        holdout_planning_ends_on=activation.session_date + timedelta(days=20),
+        frozen_at=signal.close_at + timedelta(hours=4, minutes=17),
+    )
+    inputs = _close_plan_inputs(program)
+
+    result = ShadowClosePlanner(_HoldoutPlanningRepository(program)).run(inputs)
+
+    assert result == ShadowClosePlanResult(status="IDLE")
+    # The first holdout session itself is still planned.
+    first_session = replace(
+        program,
+        holdout_started_on=signal.session_date,
+        frozen_at=signal.open_at - timedelta(hours=1),
+    )
+    with pytest.raises(_PlanningReached):
+        ShadowClosePlanner(_HoldoutPlanningRepository(first_session)).run(inputs)

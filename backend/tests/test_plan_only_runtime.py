@@ -618,6 +618,53 @@ def test_new_smaller_complete_population_finishes_without_research_failure() -> 
     assert repository.runtime_state.outcome == "SUCCESS"
 
 
+@pytest.mark.parametrize("shadow_failure", ("raises", "failed_closed"))
+def test_ps_072_shadow_failure_never_fails_completed_champion_planning(
+    shadow_failure: str,
+) -> None:
+    """Production 2026-10-02: the first FROZEN Shadow program raised inside the planner
+    after Champion output for the session was already durable. The planner went
+    FAILED, the forced full recompute conflicted with the immutable evaluations
+    once the provider revised bars, and planning stayed wedged. Shadow failure must
+    stay Shadow-only: Champion completes, and no recompute is forced."""
+    symbols = ("AAPL", "MSFT") + tuple(f"S{index}" for index in range(98))
+
+    class PopulationRepository(FakeRepository):
+        def resolve_paper_research_universe(self, **values: object):
+            return replace(
+                super().resolve_paper_research_universe(**values),
+                symbols=symbols, core_count=54, dynamic_count=46,
+                buckets=tuple((symbol, "core" if index < 54 else "dynamic_candidate")
+                              for index, symbol in enumerate(symbols)),
+                unavailable_nominations=(),
+            )
+
+    class FailingShadow(FakeShadowCloseCoordinator):
+        def run(self, **values: object) -> ShadowClosePlanResult:
+            self.calls.append(values)
+            if shadow_failure == "raises":
+                raise ValueError("Shadow plan identity, holdout, or authority is invalid.")
+            return ShadowClosePlanResult(status="FAILED_CLOSED")
+
+    shadow = FailingShadow()
+    repository = PopulationRepository(durable_processed=True)
+    factory, _, _, _, workflow = _factory(repository=repository, shadow=shadow)
+    settings = replace(_settings(), universe_discovery_enabled=True)
+
+    report = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.planner_task_status == "COMPLETE" and report.reason_codes == ()
+    assert len(shadow.calls) == 1 and workflow.run_count == 0
+    assert repository.runtime_state.outcome == "SUCCESS"
+    # The next cycle is not an unresolved failure: no forced Champion recompute.
+    later = run_worker_cycle(
+        settings=settings, factory=factory, now=NOW + timedelta(minutes=15),
+    )
+    assert later.planner_task_status == "COMPLETE"
+    assert workflow.run_count == 0
+
+
 def test_successful_signal_session_is_idle_without_refetching_until_probe() -> None:
     factory, massive, alpaca, _, workflow = _factory()
 
