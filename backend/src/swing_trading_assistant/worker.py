@@ -58,6 +58,7 @@ from swing_trading_assistant.exit_capabilities import (
 from swing_trading_assistant.paper_account_policy import (
     paper_account_policy_reason_codes,
 )
+from swing_trading_assistant.plan_only_state import PLANNER_DEGRADED_REASON_CODES
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.workflows.paper_execution import (
     JournaledDispatch,
@@ -105,8 +106,19 @@ class PlanOnlyCycleResult:
     discovery_nominated: int = 0
     discovery_assessed: int = 0
     discovery_pending: int = 0
+    # Completed Champion output with a degraded post-publication part
+    # (plan_only_state.PLANNER_DEGRADED_REASON_CODES), in canonical order.
+    degraded_reason_codes: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        if (
+            not isinstance(self.degraded_reason_codes, tuple)
+            or any(code not in PLANNER_DEGRADED_REASON_CODES
+                   for code in self.degraded_reason_codes)
+            or len(set(self.degraded_reason_codes)) != len(self.degraded_reason_codes)
+            or (self.unresolved_failure and self.degraded_reason_codes)
+        ):
+            raise ValueError("Plan-only degraded reason codes are invalid.")
         if (
             type(self.unresolved_failure) is not bool
             or type(self.nomination_coverage_complete) is not bool
@@ -882,6 +894,7 @@ def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> W
         task_status = "PROGRESS"
     if not result.nomination_coverage_complete:
         reasons += ("PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",)
+    reasons += result.degraded_reason_codes
     return WorkerCycleReport(
         mode=mode.value,
         status=status.value,

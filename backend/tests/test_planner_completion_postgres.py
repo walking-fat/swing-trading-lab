@@ -125,6 +125,67 @@ def test_real_evaluation_conflict_keeps_old_output_but_blocks_recovery(completed
     _assert_complete(PostgresChampionRepository(factory), values, False)
 
 
+def _status(repository, values):  # type: ignore[no-untyped-def]
+    return repository.champion_output_status(
+        signal_session=values["sessions"][-1].session_date, symbols=("PCOMP",),
+    )
+
+
+def test_ps_073_conflict_recorded_after_publication_keeps_output_published(completed_output):
+    """Production 2026-10-02: verified 2026-10-01 output, then a forced recompute met
+    revised bars and appended EVALUATION_INPUT_CONFLICT_QUARANTINED. The published row
+    stays the one output; the status is degraded, never complete or recomputable."""
+    repository, factory, connection, evaluation_id, values = completed_output
+    assert _status(repository, values) == "VERIFIED"
+    original = connection.execute(text(
+        "SELECT decision_hash FROM strategy_evaluations WHERE id=:id"
+    ), {"id": evaluation_id}).scalar_one()
+    conflict = repository.persist_outcome(**{
+        **values, "evaluation": Evaluation(None, ("CHANGED_INPUT",), {}),
+        "recorded_at": values["recorded_at"] + timedelta(hours=2),
+    })
+    assert conflict.quarantined
+    assert _status(repository, values) == "PUBLISHED_WITH_LATER_INPUT_CONFLICT"
+    assert _status(PostgresChampionRepository(factory), values) == (
+        "PUBLISHED_WITH_LATER_INPUT_CONFLICT"
+    )
+    _assert_complete(repository, values, False)
+    # Audit visible, published row unchanged, no second evaluation for the session.
+    assert connection.execute(text(
+        "SELECT count(*) FROM audit_events WHERE action='EVALUATION_INPUT_CONFLICT_QUARANTINED' "
+        "AND event_data->>'evaluation_key' LIKE '%:PCOMP:' || :day"
+    ), {"day": values["sessions"][-1].session_date.isoformat()}).scalar_one() == 1
+    assert connection.execute(text(
+        "SELECT decision_hash FROM strategy_evaluations WHERE id=:id"
+    ), {"id": evaluation_id}).scalar_one() == original
+
+
+def test_ps_073_conflict_at_publication_time_is_never_published(completed_output):
+    """A partial-crash recompute inserts missing rows and conflicts in the same cycle
+    (same timestamp): that population was never verified, so it stays INCOMPLETE."""
+    repository, _, _, _, values = completed_output
+    conflict = repository.persist_outcome(**{
+        **values, "evaluation": Evaluation(None, ("CHANGED_INPUT",), {}),
+    })
+    assert conflict.quarantined
+    assert _status(repository, values) == "INCOMPLETE"
+
+
+def test_ps_073_daily_bar_conflict_is_never_tolerated_after_publication(completed_output):
+    repository, factory, connection, evaluation_id, values = completed_output
+    instrument_id = connection.execute(text(
+        "SELECT instrument_id FROM strategy_evaluations WHERE id=:id"
+    ), {"id": evaluation_id}).scalar_one()
+    with factory.begin() as session:
+        _append_audit(
+            session, action="DAILY_BAR_CONFLICT_QUARANTINED", entity_type="instrument",
+            entity_id=instrument_id, idempotency_key=f"completion-test:{uuid4()}",
+            data={"symbol": "PCOMP", "session": values["sessions"][0].session_date.isoformat()},
+            occurred_at=values["recorded_at"] + timedelta(hours=2),
+        )
+    assert _status(repository, values) == "INCOMPLETE"
+
+
 @pytest.mark.parametrize("inside_window", [True, False])
 def test_daily_bar_quarantine_is_scoped_to_used_history(completed_output, inside_window):
     repository, factory, connection, evaluation_id, values = completed_output

@@ -113,6 +113,52 @@ def test_planner_degraded_completion_is_distinct_from_full_and_failure(monkeypat
             if c["severity"] == "critical"] == [("api_unready", 600)]
 
 
+@pytest.mark.parametrize("code, check", [
+    ("PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION", "planner_champion_conflict"),
+    ("PLAN_ONLY_POST_PUBLICATION_STEP_FAILED", "planner_post_publication"),
+])
+def test_ps_073_post_publication_degradation_is_a_warning_not_a_failed_cycle(
+    monkeypatch, code, check,
+):
+    for status, reasons in (
+        ("PLAN_ONLY_COMPLETE", [code]),
+        ("IDLE", ["SIGNAL_SESSION_ALREADY_PROCESSED", code]),
+    ):
+        report = _planner_report(status=status, reasons=reasons)
+        assert _runtime_report_healthy("planner", report)
+        assert cloud_healthcheck._planner_degraded_checks(report) == [check]
+    # The code never excuses a failed task or an unknown extra reason.
+    failed = _planner_report(task="FAILED", status="FAILED_CLOSED",
+                             reasons=["PLAN_ONLY_UNRESOLVED_FAILURE", code])
+    assert not _runtime_report_healthy("planner", failed)
+    assert cloud_healthcheck._planner_degraded_checks(failed) == []
+    assert not _runtime_report_healthy("planner", _planner_report(reasons=[code, "OTHER"]))
+    assert cloud_healthcheck._planner_coverage_degraded(_planner_report(
+        coverage=False, reasons=["PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE", code],
+    ))
+
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+                   "reason_codes": ["NO_PENDING_PLAN"]}
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", _route(
+        [full_worker], planner=[_planner_report(reasons=[code])],
+    ))
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        _runtime_report_healthy(role, value) if role in {"worker", "planner"} else True
+    ))
+    health = cloud_healthcheck.collect_health(now=_IN_SESSION)
+    assert health["status"] == "degraded"
+    assert health["warnings"] == [check] and health["failed"] == [check]
+    assert health["checks"]["planner_cycle_healthy"] is True
+    assert health["checks"]["planner_heartbeat"] is True
+    assert all(item["severity"] == "degraded" for item in health["conditions"])
+
+
 def test_planner_completed_idle_and_progress_are_not_unresolved_failure():
     assert _runtime_report_healthy("planner", _planner_report())
     assert _runtime_report_healthy("planner", _planner_report(

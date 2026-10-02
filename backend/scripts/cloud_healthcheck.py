@@ -83,6 +83,14 @@ HEALTHY_WORKER_STATUS_REASONS = {
 
 BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
 
+# Planner reason codes on a COMPLETE task whose Champion output is durable but a
+# post-publication part is degraded (wire contract with plan_only_state). Each
+# maps to its own degraded health check; none is critical and none is mailed.
+PLANNER_DEGRADED_REASONS = {
+    "PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION": "planner_champion_conflict",
+    "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED": "planner_post_publication",
+}
+
 # This host parser intentionally has no application-package dependency. These
 # tokens are a versioned wire contract, not strings copied from provider errors.
 DIAGNOSTIC_STAGES = frozenset({
@@ -337,6 +345,9 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
     if role == "planner":
         task = report.get("planner_task_status")
         coverage = report.get("planner_nomination_coverage_complete")
+        if task == "COMPLETE":
+            # Degraded post-publication parts are separate warnings, not a failed cycle.
+            reason_codes = _planner_core_reasons(reason_codes)
         if task is None and coverage is None:
             # Legacy retry IDLE does not distinguish a failed task from progress.
             return bool(
@@ -539,17 +550,38 @@ def _worker_capability(report: Mapping[str, Any], *, now: datetime) -> dict[str,
     return proof
 
 
+def _planner_core_reasons(reason_codes: list[str]) -> list[str]:
+    return [code for code in reason_codes if code not in PLANNER_DEGRADED_REASONS]
+
+
+def _planner_degraded_checks(report: Mapping[str, Any] | None) -> list[str]:
+    """Degraded post-publication checks of a completed planner task, in wire order."""
+    if (
+        report is None or report.get("mode") != "PLAN_ONLY"
+        or report.get("planner_task_status") != "COMPLETE"
+        or report.get("status") not in {"PLAN_ONLY_COMPLETE", "IDLE"}
+    ):
+        return []
+    codes = report.get("reason_codes")
+    if not isinstance(codes, list):
+        return []
+    return [PLANNER_DEGRADED_REASONS[code] for code in codes
+            if isinstance(code, str) and code in PLANNER_DEGRADED_REASONS]
+
+
 def _planner_coverage_degraded(report: Mapping[str, Any] | None) -> bool:
     if report is None:
         return False
+    codes = report.get("reason_codes")
+    core = _planner_core_reasons(codes) if isinstance(codes, list) else codes
     return bool(
         report.get("mode") == "PLAN_ONLY"
         and report.get("submission_attempted") is False
         and report.get("planner_task_status") == "COMPLETE"
         and report.get("planner_nomination_coverage_complete") is False
         and ((report.get("status") == "PLAN_ONLY_COMPLETE"
-              and report.get("reason_codes") == ["PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE"])
-             or (report.get("status") == "IDLE" and report.get("reason_codes") == [
+              and core == ["PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE"])
+             or (report.get("status") == "IDLE" and core == [
                  "SIGNAL_SESSION_ALREADY_PROCESSED", "PLAN_ONLY_NOMINATION_COVERAGE_UNAVAILABLE",
              ]))
     )
@@ -1097,6 +1129,9 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
             conditions.append(condition(f"cycle:{role}", SEVERITY_DEGRADED))
     if checks.get("planner_coverage") is False:
         conditions.append(condition("planner_coverage", SEVERITY_DEGRADED))
+    for key in dict.fromkeys(PLANNER_DEGRADED_REASONS.values()):
+        if checks.get(key) is False:
+            conditions.append(condition(key, SEVERITY_DEGRADED))
     unique: dict[str, dict[str, Any]] = {}
     for item in conditions:
         unique.setdefault(item["key"], item)
@@ -1203,6 +1238,9 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         if role == "notifier":
             notifier_auth_failed = _notifier_auth_failed(latest)
         if role == "planner":
+            if checks["planner_cycle_healthy"] or _planner_coverage_degraded(latest):
+                for key in _planner_degraded_checks(latest):
+                    checks[key] = False
             if _planner_coverage_degraded(latest):
                 checks["planner_cycle_healthy"] = True
                 checks["planner_coverage"] = False

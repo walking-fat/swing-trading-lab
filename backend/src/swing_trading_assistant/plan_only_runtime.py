@@ -38,7 +38,13 @@ from swing_trading_assistant.paper_universe import (
     PaperResearchUniverse,
 )
 from swing_trading_assistant.persistence import PostgresChampionRepository
-from swing_trading_assistant.plan_only_state import PlanOnlyRuntimeState
+from swing_trading_assistant.plan_only_state import (
+    CHAMPION_CONFLICT_AFTER_PUBLICATION,
+    CHAMPION_OUTPUT_LATER_CONFLICT,
+    CHAMPION_OUTPUT_VERIFIED,
+    POST_PUBLICATION_STEP_FAILED,
+    PlanOnlyRuntimeState,
+)
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.providers import (
     MassiveClient,
@@ -90,6 +96,10 @@ _BAR_CLOSE_DELAY = timedelta(minutes=20)
 _SUCCESS_PROBE_INTERVAL = timedelta(hours=4)
 _FAILURE_RETRY_INTERVAL = timedelta(minutes=15)
 _PROGRESS_INTERVAL = timedelta(minutes=1)
+# A failed post-publication step is retried on the shorter failure cadence at
+# most this many times per signal session; the session stays processed.
+_POST_PUBLICATION_RETRY_LIMIT = 4
+_PUBLISHED_CHAMPION_OUTPUT = frozenset({CHAMPION_OUTPUT_VERIFIED, CHAMPION_OUTPUT_LATER_CONFLICT})
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +130,9 @@ class ProcessLocalPlanOnlyCadence:
         self._release: StrategyRelease | None = None
         self._nomination_coverage_complete = True
         self._last_failure_at: datetime | None = None
+        self._degraded_reasons: tuple[str, ...] = ()
+        self._post_publication_key: tuple[str, str, str, date] | None = None
+        self._post_publication_retries = 0
 
     def restore(self, state: PlanOnlyRuntimeState | None, *, release: StrategyRelease) -> None:
         if state is None:
@@ -134,6 +147,12 @@ class ProcessLocalPlanOnlyCadence:
             if (self._release == release and self._last_failure_at is not None
                     and state.updated_at <= self._last_failure_at and state.outcome != "FAILURE"):
                 return
+            # Degraded post-publication codes are process-local facts about this
+            # process's own success; they survive only a re-read of that success.
+            if state.outcome != "SUCCESS" or (
+                self._successful_signal_session != state.signal_session
+            ):
+                self._degraded_reasons = ()
             self._release = release
             self._not_before = state.retry_after
             self._last_outcome = state.outcome
@@ -145,6 +164,24 @@ class ProcessLocalPlanOnlyCadence:
     def coverage_complete(self, *, release: StrategyRelease) -> bool:
         with self._lock:
             return self._release != release or self._nomination_coverage_complete
+
+    def reserve_post_publication_retry(
+        self, signal_session: date, *, release: StrategyRelease,
+    ) -> bool:
+        """Bound the shorter-cadence retries of failed post-publication steps."""
+        key = (release.strategy_id, release.version, release.parameter_hash, signal_session)
+        with self._lock:
+            if self._post_publication_key != key:
+                self._post_publication_key = key
+                self._post_publication_retries = 0
+            if self._post_publication_retries >= _POST_PUBLICATION_RETRY_LIMIT:
+                return False
+            self._post_publication_retries += 1
+            return True
+
+    def degraded_reasons(self, *, release: StrategyRelease) -> tuple[str, ...]:
+        with self._lock:
+            return self._degraded_reasons if self._release == release else ()
 
     def has_unresolved_failure(self, *, release: StrategyRelease) -> bool:
         with self._lock:
@@ -159,11 +196,13 @@ class ProcessLocalPlanOnlyCadence:
                 self._successful_signal_session = None
                 self._nomination_coverage_complete = True
                 self._last_failure_at = None
+                self._degraded_reasons = ()
             if self._not_before is not None and now < self._not_before:
                 if self._last_outcome == "SUCCESS":
                     return PlanOnlyCycleResult(
                         already_processed=True,
                         nomination_coverage_complete=self._nomination_coverage_complete,
+                        degraded_reason_codes=self._degraded_reasons,
                     )
                 return PlanOnlyCycleResult(
                     retry_deferred=True, unresolved_failure=self._last_outcome == "FAILURE",
@@ -181,15 +220,20 @@ class ProcessLocalPlanOnlyCadence:
     def record_success(
         self, signal_session: date, now: datetime, *, release: StrategyRelease,
         nomination_coverage_complete: bool = True,
+        degraded_reason_codes: tuple[str, ...] = (),
+        probe_interval: timedelta | None = None,
     ) -> None:
         with self._lock:
             if self._release != release:
                 return
             self._successful_signal_session = signal_session
             self._last_outcome = "SUCCESS"
-            self._not_before = now + self._success_probe_interval
+            self._not_before = now + (
+                self._success_probe_interval if probe_interval is None else probe_interval
+            )
             self._nomination_coverage_complete = nomination_coverage_complete
             self._last_failure_at = None
+            self._degraded_reasons = degraded_reason_codes
 
     def record_failure(self, now: datetime, *, release: StrategyRelease) -> None:
         with self._lock:
@@ -199,6 +243,7 @@ class ProcessLocalPlanOnlyCadence:
             self._last_failure_at = now
             self._successful_signal_session = None
             self._not_before = now + self._failure_retry_interval
+            self._degraded_reasons = ()
 
     def record_progress(self, now: datetime, *, release: StrategyRelease) -> None:
         """Schedule the next bounded batch without marking the session complete."""
@@ -498,7 +543,9 @@ class ChampionPlanOnlyRunner:
             # provider activation sessions before every durable/cached completion
             # exit, so a cold retry can repair previously missing calendar evidence.
             repository.persist_activation_calendar(sessions=activation, recorded_at=now)
-            self._enroll_study_session(signal_session, now, release)
+            # Idempotent and retried on every non-deferred cycle; a failure is
+            # post-publication degradation, never a Champion planner failure.
+            post_step_failed = not self._enroll_study_session(signal_session, now, release)
             discovery_processed = (
                 not self._settings.universe_discovery_enabled
                 or repository.has_processed_discovery(
@@ -517,19 +564,22 @@ class ChampionPlanOnlyRunner:
                 signal_session, release=release,
             ):
                 coverage_complete = self._cadence.coverage_complete(release=release)
-                repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
-                    outcome="SUCCESS", updated_at=now,
-                    retry_after=now + _SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
-                    nomination_coverage_complete=coverage_complete,
-                ))
-                self._cadence.record_success(
-                    signal_session, now, release=release,
-                    nomination_coverage_complete=coverage_complete,
+                champion_conflict = CHAMPION_CONFLICT_AFTER_PUBLICATION in (
+                    self._cadence.degraded_reasons(release=release)
+                )
+                degraded = _degraded_codes(
+                    champion_conflict=champion_conflict, post_step_failed=post_step_failed,
+                )
+                self._record_processed(
+                    repository, release=release, signal_session=signal_session, now=now,
+                    coverage_complete=coverage_complete, degraded=degraded,
+                    retry_post_publication=post_step_failed,
                 )
                 self._collect_event_context(signal_session, release)
                 self._run_history_backfill(alpaca, None, now)
                 return PlanOnlyCycleResult(
                     already_processed=True, nomination_coverage_complete=coverage_complete,
+                    degraded_reason_codes=degraded,
                 )
 
             if not self._settings.universe_discovery_enabled:
@@ -538,14 +588,19 @@ class ChampionPlanOnlyRunner:
                     symbols=self._inputs.symbols,
                 )
                 if core_processed and not unresolved_failure:
-                    repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
-                        outcome="SUCCESS", updated_at=now,
-                        retry_after=now + _SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
-                    ))
-                    self._cadence.record_success(signal_session, now, release=release)
+                    degraded = _degraded_codes(
+                        champion_conflict=False, post_step_failed=post_step_failed,
+                    )
+                    self._record_processed(
+                        repository, release=release, signal_session=signal_session, now=now,
+                        coverage_complete=True, degraded=degraded,
+                        retry_post_publication=post_step_failed,
+                    )
                     self._collect_event_context(signal_session, release)
                     self._run_history_backfill(alpaca, None, now)
-                    return PlanOnlyCycleResult(already_processed=True)
+                    return PlanOnlyCycleResult(
+                        already_processed=True, degraded_reason_codes=degraded,
+                    )
             massive = self._massive_builder(
                 self._settings.massive_api_key, self._settings.massive_base_url
             )
@@ -656,14 +711,25 @@ class ChampionPlanOnlyRunner:
                 target_buckets = dict(self._inputs.universe_buckets)
                 universe_version = self._inputs.universe_version
 
-            unprocessed_symbols = tuple(
-                symbol
-                for symbol in target_symbols
-                if unresolved_failure or not repository.has_processed_signal_session(
-                    signal_session=signal_session,
-                    symbols=(symbol,),
-                )
+            champion_status = _champion_output_status(
+                repository, signal_session=signal_session, symbols=target_symbols,
             )
+            if champion_status in _PUBLISHED_CHAMPION_OUTPUT:
+                # Champion output for this session is durable and verified (or was,
+                # before a later recompute met revised bars). Never recompute it:
+                # the immutable evaluations would conflict with revised provider
+                # bars and wedge the planner until the next signal-session cut.
+                # Only post-publication steps run again below.
+                unprocessed_symbols: tuple[str, ...] = ()
+            else:
+                unprocessed_symbols = tuple(
+                    symbol
+                    for symbol in target_symbols
+                    if unresolved_failure or not repository.has_processed_signal_session(
+                        signal_session=signal_session,
+                        symbols=(symbol,),
+                    )
+                )
             if unprocessed_symbols:
                 # Recompute the whole immutable daily population after a
                 # partial crash. Ranking and portfolio selection are global;
@@ -695,13 +761,28 @@ class ChampionPlanOnlyRunner:
                 )
             else:
                 source = _MemoizedDailyBarsSource(massive)
-            # An idempotent workflow may report a clean retry while historical
-            # quarantine or missing evidence still makes its durable output unusable.
-            if not repository.has_processed_signal_session(
-                signal_session=signal_session, symbols=target_symbols,
+            champion_conflict = champion_status == CHAMPION_OUTPUT_LATER_CONFLICT
+            if champion_conflict:
+                # Degraded, not FAILED: the published rows and plans stay exactly
+                # as they are and the quarantine audit stays visible.
+                _LOGGER.warning(
+                    "CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION signal_session=%s; "
+                    "published Champion output and plans unchanged, no recompute.",
+                    signal_session.isoformat(),
+                )
+            elif champion_status != CHAMPION_OUTPUT_VERIFIED and not (
+                repository.has_processed_signal_session(
+                    signal_session=signal_session, symbols=target_symbols,
+                )
             ):
+                # An idempotent workflow may report a clean retry while historical
+                # quarantine or missing evidence still makes its output unusable.
                 raise RuntimeError("Planner durable output is incomplete or quarantined.")
-            self._enroll_study_session(signal_session, now, release)
+            # Champion output is durable and verified from here on. Every later
+            # step is post-publication: its failure is logged and reported as
+            # degraded, and must never force a Champion recompute.
+            if not post_step_failed:
+                post_step_failed = not self._enroll_study_session(signal_session, now, release)
             self._collect_event_context(signal_session, release)
             # Research replay requires a full population. A smaller independently
             # complete operational selection is usable, not a planner failure.
@@ -745,13 +826,15 @@ class ChampionPlanOnlyRunner:
                 universe.nomination_coverage_complete
                 if self._settings.universe_discovery_enabled else True
             )
-            repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
-                outcome="SUCCESS", updated_at=now, retry_after=now + _SUCCESS_PROBE_INTERVAL,
-                signal_session=signal_session, nomination_coverage_complete=coverage_complete,
-            ))
-            self._cadence.record_success(
-                signal_session, now, release=release,
-                nomination_coverage_complete=coverage_complete,
+            degraded = _degraded_codes(
+                champion_conflict=champion_conflict, post_step_failed=post_step_failed,
+            )
+            # A failed state write raises into the FAILURE path below; the next
+            # cycle then finds the verified output and still does not recompute.
+            self._record_processed(
+                repository, release=release, signal_session=signal_session, now=now,
+                coverage_complete=coverage_complete, degraded=degraded,
+                retry_post_publication=post_step_failed,
             )
             self._run_history_backfill(alpaca, massive, now)
             return PlanOnlyCycleResult(
@@ -763,6 +846,7 @@ class ChampionPlanOnlyRunner:
                 discovery_nominated=discovery_nominated,
                 discovery_assessed=discovery_assessed,
                 discovery_pending=enrichment_pending,
+                degraded_reason_codes=degraded,
             )
         except Exception:
             self._cadence.record_failure(now, release=release)
@@ -786,16 +870,44 @@ class ChampionPlanOnlyRunner:
                         if self._event_context is not None:
                             self._event_context.close()
 
+    def _record_processed(
+        self, repository: PlanOnlyRepository, *, release: StrategyRelease,
+        signal_session: date, now: datetime, coverage_complete: bool,
+        degraded: tuple[str, ...], retry_post_publication: bool,
+    ) -> None:
+        """Record the session as processed for Champion, whatever later steps did."""
+        probe: timedelta | None = None
+        if retry_post_publication and self._cadence.reserve_post_publication_retry(
+            signal_session, release=release,
+        ):
+            # Retry only the failed step soon; Champion output is never recomputed.
+            probe = _FAILURE_RETRY_INTERVAL
+        repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
+            outcome="SUCCESS", updated_at=now,
+            retry_after=now + (_SUCCESS_PROBE_INTERVAL if probe is None else probe),
+            signal_session=signal_session, nomination_coverage_complete=coverage_complete,
+        ))
+        self._cadence.record_success(
+            signal_session, now, release=release,
+            nomination_coverage_complete=coverage_complete,
+            degraded_reason_codes=degraded, probe_interval=probe,
+        )
+
     def _run_history_backfill(self, alpaca: ReadOnlyCalendarSource | None,
                               massive: ClosableDailyBarsSource | None, now: datetime) -> None:
-        # Runs only after durable planner SUCCESS; bounded and never raises.
+        # Runs only after durable planner SUCCESS; bounded and must never turn
+        # the recorded success into a failure.
         if self._history_backfill is not None and alpaca is not None:
-            self._history_backfill.run(
-                calendar_source=alpaca, massive=massive, now=now,
-                extra_symbols=self._inputs.symbols,
-                massive_builder=lambda: self._massive_builder(
-                    self._settings.massive_api_key or "", self._settings.massive_base_url),
-            )
+            try:
+                self._history_backfill.run(
+                    calendar_source=alpaca, massive=massive, now=now,
+                    extra_symbols=self._inputs.symbols,
+                    massive_builder=lambda: self._massive_builder(
+                        self._settings.massive_api_key or "", self._settings.massive_base_url),
+                )
+            except Exception as error:
+                _LOGGER.error("History backfill failed after planner success; error=%s",
+                              type(error).__name__)
 
     def _collect_event_context(self, signal_session: date, release: StrategyRelease) -> None:
         if self._event_context is not None and self._settings.event_context_enabled:
@@ -818,15 +930,29 @@ class ChampionPlanOnlyRunner:
                 _LOGGER.error("Cancellation study calendar freeze failed; study not enabled.")
 
     def _enroll_study_session(self, signal_session: date, now: datetime,
-                              release: StrategyRelease) -> None:
+                              release: StrategyRelease) -> bool:
+        """Return False only for an unexpected failure (a degraded post-publication step)."""
         if self._cancellation_study is not None:
             try:
                 self._cancellation_study.enroll_published_session(
                     signal_session=signal_session, now=now, release=release)
             except (SQLAlchemyError, ValueError, RuntimeError):
-                self._cancellation_study.record_failure(stage="ENROLLMENT", now=now,
-                                                        signal_session=signal_session)
+                try:
+                    self._cancellation_study.record_failure(stage="ENROLLMENT", now=now,
+                                                            signal_session=signal_session)
+                except Exception as error:
+                    _LOGGER.error("Cancellation study failure record failed; error=%s",
+                                  type(error).__name__)
+                    return False
                 _LOGGER.error("Cancellation study enrollment failed; coverage is incomplete.")
+            except Exception as error:
+                _LOGGER.error(
+                    "POST_PUBLICATION_STEP_FAILED step=study_enrollment signal_session=%s "
+                    "error=%s; Champion output unchanged.",
+                    signal_session.isoformat(), type(error).__name__,
+                )
+                return False
+        return True
 
 
 class DefaultWorkerRuntimeFactory:
@@ -948,6 +1074,23 @@ def _calendar_windows(
     if study_calendar is not None:
         study_calendar(calendar)
     return completed[-_HISTORY_SESSION_COUNT:], (future[0], future[1])
+
+
+def _champion_output_status(
+    repository: PlanOnlyRepository, *, signal_session: date, symbols: tuple[str, ...],
+) -> str | None:
+    status_reader = getattr(repository, "champion_output_status", None)
+    if status_reader is None:
+        return None
+    status = status_reader(signal_session=signal_session, symbols=symbols)
+    return status if isinstance(status, str) else None
+
+
+def _degraded_codes(*, champion_conflict: bool, post_step_failed: bool) -> tuple[str, ...]:
+    return tuple(code for code, present in (
+        (CHAMPION_CONFLICT_AFTER_PUBLICATION, champion_conflict),
+        (POST_PUBLICATION_STEP_FAILED, post_step_failed),
+    ) if present)
 
 
 def _validate_champion_summary(

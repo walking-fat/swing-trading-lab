@@ -1080,3 +1080,178 @@ def test_ps_071_planner_stores_enough_future_sessions_for_shadow_nomination() ->
     assert len(stored) == 1 and stored[0]["recorded_at"] == NOW
     future = [item for item in stored[0]["sessions"] if item.open_at > NOW]
     assert len(future) >= 30
+
+
+_PRODUCTION_SYMBOLS = ("AAPL", "MSFT") + tuple(f"S{index}" for index in range(98))
+
+
+class _PublishedRepository(FakeRepository):
+    """Production shape: 100-symbol dynamic universe with a durable Champion status."""
+
+    def __init__(self, status: str, **values: Any) -> None:
+        super().__init__(**values)
+        self.status = status
+        self.status_checks = 0
+
+    def champion_output_status(self, *, signal_session: date, symbols: tuple[str, ...]) -> str:
+        self.status_checks += 1
+        if signal_session in self.completed_sessions:
+            return "VERIFIED"
+        return self.status
+
+    def resolve_paper_research_universe(self, **values: object):
+        return replace(
+            super().resolve_paper_research_universe(**values),
+            symbols=_PRODUCTION_SYMBOLS, core_count=54, dynamic_count=46,
+            buckets=tuple((symbol, "core" if index < 54 else "dynamic_candidate")
+                          for index, symbol in enumerate(_PRODUCTION_SYMBOLS)),
+            unavailable_nominations=(),
+        )
+
+
+class _PopulationWorkflow(FakeWorkflow):
+    def run(self, **values: object) -> ChampionRunSummary:
+        return replace(super().run(**values), evaluated=100, rejected=99)
+
+
+def test_ps_073_published_champion_conflict_after_recompute_is_degraded_not_wedged() -> None:
+    """Production 2026-10-02 00:33Z-22:30Z: Champion output for 2026-10-01 was durable
+    and verified at 22:54Z; a later failure forced a full recompute, Massive had revised
+    the bars, and 100 EVALUATION_INPUT_CONFLICT_QUARANTINED audits made every following
+    cycle FAILED until the next cut. The same durable state must now report a degraded
+    COMPLETE task: no recompute, published plans and audits untouched."""
+    repository = _PublishedRepository("PUBLISHED_WITH_LATER_INPUT_CONFLICT")
+    # The current production row: an unresolved FAILURE for the session.
+    repository.runtime_state = PlanOnlyRuntimeState(
+        outcome="FAILURE", updated_at=NOW - timedelta(minutes=15), retry_after=NOW,
+    )
+    workflow = _PopulationWorkflow()
+    factory, massive, _, _, _ = _factory(repository=repository, workflow=workflow)
+    settings = replace(_settings(), universe_discovery_enabled=True)
+
+    report = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.planner_task_status == "COMPLETE"
+    assert report.reason_codes == ("PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION",)
+    assert workflow.run_count == 0 and report.plan_only_evaluated == 0
+    assert repository.runtime_state.outcome == "SUCCESS"
+    assert repository.runtime_state.signal_session == NOW.date() - timedelta(days=1)
+    assert all(client.closed for client in massive)
+    # Idle cycles keep the warning visible instead of flapping to healthy.
+    idle = run_worker_cycle(settings=settings, factory=factory, now=NOW + timedelta(minutes=1))
+    assert idle.status == WorkerCycleStatus.IDLE and idle.planner_task_status == "COMPLETE"
+    assert idle.reason_codes == (
+        "SIGNAL_SESSION_ALREADY_PROCESSED", "PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION",
+    )
+    # A cold restart re-derives the same degraded state from durable evidence only.
+    restarted, *_ = _factory(repository=repository, workflow=workflow)
+    cold = run_worker_cycle(settings=settings, factory=restarted, now=NOW + timedelta(minutes=2))
+    assert cold.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert cold.reason_codes == ("PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION",)
+    assert workflow.run_count == 0
+
+
+@pytest.mark.parametrize("discovery", [False, True])
+def test_ps_073_verified_output_is_never_recomputed_after_a_post_publication_failure(
+    discovery: bool,
+) -> None:
+    """Any failure after Champion output is durable (here the SUCCESS state write)
+    records FAILURE; the next cycle must find the verified output and not recompute."""
+
+    class FlakyStateRepository(_PublishedRepository):
+        fail_success_write = True
+
+        def persist_plan_only_runtime_state(self, *, state: PlanOnlyRuntimeState) -> None:
+            if state.outcome == "SUCCESS" and self.fail_success_write:
+                self.fail_success_write = False
+                raise RuntimeError("state write unavailable")
+            super().persist_plan_only_runtime_state(state=state)
+
+        def resolve_paper_research_universe(self, **values: object):
+            if discovery:
+                return super().resolve_paper_research_universe(**values)
+            return FakeRepository.resolve_paper_research_universe(self, **values)
+
+    repository = FlakyStateRepository("INCOMPLETE")
+    workflow = _PopulationWorkflow() if discovery else FakeWorkflow()
+    factory, _, _, _, _ = _factory(repository=repository, workflow=workflow)
+    settings = replace(_settings(), universe_discovery_enabled=discovery)
+
+    failed = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+    assert failed.status == WorkerCycleStatus.FAILED_CLOSED
+    assert repository.runtime_state.outcome == "FAILURE" and workflow.run_count == 1
+    # Provider bars are revised now: a recompute would quarantine. It must not run.
+    workflow.fail = True
+    retried = run_worker_cycle(
+        settings=settings, factory=factory, now=NOW + timedelta(minutes=15),
+    )
+    assert retried.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert retried.planner_task_status == "COMPLETE" and retried.reason_codes == ()
+    assert workflow.run_count == 1
+    assert repository.runtime_state.outcome == "SUCCESS"
+
+
+def test_ps_073_failed_post_publication_step_is_retried_alone_and_bounded(monkeypatch) -> None:
+    """An unexpected exception in a post-publication step (study enrollment) used to
+    escape and record FAILURE. It is now degraded: the session is processed for
+    Champion, only that step is retried on the 15-minute cadence, at most 4 times."""
+    from swing_trading_assistant import plan_only_runtime
+
+    class _Study:
+        failures = 2
+        enrolled = 0
+
+        def __init__(self, factory: object) -> None:
+            pass
+
+        def calendar_received(self, **values: object) -> None:
+            return None
+
+        def enroll_published_session(self, **values: object) -> int:
+            if _Study.failures:
+                _Study.failures -= 1
+                raise TypeError("unexpected study defect")
+            _Study.enrolled += 1
+            return 1
+
+        def record_failure(self, **values: object) -> None:
+            raise AssertionError("unexpected defects are not study evidence failures")
+
+        def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(plan_only_runtime, "CancellationStudyPlanner", _Study)
+    monkeypatch.setattr(plan_only_runtime, "build_session_factory", lambda settings: None)
+    repository = _PublishedRepository("INCOMPLETE")
+    workflow = _PopulationWorkflow()
+    factory, _, _, _, _ = _factory(repository=repository, workflow=workflow)
+    settings = replace(_settings(), universe_discovery_enabled=True,
+                       cancellation_study_enabled=True)
+
+    first = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+    assert first.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert first.reason_codes == ("PLAN_ONLY_POST_PUBLICATION_STEP_FAILED",)
+    assert repository.runtime_state.outcome == "SUCCESS" and workflow.run_count == 1
+    assert repository.runtime_state.retry_after == NOW + timedelta(minutes=15)
+    deferred = run_worker_cycle(settings=settings, factory=factory,
+                                now=NOW + timedelta(minutes=5))
+    assert deferred.status == WorkerCycleStatus.IDLE
+    assert deferred.reason_codes[-1] == "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED"
+    second = run_worker_cycle(settings=settings, factory=factory,
+                              now=NOW + timedelta(minutes=15))
+    assert second.reason_codes == (
+        "SIGNAL_SESSION_ALREADY_PROCESSED", "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED",
+    )
+    recovered = run_worker_cycle(settings=settings, factory=factory,
+                                 now=NOW + timedelta(minutes=30))
+    assert recovered.reason_codes == ("SIGNAL_SESSION_ALREADY_PROCESSED",)
+    assert _Study.enrolled >= 1 and workflow.run_count == 1
+    assert repository.runtime_state.retry_after == NOW + timedelta(minutes=30, hours=4)
+
+    cadence = ProcessLocalPlanOnlyCadence()
+    assert [cadence.reserve_post_publication_retry(NOW.date(), release=BASELINE_RELEASE)
+            for _ in range(5)] == [True, True, True, True, False]
+    assert cadence.reserve_post_publication_retry(
+        NOW.date() + timedelta(days=1), release=BASELINE_RELEASE,
+    )
