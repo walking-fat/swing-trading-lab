@@ -91,6 +91,12 @@ INTENT_TRANSITIONS: dict[str, frozenset[str]] = {
 
 CIRCUIT_STATES = frozenset({"OPEN", "HALF_OPEN", "CLOSED"})
 
+# Intent purposes of exit orders the exit journal sends to the broker. A
+# replace's intent owns the replacement order (its deterministic client ID).
+EXIT_ORDER_PURPOSES = frozenset(
+    {"EXIT_SUBMIT_MARKET_SELL", "EXIT_SUBMIT_STOP_SELL", "EXIT_REPLACE_STOP_SELL"}
+)
+
 KNOWN_TERMINAL_RECENT_ORDERS_SQL = """
 SELECT portfolio.id AS portfolio_id, portfolio.environment, portfolio.broker,
        portfolio.execution_mode, intent.id AS order_intent_id,
@@ -181,7 +187,7 @@ LEFT JOIN LATERAL (
 WHERE intent.client_order_id IS NOT NULL
   AND intent.purpose IN (
     'ENTRY', 'ENSURE_PROTECTIVE_STOP',
-    'EXIT_SUBMIT_MARKET_SELL', 'EXIT_SUBMIT_STOP_SELL'
+    'EXIT_SUBMIT_MARKET_SELL', 'EXIT_SUBMIT_STOP_SELL', 'EXIT_REPLACE_STOP_SELL'
   )
   AND intent.created_at <= :observed_through
   AND (
@@ -3455,12 +3461,15 @@ def _known_terminal_recent_orders_from_rows(
         codes.append("RECENT_ORDER_JOURNAL_SATURATED")
         rows = rows[:limit]
     for row in rows:
-        if _verified_exit_without_broker_order(row):
+        replace_not_applied = _verified_replace_not_applied(row)
+        if _verified_exit_without_broker_order(row) or (
+            replace_not_applied and row["broker_order_id"] is None
+        ):
             # Commit the absence proof without inventing a broker identity.
             evidence_commitments.append((str(row["client_order_id"]),
                                          _known_terminal_order_evidence_hash(row)))
             continue
-        row_codes = _known_terminal_order_codes(row)
+        row_codes = () if replace_not_applied else _known_terminal_order_codes(row)
         codes.extend(row_codes)
         if not row_codes:
             # Alpaca's `after` filters submission time, not the time an old
@@ -3721,6 +3730,7 @@ def _recent_order_observation_matches(
             "ENSURE_PROTECTIVE_STOP": "gtc",
             "EXIT_SUBMIT_MARKET_SELL": "day",
             "EXIT_SUBMIT_STOP_SELL": "gtc",
+            "EXIT_REPLACE_STOP_SELL": "gtc",
         }.get(str(row["purpose"]))
         raw_matches = (
             raw["broker_order_id"] == row["broker_order_id"]
@@ -3896,6 +3906,7 @@ def _recent_order_request_semantics_match(
         exit_expected_kind = {
             "EXIT_SUBMIT_MARKET_SELL": "SUBMIT_MARKET_SELL",
             "EXIT_SUBMIT_STOP_SELL": "SUBMIT_STOP_SELL",
+            "EXIT_REPLACE_STOP_SELL": "REPLACE_STOP_SELL",
         }.get(purpose)
         request = attempt.get("request")
         if exit_expected_kind is None or not isinstance(request, dict):
@@ -3917,7 +3928,7 @@ def _recent_order_request_semantics_match(
             and attempt.get("kind") == exit_expected_kind
             and isinstance(attempt.get("command_id"), str)
             and bool(str(attempt["command_id"]).strip())
-            and attempt.get("cancel_identity") is None
+            and _exit_replaced_identity_valid(purpose, attempt.get("cancel_identity"), raw)
             and client_order_id == client_order_id_for(str(request.get("idempotency_key")))
             and request.get("symbol") == row["plan_symbol"] == raw["symbol"]
             and str(request.get("side")).upper() == str(raw["side"]).upper() == "SELL"
@@ -3933,7 +3944,7 @@ def _recent_order_request_semantics_match(
                 and str(request.get("time_in_force")).lower() == "day"
                 and request.get("limit_price") is None
                 and request.get("stop_price") is None
-                or purpose == "EXIT_SUBMIT_STOP_SELL"
+                or purpose in {"EXIT_SUBMIT_STOP_SELL", "EXIT_REPLACE_STOP_SELL"}
                 and str(request.get("order_type")).lower() == "stop"
                 and str(request.get("time_in_force")).lower() == "gtc"
                 and request.get("limit_price") is None
@@ -3942,6 +3953,30 @@ def _recent_order_request_semantics_match(
         )
     except (ArithmeticError, TypeError, ValueError):
         return False
+
+
+def _exit_replaced_identity_valid(purpose: str, identity: object, raw: Mapping[str, Any]) -> bool:
+    """A submit names no replaced order; a replace names one other sell stop."""
+    if purpose != "EXIT_REPLACE_STOP_SELL":
+        return identity is None
+    return bool(
+        isinstance(identity, dict)
+        and set(identity)
+        == {
+            "broker_order_id", "client_order_id", "symbol", "quantity", "filled_quantity",
+            "side", "order_type", "time_in_force", "stop_price",
+        }
+        and isinstance(identity["broker_order_id"], str)
+        and identity["broker_order_id"] != raw.get("broker_order_id")
+        and isinstance(identity["client_order_id"], str)
+        and identity["client_order_id"] != raw.get("client_order_id")
+        and identity["symbol"] == raw.get("symbol")
+        and str(identity["side"]).lower() == "sell"
+        and identity["order_type"] == "stop"
+        and identity["time_in_force"] == "gtc"
+        and identity["filled_quantity"] == 0
+        and _optional_decimal(identity["stop_price"]) is not None
+    )
 
 
 def _compensation_source_verified(row: RowMapping) -> bool:
@@ -3967,7 +4002,7 @@ def _compensation_source_verified(row: RowMapping) -> bool:
 
 def _verified_compensated_broker_outcome(row: RowMapping) -> bool:
     data = row["latest_attempt_data"]
-    if not str(row["purpose"]).startswith("EXIT_SUBMIT_") or not isinstance(data, dict):
+    if str(row["purpose"]) not in EXIT_ORDER_PURPOSES or not isinstance(data, dict):
         return False
     direct = row["latest_attempt_event"] == "EXIT_TERMINAL_PARTIAL"
     if not direct and not _compensation_source_verified(row):
@@ -3995,7 +4030,7 @@ def _verified_compensated_broker_outcome(row: RowMapping) -> bool:
 def _verified_exit_without_broker_order(row: RowMapping) -> bool:
     data = row["latest_attempt_data"]
     if (
-        row["purpose"] not in {"EXIT_SUBMIT_MARKET_SELL", "EXIT_SUBMIT_STOP_SELL"}
+        row["purpose"] not in EXIT_ORDER_PURPOSES
         or row["latest_intent_state"] != "REJECTED"
         or row["latest_attempt_event"] != "ABANDONED"
         or row["broker_order_id"] is not None or row["raw_snapshot"] is not None
@@ -4023,6 +4058,63 @@ def _verified_exit_without_broker_order(row: RowMapping) -> bool:
     ))
 
 
+def _verified_replace_not_applied(row: RowMapping) -> bool:
+    """A stop replace that never took effect, resolved by reading both orders.
+
+    The attempt ends ``EXIT_REPLACE_NOT_APPLIED`` holding the prior order fact
+    (not a replacement), and the replace intent is ``REJECTED``. Either no
+    replacement order exists (absence proof only), or Alpaca created it and
+    refused it unfilled (its observation is the terminal identity). Every
+    other lineage, hash and semantic check still applies.
+    """
+    data = row["latest_attempt_data"]
+    attempt = row["attempt_request_snapshot"]
+    if (
+        row["purpose"] != "EXIT_REPLACE_STOP_SELL"
+        or row["latest_intent_state"] != "REJECTED"
+        or row["latest_attempt_event"] != "EXIT_REPLACE_NOT_APPLIED"
+        or not isinstance(data, dict)
+        or data.get("broker") != "ALPACA_PAPER"
+        or not isinstance(data.get("order"), dict)
+        or not isinstance(attempt, dict)
+        or not isinstance(attempt.get("cancel_identity"), dict)
+        or not isinstance(attempt.get("request"), dict)
+    ):
+        return False
+    prior, identity = data["order"], attempt["cancel_identity"]
+    if (
+        prior.get("broker_order_id") != identity.get("broker_order_id")
+        or prior.get("client_order_id") != identity.get("client_order_id")
+    ):
+        return False
+    tolerated = {
+        "RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED",
+        "RECENT_ORDER_ATTEMPT_OUTCOME_IDENTITY_MISMATCH",
+    }
+    codes = set(_known_terminal_order_codes(row))
+    if row["broker_order_id"] is None:
+        tolerated |= {
+            "RECENT_ORDER_BROKER_OBSERVATION_CORRUPT",
+            "RECENT_ORDER_REQUEST_SEMANTIC_MISMATCH",
+            "RECENT_ORDER_BROKER_STATUS_NOT_TERMINAL",
+        }
+        return row["raw_snapshot"] is None and not codes - tolerated and (
+            _recent_order_request_semantics_match(
+                row, attempt["request"], row["client_order_id"]
+            )
+        )
+    raw = row["raw_snapshot"]
+    try:
+        return bool(
+            not codes - tolerated
+            and isinstance(raw, dict)
+            and str(raw.get("status", "")).lower() in {"rejected", "canceled", "expired"}
+            and Decimal(str(raw["filled_quantity"])) == 0
+        )
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return False
+
+
 def _attempt_outcome_identity_matches(
     row: RowMapping, raw: object, client_order_id: object
 ) -> bool:
@@ -4030,7 +4122,7 @@ def _attempt_outcome_identity_matches(
     if not isinstance(data, dict) or not isinstance(raw, dict):
         return False
     nested = data.get("order")
-    purpose_is_exit = str(row["purpose"]).startswith("EXIT_SUBMIT_")
+    purpose_is_exit = str(row["purpose"]) in EXIT_ORDER_PURPOSES
     if isinstance(nested, dict):
         if not purpose_is_exit:
             return False

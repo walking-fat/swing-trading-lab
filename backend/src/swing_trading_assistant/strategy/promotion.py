@@ -55,6 +55,7 @@ _EXIT_PURPOSES = frozenset(
         "ENSURE_PROTECTIVE_STOP",
         "EXIT_SUBMIT_MARKET_SELL",
         "EXIT_SUBMIT_STOP_SELL",
+        "EXIT_REPLACE_STOP_SELL",
     }
 )
 

@@ -168,6 +168,7 @@ from swing_trading_assistant.workflows.paper_execution import (
 )
 from swing_trading_assistant.workflows.paper_exit_application import (
     PaperExitApplicationWorkflow,
+    PaperExitReplaceBroker,
 )
 
 _RECENT_ORDER_LOOKBACK = timedelta(days=7)
@@ -2473,6 +2474,9 @@ class PostgresPaperRuntimeFactory:
                     action_refresher=(exit_observations if isinstance(
                         exit_observations, PostgresPaperExitObservationSource,
                     ) else None),
+                    # PS-087: the Alpaca Paper client replaces a runner stop
+                    # atomically (PATCH) instead of cancel-then-submit.
+                    stop_replace_enabled=isinstance(alpaca, PaperExitReplaceBroker),
                 ),
                 exit_initializer=exit_journal,
                 shadow_observer=PostgresShadowObservationAdapter(

@@ -307,6 +307,92 @@ class AlpacaPaperClient:
             )
         return broker_order
 
+    def replace_order(self, broker_order_id: str, order: PaperOrderRequest) -> AlpacaPaperOrder:
+        """Atomically replace one working stop with one PATCH; never retried.
+
+        Alpaca's ``PATCH /v2/orders/{id}`` (Paper supported) keeps the sell
+        quantity reserved while it swaps the order: the old order becomes
+        ``replaced`` (``replaced_by``) and a new order id is returned whose
+        ``replaces`` names the old one. ``qty``, ``time_in_force``,
+        ``stop_price`` and ``client_order_id`` are the replaceable fields used;
+        the new client order ID is the action's deterministic ID, so an
+        ambiguous outcome is resolved by client-ID lookup. A success response
+        does not prove the old order did not fill first (Alpaca then rejects
+        the new order); the exit state machine reads that from later facts.
+        """
+        if not self._order_submission_enabled:
+            raise AlpacaPaperError("Alpaca Paper order mutation is disabled.")
+        order_id = _broker_order_id(broker_order_id)
+        if order.order_type is not PaperOrderType.STOP or order.side is not PaperOrderSide.SELL:
+            raise ValueError("Only a sell stop order may be replaced.")
+        payload, expected_client_order_id = _submission_payload(order)
+        body = {
+            "qty": payload["qty"],
+            "time_in_force": payload["time_in_force"],
+            "stop_price": payload["stop_price"],
+            "client_order_id": expected_client_order_id,
+        }
+        try:
+            response = self._client.patch(f"/v2/orders/{order_id}", json=body)
+        except httpx.HTTPError:
+            raise AlpacaPaperAmbiguousSubmission(
+                "Alpaca Paper replace outcome is unknown; reconcile by client order ID."
+            ) from None
+        if response.status_code in {408, 409, 425, 429} or response.status_code >= 500:
+            raise AlpacaPaperAmbiguousSubmission(
+                "Alpaca Paper replace outcome is unknown; reconcile by client order ID."
+            )
+        if response.is_error:
+            raise AlpacaPaperError(
+                f"Alpaca Paper replace order failed with HTTP {response.status_code}."
+            )
+        try:
+            result = _response_json(response, "replace order")
+            broker_order = _parse_order(result)
+            replaces = result.get("replaces") if isinstance(result, dict) else None
+        except AlpacaPaperError:
+            raise AlpacaPaperAmbiguousSubmission(
+                "Alpaca Paper replace returned unverifiable evidence; "
+                "reconcile by client order ID."
+            ) from None
+        if (
+            broker_order.client_order_id != expected_client_order_id
+            or broker_order.broker_order_id == order_id
+            or replaces != order_id
+            or broker_order.symbol != payload["symbol"]
+            or broker_order.quantity != Decimal(str(payload["qty"]))
+            or broker_order.side.value != payload["side"]
+            or broker_order.order_type != payload["type"]
+            or broker_order.time_in_force != payload["time_in_force"]
+            or broker_order.limit_price is not None
+            or broker_order.stop_price != _optional_payload_decimal(payload["stop_price"])
+        ):
+            raise AlpacaPaperAmbiguousSubmission(
+                "Alpaca Paper replace returned unverifiable details; "
+                "reconcile by client order ID."
+            )
+        return broker_order
+
+    def get_order_replaced_by(self, broker_order_id: str) -> tuple[AlpacaPaperOrder, str | None]:
+        """Read one order and, when it was replaced, the id of its replacement."""
+        order_id = _broker_order_id(broker_order_id)
+        payload = self._request_object(
+            "GET",
+            f"/v2/orders/{order_id}",
+            action="get order",
+            order_not_found=True,
+        )
+        order = _parse_order(payload)
+        if order.broker_order_id != order_id:
+            raise AlpacaPaperError("Alpaca Paper get-order response identity is invalid.")
+        replaced_by = payload.get("replaced_by")
+        if replaced_by is not None:
+            try:
+                replaced_by = _broker_order_id(replaced_by)
+            except ValueError:
+                raise AlpacaPaperError("Alpaca Paper order response is invalid.") from None
+        return order, replaced_by
+
     def cancel_order(self, broker_order_id: str) -> None:
         """Request cancellation of one broker order; no automatic retry is made."""
         if not self._order_submission_enabled:

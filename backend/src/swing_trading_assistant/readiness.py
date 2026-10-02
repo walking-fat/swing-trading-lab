@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0040_checkpoint_latest_idx"
+ALEMBIC_HEAD = "0041_exit_stop_replace"
 
 
 @dataclass(frozen=True, slots=True)

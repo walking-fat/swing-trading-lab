@@ -72,6 +72,10 @@ class ExitBrokerActionKind(StrEnum):
     CANCEL_ORDER = "CANCEL_ORDER"
     SUBMIT_MARKET_SELL = "SUBMIT_MARKET_SELL"
     SUBMIT_STOP_SELL = "SUBMIT_STOP_SELL"
+    # One atomic broker replace (PATCH) of a working protective stop: the old
+    # order (cancel_identity) becomes `replaced`, the new order carries the
+    # request's deterministic client ID. No gap, never two live sell stops.
+    REPLACE_STOP_SELL = "REPLACE_STOP_SELL"
 
 
 class ExitDispatchOutcome(StrEnum):
@@ -83,6 +87,9 @@ class ExitDispatchOutcome(StrEnum):
     LOOKUP_CONFIRMED_REJECTED = "LOOKUP_CONFIRMED_REJECTED"
     LOOKUP_TERMINAL_PARTIAL = "LOOKUP_TERMINAL_PARTIAL"
     LOOKUP_UNRESOLVED = "LOOKUP_UNRESOLVED"
+    # A replace was confirmed not applied (no replacement order working) and
+    # the prior stop was read back; the prior protection stays as it is.
+    REPLACE_NOT_APPLIED = "REPLACE_NOT_APPLIED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -123,6 +130,10 @@ class ExitBrokerAction:
     request: PaperOrderRequest | None = None
 
     def __post_init__(self) -> None:
+        if self.kind is ExitBrokerActionKind.REPLACE_STOP_SELL:
+            if self.cancel_identity is None or self.request is None:
+                raise ValueError("Replace actions require the replaced order and a request.")
+            return
         is_cancel = self.kind is ExitBrokerActionKind.CANCEL_ORDER
         if is_cancel != (self.cancel_identity is not None):
             raise ValueError("Cancel actions require exactly one order identity.")
@@ -256,6 +267,19 @@ class PaperExitBroker(Protocol):
     def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder: ...
 
 
+@runtime_checkable
+class PaperExitReplaceBroker(PaperExitBroker, Protocol):
+    """A broker that can replace a working stop atomically (Alpaca PATCH)."""
+
+    def replace_order(
+        self, broker_order_id: str, order: PaperOrderRequest
+    ) -> AlpacaPaperOrder: ...
+
+    def get_order_replaced_by(
+        self, broker_order_id: str
+    ) -> tuple[AlpacaPaperOrder, str | None]: ...
+
+
 class PaperExitActionRefresher(Protocol):
     def refresh_action_facts(
         self,
@@ -277,9 +301,17 @@ class PaperExitApplicationWorkflow:
         clock: Callable[[], datetime] | None = None,
         action_refresher: PaperExitActionRefresher | None = None,
         sleep: Callable[[float], None] | None = None,
+        stop_replace_enabled: bool = False,
     ) -> None:
+        if not isinstance(stop_replace_enabled, bool):
+            raise ValueError("stop_replace_enabled must be boolean.")
+        if stop_replace_enabled and not isinstance(broker, PaperExitReplaceBroker):
+            raise ValueError("Atomic stop replacement needs a broker that can replace orders.")
         self._journal = journal
         self._broker = broker
+        # New runner-stop raises of one working stop use an atomic broker
+        # replace. Persisted chains of either shape always recover.
+        self._stop_replace_enabled = stop_replace_enabled
         self._sleep = sleep or time.sleep
         self._clock = clock or (lambda: datetime.now(UTC))
         self._action_refresher = action_refresher
@@ -410,7 +442,11 @@ class PaperExitApplicationWorkflow:
         actions: tuple[ExitBrokerAction, ...] = ()
         if not codes and transition.commands:
             actions, action_codes = _actions_for(
-                plan, transition.exit, transition.commands[0], broker_snapshot
+                plan,
+                transition.exit,
+                transition.commands[0],
+                broker_snapshot,
+                replace_stop=self._stop_replace_enabled,
             )
             codes.extend(action_codes)
         if codes:
@@ -628,6 +664,10 @@ class PaperExitApplicationWorkflow:
                 )
                 if len(matches) != 1 or not _order_matches_identity(matches[0], identity):
                     return self._blocked(transition.exit, "EXIT_CANCEL_IDENTITY_MISMATCH", calls)
+            elif action.kind is ExitBrokerActionKind.REPLACE_STOP_SELL:
+                replace_code = _replace_fact_code(action, snapshot)
+                if replace_code:
+                    return self._blocked(transition.exit, replace_code, calls)
             else:
                 request = action.request
                 assert request is not None
@@ -1095,6 +1135,12 @@ class PaperExitApplicationWorkflow:
     ) -> tuple[bool, int, str]:
         if dispatch.requires_lookup:
             return self._lookup_dispatch(dispatch, now)
+        if (
+            dispatch.action.kind is ExitBrokerActionKind.REPLACE_STOP_SELL
+            and not isinstance(self._broker, PaperExitReplaceBroker)
+        ):
+            # Never cross SENT for an action this broker cannot perform.
+            return False, 0, "EXIT_REPLACE_UNSUPPORTED"
         if not self._journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=now):
             return self._lookup_dispatch(dispatch, now)
         if evidence is not None:
@@ -1119,6 +1165,8 @@ class PaperExitApplicationWorkflow:
         action = dispatch.action
         if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
             return self._cancel_then_confirm(dispatch, now)
+        if action.kind is ExitBrokerActionKind.REPLACE_STOP_SELL:
+            return self._replace_then_confirm(dispatch, now)
         assert action.request is not None
         try:
             order = self._broker.submit_order(action.request)
@@ -1237,6 +1285,8 @@ class PaperExitApplicationWorkflow:
         action = dispatch.action
         if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
             return self._confirm_cancel(dispatch, now, prior_calls=0)
+        if action.kind is ExitBrokerActionKind.REPLACE_STOP_SELL:
+            return self._lookup_replace(dispatch, now)
         assert action.request is not None
         expected_client_id = client_order_id_for(action.request.idempotency_key)
         try:
@@ -1302,6 +1352,154 @@ class PaperExitApplicationWorkflow:
             recorded_at=now,
         )
         return True, 1, ""
+
+    def _replace_then_confirm(
+        self,
+        dispatch: JournaledExitDispatch,
+        now: datetime,
+    ) -> tuple[bool, int, str]:
+        """One PATCH after the durable SENT boundary; any doubt resolves by lookup."""
+        broker = self._broker
+        assert isinstance(broker, PaperExitReplaceBroker)
+        action = dispatch.action
+        identity, request = action.cancel_identity, action.request
+        assert identity is not None and request is not None
+        try:
+            order = broker.replace_order(identity.broker_order_id, request)
+        except AlpacaPaperAmbiguousSubmission:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            ok, calls, code = self._lookup_replace(dispatch, now)
+            return ok, calls + 1, code
+        except AlpacaPaperError:
+            # Definitive refusal (e.g. the stop already filled or is not
+            # replaceable). Fail closed: confirm by lookup that no replacement
+            # works and read the prior stop back; it stays as it is.
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.REJECTED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            ok, calls, code = self._lookup_replace(dispatch, now)
+            return ok, calls + 1, code
+        if not _submitted_order_matches(action, order):
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.UNKNOWN,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, 1, "EXIT_SUBMISSION_RESPONSE_MISMATCH"
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=ExitDispatchOutcome.ACKNOWLEDGED,
+            broker_order=order,
+            recorded_at=now,
+        )
+        return True, 1, ""
+
+    def _lookup_replace(
+        self,
+        dispatch: JournaledExitDispatch,
+        now: datetime,
+    ) -> tuple[bool, int, str]:
+        """Resolve a replace by reading both orders; never send it again.
+
+        The replacement (deterministic client ID) and the replaced order (its
+        status and ``replaced_by``) must agree. A replacement linked to the
+        replaced order is acknowledged. No replacement while the prior order is
+        not ``replaced`` is a replace that did not happen: the prior stop
+        (working, or already filled) is kept and the dispatch ends. Anything
+        else (pending, unreadable, or two working stops) stays unresolved or is
+        a mismatch.
+        """
+        broker = self._broker
+        if not isinstance(broker, PaperExitReplaceBroker):
+            return False, 0, "EXIT_REPLACE_UNSUPPORTED"
+        action = dispatch.action
+        identity, request = action.cancel_identity, action.request
+        assert identity is not None and request is not None
+        calls = 1
+
+        def unresolved(code: str) -> tuple[bool, int, str]:
+            self._journal.record_dispatch_outcome(
+                dispatch_id=dispatch.dispatch_id,
+                outcome=ExitDispatchOutcome.LOOKUP_UNRESOLVED,
+                broker_order=None,
+                recorded_at=now,
+            )
+            return False, calls, code
+
+        replacement: AlpacaPaperOrder | None
+        try:
+            replacement = broker.get_order_by_client_order_id(
+                client_order_id_for(request.idempotency_key)
+            )
+        except AlpacaPaperOrderNotFound:
+            replacement = None
+        except AlpacaPaperError:
+            return unresolved("EXIT_SUBMISSION_LOOKUP_UNKNOWN")
+        calls += 1
+        try:
+            prior, replaced_by = broker.get_order_replaced_by(identity.broker_order_id)
+        except AlpacaPaperError:
+            return unresolved("EXIT_REPLACE_LOOKUP_UNKNOWN")
+        if not _replaced_order_identity_matches(prior, identity):
+            return unresolved("EXIT_SUBMISSION_LOOKUP_MISMATCH")
+        prior_status = _status(prior.status)
+        if replacement is not None:
+            linked = (
+                prior_status is AlpacaOrderStatusClass.REPLACED
+                and replaced_by == replacement.broker_order_id
+            )
+            if _submitted_order_matches(action, replacement):
+                if not linked and prior_status is not AlpacaOrderStatusClass.REPLACE_PENDING:
+                    # Two working sell stops, or a replacement not linked to
+                    # the order it replaces: never accept it.
+                    return unresolved("EXIT_SUBMISSION_LOOKUP_MISMATCH")
+            elif not (
+                _submission_identity_matches(action, replacement)
+                and _status(replacement.status) is AlpacaOrderStatusClass.TERMINAL_UNFILLED
+                and replacement.filled_quantity == 0
+            ):
+                return unresolved("EXIT_SUBMISSION_LOOKUP_MISMATCH")
+            elif not linked:
+                replacement = None  # Created, then refused: the replace did not happen.
+            if replacement is not None:
+                # The replace happened; later facts (fills, a terminal
+                # replacement) are the exit state machine's to judge.
+                self._journal.record_dispatch_outcome(
+                    dispatch_id=dispatch.dispatch_id,
+                    outcome=ExitDispatchOutcome.LOOKUP_ACKNOWLEDGED,
+                    broker_order=replacement,
+                    recorded_at=now,
+                )
+                return True, calls, ""
+        if prior_status in {
+            AlpacaOrderStatusClass.REPLACE_PENDING,
+            AlpacaOrderStatusClass.CANCEL_PENDING,
+        }:
+            return unresolved("EXIT_REPLACE_PENDING")
+        if prior_status not in {
+            AlpacaOrderStatusClass.WORKING,
+            AlpacaOrderStatusClass.PARTIALLY_FILLED,
+            AlpacaOrderStatusClass.FILLED,
+            AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+        }:
+            # `replaced` without its replacement, or an unclassifiable status.
+            return unresolved("EXIT_SUBMISSION_LOOKUP_MISMATCH")
+        self._journal.record_dispatch_outcome(
+            dispatch_id=dispatch.dispatch_id,
+            outcome=ExitDispatchOutcome.REPLACE_NOT_APPLIED,
+            broker_order=prior,
+            recorded_at=now,
+        )
+        return False, calls, "EXIT_REPLACE_NOT_APPLIED_PRIOR_STOP_KEPT"
 
     @staticmethod
     def _blocked(
@@ -1764,6 +1962,24 @@ def _recovery_chain_codes(
         ):
             codes.append("RECOVERED_SUBMISSION_IDENTITY_INVALID")
             continue
+        if action.kind is ExitBrokerActionKind.REPLACE_STOP_SELL:
+            identity = action.cancel_identity
+            if (
+                identity is None
+                or identity.symbol != exit.symbol
+                or identity.side is not PaperOrderSide.SELL
+                or identity.order_type != PaperOrderType.STOP.value
+                or identity.time_in_force != PaperTimeInForce.GTC.value
+                or identity.filled_quantity != 0
+                or identity.stop_price is None
+                or identity.quantity != request.quantity
+                or len(actions) != 1
+                or command.kind is not PaperExitCommandKind.RAISE_RUNNER_STOP
+                or request.order_type is not PaperOrderType.STOP
+                or request.time_in_force is not PaperTimeInForce.GTC
+                or request.stop_price is None
+            ):
+                codes.append("RECOVERED_REPLACE_ACTION_INVALID")
         if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL and (
             request.order_type is not PaperOrderType.STOP
             or request.time_in_force is not PaperTimeInForce.GTC
@@ -1778,8 +1994,12 @@ def _recovery_chain_codes(
         ):
             codes.append("RECOVERED_MARKET_ACTION_INVALID")
 
+    # A replace releases its replaced order exactly like a cancel would.
     cancel_actions = tuple(
-        action for action in actions if action.kind is ExitBrokerActionKind.CANCEL_ORDER
+        action
+        for action in actions
+        if action.kind
+        in {ExitBrokerActionKind.CANCEL_ORDER, ExitBrokerActionKind.REPLACE_STOP_SELL}
     )
     residual_stops = tuple(
         action for action in actions[:-1] if action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
@@ -1817,8 +2037,12 @@ def _recovery_chain_codes(
         PaperExitPhase.PROTECTION_RESTORE_PENDING,
     }:
         request = final.request
+        replace_final = (
+            final.kind is ExitBrokerActionKind.REPLACE_STOP_SELL
+            and exit.phase is PaperExitPhase.RUNNER_STOP_PENDING
+        )
         if (
-            final.kind is not ExitBrokerActionKind.SUBMIT_STOP_SELL
+            (final.kind is not ExitBrokerActionKind.SUBMIT_STOP_SELL and not replace_final)
             or final.action_id != exit.pending_command_id
             or request is None
             or request.idempotency_key != command.idempotency_key
@@ -1955,10 +2179,12 @@ def _actions_for(
     exit: PaperExit,
     command: PaperExitCommand,
     snapshot: PaperExitBrokerSnapshot,
+    *,
+    replace_stop: bool = False,
 ) -> tuple[tuple[ExitBrokerAction, ...], list[str]]:
     if command.kind is PaperExitCommandKind.CANCEL_ENTRY_REMAINDER:
         return _entry_cancel_actions(plan, exit, command, snapshot)
-    return _sell_actions(command, snapshot)
+    return _sell_actions(command, snapshot, replace_stop=replace_stop)
 
 
 def _emergency_exit_transition(
@@ -2087,6 +2313,8 @@ def _entry_cancel_actions(
 def _sell_actions(
     command: PaperExitCommand,
     snapshot: PaperExitBrokerSnapshot,
+    *,
+    replace_stop: bool = False,
 ) -> tuple[tuple[ExitBrokerAction, ...], list[str]]:
     rows: list[tuple[AlpacaPaperOrder, int]] = []
     for order in snapshot.protective_orders:
@@ -2123,6 +2351,9 @@ def _sell_actions(
     if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP:
         if release == 0 or release != total or command.quantity != snapshot.position_quantity:
             return (), ["RUNNER_STOP_REPLACEMENT_INVALID"]
+        replacement = _runner_stop_replace_action(command, rows) if replace_stop else None
+        if replacement is not None:
+            return (replacement,), []
         selected = sorted(rows, key=lambda item: item[0].broker_order_id)
     else:
         selected = []
@@ -2218,6 +2449,79 @@ def _sell_actions(
     if aggregate_after > command.maximum_aggregate_sell_quantity:
         return (), ["EXIT_AGGREGATE_SELL_LIMIT_EXCEEDED"]
     return tuple(actions), []
+
+
+def _runner_stop_replace_action(
+    command: PaperExitCommand,
+    rows: list[tuple[AlpacaPaperOrder, int]],
+) -> ExitBrokerAction | None:
+    """The gap-free runner raise: replace the one working stop in place.
+
+    Only one leg covering the whole position, in status ``new`` (Alpaca does
+    not replace ``accepted``/``pending_*`` orders), at a different price.
+    Several legs cannot be merged by one replace, so they keep
+    cancel-then-submit, as does every other command.
+    """
+    if len(rows) != 1 or command.stop_price is None:
+        return None
+    order, quantity = rows[0]
+    if (
+        order.status.strip().lower() != "new"
+        or quantity != command.quantity
+        or order.stop_price == command.stop_price
+    ):
+        return None
+    request = PaperOrderRequest(
+        symbol=command.symbol,
+        quantity=command.quantity,
+        side=PaperOrderSide.SELL,
+        order_type=PaperOrderType.STOP,
+        time_in_force=PaperTimeInForce.GTC,
+        idempotency_key=command.idempotency_key,
+        stop_price=command.stop_price,
+    )
+    return ExitBrokerAction(
+        command.command_id,
+        ExitBrokerActionKind.REPLACE_STOP_SELL,
+        command.command_id,
+        cancel_identity=_identity(order, quantity, 0),
+        request=request,
+    )
+
+
+def _replace_fact_code(action: ExitBrokerAction, snapshot: PaperExitBrokerSnapshot) -> str:
+    """Fresh-fact gate before a replace: its target still works, capacity holds."""
+    identity, request = action.cancel_identity, action.request
+    assert identity is not None and request is not None
+    working = tuple(
+        order
+        for order in snapshot.protective_orders
+        if order.broker_order_id == identity.broker_order_id
+    )
+    if len(working) != 1 or not _order_matches_identity(working[0], identity):
+        return "EXIT_CANCEL_IDENTITY_MISMATCH"
+    released = identity.quantity - identity.filled_quantity
+    if (
+        request.quantity > snapshot.available_long_quantity + released
+        or snapshot.aggregate_open_sell_quantity - released + request.quantity
+        > snapshot.position_quantity
+    ):
+        return "EXIT_FRESH_CAPACITY_UNAVAILABLE"
+    return ""
+
+
+def _replaced_order_identity_matches(order: AlpacaPaperOrder, expected: ExitOrderIdentity) -> bool:
+    """The replaced order is the same order; only its status and fills may move."""
+    return (
+        order.broker_order_id == expected.broker_order_id
+        and order.client_order_id == expected.client_order_id
+        and order.symbol == expected.symbol
+        and _whole(order.quantity) == expected.quantity
+        and order.side is expected.side
+        and order.order_type == expected.order_type
+        and order.time_in_force == expected.time_in_force
+        and order.stop_price == expected.stop_price
+    )
 
 
 def _prior_stop_confirmed_absent(

@@ -1796,6 +1796,7 @@ def _paper_performance_facts(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
         "ENSURE_PROTECTIVE_STOP",
         "EXIT_SUBMIT_MARKET_SELL",
         "EXIT_SUBMIT_STOP_SELL",
+        "EXIT_REPLACE_STOP_SELL",
     }
     for plan_id, plan_rows in grouped.items():
         first = plan_rows[0]

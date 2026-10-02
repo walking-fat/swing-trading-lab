@@ -19,7 +19,10 @@ from swing_trading_assistant.paper_performance import (
 
 PLAN_LIMIT = 30
 EVIDENCE_LIMIT = 40
-_EXIT_PURPOSES = {"ENSURE_PROTECTIVE_STOP", "EXIT_SUBMIT_MARKET_SELL", "EXIT_SUBMIT_STOP_SELL"}
+_EXIT_PURPOSES = {
+    "ENSURE_PROTECTIVE_STOP", "EXIT_SUBMIT_MARKET_SELL", "EXIT_SUBMIT_STOP_SELL",
+    "EXIT_REPLACE_STOP_SELL",
+}
 _PLANS = """
 SELECT p.id, i.symbol, s.signal_session, v.parameter_hash, v.code_hash,
        p.initial_stop, p.published_at

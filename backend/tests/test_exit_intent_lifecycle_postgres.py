@@ -1,4 +1,4 @@
-"""Real-journal intent lifecycle of exit actions (PS-085)."""
+"""Real-journal intent lifecycle of exit actions (PS-085, PS-087)."""
 
 import os
 from dataclasses import asdict, replace
@@ -214,5 +214,215 @@ def test_ps_085_confirmed_cancel_terminates_its_own_intent_append_only():
                 (again,) = intent_states(session, plan_id=plan_id, purpose="EXIT_CANCEL_ORDER")
             assert again == cancel
             outer.rollback()
+    finally:
+        engine.dispose()
+
+
+def _replace_setup(factory):
+    from test_exit_stop_replace import ReplaceBroker
+
+    plan, plan_id, _ = seed_active_plan(factory)
+    journal = PostgresPaperExitJournal(factory)
+    initial = replace(_frozen_exit(plan), last_observed_at=NOW - timedelta(seconds=1))
+    journal.journal_transition(
+        plan=plan,
+        transition=PaperExitTransition(initial),
+        actions=(),
+        recorded_at=NOW - timedelta(seconds=1),
+    )
+    broker = ReplaceBroker([])
+    broker.orders[_protective().broker_order_id] = _protective()
+    workflow = PaperExitApplicationWorkflow(
+        journal=journal, broker=broker, clock=lambda: NOW, stop_replace_enabled=True
+    )
+    return plan, plan_id, journal, broker, workflow, initial
+
+
+def _attempt_events(session, plan_id):
+    return [
+        row[0]
+        for row in session.execute(
+            text(
+                "SELECT event.event_type FROM paper_order_attempt_events event "
+                "JOIN paper_order_attempts attempt ON attempt.id = event.attempt_id "
+                "JOIN order_intents intent ON intent.id = attempt.order_intent_id "
+                "WHERE intent.trade_plan_id = :plan "
+                "AND intent.purpose = 'EXIT_REPLACE_STOP_SELL' ORDER BY event.event_sequence"
+            ),
+            {"plan": plan_id},
+        )
+    ]
+
+
+def _known_rows(session, sql):
+    portfolio_id = session.execute(
+        text("SELECT id FROM portfolios WHERE portfolio_key='CHAMPION_PAPER'")
+    ).scalar_one()
+    bounds = dict(
+        portfolio_id=portfolio_id,
+        observed_after=NOW - timedelta(days=1),
+        observed_through=NOW + timedelta(minutes=1),
+        row_limit=501,
+    )
+    rows = [
+        row
+        for row in session.execute(text(sql), bounds).mappings()
+        if row["purpose"] == "EXIT_REPLACE_STOP_SELL"
+    ]
+    return portfolio_id, bounds, rows
+
+
+def test_ps_087_real_journal_owns_the_replacement_and_reconciles_it():
+    from test_exit_stop_replace import NEW_STOP_ID
+
+    from swing_trading_assistant.persistence.paper_execution import (
+        KNOWN_OPEN_ORDERS_SQL,
+        _known_open_order_codes,
+    )
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection, connection.begin() as outer:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            plan, plan_id, journal, broker, workflow, initial = _replace_setup(factory)
+            result = workflow.apply(
+                plan=plan,
+                previous_exit=initial,
+                transition=runner_transition(plan, initial),
+                broker_snapshot=_snapshot(recent_orders=(_protective(),)),
+                gates=PaperExitApplicationGates(True, True),
+                now=NOW,
+            )
+            assert result.status is ExitApplicationStatus.APPLIED, result.discrepancy_codes
+            assert broker.cancel_calls == [] and broker.submissions == []
+            # The old order reads back `replaced`; its own intent ends CANCELED.
+            journal.record_broker_observation(
+                broker_order=broker.orders[_protective().broker_order_id],
+                observed_at=NOW + timedelta(seconds=1),
+            )
+            with factory.begin() as session:
+                assert _attempt_events(session, plan_id) == ["SENT", "ACKNOWLEDGED"]
+                (replace_intent,) = intent_states(
+                    session, plan_id=plan_id, purpose="EXIT_REPLACE_STOP_SELL"
+                )
+                (protective,) = intent_states(
+                    session, plan_id=plan_id, purpose="ENSURE_PROTECTIVE_STOP"
+                )
+                assert [s for s, _ in replace_intent][-1] == "SUBMITTING"  # Working stop.
+                assert [s for s, _ in protective] == ["ACKNOWLEDGED", "CANCELED"]
+                owners = session.execute(
+                    text(
+                        "SELECT intent.purpose FROM paper_order_observations observation "
+                        "JOIN order_intents intent ON intent.id = observation.order_intent_id "
+                        "WHERE observation.broker_order_id = :id"
+                    ),
+                    {"id": NEW_STOP_ID},
+                ).scalars().all()
+                assert set(owners) == {"EXIT_REPLACE_STOP_SELL"}
+                _, _, rows = _known_rows(session, KNOWN_OPEN_ORDERS_SQL)
+                assert len(rows) == 1
+                assert _known_open_order_codes(rows[0]) == ()
+                assert rows[0]["broker_order_id"] == NEW_STOP_ID
+            outer.rollback()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("replacement_created", [False, True])
+def test_ps_087_rejected_replace_ends_terminal_and_reconciles(replacement_created):
+    from test_exit_stop_replace import NEW_STOP_ID
+    from test_paper_exit_application_workflow import _submitted
+
+    from swing_trading_assistant.persistence.paper_execution import (
+        KNOWN_OPEN_ORDERS_SQL,
+        KNOWN_TERMINAL_RECENT_ORDERS_SQL,
+        _known_terminal_recent_orders_from_rows,
+    )
+    from swing_trading_assistant.persistence.paper_exit import _dispatches_for_event
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection, connection.begin() as outer:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            plan, plan_id, journal, broker, workflow, initial = _replace_setup(factory)
+            broker.mode = "reject"
+            result = workflow.apply(
+                plan=plan,
+                previous_exit=initial,
+                transition=runner_transition(plan, initial),
+                broker_snapshot=_snapshot(recent_orders=(_protective(),)),
+                gates=PaperExitApplicationGates(True, True),
+                now=NOW,
+            )
+            assert result.status is ExitApplicationStatus.BLOCKED
+            assert result.discrepancy_codes == ("EXIT_REPLACE_NOT_APPLIED_PRIOR_STOP_KEPT",)
+            assert broker.cancel_calls == [] and broker.submissions == []
+            if replacement_created:
+                # Alpaca created the replacement, then refused it unfilled.
+                ((_, request),) = broker.replace_calls
+                journal.record_broker_observation(
+                    broker_order=replace(
+                        _submitted(request), broker_order_id=NEW_STOP_ID, status="rejected"
+                    ),
+                    observed_at=NOW + timedelta(seconds=1),
+                )
+            with factory.begin() as session:
+                assert _attempt_events(session, plan_id) == [
+                    "SENT", "REJECTED", "EXIT_REPLACE_NOT_APPLIED",
+                ]
+                (replace_intent,) = intent_states(
+                    session, plan_id=plan_id, purpose="EXIT_REPLACE_STOP_SELL"
+                )
+                assert replace_intent[-1] == ("REJECTED", "EXIT_REPLACE_NOT_APPLIED")
+                (protective,) = intent_states(
+                    session, plan_id=plan_id, purpose="ENSURE_PROTECTIVE_STOP"
+                )
+                assert [s for s, _ in protective] == ["ACKNOWLEDGED"]  # Still working.
+                latest = session.execute(
+                    text(
+                        "SELECT id FROM paper_exit_events WHERE trade_plan_id = :plan "
+                        "ORDER BY event_version DESC LIMIT 1"
+                    ),
+                    {"plan": plan_id},
+                ).scalar_one()
+                (dispatch,) = _dispatches_for_event(session, latest, plan)
+                assert not dispatch.should_dispatch and not dispatch.requires_lookup
+                _, _, open_rows = _known_rows(session, KNOWN_OPEN_ORDERS_SQL)
+                assert open_rows == []
+                portfolio_id, bounds, rows = _known_rows(
+                    session, KNOWN_TERMINAL_RECENT_ORDERS_SQL
+                )
+                assert len(rows) == 1
+                known = _known_terminal_recent_orders_from_rows(
+                    portfolio_id=portfolio_id,
+                    observed_after=bounds["observed_after"],
+                    observed_through=bounds["observed_through"],
+                    limit=500,
+                    rows=rows,
+                )
+                assert known.complete, known.discrepancy_codes
+                assert bool(known.client_order_ids) is replacement_created
+            outer.rollback()
+    finally:
+        engine.dispose()
+
+
+def test_ps_087_migration_admits_the_replace_kind_and_outcome():
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection:
+            definitions = dict(
+                connection.execute(
+                    text(
+                        "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint "
+                        "WHERE conname IN ('ck_paper_exit_actions_kind', "
+                        "'ck_paper_order_attempt_events_type')"
+                    )
+                ).all()
+            )
+        assert "REPLACE_STOP_SELL" in definitions["ck_paper_exit_actions_kind"]
+        assert "CANCEL_ORDER" in definitions["ck_paper_exit_actions_kind"]
+        assert "EXIT_REPLACE_NOT_APPLIED" in definitions["ck_paper_order_attempt_events_type"]
+        assert "ABANDONED" in definitions["ck_paper_order_attempt_events_type"]
     finally:
         engine.dispose()

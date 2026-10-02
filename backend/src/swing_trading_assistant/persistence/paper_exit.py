@@ -260,6 +260,7 @@ ATTEMPT_EVENT_TYPES = frozenset(
         "LOOKUP_CONFIRMED_ORDER",
         "LOOKUP_CONFIRMED_ABSENT",
         "ABANDONED",
+        "EXIT_REPLACE_NOT_APPLIED",
     }
 )
 
@@ -731,6 +732,7 @@ class PostgresPaperExitJournal:
                         "LOOKUP_CONFIRMED_ORDER",
                         "LOOKUP_CONFIRMED_ABSENT",
                         "ERROR",
+                        "EXIT_REPLACE_NOT_APPLIED",
                     }
                 ),
                 "ERROR": frozenset(
@@ -741,6 +743,7 @@ class PostgresPaperExitJournal:
                         "LOOKUP_CONFIRMED_ORDER",
                         "LOOKUP_CONFIRMED_ABSENT",
                         "ERROR",
+                        "EXIT_REPLACE_NOT_APPLIED",
                     }
                 ),
                 "REJECTED": frozenset(
@@ -749,6 +752,7 @@ class PostgresPaperExitJournal:
                         "LOOKUP_CONFIRMED_ORDER",
                         "LOOKUP_CONFIRMED_ABSENT",
                         "ERROR",
+                        "EXIT_REPLACE_NOT_APPLIED",
                     }
                 ),
                 "LOOKUP_CONFIRMED_ABSENT": frozenset(
@@ -774,6 +778,16 @@ class PostgresPaperExitJournal:
                 key=f"paper-exit-outcome:{parsed_id}:{sequence}:{event_type}",
                 observed_at=recorded_at,
             )
+            if event_type == "EXIT_REPLACE_NOT_APPLIED":
+                # The replacement never worked: end the replace intent (it owns
+                # no working order); the prior stop's own intent is unchanged.
+                _reject_exit_intent_without_order(
+                    session,
+                    cast(uuid.UUID, row["order_intent_id"]),
+                    {"dispatch_id": str(parsed_id), **safe_data},
+                    recorded_at,
+                    reason="EXIT_REPLACE_NOT_APPLIED",
+                )
             if action.kind is ExitBrokerActionKind.CANCEL_ORDER and event_type in {
                 "LOOKUP_CONFIRMED_ORDER",
                 "LOOKUP_CONFIRMED_ABSENT",
@@ -808,7 +822,8 @@ class PostgresPaperExitJournal:
                           AND plan.portfolio = 'CHAMPION_PAPER'
                           AND intent.purpose IN (
                             'ENTRY', 'ENSURE_PROTECTIVE_STOP',
-                            'EXIT_SUBMIT_MARKET_SELL', 'EXIT_SUBMIT_STOP_SELL'
+                            'EXIT_SUBMIT_MARKET_SELL', 'EXIT_SUBMIT_STOP_SELL',
+                            'EXIT_REPLACE_STOP_SELL'
                           )
                         """
                     ),
@@ -860,7 +875,8 @@ class PostgresPaperExitJournal:
                           AND plan.portfolio = 'CHAMPION_PAPER'
                           AND intent.purpose IN (
                             'ENTRY', 'ENSURE_PROTECTIVE_STOP',
-                            'EXIT_SUBMIT_MARKET_SELL', 'EXIT_SUBMIT_STOP_SELL'
+                            'EXIT_SUBMIT_MARKET_SELL', 'EXIT_SUBMIT_STOP_SELL',
+                            'EXIT_REPLACE_STOP_SELL'
                           )
                         """
                     ),
@@ -2010,6 +2026,7 @@ def _dispatch_value(
         "ACKNOWLEDGED",
         "LOOKUP_CONFIRMED_ORDER",
         "LOOKUP_CONFIRMED_ABSENT",
+        "EXIT_REPLACE_NOT_APPLIED",
     }:
         should_dispatch, requires_lookup = False, False
     else:
@@ -2042,6 +2059,26 @@ def _validate_transition_actions(
         raise PersistenceConflict("Paper exit actions contain duplicate identities.")
     for action in actions:
         _validate_exit_action(action, command)
+    if any(item.kind is ExitBrokerActionKind.REPLACE_STOP_SELL for item in actions):
+        # Only a runner-stop raise of one stop covering the whole position.
+        replace_action = actions[0]
+        identity = replace_action.cancel_identity
+        request = replace_action.request
+        if (
+            len(actions) != 1
+            or command.kind is not PaperExitCommandKind.RAISE_RUNNER_STOP
+            or identity is None
+            or request is None
+            or identity.quantity - identity.filled_quantity
+            != command.required_protective_release_quantity
+            or request.quantity != command.quantity
+            or request.stop_price != command.stop_price
+            or request.idempotency_key != command.idempotency_key
+            or replace_action.action_id != command.command_id
+            or command.quantity > command.maximum_aggregate_sell_quantity
+        ):
+            raise PersistenceConflict("Paper exit stop replace is not an exact runner raise.")
+        return
     cancels = tuple(item for item in actions if item.kind is ExitBrokerActionKind.CANCEL_ORDER)
     submits = tuple(item for item in actions if item.kind is not ExitBrokerActionKind.CANCEL_ORDER)
     if actions[: len(cancels)] != cancels:
@@ -2146,7 +2183,28 @@ def _validate_exit_action(action: ExitBrokerAction, command: PaperExitCommand) -
             raise PersistenceConflict("Protective cancel action identity is invalid.")
         return
     request = action.request
-    if request is None or action.cancel_identity is not None:
+    if action.kind is ExitBrokerActionKind.REPLACE_STOP_SELL:
+        replaced = action.cancel_identity
+        if (
+            request is None
+            or replaced is None
+            or not replaced.broker_order_id
+            or not replaced.client_order_id
+            or replaced.client_order_id == action.action_id
+            or replaced.symbol != command.symbol
+            or isinstance(replaced.quantity, bool)
+            or not isinstance(replaced.quantity, int)
+            or replaced.quantity <= 0
+            or replaced.filled_quantity != 0
+            or replaced.side is not PaperOrderSide.SELL
+            or replaced.order_type != PaperOrderType.STOP.value
+            or replaced.time_in_force != PaperTimeInForce.GTC.value
+            or replaced.stop_price is None
+            or not replaced.stop_price.is_finite()
+            or replaced.stop_price <= 0
+        ):
+            raise PersistenceConflict("Paper exit replace action is malformed.")
+    elif request is None or action.cancel_identity is not None:
         raise PersistenceConflict("Paper exit submit action is malformed.")
     if (
         request.symbol != command.symbol
@@ -2161,6 +2219,10 @@ def _validate_exit_action(action: ExitBrokerAction, command: PaperExitCommand) -
             PaperTimeInForce.DAY,
         ),
         ExitBrokerActionKind.SUBMIT_STOP_SELL: (
+            PaperOrderType.STOP,
+            PaperTimeInForce.GTC,
+        ),
+        ExitBrokerActionKind.REPLACE_STOP_SELL: (
             PaperOrderType.STOP,
             PaperTimeInForce.GTC,
         ),
@@ -2651,6 +2713,7 @@ def _outcome_event_type(outcome: ExitDispatchOutcome) -> str:
         "LOOKUP_CONFIRMED_REJECTED": "REJECTED",
         "LOOKUP_TERMINAL_PARTIAL": "EXIT_TERMINAL_PARTIAL",
         "LOOKUP_UNRESOLVED": "ERROR",
+        "REPLACE_NOT_APPLIED": "EXIT_REPLACE_NOT_APPLIED",
     }
     try:
         return mapping[outcome.value]
@@ -2672,9 +2735,28 @@ def _validate_broker_outcome(
         raise PersistenceConflict("Terminal partial exit requires a verified partial market fill.")
     if event_type in {"ACKNOWLEDGED", "LOOKUP_CONFIRMED_ORDER"} and broker_order is None:
         raise PersistenceConflict("Confirmed Paper exit outcome has no broker order fact.")
+    if event_type == "EXIT_REPLACE_NOT_APPLIED" and (
+        broker_order is None or action.kind is not ExitBrokerActionKind.REPLACE_STOP_SELL
+    ):
+        raise PersistenceConflict("A replace not applied needs its prior order fact.")
     if broker_order is None:
         return
-    if action.kind is ExitBrokerActionKind.CANCEL_ORDER:
+    if event_type == "EXIT_REPLACE_NOT_APPLIED":
+        identity = action.cancel_identity
+        assert identity is not None
+        matches = (
+            broker_order.broker_order_id == identity.broker_order_id
+            and broker_order.client_order_id == identity.client_order_id
+            and broker_order.symbol == identity.symbol
+            and broker_order.quantity == Decimal(identity.quantity)
+            and broker_order.side is identity.side
+            and broker_order.order_type == identity.order_type
+            and broker_order.time_in_force == identity.time_in_force
+            and broker_order.stop_price == identity.stop_price
+            and classify_order_status(broker_order.status)
+            not in {AlpacaOrderStatusClass.REPLACED, AlpacaOrderStatusClass.REPLACE_PENDING}
+        )
+    elif action.kind is ExitBrokerActionKind.CANCEL_ORDER:
         identity = action.cancel_identity
         assert identity is not None
         matches = (
@@ -3010,6 +3092,8 @@ def _reject_exit_intent_without_order(
     intent_id: uuid.UUID,
     data: Mapping[str, object],
     observed_at: datetime,
+    *,
+    reason: str = "EXIT_DEFINITIVE_REJECTION",
 ) -> None:
     _lock(session, f"intent:{intent_id}")
     current = (
@@ -3026,16 +3110,21 @@ def _reject_exit_intent_without_order(
     if current["state"] == "REJECTED":
         return
     validate_intent_transition(str(current["state"]), "REJECTED")
-    key = f"exit-definitive-rejection:{intent_id}"
+    key = (
+        f"exit-definitive-rejection:{intent_id}"
+        if reason == "EXIT_DEFINITIVE_REJECTION"
+        else f"exit-replace-not-applied:{intent_id}"
+    )
     session.execute(
         text(
             "INSERT INTO order_intent_events (id,order_intent_id,event_version,state,reason_code,"
             "event_hash,event_data,idempotency_key,occurred_at) VALUES "
-            "(:id,:intent,:version,'REJECTED','EXIT_DEFINITIVE_REJECTION',:hash,"
+            "(:id,:intent,:version,'REJECTED',:reason,:hash,"
             "CAST(:data AS jsonb),:key,:now)"
         ),
         {
             "id": stable_id(key),
+            "reason": reason,
             "intent": intent_id,
             "version": current["event_version"] + 1,
             "hash": canonical_hash({"intent_id": intent_id, "state": "REJECTED", "data": data}),
