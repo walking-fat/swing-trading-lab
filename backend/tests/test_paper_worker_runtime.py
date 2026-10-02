@@ -2010,8 +2010,11 @@ def test_held_plan_does_not_mask_another_plans_missing_context() -> None:
 
 
 def test_ps_080_non_executable_instrument_plan_is_gate_blocked_not_a_context_failure() -> None:
-    """2026-10-02: the QQQ plan is stored on a MARKET_SENSOR instrument row."""
-    sensor_plan = replace(_plan(), symbol="QQQ", decision_hash="d" * 64)
+    """A plan on a non-EQUITY_OR_ETF instrument row that is not an excluded symbol.
+
+    (QQQ itself, the 2026-10-02 case, is now retired by PS-084.)
+    """
+    sensor_plan = replace(_plan(), symbol="SNSR", decision_hash="d" * 64)
     other = replace(_plan(), symbol="NEXT", decision_hash="b" * 64)
     asked: list[str] = []
 
@@ -2044,6 +2047,65 @@ def test_ps_080_non_executable_instrument_plan_is_gate_blocked_not_a_context_fai
     ).inputs_for_cycle(now=NOW)
     assert alone == idle
     assert asked == ["NEXT"]
+    assert repository.cancellation_values is None  # Skipped, never retired.
+
+
+def test_ps_084_excluded_benchmark_plan_is_retired_through_the_audited_cancel_path() -> None:
+    """The QQQ plan published 2026-10-01 is retired, never verified or claimed."""
+    from swing_trading_assistant.persistence.paper_execution import canonical_hash
+
+    qqq_plan = replace(_plan(), symbol="QQQ", decision_hash="d" * 64)
+    other = replace(_plan(), symbol="NEXT", decision_hash="b" * 64)
+    asked: list[str] = []
+
+    class Context:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs | None:
+            asked.append(plan.symbol)
+            return _inputs(plan)
+
+    repository = FakeRepository()
+    repository.pending = (
+        replace(_pending(qqq_plan), instrument_asset_type="MARKET_SENSOR"),
+        replace(_pending(other), instrument_asset_type="EQUITY_OR_ETF"),
+    )
+    result = PostgresPendingPlanInputSource(
+        repository=repository, context=Context(),
+    ).inputs_for_cycle(now=NOW)
+
+    assert asked == ["NEXT"]
+    assert result is not None
+    assert result.candidate_plan == other
+    assert repository.claim_values is None
+    values = repository.cancellation_values
+    assert values is not None
+    assert values["decision_hash"] == "d" * 64
+    assert values["reason_codes"] == ("BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED",)
+    assert values["canceled_at"] == NOW
+    evidence = values["activation_evidence"]
+    assert isinstance(evidence, dict)
+    assert evidence["source"] == "CHAMPION_CANDIDATE_EXCLUSION"
+    assert evidence["policy_version"] == "benchmark-sensor-exclusion-v1"
+    assert evidence["symbol"] == "QQQ"
+    assert evidence["instrument_asset_type"] == "MARKET_SENSOR"
+    assert evidence["excluded_symbols"] == ["AGG", "BIL", "IEF", "QQQ", "SPY", "XLK"]
+    assert values["activation_evidence_hash"] == canonical_hash(evidence)
+
+    # Even an EQUITY_OR_ETF row for an excluded symbol is retired, not traded.
+    repository = FakeRepository()
+    repository.pending = (replace(_pending(replace(qqq_plan, symbol="IEF")),
+                                  instrument_asset_type="EQUITY_OR_ETF"),)
+    idle = replace(_inputs(other), candidate_plan=None)
+    alone = PostgresPendingPlanInputSource(
+        repository=repository, context=Context(), idle=FixedInputs(idle),
+    ).inputs_for_cycle(now=NOW)
+    assert alone == idle
+    assert asked == ["NEXT"]
+    assert repository.cancellation_values is not None
+    assert repository.cancellation_values["reason_codes"] == (
+        "BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED",
+    )
 
 
 def test_held_plan_is_skipped_in_favor_of_an_eligible_plan() -> None:

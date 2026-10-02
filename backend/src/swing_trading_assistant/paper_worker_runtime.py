@@ -62,6 +62,11 @@ from swing_trading_assistant.paper_exit_observation import (
     PostgresPaperExitObservationSource,
     mandatory_event_exit_from_providers,
 )
+from swing_trading_assistant.paper_universe import (
+    CHAMPION_CANDIDATE_EXCLUSION_POLICY,
+    CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS,
+    CHAMPION_EXCLUDED_SYMBOL_REASON,
+)
 from swing_trading_assistant.persistence import (
     BrokerCheckpointResult,
     ClaimedEntryIntent,
@@ -1152,6 +1157,12 @@ class PostgresPendingPlanInputSource:
         verified: list[tuple[PendingEntryPlan, PaperBootstrapInputs]] = []
         for candidate in pending:
             plan = candidate.paper_trade_plan
+            if plan.symbol in CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS:
+                # Benchmark/sensor symbols are never Champion candidates: retire
+                # the unsubmitted plan through the audited permanent-cancel path
+                # (PAPER_TRADE_PLAN_CANCELED_BEFORE_SUBMISSION), never claim it.
+                self._retire_excluded_plan(candidate, now=now)
+                continue
             if candidate.instrument_asset_type not in (None, "EQUITY_OR_ETF"):
                 # Never executable here (CANDIDATE_ACTIVE_INSTRUMENTS_SQL): the
                 # planner recorded CHAMPION_PLAN_NOT_EXECUTABLE at publication.
@@ -1332,6 +1343,26 @@ class PostgresPendingPlanInputSource:
 
     def diagnostic_reason_codes(self) -> tuple[str, ...]:
         return tuple(sorted(self._diagnostic_codes))
+
+    def _retire_excluded_plan(self, candidate: PendingEntryPlan, *, now: datetime) -> None:
+        plan = candidate.paper_trade_plan
+        evidence: dict[str, object] = {
+            "plan_decision_hash": plan.decision_hash,
+            "source": "CHAMPION_CANDIDATE_EXCLUSION",
+            "policy_version": CHAMPION_CANDIDATE_EXCLUSION_POLICY,
+            "symbol": plan.symbol,
+            "instrument_asset_type": candidate.instrument_asset_type,
+            "excluded_symbols": sorted(CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS),
+            "observed_at": now.astimezone(UTC).isoformat(),
+        }
+        # Idempotent: an already CANCELED plan returns False and appends nothing.
+        self._repository.cancel_pending_entry_plan(
+            decision_hash=plan.decision_hash,
+            reason_codes=(CHAMPION_EXCLUDED_SYMBOL_REASON,),
+            activation_evidence=evidence,
+            activation_evidence_hash=canonical_hash(evidence),
+            canceled_at=now,
+        )
 
     def _record_observation(
         self,

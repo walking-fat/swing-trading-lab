@@ -4,10 +4,26 @@ from uuid import UUID
 import pytest
 
 from swing_trading_assistant.paper_universe import (
+    CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION,
+    CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS,
     PAPER_RESEARCH_UNIVERSE_SIZE,
     EligibleDynamicCandidate,
     build_paper_research_universe,
+    champion_candidate_excluded,
 )
+
+
+def test_ps_084_benchmark_and_sensor_symbols_are_excluded_from_the_effective_session() -> None:
+    assert sorted(CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS) == [
+        "AGG", "BIL", "IEF", "QQQ", "SPY", "XLK",
+    ]
+    assert CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION.isoformat() == "2026-10-05"
+    for symbol in CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS:
+        assert champion_candidate_excluded(symbol, signal_session=date(2026, 10, 5))
+        assert not champion_candidate_excluded(symbol, signal_session=date(2026, 10, 2))
+    assert champion_candidate_excluded(" qqq ", signal_session=date(2026, 10, 6))
+    for symbol in ("SMH", "SOXX", "VGT", "IGV", "NVDA"):
+        assert not champion_candidate_excluded(symbol, signal_session=date(2026, 10, 6))
 
 
 def _candidate(index: int, *, rank: int | None = None) -> EligibleDynamicCandidate:

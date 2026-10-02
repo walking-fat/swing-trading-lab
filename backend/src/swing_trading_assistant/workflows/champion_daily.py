@@ -14,6 +14,12 @@ from swing_trading_assistant.ingestion import (
     NormalizedDailyBar,
     normalize_massive_daily_bars,
 )
+from swing_trading_assistant.paper_universe import (
+    CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION,
+    CHAMPION_CANDIDATE_EXCLUSION_POLICY,
+    CHAMPION_EXCLUDED_SYMBOL_REASON,
+    champion_candidate_excluded,
+)
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.planning import (
     PaperTradePlan,
@@ -119,6 +125,8 @@ class ChampionRunSummary:
     published_plan_hashes: tuple[str, ...] = ()
     # Published plans whose stored instrument type the Paper worker never executes.
     non_executable_plan_symbols: tuple[str, ...] = ()
+    # Benchmark/sensor universe members rejected at admission (never candidates).
+    excluded_candidate_symbols: tuple[str, ...] = ()
 
 
 class ChampionDailyWorkflow:
@@ -234,15 +242,20 @@ class ChampionDailyWorkflow:
             }
             for observation in observations
         ]
+        excluded_symbols: list[str] = []
         for symbol in normalized_symbols:
             symbol_bars = [value.bar for value in bars_by_symbol[symbol]]
             latest_close = symbol_bars[-1].close
             median_dollar_volume_20 = Decimal(
                 median(bar.close * bar.volume for bar in symbol_bars[-20:])
             )
+            excluded = champion_candidate_excluded(symbol, signal_session=signal_session)
+            if excluded:
+                excluded_symbols.append(symbol)
             admission_reasons = tuple(
                 reason
                 for condition, reason in (
+                    (excluded, CHAMPION_EXCLUDED_SYMBOL_REASON),
                     (latest_close < MIN_PRICE, "CORE_PRICE_BELOW_MINIMUM"),
                     (
                         median_dollar_volume_20 < MIN_MEDIAN_DOLLAR_VOLUME_20,
@@ -276,6 +289,16 @@ class ChampionDailyWorkflow:
                 },
                 "regime_history": regime_history,
             }
+            if excluded:
+                # Only excluded symbols carry this key, so every other decision
+                # snapshot (and hash) is unchanged by the exclusion policy.
+                snapshot["candidate_exclusion"] = {
+                    "policy_version": CHAMPION_CANDIDATE_EXCLUSION_POLICY,
+                    "reason_code": CHAMPION_EXCLUDED_SYMBOL_REASON,
+                    "effective_signal_session": (
+                        CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION.isoformat()
+                    ),
+                }
             if result.candidate is not None:
                 values = priority_values(
                     symbol=symbol,
@@ -464,4 +487,5 @@ class ChampionDailyWorkflow:
                 selected_plans[symbol].decision_hash for symbol in published_symbols
             ),
             non_executable_plan_symbols=tuple(non_executable),
+            excluded_candidate_symbols=tuple(excluded_symbols),
         )

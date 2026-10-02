@@ -14,6 +14,28 @@ PAPER_RESEARCH_UNIVERSE_POLICY = "paper-research-dynamic-100-v1"
 PAPER_UNAVAILABLE_COVERAGE_POLICY = "paper-research-dynamic-100-v2"
 PAPER_RESEARCH_UNIVERSE_SIZE = 100
 DYNAMIC_BUCKET = "dynamic_candidate"
+# Owner rule: benchmarks (scorecard: SPY, QQQ, IEF, AGG, BIL) and regime sensors
+# (SPY, QQQ, XLK) are never Paper sleeve (Champion) candidates. They stay universe
+# members so bars, regime sensing, research populations and universe-release
+# hashes are unchanged; the Champion workflow rejects them at admission with
+# CHAMPION_EXCLUDED_SYMBOL_REASON, so no plan is ever published for them.
+CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS = frozenset({"SPY", "QQQ", "XLK", "IEF", "AGG", "BIL"})
+CHAMPION_EXCLUDED_SYMBOL_REASON = "BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED"
+CHAMPION_CANDIDATE_EXCLUSION_POLICY = "benchmark-sensor-exclusion-v1"
+# First signal session evaluated under the exclusion. Earlier sessions keep their
+# original admission so a partial Champion recompute and every Shadow planning
+# replay (verify_planning_run) reproduce the decisions recorded under older code.
+# Deploy constraint: the planner must run this code before it starts this session;
+# if the deploy slips, move the date forward before deploying.
+CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION = date(2026, 10, 5)
+
+
+def champion_candidate_excluded(symbol: str, *, signal_session: date) -> bool:
+    """True when ``symbol`` may not be a Champion candidate for ``signal_session``."""
+    return (
+        signal_session >= CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION
+        and symbol.strip().upper() in CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS
+    )
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}\Z")
 
 

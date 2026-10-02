@@ -351,6 +351,55 @@ def test_versioned_production_universe_manifest_is_loaded() -> None:
     assert inputs.universe_version == "core-tech-supply-chain-v1"
 
 
+@pytest.fixture
+def planner_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> pytest.LogCaptureFixture:
+    # Migration tests run alembic's fileConfig, which disables existing loggers.
+    import swing_trading_assistant.plan_only_runtime as runtime_module
+
+    monkeypatch.setattr(runtime_module._LOGGER, "disabled", False)
+    return caplog
+
+
+def test_ps_084_manifest_keeps_benchmark_members_and_reports_them(
+    planner_log: pytest.LogCaptureFixture,
+) -> None:
+    # The reviewed manifest keeps its 54-member identity (trials/Shadow evidence);
+    # the workflow rejects QQQ and XLK at admission instead.
+    root = Path(__file__).resolve().parents[1]
+    env = {
+        "CORE_UNIVERSE_SYMBOLS": "",
+        "CORE_UNIVERSE_MANIFEST": str(root / "config/core-universe-tech-v1.json"),
+        "CHAMPION_PAPER_EQUITY": "20000",
+        "CHAMPION_PAPER_SETTLED_CASH": "20000",
+    }
+
+    with planner_log.at_level("WARNING", logger="swing_trading_assistant.plan_only_runtime"):
+        inputs = parse_plan_only_inputs(env)
+
+    assert len(inputs.symbols) == 54
+    assert "benchmark/sensor symbols QQQ,XLK" in planner_log.text
+
+
+def test_ps_084_legacy_core_universe_symbols_drop_benchmarks_and_sensors(
+    planner_log: pytest.LogCaptureFixture,
+) -> None:
+    env = {**VALID_ENV, "CORE_UNIVERSE_SYMBOLS": "QQQ,XLK,SMH,SOXX,VGT,IGV"}
+
+    with planner_log.at_level("WARNING", logger="swing_trading_assistant.plan_only_runtime"):
+        inputs = parse_plan_only_inputs(env)
+
+    assert inputs.symbols == ("SMH", "SOXX", "VGT", "IGV")
+    assert inputs.universe_buckets == tuple(
+        (symbol, "legacy_unclassified") for symbol in ("SMH", "SOXX", "VGT", "IGV")
+    )
+    assert "benchmark/sensor symbols QQQ,XLK" in planner_log.text
+
+    with pytest.raises(ConfigurationError):
+        parse_plan_only_inputs({**VALID_ENV, "CORE_UNIVERSE_SYMBOLS": "SPY,QQQ,BIL"})
+
+
 def test_calendar_windows_skip_labor_day_for_next_paper_cohort() -> None:
     signal_session = date(2026, 9, 4)
     first_history_session = signal_session - timedelta(days=251)
