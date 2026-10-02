@@ -76,6 +76,9 @@ from swing_trading_assistant.workflows.paper_exit_application import (
 DEFAULT_POLL_SECONDS = 30.0
 MAX_PREFLIGHT_AGE = timedelta(seconds=60)
 MAX_EXIT_FACT_AGE = timedelta(seconds=5)
+# Entry preflight could not verify broker truth in a cycle whose exit chain had
+# just made broker calls: a benign, fail-closed skip (BLOCKED), retried next cycle.
+ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS = "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"
 
 
 class WorkerMode(StrEnum):
@@ -959,6 +962,25 @@ def _run_paper_cycle(
     try:
         preflight = runtime.preflight.run_preflight(now=now)
     except Exception:
+        if exit_result.broker_calls:
+            # This cycle's exit supervision just sent/confirmed broker orders.
+            # The preflight reads journal-known orders through the cycle start,
+            # so the broker read it takes afterwards can list an exit order the
+            # bounded journal read cannot yet verify, and the checkpoint draft
+            # refuses the mismatch. That is the expected fail-closed transient
+            # of an advancing exit chain: no entry work this cycle, retry next.
+            return _with_exit_result(
+                _report(
+                    WorkerMode.PAPER,
+                    WorkerCycleStatus.BLOCKED,
+                    tuple(
+                        dict.fromkeys(
+                            (ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS, *exit_result.reason_codes)
+                        )
+                    ),
+                ),
+                exit_result,
+            )
         return _with_exit_result(
             _report(
                 WorkerMode.PAPER,

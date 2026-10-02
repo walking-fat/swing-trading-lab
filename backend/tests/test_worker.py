@@ -883,6 +883,49 @@ def test_ps_033_exit_supervision_precedes_entry_preflight_failure() -> None:
     assert report.claimed_new_intent is False
     assert report.submission_attempted is False
     assert "candidate database" not in repr(report)
+
+
+def test_ps_079_preflight_refusal_after_exit_broker_calls_is_a_benign_deferral() -> None:
+    """2026-10-02 13:31:19Z/13:34:02Z: exit orders sent this cycle, preflight refused."""
+
+    class FailingEntryPreflight:
+        def run_preflight(self, *, now: datetime) -> PaperCyclePreflight:
+            events.append("preflight-failed")
+            raise ValueError("Known open-order semantic identities are incomplete.")
+
+    class DispatchingExitApplication(FakeExitApplication):
+        def apply(self, **values: object) -> PaperExitApplicationResult:
+            result = super().apply(**values)
+            return replace(result, broker_calls=2)
+
+    events: list[str] = []
+    plan = _plan()
+    exit_work = _stable_exit_work(plan)
+    runtime, _ = _runtime(
+        events,
+        exit_batch=PaperExitRecoveryBatch((exit_work,)),
+        exit_facts=_exit_facts(exit_work, observed_at=NOW + timedelta(seconds=2)),
+    )
+    runtime = replace(
+        runtime,
+        preflight=FailingEntryPreflight(),
+        exit_application_workflow=DispatchingExitApplication(events),
+    )
+
+    report = run_worker_cycle(
+        settings=_settings(provider=True, paper=True),
+        factory=FakeFactory(paper=runtime),
+        now=NOW,
+    )
+
+    assert events[-2:] == ["exit-apply", "preflight-failed"]
+    assert report.status == WorkerCycleStatus.BLOCKED
+    assert report.reason_codes[0] == "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"
+    assert "ENTRY_PREFLIGHT_FAILED" not in report.reason_codes
+    assert report.claimed_new_intent is False
+    assert report.submission_attempted is False
+    assert "recovery" not in events and "claim" not in " ".join(events)
+    assert "Known open-order" not in repr(report)
     exit_application = runtime.exit_application_workflow
     assert isinstance(exit_application, FakeExitApplication)
     assert exit_application.applied_at == NOW + timedelta(seconds=2)
