@@ -92,6 +92,7 @@ from swing_trading_assistant.strategy.champion_v1 import (
     Regime,
     SignalCandidate,
 )
+from swing_trading_assistant.worker import _preflight_reason_codes
 from swing_trading_assistant.workflows import PaperBootstrapWorkflow
 
 NOW = datetime(2025, 3, 10, 14, 0, tzinfo=UTC)
@@ -1474,6 +1475,51 @@ def test_ineligible_pending_plan_is_throttled_but_entry_eligible_plan_is_not() -
     assert eligible is not None
     assert eligible.checkpoint_refresh_due is True
     assert eligible_policy.calls == 0
+
+
+@pytest.mark.parametrize(
+    "changes,expected",
+    (
+        ({"exposure_eligible": False}, ("EXPOSURE_INELIGIBLE",)),
+        ({"data_eligible": False}, ("DATA_INELIGIBLE",)),
+        ({"event_eligible": False, "research_eligible": False},
+         ("EVENT_INELIGIBLE", "RESEARCH_INELIGIBLE")),
+        ({"market_session_open": False, "exposure_eligible": False},
+         ("MARKET_SESSION_CLOSED",)),
+    ),
+)
+def test_throttled_gate_blocked_candidate_names_its_gate_not_reconciliation(
+    changes: dict[str, object], expected: tuple[str, ...],
+) -> None:
+    # Live 2026-10-02: every pending plan was policy-blocked (exposure), so the
+    # broker refresh was throttled on alternate cycles and the worker reported
+    # RECONCILIATION_NOT_CLEAR/BOOTSTRAP_NOT_CLEAR inferred from unset fields
+    # while the latest checkpoint was CLEAR.
+    plan = _plan()
+    repository = FakeRepository()
+    repository.pending = (_pending(plan),)
+    broker = FakeBootstrapBroker()
+    source = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=CandidateContext(_inputs(plan, **changes)),
+        refresh_policy=FixedRefreshPolicy(False),
+    )
+
+    result = PostgresPaperPreflightAdapter(
+        repository=repository,
+        bootstrap=PaperBootstrapWorkflow(broker),
+        inputs=source,
+    ).run_preflight(now=NOW)
+
+    assert result.candidate_plan == plan
+    assert result.reason_codes == expected
+    assert _preflight_reason_codes(result, NOW) == expected
+    # Still fail closed: no broker facts, no checkpoint, no entry authority.
+    assert result.safe_for_new_entry is False
+    assert not result.reconciliation_clear and not result.bootstrap_clear
+    assert result.checkpoint_id is None
+    assert broker.events == []
+    assert repository.checkpoint_draft is None
 
 
 def test_preflight_reports_no_pending_plan_without_reading_broker() -> None:
