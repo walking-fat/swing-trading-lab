@@ -23,6 +23,11 @@ from swing_trading_assistant.paper_universe import (
     build_paper_research_universe,
     paper_research_universe_snapshot,
 )
+from swing_trading_assistant.persistence.paper_execution import (
+    PersistenceConflict,
+    _portfolio_commitment_from_session,
+    entry_portfolio_policy_reasons,
+)
 from swing_trading_assistant.plan_only_state import (
     CHAMPION_OUTPUT_INCOMPLETE,
     CHAMPION_OUTPUT_LATER_CONFLICT,
@@ -33,6 +38,11 @@ from swing_trading_assistant.planning.champion import (
     PaperTradePlan,
     lifecycle_snapshot,
     plan_snapshot,
+)
+from swing_trading_assistant.portfolio_policy import (
+    CHAMPION_PORTFOLIO_POLICY_VERSION,
+    HoldingsPolicyDecision,
+    PortfolioPolicyEvidence,
 )
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
@@ -68,6 +78,8 @@ PRICE_STORAGE_QUANTUM = Decimal("0.00000001")
 VOLUME_STORAGE_QUANTUM = Decimal("0.0001")
 # The only instrument type the Paper worker executes (CANDIDATE_ACTIVE_INSTRUMENTS_SQL).
 EXECUTABLE_ASSET_TYPE = "EQUITY_OR_ETF"
+# One append-only row per signal session freezing the holdings-dependent decision.
+HOLDINGS_POLICY_FROZEN = "CHAMPION_HOLDINGS_POLICY_FROZEN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -246,6 +258,65 @@ class PostgresChampionRepository:
             return
         with self._factory.begin() as session:
             _store_sessions(session, future, recorded_at.astimezone(UTC))
+
+    def holdings_policy_decision(
+        self,
+        *,
+        signal_session: date,
+        held_symbols: frozenset[str],
+        candidates: tuple[tuple[PaperTradePlan, PortfolioPolicyEvidence], ...],
+        recorded_at: datetime,
+    ) -> HoldingsPolicyDecision:
+        """Apply the ENTRY claim's portfolio rules against ACTIVE holdings, once per session.
+
+        The first call for a signal session evaluates every selected candidate
+        with ``entry_portfolio_policy_reasons`` (the function the claim and the
+        candidate gate use) against the hash-verified ACTIVE commitment, and
+        records the held set and the per-symbol rule codes as one append-only
+        audit row. Every later call for that session (a recompute after a
+        partial crash, possibly after holdings changed intraday) returns that
+        frozen record, so evaluation snapshots and decision hashes reproduce
+        exactly and never conflict. An incomplete commitment blocks nothing:
+        the claim gate still decides at entry time, as before.
+        """
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        release = self._release
+        key = (
+            "champion-holdings-policy:"
+            f"{release.strategy_id}:{release.version}:{signal_session.isoformat()}"
+        )
+        normalized_held = frozenset(symbol.strip().upper() for symbol in held_symbols)
+        with self._factory.begin() as session:
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
+            )
+            stored = session.execute(
+                text(
+                    "SELECT event_data FROM audit_events "
+                    "WHERE idempotency_key = :key AND action = :action"
+                ),
+                {"key": key, "action": HOLDINGS_POLICY_FROZEN},
+            ).scalar_one_or_none()
+            if stored is None:
+                stored = _holdings_policy_record(
+                    session,
+                    signal_session=signal_session,
+                    held_symbols=normalized_held,
+                    candidates=candidates,
+                )
+                _append_audit(
+                    session,
+                    action=HOLDINGS_POLICY_FROZEN,
+                    entity_type="champion_signal_session",
+                    entity_id=_id(key),
+                    idempotency_key=key,
+                    data=stored,
+                    occurred_at=recorded_at.astimezone(UTC),
+                )
+        return _holdings_policy_decision_from_record(
+            stored, held_symbols=normalized_held, candidates=candidates,
+        )
 
     def active_champion_plan_symbols(self) -> frozenset[str]:
         """Symbols that already hold an ACTIVE Champion Paper plan."""
@@ -1560,6 +1631,10 @@ class PostgresChampionRepository:
                     occurred_at=now,
                 )
                 if plan is None:
+                    selection = evaluation.decision_snapshot.get("portfolio_selection")
+                    selection_codes = (
+                        selection.get("reason_codes") if isinstance(selection, dict) else None
+                    )
                     _append_audit(
                         session,
                         action="PAPER_TRADE_PLAN_NOT_PUBLISHED",
@@ -1569,6 +1644,13 @@ class PostgresChampionRepository:
                         data={
                             "symbol": symbol,
                             "reason": "CAPACITY_OR_MINIMUM_SIZE",
+                            # Exact portfolio-selection codes (e.g. the holdings
+                            # policy), as in the evaluation snapshot.
+                            "selection_reason_codes": (
+                                list(selection_codes)
+                                if isinstance(selection_codes, list)
+                                else []
+                            ),
                             "submission_enabled": False,
                         },
                         occurred_at=now,
@@ -2053,6 +2135,90 @@ def _audit_bar_revisions(
             data={"symbol": symbol, "session": session_date},
             occurred_at=occurred_at,
         )
+
+
+def _holdings_policy_record(
+    session: Session,
+    *,
+    signal_session: date,
+    held_symbols: frozenset[str],
+    candidates: tuple[tuple[PaperTradePlan, PortfolioPolicyEvidence], ...],
+) -> dict[str, object]:
+    portfolio_id = session.execute(
+        text("SELECT id FROM portfolios WHERE portfolio_key = 'CHAMPION_PAPER'")
+    ).scalar_one_or_none()
+    commitment = None
+    if portfolio_id is not None:
+        try:
+            commitment = _portfolio_commitment_from_session(session, portfolio_id=portfolio_id)
+        except (PersistenceConflict, KeyError, TypeError, ValueError, ArithmeticError):
+            # Unverifiable holdings block nothing here; the claim still decides.
+            commitment = None
+    complete = commitment is not None and commitment.complete
+    blocked: dict[str, list[str]] = {}
+    if commitment is not None and complete:
+        for plan, evidence in candidates:
+            if plan.symbol in held_symbols:
+                continue
+            reasons = entry_portfolio_policy_reasons(
+                plan=plan, commitment=commitment, candidate_policy_evidence=evidence,
+            )
+            if reasons:
+                blocked[plan.symbol] = list(reasons)
+    return {
+        "signal_session": signal_session.isoformat(),
+        "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+        "commitment_complete": complete,
+        "commitment_snapshot_hash": None if commitment is None else commitment.snapshot_hash,
+        "active_symbols": [] if commitment is None else sorted(commitment.symbols),
+        "held_symbols": sorted(held_symbols),
+        "assessed_symbols": sorted(plan.symbol for plan, _ in candidates),
+        "blocked": blocked,
+    }
+
+
+def _holdings_policy_decision_from_record(
+    stored: object,
+    *,
+    held_symbols: frozenset[str],
+    candidates: tuple[tuple[PaperTradePlan, PortfolioPolicyEvidence], ...],
+) -> HoldingsPolicyDecision:
+    """Frozen decisions for assessed symbols; current holdings for any other symbol."""
+    if not isinstance(stored, dict):
+        raise ValueError("Frozen holdings-policy record is invalid.")
+    frozen_held = stored.get("held_symbols")
+    assessed = stored.get("assessed_symbols")
+    blocked = stored.get("blocked")
+    if (
+        not isinstance(frozen_held, list)
+        or not isinstance(assessed, list)
+        or not isinstance(blocked, dict)
+        or any(not isinstance(value, str) for value in (*frozen_held, *assessed))
+        or any(
+            not isinstance(symbol, str)
+            or symbol not in assessed
+            or not isinstance(reasons, list)
+            or not reasons
+            or any(not isinstance(reason, str) for reason in reasons)
+            for symbol, reasons in blocked.items()
+        )
+    ):
+        raise ValueError("Frozen holdings-policy record is invalid.")
+    assessed_set = frozenset(assessed)
+    symbols = frozenset(plan.symbol for plan, _ in candidates)
+    held = frozenset(
+        symbol
+        for symbol in symbols
+        if (symbol in frozen_held if symbol in assessed_set else symbol in held_symbols)
+    )
+    return HoldingsPolicyDecision(
+        held_symbols=held,
+        blocked={
+            symbol: tuple(reasons)
+            for symbol, reasons in blocked.items()
+            if symbol in symbols and symbol not in held
+        },
+    )
 
 
 def _append_audit(

@@ -82,6 +82,7 @@ from swing_trading_assistant.workflows.champion_daily import (
     ChampionRepository,
     ChampionRunSummary,
     DailyBarsSource,
+    HoldingsPolicyGate,
 )
 
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}\Z")
@@ -318,6 +319,7 @@ class ChampionWorkflowRunner(Protocol):
         portfolio: PortfolioSnapshot,
         now: datetime,
         held_symbols: frozenset[str] = ...,
+        holdings_policy: HoldingsPolicyGate | None = ...,
     ) -> ChampionRunSummary: ...
 
 
@@ -340,7 +342,7 @@ class ChampionRepositoryBuilder(Protocol):
     def __call__(self, settings: Settings, *, release: StrategyRelease) -> PlanOnlyRepository: ...
 
 
-class PlanOnlyRepository(ChampionRepository, Protocol):
+class PlanOnlyRepository(ChampionRepository, HoldingsPolicyGate, Protocol):
     def get_plan_only_runtime_state(self) -> PlanOnlyRuntimeState | None: ...
 
     def active_champion_plan_symbols(self) -> frozenset[str]: ...
@@ -789,6 +791,9 @@ class ChampionPlanOnlyRunner:
                     portfolio=self._inputs.portfolio,
                     now=now,
                     held_symbols=repository.active_champion_plan_symbols(),
+                    # Same portfolio rules as the ENTRY claim, against ACTIVE
+                    # holdings, frozen per session (no recompute conflicts).
+                    holdings_policy=repository,
                 )
                 _validate_champion_summary(
                     summary,

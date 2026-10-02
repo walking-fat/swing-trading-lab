@@ -99,6 +99,19 @@ class PortfolioCandidate:
 
 
 @dataclass(frozen=True, slots=True)
+class HoldingsPolicyDecision:
+    """Holdings-dependent Champion publication decision, frozen per signal session.
+
+    ``held_symbols`` already hold an ACTIVE plan; ``blocked`` maps a selected
+    symbol to the ENTRY-claim portfolio rule codes it would fail against the
+    ACTIVE holdings. Neither changes any limit or the ranked selection.
+    """
+
+    held_symbols: frozenset[str]
+    blocked: dict[str, tuple[str, ...]]
+
+
+@dataclass(frozen=True, slots=True)
 class PortfolioSelection:
     selected_symbols: tuple[str, ...]
     skipped_reasons: dict[str, tuple[str, ...]]

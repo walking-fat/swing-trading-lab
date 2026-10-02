@@ -8,6 +8,7 @@ from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.persistence.champion import _evaluation_snapshot
 from swing_trading_assistant.planning import PortfolioSnapshot
+from swing_trading_assistant.portfolio_policy import HoldingsPolicyDecision
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.champion_v1 import Evaluation
 from swing_trading_assistant.workflows import ChampionDailyWorkflow
@@ -224,6 +225,103 @@ class ChampionWorkflowTest(unittest.TestCase):
         self.assertEqual(by_symbol["TWIN"]["evaluation_status"], "CAPACITY_SKIPPED")
         self.assertNotIn("SAME_SYMBOL_ACTIVE_PLAN", twin["reason_codes"])
         self.assertEqual(summary.capacity_skipped, 2)
+
+    def _run_with_gate(
+        self, decision: HoldingsPolicyDecision, *, held: frozenset[str] = frozenset()
+    ) -> tuple[ChampionRunSummary, FakeRepository, list[dict[str, object]]]:
+        calls: list[dict[str, object]] = []
+
+        class Gate:
+            def holdings_policy_decision(self, **values: object) -> HoldingsPolicyDecision:
+                calls.append(values)
+                return decision
+
+        all_sessions = _sessions()
+        history = all_sessions[:252]
+        source = FakeSource(
+            {
+                "SPY": _sensor_response("SPY", history),
+                "QQQ": _sensor_response("QQQ", history),
+                "XLK": _sensor_response("XLK", history),
+                "TEST": _candidate_response("TEST", history),
+                "TWIN": _candidate_response("TWIN", history),
+            }
+        )
+        repository = FakeRepository()
+        summary = ChampionDailyWorkflow(source, repository).run(
+            symbols=("TWIN", "TEST"),
+            universe_version="core-test-v1",
+            history_sessions=history,
+            activation_sessions=(all_sessions[252], all_sessions[253]),
+            portfolio=PortfolioSnapshot(Decimal("20000"), Decimal("20000")),
+            now=history[-1].close_at + timedelta(minutes=20),
+            held_symbols=held,
+            holdings_policy=Gate(),
+        )
+        return summary, repository, calls
+
+    def test_ps_081_plan_the_claim_would_block_is_not_published_and_recorded(self) -> None:
+        baseline, _ = self._run_with_held(frozenset())
+        summary, repository, calls = self._run_with_gate(
+            HoldingsPolicyDecision(
+                held_symbols=frozenset(),
+                blocked={"TEST": ("PORTFOLIO_BUCKET_CONCENTRATION_LIMIT",)},
+            )
+        )
+
+        # The gate sees exactly the ranked selection, with the claim's evidence.
+        self.assertEqual(len(calls), 1)
+        candidates = calls[0]["candidates"]
+        assert isinstance(candidates, tuple)
+        self.assertEqual([plan.symbol for plan, _ in candidates], ["TEST"])
+        self.assertEqual(candidates[0][0].decision_hash, baseline.published_plan_hash)
+        self.assertEqual(candidates[0][1].symbol, "TEST")
+        self.assertEqual(len(candidates[0][1].closes), 252)
+
+        self.assertEqual(summary.published_plan_symbols, ())
+        self.assertEqual([o for o in repository.outcomes if o["plan"] is not None], [])
+        by_symbol = {str(o["symbol"]): o for o in repository.outcomes}
+        self.assertEqual(by_symbol["TEST"]["evaluation_status"], "CAPACITY_SKIPPED")
+        test_evaluation = by_symbol["TEST"]["evaluation"]
+        assert isinstance(test_evaluation, Evaluation)
+        selection = test_evaluation.decision_snapshot["portfolio_selection"]
+        self.assertIs(selection["selected"], False)
+        self.assertIsNone(selection["selection_rank"])
+        self.assertEqual(
+            selection["reason_codes"],
+            ["PORTFOLIO_HOLDINGS_POLICY_BLOCKED", "PORTFOLIO_BUCKET_CONCENTRATION_LIMIT"],
+        )
+        # No limit changes and no promotion: TWIN keeps its own selection outcome.
+        twin_evaluation = by_symbol["TWIN"]["evaluation"]
+        assert isinstance(twin_evaluation, Evaluation)
+        twin = twin_evaluation.decision_snapshot["portfolio_selection"]
+        self.assertEqual(by_symbol["TWIN"]["evaluation_status"], "CAPACITY_SKIPPED")
+        self.assertNotIn("PORTFOLIO_HOLDINGS_POLICY_BLOCKED", twin["reason_codes"])
+
+    def test_ps_081_unblocked_gate_publishes_exactly_as_before(self) -> None:
+        baseline, base_repository = self._run_with_held(frozenset())
+        summary, repository, _ = self._run_with_gate(
+            HoldingsPolicyDecision(held_symbols=frozenset(), blocked={})
+        )
+        self.assertEqual(summary.published_plan_hashes, baseline.published_plan_hashes)
+        for before, after in zip(base_repository.outcomes, repository.outcomes, strict=True):
+            self.assertEqual(before["evaluation"], after["evaluation"])
+            self.assertEqual(before["evaluation_status"], after["evaluation_status"])
+
+    def test_ps_081_frozen_held_set_wins_over_current_holdings(self) -> None:
+        # A recompute after the session's TEST plan was claimed (now ACTIVE) must
+        # reproduce the first computation, where TEST was not yet held.
+        baseline, base_repository = self._run_with_held(frozenset())
+        summary, repository, calls = self._run_with_gate(
+            HoldingsPolicyDecision(held_symbols=frozenset(), blocked={}),
+            held=frozenset({"TEST"}),
+        )
+        self.assertEqual(calls[0]["held_symbols"], frozenset({"TEST"}))
+        self.assertEqual(summary.published_plan_hashes, baseline.published_plan_hashes)
+        self.assertEqual(
+            [o["evaluation"] for o in repository.outcomes],
+            [o["evaluation"] for o in base_repository.outcomes],
+        )
 
     def test_non_held_symbol_is_still_published(self) -> None:
         baseline, _ = self._run_with_held(frozenset())

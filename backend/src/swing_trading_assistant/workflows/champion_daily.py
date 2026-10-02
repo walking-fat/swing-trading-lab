@@ -23,6 +23,7 @@ from swing_trading_assistant.planning import (
 from swing_trading_assistant.portfolio_policy import (
     CHAMPION_PORTFOLIO_POLICY_VERSION,
     CURRENT_SIZING_POLICY,
+    HoldingsPolicyDecision,
     PortfolioCandidate,
     PortfolioPolicyEvidence,
     PortfolioSelectionSeed,
@@ -47,6 +48,20 @@ MIN_PRICE = Decimal("10")
 MIN_MEDIAN_DOLLAR_VOLUME_20 = Decimal("50000000")
 # Selected, but the symbol already has an ACTIVE Champion Paper plan: no new plan.
 SAME_SYMBOL_ACTIVE_PLAN = "SAME_SYMBOL_ACTIVE_PLAN"
+# Selected, but the ENTRY claim's portfolio rules (entry_portfolio_policy_reasons)
+# would reject it against the ACTIVE holdings: no new plan; the rule codes follow.
+PORTFOLIO_HOLDINGS_POLICY_BLOCKED = "PORTFOLIO_HOLDINGS_POLICY_BLOCKED"
+
+
+class HoldingsPolicyGate(Protocol):
+    def holdings_policy_decision(
+        self,
+        *,
+        signal_session: date,
+        held_symbols: frozenset[str],
+        candidates: tuple[tuple[PaperTradePlan, PortfolioPolicyEvidence], ...],
+        recorded_at: datetime,
+    ) -> HoldingsPolicyDecision: ...
 
 
 class DailyBarsSource(Protocol):
@@ -132,11 +147,16 @@ class ChampionDailyWorkflow:
         now: datetime,
         portfolio_selection_seed: PortfolioSelectionSeed | None = None,
         held_symbols: frozenset[str] = frozenset(),
+        holdings_policy: HoldingsPolicyGate | None = None,
     ) -> ChampionRunSummary:
         """Evaluate and publish plans; ``held_symbols`` already have an ACTIVE plan.
 
         A held symbol is evaluated and ranked exactly as before (so no other
-        symbol's selection changes), but no new plan is published for it.
+        symbol's selection changes), but no new plan is published for it. With
+        ``holdings_policy``, the same applies to a selected symbol whose plan the
+        ENTRY claim would reject against the ACTIVE holdings; that decision (and
+        the held set) is frozen once per signal session so a recompute after
+        holdings changed reproduces identical evaluations.
         """
         if len(history_sessions) < MIN_LISTING_SESSIONS:
             raise ValueError(
@@ -334,8 +354,28 @@ class ChampionDailyWorkflow:
             ),
         )
         held = frozenset(symbol.strip().upper() for symbol in held_symbols)
+        holdings_blocked: Mapping[str, tuple[str, ...]] = {}
+        if holdings_policy is not None:
+            evidence_by_symbol = {evidence.symbol: evidence for _, evidence in candidate_plans}
+            decision = holdings_policy.holdings_policy_decision(
+                signal_session=signal_session,
+                held_symbols=held,
+                candidates=tuple(
+                    (plans_by_symbol[symbol], evidence_by_symbol[symbol])
+                    for symbol in selection.selected_symbols
+                ),
+                recorded_at=now,
+            )
+            held = decision.held_symbols
+            holdings_blocked = {
+                symbol: reasons
+                for symbol, reasons in decision.blocked.items()
+                if symbol in selection.selection_ranks and symbol not in held and reasons
+            }
         published_symbols = tuple(
-            symbol for symbol in selection.selected_symbols if symbol not in held
+            symbol
+            for symbol in selection.selected_symbols
+            if symbol not in held and symbol not in holdings_blocked
         )
         selected_plans = {symbol: plans_by_symbol[symbol] for symbol in published_symbols}
 
@@ -344,16 +384,21 @@ class ChampionDailyWorkflow:
                 continue
             snapshot = dict(result.decision_snapshot)
             held_skip = symbol in held and symbol in selection.selection_ranks
+            policy_skip = holdings_blocked.get(symbol, ())
             snapshot["portfolio_selection"] = {
                 "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
                 "bucket": buckets[symbol],
                 "selected": symbol in selected_plans,
                 "selection_rank": (
-                    None if held_skip else selection.selection_ranks.get(symbol)
+                    None
+                    if held_skip or policy_skip
+                    else selection.selection_ranks.get(symbol)
                 ),
                 "reason_codes": (
                     [SAME_SYMBOL_ACTIVE_PLAN]
                     if held_skip
+                    else [PORTFOLIO_HOLDINGS_POLICY_BLOCKED, *policy_skip]
+                    if policy_skip
                     else list(selection.skipped_reasons.get(symbol, ()))
                 ),
                 "pairwise_correlations": selection.pairwise_correlations.get(symbol, {}),
