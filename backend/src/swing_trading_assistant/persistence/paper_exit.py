@@ -7,6 +7,7 @@ event before the caller crosses the external side-effect boundary.
 
 from __future__ import annotations
 
+import re
 import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -42,6 +43,7 @@ from swing_trading_assistant.execution import (
 )
 from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
 from swing_trading_assistant.execution.paper_exit import (
+    MAX_REFUSED_STOP_REPLACES,
     HoldEvaluation,
     PriorProtection,
     initial_protection_recovery_transition,
@@ -413,6 +415,8 @@ class PostgresPaperExitJournal:
                     latest["exit_snapshot"], str(latest["exit_hash"]), plan
                 )
             _validate_exit_transition(plan, previous_exit, transition)
+            if transition.exit.refused_stop_replaces != previous_exit.refused_stop_replaces:
+                _verify_refused_replace(session, plan_id, previous_exit.pending_command_id)
             previous_hash = canonical_hash(_exit_snapshot(previous_exit))
             if exit_hash == previous_hash and not transition.commands and not actions:
                 return ()
@@ -1131,6 +1135,30 @@ class PostgresPaperExitJournal:
         return tuple(recovered)
 
 
+def _verify_refused_replace(
+    session: Session, plan_id: uuid.UUID, command_id: str | None
+) -> None:
+    """The pending raise's single replace ended EXIT_REPLACE_NOT_APPLIED."""
+    rows = session.execute(
+        text(
+            """
+            SELECT action.action_kind, latest.event_type
+            FROM paper_exit_actions action
+            JOIN paper_exit_dispatches dispatch ON dispatch.exit_action_id = action.id
+            LEFT JOIN LATERAL (
+              SELECT event.event_type FROM paper_order_attempt_events event
+              WHERE event.attempt_id = dispatch.attempt_id
+              ORDER BY event.event_sequence DESC LIMIT 1
+            ) latest ON true
+            WHERE action.trade_plan_id = :plan_id AND action.command_id = :command_id
+            """
+        ),
+        {"plan_id": plan_id, "command_id": command_id},
+    ).all()
+    if [tuple(row) for row in rows] != [("REPLACE_STOP_SELL", "EXIT_REPLACE_NOT_APPLIED")]:
+        raise PersistenceConflict("Refused stop replace is not proven by its dispatch.")
+
+
 def _verified_exit_plan(
     session: Session, plan: PaperTradePlan, *, require_active: bool
 ) -> uuid.UUID:
@@ -1587,6 +1615,9 @@ def _exit_snapshot(exit: PaperExit) -> dict[str, object]:
     snapshot = {str(key): value for key, value in asdict(exit).items()}
     if exit.hold_evaluation is None:
         snapshot.pop("hold_evaluation")
+    if not exit.refused_stop_replaces:
+        # Absent unless a replace was refused: older snapshots hash unchanged.
+        snapshot.pop("refused_stop_replaces")
     if exit.restore_context is None and not exit.restored_actions:
         snapshot.pop("restore_context")
         snapshot.pop("restored_actions")
@@ -1640,7 +1671,7 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
     }
     versioned = {"observation_evidence_version", "last_full_trade_observed_at"}
     retry_fields = {"restore_context", "restored_actions"}
-    if set(raw) - {"hold_evaluation"} not in (
+    if set(raw) - {"hold_evaluation", "refused_stop_replaces"} not in (
         required,
         required | versioned,
         required | retry_fields,
@@ -1698,11 +1729,25 @@ def _hydrate_exit(raw: object, exit_hash: str, plan: PaperTradePlan) -> PaperExi
             restored_actions=tuple(tuple(item) for item in raw.get("restored_actions", ())),
             hold_evaluation=_hydrate_hold_evaluation(raw["hold_evaluation"])
             if "hold_evaluation" in raw else None,
+            refused_stop_replaces=_hydrate_refused_replaces(raw),
         )
     except (TypeError, ValueError) as error:
         raise PersistenceConflict("Stored Paper exit snapshot is invalid.") from error
     _validate_exit_state(plan, exit)
     return exit
+
+
+def _hydrate_refused_replaces(raw: Mapping[str, Any]) -> tuple[str, ...]:
+    if "refused_stop_replaces" not in raw:
+        return ()
+    values = raw["refused_stop_replaces"]
+    if (
+        not isinstance(values, list | tuple)
+        or not values
+        or not all(isinstance(value, str) and value for value in values)
+    ):
+        raise ValueError("invalid refused stop replaces")
+    return tuple(values)
 
 
 def _hydrate_hold_evaluation(raw: object) -> HoldEvaluation:
@@ -2040,6 +2085,7 @@ def _dispatch_value(
         attempt_persisted=True,
         requires_lookup=requires_lookup,
         compensation_required=latest in {"ABANDONED", "EXIT_TERMINAL_PARTIAL"},
+        replace_not_applied=latest == "EXIT_REPLACE_NOT_APPLIED",
     )
 
 
@@ -2384,6 +2430,10 @@ def _validate_exit_transition(
             or transition.commands
         ):
             raise PersistenceConflict("Retry authority requires confirmed protection restoration.")
+    if transition.exit.refused_stop_replaces != previous.refused_stop_replaces and (
+        not refused_replace_release(previous, transition)
+    ):
+        raise PersistenceConflict("A refused stop replace is recorded only by its release.")
     if (
         previous.frozen_entry_fills
         and transition.exit.frozen_entry_fills != previous.frozen_entry_fills
@@ -2415,6 +2465,36 @@ def _validate_exit_transition(
         ):
             raise PersistenceConflict("Paper exit command is not bound to the transition.")
         _validate_command_phase(transition.exit, command)
+        if _refused_replace_suffix(command.idempotency_key) != (
+            f"rr{len(transition.exit.refused_stop_replaces)}"
+            if command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP
+            and transition.exit.refused_stop_replaces
+            else None
+        ):
+            raise PersistenceConflict("Runner raise identity ignores its refused replaces.")
+
+
+def refused_replace_release(previous: PaperExit, transition: PaperExitTransition) -> bool:
+    """RUNNER_STOP_PENDING -> RUNNER after its replace was refused (PS-088).
+
+    The pending raise is ended without any broker action, its command ID is
+    appended to the bounded refusal history, and the confirmed stop is
+    unchanged. The journal also proves the refusal from the dispatch itself.
+    """
+    current = transition.exit
+    return bool(
+        previous.phase is PaperExitPhase.RUNNER_STOP_PENDING
+        and previous.pending_command_id is not None
+        and current.phase is PaperExitPhase.RUNNER
+        and not transition.commands
+        and not transition.discrepancy_codes
+        and len(previous.refused_stop_replaces) < MAX_REFUSED_STOP_REPLACES
+        and current.refused_stop_replaces
+        == (*previous.refused_stop_replaces, previous.pending_command_id)
+        and current.pending_command_id is None
+        and current.pending_runner_stop is None
+        and current.previous_confirmed_stop == previous.previous_confirmed_stop
+    )
 
 
 def _same_observation_emergency_fallback(
@@ -2444,6 +2524,12 @@ def _validate_exit_state(plan: PaperTradePlan, exit: PaperExit) -> None:
             or exit.last_observed_at is None or audit.observed_at > exit.last_observed_at
         ):
             raise PersistenceConflict("Hold evaluation does not match immutable exit contract.")
+    if len(exit.refused_stop_replaces) > MAX_REFUSED_STOP_REPLACES or len(
+        set(exit.refused_stop_replaces)
+    ) != len(exit.refused_stop_replaces) or any(
+        not isinstance(value, str) or not value for value in exit.refused_stop_replaces
+    ):
+        raise PersistenceConflict("Invalid refused stop replace history.")
     if (
         len(exit.restored_actions) > 12
         or any(
@@ -2584,8 +2670,14 @@ def _validate_exit_command(command: PaperExitCommand) -> None:
             "RESTORE_PRIOR_PROTECTION:"
             + sha256(command.compensation.original_command_id.encode()).hexdigest()[:24]
         )
-    elif command.idempotency_key.endswith(":retry1"):
-        expected_key += ":retry1"
+    else:
+        refused = _refused_replace_suffix(command.idempotency_key)
+        if refused is not None:
+            if command.kind is not PaperExitCommandKind.RAISE_RUNNER_STOP:
+                raise PersistenceConflict("Only a runner raise retries a refused replace.")
+            expected_key += f":{refused}"
+        if command.idempotency_key.endswith(":retry1"):
+            expected_key += ":retry1"
     if command.idempotency_key != expected_key or command.command_id != client_order_id_for(
         expected_key
     ):
@@ -2678,6 +2770,16 @@ def _validate_command_phase(exit: PaperExit, command: PaperExitCommand) -> None:
         raise PersistenceConflict("Full-exit state differs from its command.")
 
 
+_REFUSED_REPLACE_PART = re.compile(rf"rr[1-{MAX_REFUSED_STOP_REPLACES}]")
+
+
+def _refused_replace_suffix(idempotency_key: str) -> str | None:
+    parts = idempotency_key.split(":")
+    if len(parts) in {7, 8} and _REFUSED_REPLACE_PART.fullmatch(parts[6]):
+        return parts[6]
+    return None
+
+
 def _command_plan_hash(idempotency_key: str) -> str:
     parts = idempotency_key.split(":")
     restore_key = (
@@ -2686,8 +2788,13 @@ def _command_plan_hash(idempotency_key: str) -> str:
         and len(parts[3]) == 24
         and all(c in "0123456789abcdef" for c in parts[3])
     )
-    retry_key = len(parts) == 7 and parts[-1] == "retry1"
-    if (len(parts) != 6 and not restore_key and not retry_key) or parts[0] != "paper-exit":
+    refused = len(parts) in {7, 8} and _REFUSED_REPLACE_PART.fullmatch(parts[6]) is not None
+    retry_key = (len(parts) == 7 and parts[-1] == "retry1") or (
+        len(parts) == 8 and refused and parts[-1] == "retry1"
+    )
+    if (
+        len(parts) != 6 and not restore_key and not retry_key and not (len(parts) == 7 and refused)
+    ) or parts[0] != "paper-exit":
         raise PersistenceConflict("Paper exit command idempotency key is invalid.")
     _decision_hash(parts[1])
     return parts[1]

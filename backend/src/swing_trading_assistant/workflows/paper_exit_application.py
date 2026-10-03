@@ -41,8 +41,10 @@ from swing_trading_assistant.execution import (
 )
 from swing_trading_assistant.execution.exit_evidence import ExitActionEvidence, ExitEvidenceAction
 from swing_trading_assistant.execution.paper_exit import (
+    MAX_REFUSED_STOP_REPLACES,
     PriorProtection,
     initial_protection_recovery_transition,
+    refused_replace_key_suffix,
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
@@ -60,6 +62,14 @@ _POST_CANCEL_REFRESH_PAUSE_SECONDS = 0.5
 EXIT_DISCREPANCY_NOT_RECORDED = "EXIT_DISCREPANCY_NOT_RECORDED"
 # Its durable audit row could not be written either; the cycle stays blocked.
 EXIT_DISCREPANCY_AUDIT_FAILED = "EXIT_DISCREPANCY_AUDIT_FAILED"
+# PS-088: a refused runner-stop replace is retried on a later cycle, bounded.
+EXIT_REPLACE_RETRY_WAITING = "EXIT_REPLACE_RETRY_WAITING_FOR_NEW_STOP"
+EXIT_REPLACE_FALLBACK = "EXIT_REPLACE_FALLBACK_CANCEL_THEN_SUBMIT"
+
+
+def refused_replace_code(count: int) -> str:
+    """Names the bound: EXIT_REPLACE_REFUSED_<n>_OF_<max>."""
+    return f"EXIT_REPLACE_REFUSED_{count}_OF_{MAX_REFUSED_STOP_REPLACES}"
 
 
 class ExitApplicationStatus(StrEnum):
@@ -151,6 +161,8 @@ class JournaledExitDispatch:
     attempt_persisted: bool
     requires_lookup: bool = False
     compensation_required: bool = False
+    # A replace whose lookup confirmed it never took effect (terminal).
+    replace_not_applied: bool = False
 
     def __post_init__(self) -> None:
         try:
@@ -382,6 +394,41 @@ class PaperExitApplicationWorkflow:
         gates: PaperExitApplicationGates,
         now: datetime,
     ) -> PaperExitApplicationResult:
+        result = self._apply(
+            plan=plan,
+            previous_exit=previous_exit,
+            transition=transition,
+            broker_snapshot=broker_snapshot,
+            gates=gates,
+            now=now,
+        )
+        if (
+            self._stop_replace_enabled
+            and result.status is ExitApplicationStatus.APPLIED
+            and result.broker_calls
+            and len(transition.commands) == 1
+            and transition.commands[0].kind is PaperExitCommandKind.RAISE_RUNNER_STOP
+            and len(transition.exit.refused_stop_replaces) >= MAX_REFUSED_STOP_REPLACES
+        ):
+            # The bound is spent: this raise used cancel-then-submit. Say so.
+            return replace(
+                result,
+                discrepancy_codes=tuple(
+                    dict.fromkeys((*result.discrepancy_codes, EXIT_REPLACE_FALLBACK))
+                ),
+            )
+        return result
+
+    def _apply(
+        self,
+        *,
+        plan: PaperTradePlan,
+        previous_exit: PaperExit,
+        transition: PaperExitTransition,
+        broker_snapshot: PaperExitBrokerSnapshot,
+        gates: PaperExitApplicationGates,
+        now: datetime,
+    ) -> PaperExitApplicationResult:
         _require_aware(now)
         if transition.commands and transition.commands[0].action_evidence is not None:
             command = transition.commands[0]
@@ -440,13 +487,26 @@ class PaperExitApplicationWorkflow:
             validate_current_command_capacity=True,
         )
         actions: tuple[ExitBrokerAction, ...] = ()
+        refusals = len(transition.exit.refused_stop_replaces)
+        replace_stop = self._stop_replace_enabled and refusals < MAX_REFUSED_STOP_REPLACES
+        if (
+            not codes
+            and transition.commands
+            and replace_stop
+            and refusals
+            and _replace_retry_waits(transition.commands[0], broker_snapshot)
+        ):
+            # A retry after a refusal prefers another replace: wait (nothing
+            # journaled or sent; the prior stop protects) until the one stop
+            # is `new` again rather than open a cancel-then-submit gap.
+            return self._blocked(previous_exit, EXIT_REPLACE_RETRY_WAITING, 0)
         if not codes and transition.commands:
             actions, action_codes = _actions_for(
                 plan,
                 transition.exit,
                 transition.commands[0],
                 broker_snapshot,
-                replace_stop=self._stop_replace_enabled,
+                replace_stop=replace_stop,
             )
             codes.extend(action_codes)
         if codes:
@@ -953,6 +1013,15 @@ class PaperExitApplicationWorkflow:
             return self._quarantine(
                 plan, transition.exit, codes, now, 0, replaces=transition.exit
             )
+        if (
+            transition.exit.phase is PaperExitPhase.RUNNER_STOP_PENDING
+            and len(dispatches) == 1
+            and dispatches[0].replace_not_applied
+            and dispatches[0].action.action_id == transition.exit.pending_command_id
+        ):
+            return self._release_refused_replace(
+                plan, transition.exit, dispatches[0], broker_snapshot
+            )
         if not gates.open:
             return PaperExitApplicationResult(
                 transition.exit,
@@ -1041,6 +1110,60 @@ class PaperExitApplicationWorkflow:
                     open_client_ids.add(expected_client_id)
         return PaperExitApplicationResult(
             transition.exit, ExitApplicationStatus.APPLIED, (), broker_calls
+        )
+
+    def _release_refused_replace(
+        self,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        dispatch: JournaledExitDispatch,
+        snapshot: PaperExitBrokerSnapshot,
+    ) -> PaperExitApplicationResult:
+        """End a refused raise so a later cycle may retry it (PS-088).
+
+        Only while the prior stop is confirmed still working, unchanged and
+        alone over the whole position: then RUNNER_STOP_PENDING returns to
+        RUNNER with the refusal counted (no broker call). The next raise gets a
+        fresh command identity. Anything else (the stop filled, moved or a
+        second stop) is left to the exit state machine on the same facts.
+        """
+        identity = dispatch.action.cancel_identity
+        assert identity is not None
+        stops = snapshot.protective_orders
+        if not (
+            len(stops) == 1
+            and _order_matches_identity(stops[0], identity)
+            and _status(stops[0].status) is AlpacaOrderStatusClass.WORKING
+            and snapshot.position_quantity == identity.quantity
+            and snapshot.aggregate_open_sell_quantity == identity.quantity
+            and identity.stop_price == exit.previous_confirmed_stop
+        ):
+            return PaperExitApplicationResult(exit, ExitApplicationStatus.APPLIED, (), 0)
+        count = len(exit.refused_stop_replaces) + 1
+        if (
+            count > MAX_REFUSED_STOP_REPLACES
+            or exit.last_observed_at is None
+            or snapshot.observed_at <= exit.last_observed_at
+        ):
+            return self._blocked(exit, refused_replace_code(count - 1), 0)
+        released = replace(
+            exit,
+            phase=PaperExitPhase.RUNNER,
+            pending_runner_stop=None,
+            pending_command_id=None,
+            refused_stop_replaces=(*exit.refused_stop_replaces, dispatch.action.action_id),
+            last_broker_position_quantity=snapshot.position_quantity,
+            last_observed_at=snapshot.observed_at,
+        )
+        self._journal.journal_transition(
+            plan=plan,
+            transition=PaperExitTransition(released),
+            actions=(),
+            recorded_at=snapshot.observed_at,
+        )
+        # BLOCKED for this cycle: the retry is decided on the next observation.
+        return PaperExitApplicationResult(
+            released, ExitApplicationStatus.BLOCKED, (refused_replace_code(count),), 0
         )
 
     def _apply_emergency_fallback(
@@ -2099,8 +2222,10 @@ def _command_codes(
             f"paper-exit:{plan.decision_hash}:RESTORE_PRIOR_PROTECTION:"
             + sha256(command.compensation.original_command_id.encode()).hexdigest()[:24]
         )
-    elif any(r[0] == command.kind.value for r in exit.restored_actions):
-        expected_key += ":retry1"
+    else:
+        expected_key += refused_replace_key_suffix(exit, command.kind)
+        if any(r[0] == command.kind.value for r in exit.restored_actions):
+            expected_key += ":retry1"
     if command.idempotency_key != expected_key or command.command_id != client_order_id_for(
         expected_key
     ):
@@ -2486,6 +2611,17 @@ def _runner_stop_replace_action(
         command.command_id,
         cancel_identity=_identity(order, quantity, 0),
         request=request,
+    )
+
+
+def _replace_retry_waits(command: PaperExitCommand, snapshot: PaperExitBrokerSnapshot) -> bool:
+    """A retried raise over one full stop that is not (yet) replaceable."""
+    stops = snapshot.protective_orders
+    return bool(
+        command.kind is PaperExitCommandKind.RAISE_RUNNER_STOP
+        and len(stops) == 1
+        and _whole(stops[0].quantity) == command.quantity
+        and stops[0].status.strip().lower() != "new"
     )
 
 

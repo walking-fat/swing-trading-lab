@@ -27,6 +27,10 @@ from swing_trading_assistant.strategy.exit_policy import (
 _NEW_YORK = ZoneInfo("America/New_York")
 _BROKER_FACT_MAX_AGE = timedelta(seconds=5)
 _LAST_TRADE_MAX_AGE = timedelta(seconds=5)
+# A runner-stop raise whose atomic replace the broker refused is retried on a
+# later cycle with a fresh command identity (":rr<n>"). After this many
+# refusals for one exit, later raises use cancel-then-submit (PS-088).
+MAX_REFUSED_STOP_REPLACES = 2
 
 
 class EntryIntentStatus(StrEnum):
@@ -257,6 +261,15 @@ class PaperExit:
     restore_context: PriorProtection | None = None
     restored_actions: tuple[tuple[str, str, str, str], ...] = ()
     hold_evaluation: HoldEvaluation | None = None
+    # Command IDs of runner raises whose broker replace was refused (PS-088).
+    refused_stop_replaces: tuple[str, ...] = ()
+
+
+def refused_replace_key_suffix(exit: PaperExit, kind: PaperExitCommandKind) -> str:
+    """The command-identity suffix that makes a retried runner raise distinct."""
+    if kind is not PaperExitCommandKind.RAISE_RUNNER_STOP or not exit.refused_stop_replaces:
+        return ""
+    return f":rr{len(exit.refused_stop_replaces)}"
 
 
 def last_full_trade_observation(exit: PaperExit) -> datetime | None:
@@ -1013,7 +1026,7 @@ def _command(
             str(protective_release),
             price_component,
         )
-    )
+    ) + refused_replace_key_suffix(exit, kind)
     return PaperExitCommand(
         command_id=client_order_id_for(key),
         idempotency_key=key,

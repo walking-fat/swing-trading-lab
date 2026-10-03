@@ -407,6 +407,107 @@ def test_ps_087_rejected_replace_ends_terminal_and_reconciles(replacement_create
         engine.dispose()
 
 
+def test_ps_088_refused_replace_is_released_and_retried_with_proof():
+    from swing_trading_assistant.brokers import client_order_id_for
+    from swing_trading_assistant.persistence.paper_execution import PersistenceConflict
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection, connection.begin() as outer:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            plan, plan_id, journal, broker, workflow, initial = _replace_setup(factory)
+            broker.mode = "reject"
+            refused = workflow.apply(
+                plan=plan,
+                previous_exit=initial,
+                transition=runner_transition(plan, initial),
+                broker_snapshot=_snapshot(recent_orders=(_protective(),)),
+                gates=PaperExitApplicationGates(True, True),
+                now=NOW,
+            )
+            assert refused.discrepancy_codes == ("EXIT_REPLACE_NOT_APPLIED_PRIOR_STOP_KEPT",)
+            # Next cycle: restart reads the journal; the refusal is released.
+            from swing_trading_assistant.persistence.paper_exit import (
+                _dispatches_for_event,
+                _hydrate_exit,
+                _latest_exit_event,
+            )
+
+            pending = runner_transition(plan, initial)
+            with factory.begin() as session:
+                latest = _latest_exit_event(session, plan_id)
+                dispatches = _dispatches_for_event(session, latest["id"], plan)
+            assert len(dispatches) == 1 and dispatches[0].replace_not_applied
+            later = NOW + timedelta(seconds=30)
+            workflow._clock = lambda: later
+            released = workflow.recover(
+                plan=plan,
+                previous_exit=initial,
+                transition=pending,
+                dispatches=dispatches,
+                broker_snapshot=_snapshot(observed_at=later),
+                gates=PaperExitApplicationGates(True, True),
+                now=later,
+            )
+            assert released.discrepancy_codes == ("EXIT_REPLACE_REFUSED_1_OF_2",)
+            assert released.exit.refused_stop_replaces == (pending.exit.pending_command_id,)
+            with factory.begin() as session:
+                latest = _latest_exit_event(session, plan_id)
+                assert _hydrate_exit(latest["exit_snapshot"], latest["exit_hash"], plan) == (
+                    released.exit
+                )
+            # The retried raise has a fresh identity and replaces again.
+            base = runner_transition(plan, initial)
+            key = base.commands[0].idempotency_key + ":rr1"
+            command = replace(
+                base.commands[0], idempotency_key=key, command_id=client_order_id_for(key)
+            )
+            retry_at = later + timedelta(seconds=30)
+            retry = PaperExitTransition(
+                replace(
+                    released.exit,
+                    phase=base.exit.phase,
+                    pending_runner_stop=base.exit.pending_runner_stop,
+                    pending_command_id=command.command_id,
+                    last_observed_at=retry_at,
+                ),
+                (command,),
+            )
+            broker.mode = "ok"
+            broker.orders[_protective().broker_order_id] = _protective()
+            retried = workflow.apply(
+                plan=plan,
+                previous_exit=released.exit,
+                transition=retry,
+                broker_snapshot=_snapshot(observed_at=retry_at),
+                gates=PaperExitApplicationGates(True, True),
+                now=retry_at,
+            )
+            assert retried.status is ExitApplicationStatus.APPLIED, retried.discrepancy_codes
+            assert len(broker.replace_calls) == 2
+            assert broker.replace_calls[-1][1].idempotency_key == key
+            assert broker.cancel_calls == [] and broker.submissions == []
+            # A refusal cannot be recorded for an acknowledged replace.
+            forged = replace(
+                retry.exit,
+                phase=released.exit.phase,
+                pending_runner_stop=None,
+                pending_command_id=None,
+                refused_stop_replaces=(*released.exit.refused_stop_replaces, command.command_id),
+                last_observed_at=retry_at + timedelta(seconds=30),
+            )
+            with pytest.raises(PersistenceConflict, match="not proven"):
+                journal.journal_transition(
+                    plan=plan,
+                    transition=PaperExitTransition(forged),
+                    actions=(),
+                    recorded_at=retry_at + timedelta(seconds=30),
+                )
+            outer.rollback()
+    finally:
+        engine.dispose()
+
+
 def test_ps_087_migration_admits_the_replace_kind_and_outcome():
     engine = create_engine(os.environ["DATABASE_URL"])
     try:

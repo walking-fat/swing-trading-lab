@@ -704,6 +704,10 @@ FAILURE_SUMMARY_REASONS = frozenset({
     # stop stays in place; a lookup mismatch quarantines as before).
     "EXIT_REPLACE_NOT_APPLIED_PRIOR_STOP_KEPT", "EXIT_REPLACE_PENDING",
     "EXIT_REPLACE_LOOKUP_UNKNOWN", "EXIT_REPLACE_UNSUPPORTED",
+    # PS-088 bounded retry of a refused replace (2 refusals per exit, then
+    # cancel-then-submit): degraded worker warnings that name the bound.
+    "EXIT_REPLACE_REFUSED_1_OF_2", "EXIT_REPLACE_REFUSED_2_OF_2",
+    "EXIT_REPLACE_RETRY_WAITING_FOR_NEW_STOP", "EXIT_REPLACE_FALLBACK_CANCEL_THEN_SUBMIT",
 })
 
 
