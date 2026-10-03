@@ -109,3 +109,56 @@ def test_ps_086_host_alert_pages_only_after_the_sustain_window(minutes, paged):
     # Host-script compatibility: unchanged state format, key passes SAFE_KEY.
     assert cloud_health_alert.STATE_VERSION == 2
     assert cloud_health_alert.SAFE_KEY.fullmatch("exit_discrepancy_not_recorded_closed")
+
+
+def _deferral(*exit_codes: str, statuses=("APPLIED",), states=("RUNNER_STOP_PENDING",)):
+    return {
+        "mode": "PAPER",
+        "status": "BLOCKED",
+        "submission_attempted": False,
+        "reason_codes": ["ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS", *exit_codes],
+        "exit_states": list(states),
+        "exit_application_statuses": list(statuses),
+        "recovered_exits": len(states),
+    }
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        _deferral("EXISTING_EXIT_ACTION_CHAIN_ADVANCED"),
+        _deferral("EXISTING_EXIT_REQUIRES_ATTENTION", states=("FIRST_REDUCTION_PENDING",)),
+        _deferral(
+            "EXISTING_EXIT_ACTION_CHAIN_ADVANCED",
+            statuses=("APPLIED", "APPLIED"),
+            states=("RUNNER", "PROTECTION_RESTORE_PENDING"),
+        ),
+    ],
+)
+def test_ps_079_deferral_beside_applied_exit_progress_is_healthy(report):
+    assert cloud_healthcheck._runtime_report_healthy("worker", report)
+
+
+@pytest.mark.parametrize(
+    "report",
+    [
+        _deferral("EXISTING_EXIT_ACTION_CHAIN_ADVANCED", statuses=("BLOCKED",)),
+        _deferral("EXISTING_EXIT_ACTION_CHAIN_ADVANCED", states=("QUARANTINED",)),
+        _deferral("EXIT_PROTECTION_RECOVERY_CRITICAL"),
+        _deferral("NO_TRIGGERED_PLAN"),
+        {**_deferral(), "required_exit_actions": [{"symbol": "AAPL"}]},
+        {**_deferral(), "reason_codes": ["EXISTING_EXIT_ACTION_CHAIN_ADVANCED",
+                                         "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"]},
+    ],
+)
+def test_ps_079_deferral_with_any_other_cause_is_not_healthy(report):
+    assert not cloud_healthcheck._runtime_report_healthy("worker", report)
+
+
+def test_existing_exit_chain_advanced_is_known_and_only_degraded():
+    report = _deferral("EXISTING_EXIT_ACTION_CHAIN_ADVANCED", statuses=("BLOCKED",))
+    summary = cloud_healthcheck._worker_failure_summary(report)
+    assert "UNKNOWN" not in summary["reason_codes"]
+    conditions = _classify(summary, session_open=True)
+    assert set(conditions) == {"worker_execution"}
+    assert conditions["worker_execution"]["severity"] == "degraded"

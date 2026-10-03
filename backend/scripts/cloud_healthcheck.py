@@ -373,6 +373,8 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
                  or (task == "PROGRESS" and report.get("status") == "IDLE"
                      and reason_codes in ([], ["PLAN_ONLY_RETRY_DEFERRED"])))
         )
+    if _deferred_entry_with_exit_progress(report):
+        return True
     allowed_reasons = HEALTHY_WORKER_STATUS_REASONS.get(str(report.get("status")))
     return bool(
         allowed_reasons is not None and tuple(reason_codes) in allowed_reasons
@@ -384,6 +386,42 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
         and isinstance(report.get("exit_application_statuses", []), list)
         and all(value == "APPLIED" for value in report.get("exit_application_statuses", []))
         and _exit_report_shape_valid(report)
+    )
+
+
+# PS-079: exit supervision advanced broker orders this cycle, so the entry
+# preflight deferred (fail-closed transient). Healthy only when that is the sole
+# non-exit reason and every exit result is APPLIED (stable or a pending phase).
+ENTRY_DEFERRAL_REASON = "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"
+EXIT_PROGRESS_REASONS = frozenset({
+    "EXISTING_EXIT_ACTION_CHAIN_ADVANCED", "EXISTING_EXIT_REQUIRES_ATTENTION",
+})
+_PROGRESS_EXIT_STATES = frozenset({
+    "AWAITING_ENTRY_TERMINAL", "ENTRY_CANCEL_PENDING", "INITIAL_PROTECTION",
+    "FIRST_REDUCTION_PENDING", "RUNNER", "RUNNER_STOP_PENDING", "FULL_EXIT_PENDING",
+    "PROTECTIVE_EXIT_PENDING", "PROTECTION_RESTORE_PENDING", "CLOSED",
+})
+
+
+def _deferred_entry_with_exit_progress(report: Mapping[str, Any]) -> bool:
+    reasons = report.get("reason_codes")
+    states = report.get("exit_states")
+    statuses = report.get("exit_application_statuses")
+    return bool(
+        report.get("status") == "BLOCKED"
+        and isinstance(reasons, list) and reasons[:1] == [ENTRY_DEFERRAL_REASON]
+        and all(isinstance(code, str) for code in reasons)
+        and set(reasons[1:]) <= EXIT_PROGRESS_REASONS
+        and isinstance(states, list) and isinstance(statuses, list) and statuses
+        and type(report.get("recovered_exits")) is int
+        and len(states) == len(statuses) == report["recovered_exits"] <= 24
+        and all(value == "APPLIED" for value in statuses)
+        and all(state in _PROGRESS_EXIT_STATES for state in states)
+        and report.get("degraded_exit_symbols", []) == []
+        and report.get("data_limited_exit_symbols", []) == []
+        and report.get("protected_exit_assessment") is None
+        and report.get("capability_assessment") is None
+        and report.get("required_exit_actions", []) == []
     )
 
 
@@ -700,6 +738,9 @@ FAILURE_SUMMARY_REASONS = frozenset({
     "RECONCILIATION_MISMATCH", "EXISTING_EXIT_QUARANTINED", "EXISTING_INTENT_REQUIRES_ATTENTION",
     "PROVIDER_AUTH_FAILED", "EXIT_DISCREPANCY_NOT_RECORDED", "EXIT_DISCREPANCY_AUDIT_FAILED",
     "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS",
+    # An exit action chain made progress this cycle: healthy beside an entry
+    # deferral (above); otherwise a degraded worker warning, never critical.
+    "EXISTING_EXIT_ACTION_CHAIN_ADVANCED",
     # PS-087 runner-stop replace outcomes (degraded worker warnings; the prior
     # stop stays in place; a lookup mismatch quarantines as before).
     "EXIT_REPLACE_NOT_APPLIED_PRIOR_STOP_KEPT", "EXIT_REPLACE_PENDING",
