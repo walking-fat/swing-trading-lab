@@ -157,6 +157,19 @@ class RepoTests(unittest.TestCase):
         self.git("push", "-q", "origin", "main", "deployed/2026-10-02-b")
         self.assertEqual(self.bad(), [])  # markers still at the older, runtime-identical commit
 
+    def test_host_script_release_ages_only_host_monitor(self):
+        self.commit({"backend/scripts/cloud_healthcheck.py": "v2\n"})
+        self.git("tag", "deployed/2026-10-02-b")
+        self.git("push", "-q", "origin", "main", "deployed/2026-10-02-b")
+        new = self.head()
+        self.markers.update({"host-monitor": new, "release": new})
+        self.assertEqual(self.bad(), [])  # container roles never run host scripts
+        self.markers["host-monitor"] = self.deployed
+        sections, _ = self.report()
+        behind = [line for line in sections["deploy"].lines if "behind tag" in line]
+        self.assertEqual(len(behind), 1)
+        self.assertIn("host-monitor", behind[0])
+
     def test_tag_not_pushed_and_schema_mismatch(self):
         self.git("tag", "deployed/2026-10-02-local")
         self.snap["schema_revision"] = "0000_old"
