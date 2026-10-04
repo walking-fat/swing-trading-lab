@@ -28,6 +28,10 @@ MAIN = "main"
 ROLES = ("api", "planner", "worker", "advisor", "governor", "notifier", "host-monitor", "release")
 RUNTIME_PATHS = ("backend/src", "backend/scripts", "backend/migrations", "backend/Dockerfile",
                  "compose.yaml", "compose.cloud-paper.yaml", "deploy")
+# Host-only scripts (health timer, backup) never run inside a role container; they are
+# tracked by the host-monitor marker, so a scripts-only release does not age the roles.
+HOST_ONLY_PATHS = ("backend/scripts",)
+CONTAINER_ROLES = ("api", "planner", "worker", "advisor", "governor", "notifier")
 MIGRATIONS = "backend/migrations/versions"
 BOARD = "docs/handoff/README.md"
 HEALTH_MAX_AGE_S = 10 * 60
@@ -88,8 +92,11 @@ def resolve(ref: str) -> str | None:
     return out.strip() if code == 0 and out.strip() else None
 
 
-def runtime_files(old: str, new: str) -> list[str]:
-    return [f for f in git("diff", "--name-only", old, new, "--", *RUNTIME_PATHS).splitlines() if f]
+def runtime_files(old: str, new: str, role: str | None = None) -> list[str]:
+    files = [f for f in git("diff", "--name-only", old, new, "--", *RUNTIME_PATHS).splitlines() if f]
+    if role in CONTAINER_ROLES:
+        files = [f for f in files if not f.startswith(HOST_ONLY_PATHS)]
+    return files
 
 
 # --- checks --------------------------------------------------------------------------
@@ -146,7 +153,7 @@ def check_deploy(tag: str | None, tag_sha: str | None, snap: dict | None,
             s.info(f"{role}: {short(value)} = tag")
         elif not resolve(value):
             s.bad(f"{role}: {short(value)} unknown commit (not in this repo)")
-        elif not runtime_files(value, tag_sha):
+        elif not runtime_files(value, tag_sha, role):
             s.info(f"{role}: {short(value)} (no runtime change up to tag)")
         else:
             s.bad(f"{role}: {short(value)} behind tag (runtime code differs)")
