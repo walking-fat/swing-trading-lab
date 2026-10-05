@@ -136,6 +136,7 @@ from swing_trading_assistant.strategy.shadow_repository import (
 )
 from swing_trading_assistant.strategy.shadow_runtime import (
     ProviderShadowIntervalSource,
+    ShadowObservationFailedClosed,
     ShadowObservationRunner,
     ShadowPlanCycleContext,
     ShadowWorkerEvidence,
@@ -1006,7 +1007,9 @@ class PostgresShadowObservationAdapter:
             ),
         )
         if result.status == "FAILED_CLOSED":
-            raise RuntimeError("Shadow observation evidence failed closed.")
+            raise ShadowObservationFailedClosed(
+                getattr(result, "failure_reasons", ()) or ("SHADOW_FAILED_CLOSED_UNCLASSIFIED",)
+            )
 
     def record_failure(self, *, observed_at: datetime) -> None:
         self._failure_sink.record(

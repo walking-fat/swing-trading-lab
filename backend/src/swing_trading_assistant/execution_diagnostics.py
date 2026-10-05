@@ -367,6 +367,60 @@ def worker_cycle_exception(error: BaseException) -> None:
         pass
 
 
+_SHADOW_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+_MAX_SHADOW_CODES = 8
+
+
+def shadow_evidence_failed(error: BaseException) -> None:
+    """Record why research-only Shadow evidence failed closed (PS-090).
+
+    Uses the existing ``VALIDATION_FAILED`` reason at the research-observation
+    stage, so health tooling parses it as an ordinary diagnostic. Only fixed
+    reason codes carried by the error (pattern-checked, bounded) and exception
+    class names are written: never messages, payloads or provider values.
+    Never raises.
+    """
+    try:
+        context = _current.get()
+        if context is None:
+            return
+        raw = getattr(error, "reason_codes", None)
+        codes = sorted(
+            {
+                code
+                for code in (raw if isinstance(raw, tuple) else ())
+                if isinstance(code, str) and _SHADOW_CODE.fullmatch(code)
+            }
+        )[:_MAX_SHADOW_CODES] or ["SHADOW_OBSERVER_EXCEPTION"]
+        chain: list[str] = []
+        seen: set[int] = set()
+        current: BaseException | None = error
+        while current is not None and id(current) not in seen and len(chain) < 4:
+            seen.add(id(current))
+            chain.append(_exception_type(current))
+            current = current.__cause__ or (
+                None if current.__suppress_context__ else current.__context__
+            )
+        _write({
+            "event_type": "execution_diagnostic",
+            "schema_version": 1,
+            "observed_at": datetime.now(UTC).isoformat(),
+            "cycle_id": context.cycle_id,
+            "revision": context.revision,
+            "symbol": "PORTFOLIO",
+            "stage": "cycle_research_observation",
+            "reason": "VALIDATION_FAILED",
+            "provider": "local",
+            "elapsed_ms": 0.0,
+            "shadow_failure_codes": codes,
+            "exception_type": chain[0],
+            "exception_chain": chain,
+        })
+    except Exception:
+        # Shadow is research-only: logging must never affect the cycle.
+        pass
+
+
 def exception_reason(error: Exception) -> str:
     # Class identity only: exception text often contains provider URLs or data.
     import httpx

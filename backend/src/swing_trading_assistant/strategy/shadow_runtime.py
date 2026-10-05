@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
@@ -198,10 +199,62 @@ class ShadowObservationCycleResult:
     status: str
     observed: int = 0
     pending: int = 0
+    # Fixed reason codes (sorted, bounded) explaining FAILED_CLOSED; never messages.
+    failure_reasons: tuple[str, ...] = ()
 
 
 class ShadowIntervalEvidenceError(RuntimeError):
     """A redacted, retryable interval-evidence read failure."""
+
+
+class ShadowObservationFailedClosed(RuntimeError):
+    """The Shadow observer failed closed; carries fixed reason codes only."""
+
+    def __init__(self, reason_codes: tuple[str, ...]) -> None:
+        super().__init__("Shadow observation evidence failed closed.")
+        self.reason_codes = reason_codes
+
+
+_SHADOW_REASON_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+MAX_SHADOW_FAILURE_REASONS = 8
+
+
+def shadow_failure_reasons(values: Sequence[str]) -> tuple[str, ...]:
+    """Sorted, de-duplicated, bounded fixed codes; anything else is dropped."""
+    codes = sorted(
+        {
+            value
+            for value in values
+            if isinstance(value, str) and _SHADOW_REASON_CODE.fullmatch(value)
+        }
+    )
+    if len(codes) > MAX_SHADOW_FAILURE_REASONS:
+        codes = [*codes[: MAX_SHADOW_FAILURE_REASONS - 1], "SHADOW_FAILURE_REASONS_TRUNCATED"]
+    return tuple(codes)
+
+
+def shadow_interval_failure_reason(error: BaseException) -> str:
+    """Classify an interval-read failure by its own fixed code or class only."""
+    current: BaseException | None = error
+    for _ in range(4):
+        if current is None:
+            break
+        code = getattr(current, "reason_code", None)
+        if isinstance(code, str) and _SHADOW_REASON_CODE.fullmatch(code):
+            return code
+        current = current.__cause__ or current.__context__
+    current = error
+    for _ in range(4):
+        if current is None:
+            break
+        if isinstance(current, MassiveError):
+            return "SHADOW_MASSIVE_MINUTE_UNAVAILABLE"
+        if isinstance(current, AlpacaMarketDataError):
+            return "SHADOW_ALPACA_INTERVAL_UNAVAILABLE"
+        current = current.__cause__ or current.__context__
+    if isinstance(error, ValueError):
+        return "SHADOW_INTERVAL_VALUE_INVALID"
+    return "SHADOW_INTERVAL_EVIDENCE_UNAVAILABLE"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1389,7 +1442,8 @@ class ShadowObservationRunner:
         self, *, now: datetime, worker: ShadowWorkerEvidence
     ) -> ShadowObservationCycleResult:
         started_at = _aware(now, "now")
-        settlement_incomplete, settled = self._drain_pending_settlements(now=started_at)
+        settlement_reasons, settled = self._drain_pending_settlements(now=started_at)
+        reasons: list[str] = list(settlement_reasons)
         cursors = self._repository.pending_plan_cursors(now=started_at)
         if not cursors:
             return ShadowObservationCycleResult(
@@ -1397,7 +1451,11 @@ class ShadowObservationRunner:
                 observed=settled,
             )
         if len(cursors) > MAX_SHADOW_PLANS_PER_CYCLE:
-            return ShadowObservationCycleResult(status="FAILED_CLOSED", pending=len(cursors))
+            return ShadowObservationCycleResult(
+                status="FAILED_CLOSED",
+                pending=len(cursors),
+                failure_reasons=("SHADOW_PENDING_PLANS_EXCEED_CYCLE_LIMIT",),
+            )
         contexts: dict[uuid.UUID, ShadowPlanCycleContext] = {}
         for cursor in cursors:
             plan = cursor.plan
@@ -1442,6 +1500,7 @@ class ShadowObservationRunner:
                     snapshots.update(received)
                     continue
                 batch_incomplete = True
+                reasons.append("SHADOW_ACTIVATION_SNAPSHOT_INCOMPLETE")
                 # Retry a bounded single-symbol request so one malformed
                 # response cannot head-of-line block unrelated Shadow plans.
                 for symbol in batch:
@@ -1452,7 +1511,11 @@ class ShadowObservationRunner:
                     if set(single) == {symbol}:
                         snapshots[symbol] = single[symbol]
         except (AlpacaMarketDataError, ValueError):
-            return ShadowObservationCycleResult(status="FAILED_CLOSED", pending=len(cursors))
+            return ShadowObservationCycleResult(
+                status="FAILED_CLOSED",
+                pending=len(cursors),
+                failure_reasons=("SHADOW_ACTIVATION_SNAPSHOT_INCOMPLETE",),
+            )
         interval_evidence: dict[uuid.UUID, ShadowIntervalEvidence] = {}
         interval_incomplete = False
         for cursor in actionable:
@@ -1460,6 +1523,7 @@ class ShadowObservationRunner:
                 continue
             if self._intervals is None:
                 interval_incomplete = True
+                reasons.append("SHADOW_INTERVAL_SOURCE_MISSING")
                 continue
             try:
                 if cursor.lifecycle.state in {
@@ -1477,11 +1541,13 @@ class ShadowObservationRunner:
                         context=contexts[cursor.plan.id],
                         observed_until=started_at,
                     )
-            except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError):
+            except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError) as error:
                 interval_incomplete = True
+                reasons.append(shadow_interval_failure_reason(error))
                 continue
             if evidence is None:
                 interval_incomplete = True
+                reasons.append("SHADOW_INTERVAL_EVIDENCE_EMPTY")
                 continue
             cutoff_context = self._contexts.context_for_plan(
                 plan=cursor.plan,
@@ -1497,12 +1563,19 @@ class ShadowObservationRunner:
                 != original_context.regular_window_ended_at
             ):
                 interval_incomplete = True
+                reasons.append("SHADOW_CUTOFF_CONTEXT_CHANGED")
                 continue
             contexts[cursor.plan.id] = cutoff_context
             interval_evidence[cursor.plan.id] = evidence
         received_at = _aware(self._clock(), "shadow receive time")
         if not timedelta(0) <= received_at - started_at <= MAX_SHADOW_RECEIVE_DELAY:
-            return ShadowObservationCycleResult(status="FAILED_CLOSED", pending=len(cursors))
+            return ShadowObservationCycleResult(
+                status="FAILED_CLOSED",
+                pending=len(cursors),
+                failure_reasons=shadow_failure_reasons(
+                    [*reasons, "SHADOW_RECEIVE_DELAY_EXCEEDED"]
+                ),
+            )
         observed = 0
         for cursor in actionable:
             plan = cursor.plan
@@ -1621,33 +1694,33 @@ class ShadowObservationRunner:
             else:
                 self._repository.append_cycle_facts(plan_id=plan.id, facts=facts)
             observed += 1
+        failed = bool(
+            batch_incomplete or interval_incomplete or settlement_reasons or not observed
+        )
+        if not observed:
+            reasons.append("SHADOW_NO_OBSERVATION")
         return ShadowObservationCycleResult(
-            status=(
-                "FAILED_CLOSED"
-                if (
-                    batch_incomplete or interval_incomplete or settlement_incomplete or not observed
-                )
-                else "COMPLETE"
-            ),
+            status="FAILED_CLOSED" if failed else "COMPLETE",
             observed=observed + settled,
             pending=len(cursors),
+            failure_reasons=shadow_failure_reasons(reasons) if failed else (),
         )
 
-    def _drain_pending_settlements(self, *, now: datetime) -> tuple[bool, int]:
+    def _drain_pending_settlements(self, *, now: datetime) -> tuple[tuple[str, ...], int]:
         pending = self._repository.pending_settlements(now=now)
         if not pending:
-            return False, 0
+            return (), 0
         if self._intervals is None:
-            return True, 0
+            return ("SHADOW_INTERVAL_SOURCE_MISSING",), 0
         cursors = {
             cursor.plan.id: cursor for cursor in self._repository.pending_plan_cursors(now=now)
         }
-        incomplete = False
+        incomplete: list[str] = []
         settled = 0
         for raw in pending:
             cursor = cursors.get(raw.plan_id)
             if cursor is None:
-                incomplete = True
+                incomplete.append("SHADOW_SETTLEMENT_CURSOR_MISSING")
                 continue
             facts = raw.facts
             # Cap the provider request at the immutable realtime cutoff.  The
@@ -1672,15 +1745,15 @@ class ShadowObservationRunner:
                     context=context,
                     observed_until=now,
                 )
-            except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError):
-                incomplete = True
+            except (AlpacaMarketDataError, ShadowIntervalEvidenceError, ValueError) as error:
+                incomplete.append(shadow_interval_failure_reason(error))
                 continue
             if (
                 evidence is None
                 or evidence.cutoff_at != facts.evidence_cutoff_at
                 or evidence.market_coverage != "CONSOLIDATED_MINUTE"
             ):
-                incomplete = True
+                incomplete.append("SHADOW_SETTLEMENT_EVIDENCE_INCOMPLETE")
                 continue
             self._repository.finalize_cycle(
                 raw_cycle_id=raw.id,
@@ -1701,7 +1774,7 @@ class ShadowObservationRunner:
                 ),
             )
             settled += 1
-        return incomplete, settled
+        return shadow_failure_reasons(incomplete), settled
 
 
 def _activation_observation(
