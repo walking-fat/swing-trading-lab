@@ -13,6 +13,7 @@ import pytest
 from swing_trading_assistant.scorecard import (
     CAPITAL_ELIGIBILITY_UNKNOWN,
     CHECKPOINTS,
+    MISSING_DATA_SENTENCE,
     PAPER_ELIGIBILITY_UNREGISTERED,
     UNKNOWN,
     CheckpointReading,
@@ -28,6 +29,7 @@ from swing_trading_assistant.scorecard import (
     due_scorecard_slot,
     excess_drawdown,
     exposure_matched,
+    last_session_on_or_before,
     max_drawdown,
     performance_from_windows,
     render_scorecard_email,
@@ -162,6 +164,24 @@ def test_terminal_gap_makes_the_series_and_its_dependents_unknown() -> None:
     assert paper_stale.gaps[0].terminal is True
 
 
+def test_missing_invested_value_is_a_recorded_gap_not_weight_zero() -> None:
+    clean, _ = _clean_window()
+    # Interior: 09-11 has equity but no invested value; weight carried from 09-10.
+    carried, _ = _clean_window(invested=[0.0, 50.0, None, 60.0])
+    assert carried.gaps == (SeriesGap("invested", 1, (date(2026, 9, 11),), terminal=False),)
+    same_weight, _ = _clean_window(invested=[0.0, 50.0, 50.0 * 100.0 / 101.0, 60.0])
+    assert carried.series["ExpMatch"] == same_weight.series["ExpMatch"]
+    assert carried.series["ExpMatch"] != clean.series["ExpMatch"]
+    # Terminal: ExpMatch UNKNOWN; Paper itself is unaffected.
+    stale, _ = _clean_window(invested=[0.0, 50.0, 50.0, None])
+    assert stale.gaps == (SeriesGap("invested", 1, (date(2026, 9, 14),), terminal=True),)
+    assert stale.series["ExpMatch"] == SeriesMetrics(None, None, None)
+    assert stale.series["Paper"] == clean.series["Paper"]
+    # Equity and invested both missing on a day: that is a Paper gap only.
+    both, _ = _clean_window(equity=[100.0, 101.0, None, 103.0], invested=[0.0, 50.0, None, 60.0])
+    assert [gap.symbol for gap in both.gaps] == ["Paper"]
+
+
 def test_score_window_marks_missing_bonds_and_bil_unknown() -> None:
     sessions = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 11)]
     window, flags = score_window(
@@ -291,6 +311,25 @@ def test_safety_flags_true_at_each_kill_condition_independently() -> None:
     assert safety_flags(_since(excess=0.08), (), None).drawdown_excess_vs_qqq.triggered is False
 
 
+def test_rolling_flag_compares_unrounded_returns_at_the_boundary() -> None:
+    # -3.04 pp displays as -3.0 but is below the -3 pp threshold.
+    just_over = safety_flags(_since(), [
+        _reading(date(2026, 12, 10), 0.0, 0.0304), _reading(date(2027, 3, 10), 0.0, 0.0304),
+    ], None).behind_qqq_two_checkpoints
+    assert just_over.triggered is True
+    assert just_over.inputs["readings"][1]["gap_pp"] == -3.0
+    assert just_over.inputs["readings"][1]["gap_raw_pp"] == pytest.approx(-3.04)
+    exactly = safety_flags(_since(), [
+        _reading(date(2026, 12, 10), 0.0, 0.03), _reading(date(2027, 3, 10), 0.0, 0.03),
+    ], None).behind_qqq_two_checkpoints
+    assert exactly.triggered is False  # strict "<"
+    # -2.96 pp would round to -3.0 as well, and is not below the threshold.
+    under = safety_flags(_since(), [
+        _reading(date(2026, 12, 10), 0.0, 0.0296), _reading(date(2027, 3, 10), 0.0, 0.0296),
+    ], None).behind_qqq_two_checkpoints
+    assert under.triggered is False
+
+
 # ---------------------------------------------------------------------------
 # Output 3: eligibility
 
@@ -390,7 +429,39 @@ def test_collect_records_gaps_and_reads_two_checkpoints_for_the_rolling_flag() -
     assert lines[3].startswith("Stop rule: Paper has trailed QQQ by more than 3 points")
     assert lines[4] == ("Lab status: no Shadow generation registered yet; next formal review "
                         "2027-09-10")
-    assert lines[5] == "Data gaps: QQQ missing 1 day (Oct 15)."
+    assert len(lines) == 5  # an interior gap is data, not mail
+
+
+def test_reached_checkpoint_without_data_is_unknown_never_false() -> None:
+    assert last_session_on_or_before(date(2026, 12, 12)) == date(2026, 12, 11)  # Saturday
+    assert last_session_on_or_before(date(2027, 3, 10)) == date(2027, 3, 10)
+    days = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 10, 15), date(2026, 12, 10)]
+    run = _fixture(days, [100000, 100000, 99000, 96000], [0, 0, 0, 0],
+                   {"SPY": [600, 600, 610, 620], "QQQ": [500, 500, 510, 520],
+                    "IEF": [95] * 4, "BIL": [91.5, 91.5, 91.6, 91.7]})
+    # Slot date 2027-03-11: both checkpoints reached, but sessions stop on 2026-12-10.
+    facts = collect_scorecard_facts(run, month_end=datetime(2027, 3, 11, tzinfo=UTC),
+                                    generated_at=datetime(2027, 3, 11, tzinfo=UTC))
+    flag = facts.safety_flags.behind_qqq_two_checkpoints
+    assert flag.status == UNKNOWN
+    readings = flag.inputs["readings"]
+    assert flag.inputs["checkpoints_reached"] == 2
+    assert readings[0]["gap_raw_pp"] == pytest.approx(-8.0)  # 12-10 has data
+    assert readings[1] == {"checkpoint": "2027-03-10", "start": None, "end": date(2026, 12, 10),
+                           "paper_return": None, "qqq_return": None,
+                           "gap_raw_pp": None, "gap_pp": None}
+    # Data through 12-09 only: the 12-10 checkpoint session itself is missing -> UNKNOWN.
+    short = _fixture(days[:3] + [date(2026, 12, 9)], [100000, 100000, 99000, 96000], [0] * 4,
+                     {"SPY": [600, 600, 610, 620], "QQQ": [500, 500, 510, 520],
+                      "IEF": [95] * 4, "BIL": [91.5, 91.5, 91.6, 91.7]})
+    facts = collect_scorecard_facts(short, month_end=datetime(2026, 12, 11, tzinfo=UTC),
+                                    generated_at=datetime(2026, 12, 11, tzinfo=UTC))
+    reading = facts.safety_flags.behind_qqq_two_checkpoints.inputs["readings"][0]
+    assert (reading["end"], reading["gap_raw_pp"]) == (date(2026, 12, 9), None)
+    # Not reached by slot date: no reading at all, even though data exists on 12-10.
+    early = collect_scorecard_facts(run, month_end=datetime(2026, 12, 9, tzinfo=UTC),
+                                    generated_at=datetime(2026, 12, 9, tzinfo=UTC))
+    assert early.safety_flags.behind_qqq_two_checkpoints.inputs["checkpoints_reached"] == 0
 
 
 def test_third_checkpoint_keeps_the_rolling_flag_reading_after_six_months() -> None:
@@ -471,9 +542,9 @@ def test_september_plain_english_preview() -> None:
 def test_email_line_order_with_true_flags_and_data_gaps() -> None:
     gaps = (SeriesGap("QQQ", 4, (date(2026, 9, 15), date(2026, 9, 16), date(2026, 9, 17),
                                  date(2026, 9, 18))),
-            SeriesGap("BIL", 1, (date(2026, 9, 30),), terminal=True))
+            SeriesGap("SPY", 1, (date(2026, 9, 30),), terminal=True))
     series = dict(SEPTEMBER_SERIES, Paper=_m(-0.12, 0.13), QQQ=_m(0.033, 0.016),
-                  **{"T-bill": _m(None)})
+                  SPY=_m(None), ExpMatch=_m(None))
     since = WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30), series, gaps,
                         excess_drawdown_vs_qqq=0.11)
     month = WindowScore("MTD 2026-09", date(2026, 9, 9), date(2026, 9, 30),
@@ -487,17 +558,31 @@ def test_email_line_order_with_true_flags_and_data_gaps() -> None:
         "Sep 2026: Paper -2.0%, QQQ +1.0%, Paper behind QQQ by 3.0 pts",
         "Since Sep 10 (3 weeks, simulated money): Paper -12.0%, QQQ +3.3%, "
         "Paper behind QQQ by 15.3 pts",
-        "Same risk as Paper, in SPY: -0.1%",
+        "Same risk as Paper, in SPY: not available yet",
         "Stop rule: after 160 closed trades the average trade lost 0.20 times its planned risk "
         "(worse than the 0.10 limit).",
         "Stop rule: 160 trades closed and the average trade has not made money.",
         "Stop rule: Paper's drop from its high was 11.0 points worse than QQQ's on the same day "
         "(limit 8); biggest drops Paper 13.0%, QQQ 1.6%.",
         "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
-        "Data gaps: QQQ missing 4 days (Sep 15, Sep 16, Sep 17 and 1 more); cash (BIL) missing "
-        "1 day (Sep 30), including the last day, so its numbers are not available yet.",
+        MISSING_DATA_SENTENCE,
     ]
-    assert "Sharpe" not in body and "UNKNOWN" not in body
+    assert "Sharpe" not in body and "UNKNOWN" not in body and "Sep 15" not in body
+    assert facts.data_gaps == gaps  # the details stay in the data
+
+
+def test_missing_data_sentence_only_for_terminal_gaps_in_displayed_numbers() -> None:
+    def body_with(*gaps: SeriesGap) -> str:
+        since = WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30),
+                            SEPTEMBER_SERIES, gaps, excess_drawdown_vs_qqq=0.005)
+        return render_scorecard_email(_september_facts(since=since), month="2026-09")[1]
+
+    interior = SeriesGap("QQQ", 2, (date(2026, 9, 15), date(2026, 9, 16)))
+    cash = SeriesGap("BIL", 1, (date(2026, 9, 30),), terminal=True)  # not mailed
+    assert MISSING_DATA_SENTENCE not in body_with(interior, cash)
+    for symbol in ("Paper", "QQQ", "SPY", "invested"):
+        body = body_with(SeriesGap(symbol, 1, (date(2026, 9, 30),), terminal=True))
+        assert body.splitlines()[-1] == MISSING_DATA_SENTENCE, symbol
 
 
 def test_email_handles_missing_values_without_jargon() -> None:

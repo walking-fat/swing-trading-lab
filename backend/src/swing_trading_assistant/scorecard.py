@@ -25,8 +25,11 @@ windows, on ``ScorecardFacts.data_gaps``. A terminal gap (no observed value on
 the window's last session, so the last mark would be a carried, stale value)
 makes that series' metrics UNKNOWN (``None``) for the window, and with it every
 series derived from it (60/40 from SPY and bonds, ExpMatch from SPY and Paper).
-A missing base close is UNKNOWN as before. Later eligibility code refuses
-incomplete sources through this metadata.
+A missing base close is UNKNOWN as before. Paper's invested value is a series of
+its own ("invested"): a session with equity observed but no invested value is a
+recorded gap whose weight is carried from the prior session, and a terminal one
+makes ExpMatch UNKNOWN. Later eligibility code refuses incomplete sources through
+this metadata.
 
 Three outputs (W-01d), each its own dataclass on ``ScorecardFacts``. None of
 them is a verdict word; the former ON_TRACK / BEHIND / STOP_OR_PIVOT verdict is
@@ -40,8 +43,12 @@ gone (nothing outside this module read it) and the stop rule lives on as flags.
   inputs they were decided on. A missing input gives UNKNOWN, never False.
   A checkpoint that has not been reached yet is not a missing input: the
   rolling-6-month flag is False with ``checkpoints_reached`` in its inputs until
-  two checkpoints exist. Closed-trade R comes from the T6 exit comparison
-  (``exit_comparison.py`` over ``paper_performance.py`` realized R multiples).
+  two checkpoints exist. A checkpoint counts as reached from the scorecard's
+  ``as_of`` date (the send slot), not from the last data session; a reached
+  checkpoint whose window has no data at the checkpoint session is UNKNOWN,
+  never False. Thresholds compare unrounded values; rounding is for display.
+  Closed-trade R comes from the T6 exit comparison (``exit_comparison.py`` over
+  ``paper_performance.py`` realized R multiples).
 * ``eligibility``: placeholders with a fixed vocabulary that later rows fill in
   (W-06 Shadow generation program, W-10 capital).
   ``paper_eligibility`` takes a value from ``PAPER_ELIGIBILITY_VOCABULARY``:
@@ -54,9 +61,10 @@ gone (nothing outside this module read it) and the stop rule lives on as flags.
 The email is plain English for a non-expert, at most 14 lines, in this order:
 the reported month vs QQQ in points; since start vs QQQ in points; the same-risk
 SPY line; one line per safety flag that is TRUE (none if none); the lab status
-line (no Shadow generation registered, next formal review date); one line listing
-data gaps if any. Sharpe, collection flags and the raw exit line stay in the
-computed facts only.
+line (no Shadow generation registered, next formal review date); one plain
+sentence only when a terminal gap leaves a displayed number unavailable. Gap
+details, Sharpe, collection flags and the raw exit line stay in the computed facts
+only (owner-decisions "Email": data flags are not mailed).
 
 Pre-registered checkpoints (docs/19 §6): 3, 6 and 12 months from the Paper start
 (first fill 2026-09-10): 2026-12-10, 2027-03-10, 2027-09-10.
@@ -326,11 +334,9 @@ def score_window(
     blend = sixty_forty(sessions, spy, bonds) if spy is not None and bonds is not None else None
     matched = None
     if spy is not None and paper is not None:
-        fractions = [
-            (float(inv) / eq if inv is not None and eq else 0.0)
-            for inv, eq in zip(invested, paper, strict=True)
-        ]
-        matched = exposure_matched(fractions, spy, bil)
+        fractions = _invested_fractions(sessions, equity, invested, paper, gaps)
+        if fractions is not None:
+            matched = exposure_matched(fractions, spy, bil)
     series = {
         "Paper": _metrics(paper, rf),
         "SPY": _metrics(spy, rf),
@@ -343,6 +349,29 @@ def score_window(
     window = WindowScore(label, sessions[0] if sessions else None,
                          sessions[-1] if sessions else None, series, tuple(gaps), excess)
     return window, tuple(flags)
+
+
+def _invested_fractions(
+    sessions: Sequence[date], equity: Sequence[float | None],
+    invested: Sequence[float | None], paper: Sequence[float], gaps: list[SeriesGap],
+) -> list[float] | None:
+    """Prior-close invested fraction per session. A session with equity observed but
+    no invested value is an "invested" gap: its weight is carried from the prior
+    session (0.0 at the base); a terminal gap makes ExpMatch UNKNOWN (None)."""
+    fractions: list[float] = []
+    missing: list[date] = []
+    for day, eq_observed, inv, eq in zip(sessions, equity, invested, paper, strict=True):
+        if inv is not None:
+            fractions.append(float(inv) / eq if eq else 0.0)
+        else:
+            fractions.append(fractions[-1] if fractions else 0.0)
+            if eq_observed is not None:
+                missing.append(day)
+    if not missing:
+        return fractions
+    terminal = missing[-1] == sessions[-1]
+    gaps.append(SeriesGap("invested", len(missing), tuple(missing), terminal))
+    return None if terminal else fractions
 
 
 def merge_gaps(windows: Sequence[WindowScore]) -> tuple[SeriesGap, ...]:
@@ -414,10 +443,17 @@ class CheckpointReading:
     qqq_return: float | None
 
     @property
-    def gap_pp(self) -> float | None:
+    def gap_raw_pp(self) -> float | None:
+        """Unrounded Paper minus QQQ, percentage points (the threshold input)."""
         if self.paper_return is None or self.qqq_return is None:
             return None
-        return round(round(self.paper_return * 100, 1) - round(self.qqq_return * 100, 1), 1)
+        return (self.paper_return - self.qqq_return) * 100
+
+    @property
+    def gap_pp(self) -> float | None:
+        """Display rounding of ``gap_raw_pp`` (one decimal); never used for thresholds."""
+        raw = self.gap_raw_pp
+        return None if raw is None else round(raw, 1)
 
 
 @dataclass(frozen=True, slots=True)
@@ -497,17 +533,18 @@ def safety_flags(
         "threshold_pp": ROLLING_BEHIND_POINTS,
         "readings": tuple(
             {"checkpoint": r.checkpoint.isoformat(), "start": r.start, "end": r.end,
-             "paper_return": r.paper_return, "qqq_return": r.qqq_return, "gap_pp": r.gap_pp}
+             "paper_return": r.paper_return, "qqq_return": r.qqq_return,
+             "gap_raw_pp": r.gap_raw_pp, "gap_pp": r.gap_pp}
             for r in ordered
         ),
     }
     if len(ordered) < ROLLING_BEHIND_CHECKPOINTS:
         behind: bool | None = False
-    elif any(reading.gap_pp is None for reading in recent):
-        behind = None
+    elif any(reading.gap_raw_pp is None for reading in recent):
+        behind = None  # a reached checkpoint without data at its session
     else:
         behind = all(
-            reading.gap_pp is not None and reading.gap_pp < ROLLING_BEHIND_POINTS
+            reading.gap_raw_pp is not None and reading.gap_raw_pp < ROLLING_BEHIND_POINTS
             for reading in recent
         )
     paper_dd = since.series.get("Paper", EMPTY_METRICS).max_drawdown if since else None
@@ -609,6 +646,12 @@ def _float(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def last_session_on_or_before(day: date) -> date:
+    while not is_trading_day(day):
+        day -= timedelta(days=1)
+    return day
+
+
 def six_months_before(day: date) -> date:
     month, year = day.month - 6, day.year
     if month < 1:
@@ -693,12 +736,18 @@ def collect_scorecard_facts(
                 flags.append(message)
     readings: list[CheckpointReading] = []
     for checkpoint in CHECKPOINTS:
-        if checkpoint > last:
+        if checkpoint > as_of.date():
+            continue  # not reached yet (decided from the slot date, not the data)
+        expected_end = last_session_on_or_before(checkpoint)
+        available = [s for s in sessions_all if s <= checkpoint]
+        if not available or available[-1] != expected_end:
+            # Reached, but no data at the checkpoint session: UNKNOWN, never False.
+            readings.append(CheckpointReading(
+                checkpoint, None, available[-1] if available else None, None, None))
             continue
-        end = max(s for s in sessions_all if s <= checkpoint)
         lookback = [s for s in sessions_all if s <= six_months_before(checkpoint)]
         start = max(lookback[-1] if lookback else since_base, since_base)
-        window, _, _, _ = window_for(f"6M to {checkpoint.isoformat()}", start, end)
+        window, _, _, _ = window_for(f"6M to {checkpoint.isoformat()}", start, expected_end)
         readings.append(CheckpointReading(
             checkpoint, window.start, window.end,
             window.series["Paper"].total_return, window.series["QQQ"].total_return,
@@ -755,9 +804,10 @@ def _decimal_text(value: Decimal | None) -> str | None:
 # Rendering
 
 NOT_AVAILABLE = "not available yet"
-GAP_LABELS = {"Paper": "Paper", "SPY": "SPY", "QQQ": "QQQ", "IEF": "bonds (IEF)",
-              "AGG": "bonds (AGG)", "BIL": "cash (BIL)"}
-MAX_GAP_DATES_SHOWN = 3
+# Series whose terminal gap leaves a mailed number unavailable: Paper and QQQ are
+# shown directly; SPY and invested feed the same-risk (ExpMatch) line.
+DISPLAYED_GAP_SYMBOLS = frozenset({"Paper", "QQQ", "SPY", "invested"})
+MISSING_DATA_SENTENCE = "Some numbers are not available yet because market data is missing."
 
 
 def _signed(value: float | None) -> str:
@@ -830,18 +880,8 @@ def _status_line(facts: ScorecardFacts, end: date | None) -> str:
     return f"Lab status: {status}; next formal review {review}"
 
 
-def _gaps_line(gaps: Sequence[SeriesGap]) -> str:
-    parts = []
-    for gap in gaps:
-        shown = ", ".join(_day(d) for d in gap.dates[:MAX_GAP_DATES_SHOWN])
-        if gap.count > MAX_GAP_DATES_SHOWN:
-            shown += f" and {gap.count - MAX_GAP_DATES_SHOWN} more"
-        text = (f"{GAP_LABELS.get(gap.symbol, gap.symbol)} missing "
-                f"{gap.count} day{'s' if gap.count != 1 else ''} ({shown})")
-        if gap.terminal:
-            text += ", including the last day, so its numbers are not available yet"
-        parts.append(text)
-    return "Data gaps: " + "; ".join(parts) + "."
+def _displayed_number_missing(gaps: Sequence[SeriesGap]) -> bool:
+    return any(gap.terminal and gap.symbol in DISPLAYED_GAP_SYMBOLS for gap in gaps)
 
 
 def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, str]:
@@ -864,7 +904,6 @@ def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, s
         lines.append(f"Paper lab results: {NOT_AVAILABLE}.")
     lines.extend(_flag_line(flag) for flag in facts.safety_flags.all() if flag.triggered)
     lines.append(_status_line(facts, end))
-    gaps = facts.data_gaps
-    if gaps:
-        lines.append(_gaps_line(gaps))
+    if _displayed_number_missing(facts.data_gaps):
+        lines.append(MISSING_DATA_SENTENCE)
     return subject, "\n".join(lines[:MAX_BODY_LINES])
