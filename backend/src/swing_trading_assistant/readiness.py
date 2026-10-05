@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0041_exit_stop_replace"
+ALEMBIC_HEAD = "0042_research_dispositions"
 
 
 @dataclass(frozen=True, slots=True)

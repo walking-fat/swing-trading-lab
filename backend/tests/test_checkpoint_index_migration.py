@@ -31,7 +31,11 @@ def _offline(*args: str) -> str:
 def test_0040_follows_0039_and_precedes_the_readiness_head() -> None:
     script = ScriptDirectory.from_config(Config("alembic.ini"))
     assert script.get_revision("0040_checkpoint_latest_idx").down_revision == PREVIOUS
-    assert script.get_revision(ALEMBIC_HEAD).down_revision == "0040_checkpoint_latest_idx"
+    assert script.get_revision("0041_exit_stop_replace").down_revision == (
+        "0040_checkpoint_latest_idx"
+    )
+    chain = [revision.revision for revision in script.iterate_revisions(ALEMBIC_HEAD, PREVIOUS)]
+    assert "0040_checkpoint_latest_idx" in chain
 
 
 def test_0040_builds_and_drops_the_index_concurrently_outside_a_transaction() -> None:
