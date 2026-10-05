@@ -335,7 +335,15 @@ def test_irr_on_a_clean_flow() -> None:
     assert single.rate == pytest.approx(1.1 ** (365 / 364) - 1, abs=1e-12)
 
 
-def test_irr_with_two_sign_changes_is_ambiguous() -> None:
+def test_irr_grid_is_frozen() -> None:
+    assert ce.IRR_GRID[0] == ce.IRR_BRACKET[0] == -0.99
+    assert ce.IRR_GRID[-1] == ce.IRR_BRACKET[1] == 10.0
+    assert len(ce.IRR_GRID) == 2891
+    pairs = zip(ce.IRR_GRID, ce.IRR_GRID[1:], strict=False)
+    assert all(later > earlier for earlier, later in pairs)
+
+
+def test_irr_with_two_roots_is_ambiguous() -> None:
     # -100, +230, -132: -100x^2 + 230x - 132 = 0 has roots x = 1.1 and 1.2 (10 % and 20 %).
     flows = [
         (date(2025, 1, 2), Decimal("-100")),
@@ -343,31 +351,124 @@ def test_irr_with_two_sign_changes_is_ambiguous() -> None:
         (date(2027, 1, 2), Decimal("-132")),
     ]
     mwr = ce.money_weighted_return(flows)
-    assert (mwr.status, mwr.rate, mwr.reason) == (ce.IrrStatus.AMBIGUOUS, None, "SIGN_CHANGES_2")
+    assert (mwr.status, mwr.rate, mwr.reason) == (ce.IrrStatus.AMBIGUOUS, None, "MULTIPLE_ROOTS")
+    assert mwr.roots == pytest.approx((0.10, 0.20), abs=1e-12)
+    assert mwr.sign_changes == 2
+
+
+def test_irr_with_deposit_then_withdrawal_has_one_root() -> None:
+    # -100 (deposit), +20 (withdrawal), -10 (deposit), +119.90 at yearly steps (365 days).
+    # x = 1 + r: -100x^3 + 20x^2 - 10x + 119.9 = 0. Its derivative -300x^2 + 40x - 10 < 0
+    # everywhere (discriminant 1,600 - 12,000 < 0), so the only root is x = 1.1:
+    # 100 x 1.331 - 20 x 1.21 + 10 x 1.1 = 133.1 - 24.2 + 11 = 119.9. MWR = 10 %.
+    flows = [
+        (date(2025, 1, 2), Decimal("-100")),
+        (date(2026, 1, 2), Decimal("20")),
+        (date(2027, 1, 2), Decimal("-10")),
+        (date(2028, 1, 2), Decimal("119.9")),
+    ]
+    mwr = ce.money_weighted_return(flows)
+    assert mwr.status is ce.IrrStatus.DEFINED
+    assert mwr.rate == pytest.approx(0.10, abs=1e-12)
+    assert mwr.roots == (mwr.rate,)
+    assert mwr.sign_changes == 3  # diagnostic only
 
 
 def test_irr_without_a_root_is_ambiguous() -> None:
     no_change = ce.money_weighted_return([(START, Decimal("-100")), (END, Decimal("-5"))])
-    assert (no_change.status, no_change.reason) == (ce.IrrStatus.AMBIGUOUS, "SIGN_CHANGES_0")
+    assert (no_change.status, no_change.reason) == (ce.IrrStatus.AMBIGUOUS, "NO_ROOT_IN_BRACKET")
+    assert (no_change.roots, no_change.sign_changes) == ((), 0)
     # One sign change, but the root (about -99.9999 %) lies outside -99 % .. +1,000 %.
     outside = ce.money_weighted_return([(START, Decimal("-100")), (END, Decimal("0.0001"))])
     assert (outside.status, outside.reason) == (ce.IrrStatus.AMBIGUOUS, "NO_ROOT_IN_BRACKET")
 
 
-def test_ambiguous_irr_never_passes() -> None:
+def test_ambiguous_irr_is_incomplete_never_a_pass() -> None:
     outcome = ce.ScheduleOutcome(
         schedule="FLAT_23_8",
         strategy_tax=ce.simulate_taxes(ce.TaxLedger(), ce.FLAT_23_8, END),
         comparator_tax=ce.simulate_taxes(ce.TaxLedger(), ce.FLAT_23_8, END),
         strategy_after_tax_terminal=Decimal("1"),
         comparator_after_tax_terminal=Decimal("1"),
-        strategy_mwr=ce.MoneyWeightedReturn(ce.IrrStatus.AMBIGUOUS, None, "SIGN_CHANGES_2"),
+        strategy_mwr=ce.MoneyWeightedReturn(
+            ce.IrrStatus.AMBIGUOUS, None, "MULTIPLE_ROOTS", roots=(0.1, 0.2),
+        ),
         comparator_mwr=ce.MoneyWeightedReturn(ce.IrrStatus.DEFINED, 0.05),
         mwr_gap=None,
     )
-    assert ce._mwr_reasons([outcome], ce.RISK_ROUTE_MWR_FLOOR) == [
-        "MWR_AMBIGUOUS_FLAT_23_8_STRATEGY",
-    ]
+    reasons = ce._mwr_reasons([outcome], ce.RISK_ROUTE_MWR_FLOOR)
+    assert reasons == ["MWR_AMBIGUOUS_FLAT_23_8_STRATEGY"]
+    # Ambiguity alone: INCOMPLETE (zero share, slot consumed), not a strategy failure.
+    assert ce.decision_from_reasons(reasons) is ce.Decision.INCOMPLETE
+    assert ce.earned_share(ce.Route.RETURN, ce.Decision.INCOMPLETE) == (0, 0)
+    # A gate that failed outright still makes the decision FAIL.
+    assert ce.decision_from_reasons(
+        [*reasons, "LOG_GROWTH_BOUND_NOT_POSITIVE_21"],
+    ) is ce.Decision.FAIL
+    assert ce.decision_from_reasons([]) is ce.Decision.PASS
+
+
+def _flow_curve(
+    calendar: tuple[date, ...], factors: list[Decimal], flows: dict[date, Decimal],
+) -> dict[date, Decimal | None]:
+    """V_t = V_t-1 x g_t + F_t: each flow enters or leaves at the close."""
+    level = flows[calendar[0]]
+    curve: dict[date, Decimal | None] = {calendar[0]: level}
+    for day, factor in zip(calendar[1:], factors, strict=True):
+        level = level * factor + flows.get(day, Decimal("0"))
+        curve[day] = level
+    return curve
+
+
+def test_deposit_then_withdrawal_evaluates_to_a_plain_mwr() -> None:
+    """Deposit 100,000, withdraw 20,000 at session 8, deposit 10,000 at session 15: the
+    account holder's flows change sign three times but have one NPV root each."""
+    calendar = _calendar(20)
+    flows = {calendar[0]: DEPOSIT, calendar[8]: Decimal("-20000"), calendar[15]: Decimal("10000")}
+    comparator = _flow_curve(calendar, QQQ_20, flows)
+    strategy = _flow_curve(calendar, [factor * Decimal("1.002") for factor in QQQ_20], flows)
+    ledgers = {
+        name: ce.TaxLedger(
+            realised=(ce.RealisedLot(START, calendar[8], Decimal("20000"), Decimal("20000")),),
+            open_lots=(ce.OpenLot(START, Decimal("90000"), curve[calendar[-1]]),),  # type: ignore[arg-type]
+        )
+        for name, curve in (("strategy", strategy), ("qqq", comparator))
+    }
+    evidence = replace(
+        _evidence(
+            calendar, strategy, comparator,
+            strategy_ledger=ledgers["strategy"], comparator_ledger=ledgers["qqq"],
+        ),
+        external_flows=tuple(ce.ExternalFlow(day, amount) for day, amount in flows.items()),
+    )
+    result = _evaluate(ce.Route.RETURN, evidence).result
+    assert result.status is ce.Decision.PASS, result.reasons
+    for outcome in result.schedules:
+        for mwr, after_tax in (
+            (outcome.strategy_mwr, outcome.strategy_after_tax_terminal),
+            (outcome.comparator_mwr, outcome.comparator_after_tax_terminal),
+        ):
+            assert mwr.status is ce.IrrStatus.DEFINED
+            assert mwr.sign_changes == 3
+            assert len(mwr.roots) == 1
+            rate = mwr.rate
+            assert rate is not None
+            # Hand check: the NPV of the account holder's flows is zero at the MWR.
+            npv = sum(
+                -float(amount) * (1 + rate) ** -((day - START).days / 365)
+                for day, amount in flows.items()
+            ) + float(after_tax) * (1 + rate) ** -SPAN_YEARS
+            assert npv == pytest.approx(0, abs=1e-6)
+        assert outcome.mwr_gap is not None and outcome.mwr_gap >= 0.01
+    # Pinned: strategy 18.2361 % vs QQQ 14.5123 % flat (gap 3.7238 pp);
+    # 15.0832 % vs 12.0024 % in the split schedule (gap 3.0809 pp).
+    flat, split = result.schedules
+    assert flat.strategy_mwr.rate == pytest.approx(0.1823605598, abs=1e-9)
+    assert flat.comparator_mwr.rate == pytest.approx(0.1451230176, abs=1e-9)
+    assert flat.mwr_gap == pytest.approx(0.0372375423, abs=1e-9)
+    assert split.strategy_mwr.rate == pytest.approx(0.1508323292, abs=1e-9)
+    assert split.comparator_mwr.rate == pytest.approx(0.1200237262, abs=1e-9)
+    assert split.mwr_gap == pytest.approx(0.0308086031, abs=1e-9)
 
 
 # --------------------------------------------------------------------------- return route

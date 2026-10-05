@@ -58,9 +58,12 @@ Money-weighted return and taxes:
   deposits (-), withdrawals (+), running costs (-), stress-schedule tax paid
   for each earlier tax year on 31 December (-) and, at the terminal date,
   terminal wealth less identical liquidation cost (0.10 % of the open lots)
-  less the terminal year's tax (+). Exactly one sign change in the
-  date-ordered flows is required; zero or several sign changes, or no root in
-  the bracket -99 % .. +1,000 %, is AMBIGUOUS, and AMBIGUOUS never passes.
+  less the terminal year's tax (+). Ambiguity is decided by the actual NPV
+  roots in the frozen bracket -99 % .. +1,000 % (grid scan plus bisection):
+  exactly one root is the MWR; none or several is AMBIGUOUS. The flows' sign
+  changes are reported as a diagnostic only. AMBIGUOUS never passes: it makes
+  the decision INCOMPLETE (slot consumed, zero share) unless another gate has
+  already failed outright, in which case the decision is FAIL.
 - Two hypothetical tax schedules, each reported separately and both required:
   FLAT_23_8 taxes every gain, distribution and cash interest at 23.8 %;
   ST37_LT23_8 taxes short-term gains, cash interest and non-qualified
@@ -116,7 +119,15 @@ AGGREGATE_SHARE_CAP = Decimal("0.25")
 LIQUIDATION_COST_RATE = COST_PER_SIDE
 DAYS_PER_YEAR = 365
 IRR_BRACKET = (-0.99, 10.0)
-IRR_TOLERANCE = 1e-13
+# Frozen root-scan grid (annual rate): steps of 0.001 from -0.99 to 1.00, then
+# steps of 0.01 from 1.01 to 10.00 (2,891 points). Built from integers, no drift.
+IRR_GRID_FINE_STEP = 0.001
+IRR_GRID_COARSE_STEP = 0.01
+IRR_GRID = tuple(
+    [step / 1000 for step in range(-990, 1001)] + [step / 100 for step in range(101, 1001)]
+)
+IRR_TOLERANCE = 1e-13  # bisection stops when the bracket is narrower than this
+IRR_MAX_BISECTIONS = 200
 MINIMUM_SESSIONS = 3  # two daily returns: the least a sample sd needs
 
 ZERO = Decimal("0")
@@ -444,10 +455,29 @@ class MoneyWeightedReturn:
     status: IrrStatus
     rate: float | None
     reason: str | None = None
+    # Every NPV root found in the bracket (one when DEFINED).
+    roots: tuple[float, ...] = ()
+    # Sign changes of the date-ordered net flows: a reported diagnostic only
+    # (Descartes bounds the number of roots; it does not decide ambiguity).
+    sign_changes: int = 0
 
 
 def _npv(flows: Sequence[tuple[float, float]], rate: float) -> float:
     return math.fsum(amount * (1.0 + rate) ** (-years) for years, amount in flows)
+
+
+def _bisect(flows: Sequence[tuple[float, float]], low: float, high: float) -> float:
+    f_low = _npv(flows, low)
+    for _ in range(IRR_MAX_BISECTIONS):
+        middle = (low + high) / 2
+        f_middle = _npv(flows, middle)
+        if f_middle == 0 or high - low < IRR_TOLERANCE:
+            return middle
+        if (f_middle > 0) == (f_low > 0):
+            low, f_low = middle, f_middle
+        else:
+            high = middle
+    return (low + high) / 2
 
 
 def money_weighted_return(flows: Sequence[tuple[date, Decimal]]) -> MoneyWeightedReturn:
@@ -455,6 +485,12 @@ def money_weighted_return(flows: Sequence[tuple[date, Decimal]]) -> MoneyWeighte
 
     Flows are from the account holder's side: money in is negative, money out
     (withdrawals, terminal value) positive. Same-date flows are summed first.
+    NPV is evaluated on the frozen grid ``IRR_GRID`` over -99 % .. +1,000 %; a
+    grid point with NPV exactly 0 or a sign change between neighbouring points
+    is a root, refined by bisection to ``IRR_TOLERANCE``. Exactly one root is
+    the MWR; none is AMBIGUOUS (NO_ROOT_IN_BRACKET); several are AMBIGUOUS
+    (MULTIPLE_ROOTS, all listed). Two roots inside one grid interval, or a root
+    that touches zero without crossing, are not resolved by the grid.
     """
     by_day: dict[date, Decimal] = defaultdict(lambda: ZERO)
     for day, amount in flows:
@@ -464,28 +500,29 @@ def money_weighted_return(flows: Sequence[tuple[date, Decimal]]) -> MoneyWeighte
         1 for (_, before), (_, after) in zip(ordered, ordered[1:], strict=False)
         if (before > 0) != (after > 0)
     )
-    if changes != 1:
-        return MoneyWeightedReturn(IrrStatus.AMBIGUOUS, None, f"SIGN_CHANGES_{changes}")
+    if not ordered:
+        return MoneyWeightedReturn(
+            IrrStatus.AMBIGUOUS, None, "NO_ROOT_IN_BRACKET", sign_changes=changes,
+        )
     start = ordered[0][0]
     timed = [((day - start).days / DAYS_PER_YEAR, float(amount)) for day, amount in ordered]
-    low, high = IRR_BRACKET
-    f_low, f_high = _npv(timed, low), _npv(timed, high)
-    if f_low == 0:
-        return MoneyWeightedReturn(IrrStatus.DEFINED, low)
-    if f_high == 0:
-        return MoneyWeightedReturn(IrrStatus.DEFINED, high)
-    if (f_low > 0) == (f_high > 0):
-        return MoneyWeightedReturn(IrrStatus.AMBIGUOUS, None, "NO_ROOT_IN_BRACKET")
-    for _ in range(400):
-        middle = (low + high) / 2
-        f_middle = _npv(timed, middle)
-        if f_middle == 0 or high - low < IRR_TOLERANCE:
-            break
-        if (f_middle > 0) == (f_low > 0):
-            low, f_low = middle, f_middle
-        else:
-            high = middle
-    return MoneyWeightedReturn(IrrStatus.DEFINED, (low + high) / 2)
+    values = [_npv(timed, rate) for rate in IRR_GRID]
+    roots: list[float] = []
+    for index, (rate, value) in enumerate(zip(IRR_GRID, values, strict=True)):
+        if value == 0:
+            roots.append(rate)
+        elif index + 1 < len(IRR_GRID):
+            following = values[index + 1]
+            if following != 0 and (value > 0) != (following > 0):
+                roots.append(_bisect(timed, rate, IRR_GRID[index + 1]))
+    if len(roots) == 1:
+        return MoneyWeightedReturn(
+            IrrStatus.DEFINED, roots[0], roots=(roots[0],), sign_changes=changes,
+        )
+    reason = "MULTIPLE_ROOTS" if roots else "NO_ROOT_IN_BRACKET"
+    return MoneyWeightedReturn(
+        IrrStatus.AMBIGUOUS, None, reason, roots=tuple(roots), sign_changes=changes,
+    )
 
 
 # --------------------------------------------------------------------------- bootstrap bounds
@@ -925,7 +962,7 @@ def _mwr_reasons(outcomes: Sequence[ScheduleOutcome], floor: float) -> list[str]
     for outcome in outcomes:
         for side, mwr in (("STRATEGY", outcome.strategy_mwr), ("QQQ", outcome.comparator_mwr)):
             if mwr.status is IrrStatus.AMBIGUOUS:
-                reasons.append(f"MWR_AMBIGUOUS_{outcome.schedule}_{side}")
+                reasons.append(f"{MWR_AMBIGUOUS_PREFIX}{outcome.schedule}_{side}")
         if outcome.mwr_gap is not None and outcome.mwr_gap < floor:
             reasons.append(f"MWR_GAP_BELOW_FLOOR_{outcome.schedule}")
     return reasons
@@ -939,6 +976,20 @@ def _bound_reasons(bounds: Sequence[BoundResult]) -> list[str]:
         elif not bound.passed:
             reasons.append(f"{bound.metric}_BOUND_NOT_POSITIVE_{bound.block_length}")
     return reasons
+
+
+MWR_AMBIGUOUS_PREFIX = "MWR_AMBIGUOUS_"
+
+
+def decision_from_reasons(reasons: Sequence[str]) -> Decision:
+    """PASS with no reasons; FAIL if any gate failed outright; otherwise INCOMPLETE.
+
+    An AMBIGUOUS money-weighted return alone is INCOMPLETE, not a strategy
+    failure; it still earns zero share and consumes the slot.
+    """
+    if any(not reason.startswith(MWR_AMBIGUOUS_PREFIX) for reason in reasons):
+        return Decision.FAIL
+    return Decision.INCOMPLETE if reasons else Decision.PASS
 
 
 def _label(route: Route, status: Decision) -> str:
@@ -1073,7 +1124,7 @@ def evaluate_candidate(
         reasons += _bound_reasons(sharpe_bounds)
         reasons += _mwr_reasons(outcomes, RISK_ROUTE_MWR_FLOOR)
 
-    status = Decision.FAIL if reasons else Decision.PASS
+    status = decision_from_reasons(reasons)
     share, ceiling = earned_share(registration.route, status, other_allocations)
     if status is Decision.PASS and share == 0:
         reasons.append("AGGREGATE_CAP_REACHED")
