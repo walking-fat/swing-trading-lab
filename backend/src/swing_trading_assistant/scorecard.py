@@ -48,7 +48,8 @@ gone (nothing outside this module read it) and the stop rule lives on as flags.
   ``UNREGISTERED`` = no Shadow generation program is registered (today's only
   value; there is no such program and no date for one).
   ``capital_eligibility`` takes a value from ``CAPITAL_ELIGIBILITY_VOCABULARY``:
-  ``NONE`` = no real capital is eligible (today's only value).
+  ``UNKNOWN`` = the N-06 capital-eligibility engine (W-10) does not exist yet, so
+  nothing can be said either way (today's only value; never "none" or a pass).
 
 The email is plain English for a non-expert, at most 14 lines, in this order:
 the reported month vs QQQ in points; since start vs QQQ in points; the same-risk
@@ -57,8 +58,8 @@ line (no Shadow generation registered, next formal review date); one line listin
 data gaps if any. Sharpe, collection flags and the raw exit line stay in the
 computed facts only.
 
-Pre-registered checkpoints: 3 and 6 months from the Paper start (first fill
-2026-09-10).
+Pre-registered checkpoints (docs/19 §6): 3, 6 and 12 months from the Paper start
+(first fill 2026-09-10): 2026-12-10, 2027-03-10, 2027-09-10.
 """
 
 from __future__ import annotations
@@ -79,7 +80,8 @@ LOS_ANGELES = ZoneInfo("America/Los_Angeles")
 PAPER_START = date(2026, 9, 10)
 CHECKPOINT_3M = date(2026, 12, 10)
 CHECKPOINT_6M = date(2027, 3, 10)
-CHECKPOINTS = (CHECKPOINT_3M, CHECKPOINT_6M)
+CHECKPOINT_12M = date(2027, 9, 10)
+CHECKPOINTS = (CHECKPOINT_3M, CHECKPOINT_6M, CHECKPOINT_12M)
 BENCHMARK_SYMBOLS = ("SPY", "QQQ", "IEF", "AGG", "BIL")
 SCORECARD_LOCAL_TIME = time(8, 0)
 SCORECARD_GRACE = timedelta(days=3)
@@ -98,8 +100,8 @@ DRAWDOWN_EXCESS_POINTS = 0.08
 # Eligibility vocabulary (placeholders; W-06 / W-10 extend these tuples).
 PAPER_ELIGIBILITY_UNREGISTERED = "UNREGISTERED"
 PAPER_ELIGIBILITY_VOCABULARY = (PAPER_ELIGIBILITY_UNREGISTERED,)
-CAPITAL_ELIGIBILITY_NONE = "NONE"
-CAPITAL_ELIGIBILITY_VOCABULARY = (CAPITAL_ELIGIBILITY_NONE,)
+CAPITAL_ELIGIBILITY_UNKNOWN = UNKNOWN  # until the W-10 engine supplies evidence
+CAPITAL_ELIGIBILITY_VOCABULARY = (CAPITAL_ELIGIBILITY_UNKNOWN,)
 
 QueryRunner = Callable[[str, Mapping[str, Any]], list[dict[str, Any]]]
 
@@ -532,7 +534,7 @@ def safety_flags(
 @dataclass(frozen=True, slots=True)
 class Eligibility:
     paper_eligibility: str = PAPER_ELIGIBILITY_UNREGISTERED
-    capital_eligibility: str = CAPITAL_ELIGIBILITY_NONE
+    capital_eligibility: str = CAPITAL_ELIGIBILITY_UNKNOWN
     note: str = "no Shadow generation program registered"
 
     def __post_init__(self) -> None:
@@ -819,7 +821,8 @@ def _flag_line(flag: SafetyFlag) -> str:
 
 def _status_line(facts: ScorecardFacts, end: date | None) -> str:
     upcoming = [c for c in CHECKPOINTS if end is None or c > end]
-    review = upcoming[0].isoformat() if upcoming else "none pre-registered after 6 months"
+    review = (upcoming[0].isoformat() if upcoming
+              else f"none pre-registered after {CHECKPOINTS[-1].isoformat()}")
     if facts.eligibility.paper_eligibility == PAPER_ELIGIBILITY_UNREGISTERED:
         status = "no Shadow generation registered yet"
     else:

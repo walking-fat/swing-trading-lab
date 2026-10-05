@@ -11,7 +11,8 @@ from typing import Any
 import pytest
 
 from swing_trading_assistant.scorecard import (
-    CAPITAL_ELIGIBILITY_NONE,
+    CAPITAL_ELIGIBILITY_UNKNOWN,
+    CHECKPOINTS,
     PAPER_ELIGIBILITY_UNREGISTERED,
     UNKNOWN,
     CheckpointReading,
@@ -297,11 +298,12 @@ def test_safety_flags_true_at_each_kill_condition_independently() -> None:
 def test_eligibility_placeholders_have_fixed_vocabulary() -> None:
     eligibility = Eligibility()
     assert eligibility.paper_eligibility == PAPER_ELIGIBILITY_UNREGISTERED == "UNREGISTERED"
-    assert eligibility.capital_eligibility == CAPITAL_ELIGIBILITY_NONE == "NONE"
+    assert eligibility.capital_eligibility == CAPITAL_ELIGIBILITY_UNKNOWN == UNKNOWN
     with pytest.raises(ValueError):
         Eligibility(paper_eligibility="REGISTERED")
-    with pytest.raises(ValueError):
-        Eligibility(capital_eligibility="SOME")
+    for value in ("NONE", "SOME", "ELIGIBLE"):  # W-10 supplies the real vocabulary
+        with pytest.raises(ValueError):
+            Eligibility(capital_eligibility=value)
 
 
 # ---------------------------------------------------------------------------
@@ -386,9 +388,35 @@ def test_collect_records_gaps_and_reads_two_checkpoints_for_the_rolling_flag() -
     _, body = render_scorecard_email(facts, month="2027-03")
     lines = body.splitlines()
     assert lines[3].startswith("Stop rule: Paper has trailed QQQ by more than 3 points")
-    assert lines[4] == "Lab status: no Shadow generation registered yet; next formal review " \
-                       "none pre-registered after 6 months"
+    assert lines[4] == ("Lab status: no Shadow generation registered yet; next formal review "
+                        "2027-09-10")
     assert lines[5] == "Data gaps: QQQ missing 1 day (Oct 15)."
+
+
+def test_third_checkpoint_keeps_the_rolling_flag_reading_after_six_months() -> None:
+    assert (date(2026, 12, 10), date(2027, 3, 10), date(2027, 9, 10)) == CHECKPOINTS
+    days = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 12, 10), date(2027, 3, 10),
+            date(2027, 6, 15), date(2027, 9, 10)]
+    # Behind at the first two checkpoints, then level with QQQ over the last rolling window.
+    run = _fixture(
+        days, [100000, 100000, 96000, 92000, 95000, 101200], [0, 0, 0, 0, 0, 0],
+        {"SPY": [600, 600, 620, 630, 640, 650], "QQQ": [500, 500, 520, 540, 560, 594],
+         "IEF": [95] * 6, "BIL": [91.5, 91.5, 91.6, 91.7, 91.8, 91.9]},
+    )
+    facts = collect_scorecard_facts(run, month_end=datetime(2027, 9, 11, tzinfo=UTC),
+                                    generated_at=datetime(2027, 9, 11, tzinfo=UTC))
+    flag = facts.safety_flags.behind_qqq_two_checkpoints
+    readings = flag.inputs["readings"]
+    assert [r["checkpoint"] for r in readings] == ["2026-12-10", "2027-03-10", "2027-09-10"]
+    # 12-month checkpoint: rolling window from the 2027-03-10 session.
+    assert (readings[2]["start"], readings[2]["end"]) == (date(2027, 3, 10), date(2027, 9, 10))
+    assert readings[2]["gap_pp"] == pytest.approx(0.0)  # Paper +10.0%, QQQ +10.0%
+    assert readings[0]["gap_pp"] < -3 and readings[1]["gap_pp"] < -3
+    assert flag.triggered is False  # only the two most recent checkpoints count
+    assert flag.inputs["checkpoints_reached"] == 3
+    _, body = render_scorecard_email(facts, month="2027-09")
+    assert body.splitlines()[-1] == ("Lab status: no Shadow generation registered yet; next "
+                                     "formal review none pre-registered after 2027-09-10")
 
 
 def test_collect_without_sessions_is_unknown_everywhere() -> None:
