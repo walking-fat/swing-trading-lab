@@ -286,7 +286,7 @@ def test_pg_notifier_real_outbox_rechecks_and_dedupes(factory):
         )
         pending = repository.claim(now=NOW)
         assert pending is not None
-        assert pending.subject.startswith("[Swing] BUY N")
+        assert pending.subject.startswith("[Swing] LAB signal (unproven): BUY N")
         assert pending.subject.endswith("\u2264 100")
         assert "20 shares = $2000.00" in pending.body and "GTC stop" in pending.body
         assert len(pending.body.splitlines()) <= 10
@@ -299,7 +299,10 @@ def test_pg_notifier_real_outbox_rechecks_and_dedupes(factory):
         )
         pending = repository.claim(now=late)
         assert pending is not None
-        assert pending.subject.startswith("[Swing] EXPIRED ") and "BUY" not in pending.subject
+        assert (
+            pending.subject.startswith("[Swing] LAB signal (unproven): EXPIRED ")
+            and "BUY" not in pending.subject
+        )
         assert len(pending.body.splitlines()) == 1
         repository.mark_sent(notification=pending, now=late)
         assert (
