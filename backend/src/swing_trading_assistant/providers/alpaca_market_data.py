@@ -23,6 +23,32 @@ class AlpacaMarketDataError(RuntimeError):
     """A redacted Alpaca market-data request or response failure."""
 
 
+_REASON_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+
+
+def _interval_code(feed: str, code: str) -> str:
+    """Fixed, feed-qualified reason code; never derived from provider data."""
+    prefix = feed.upper() if feed in {"iex", "sip"} else "UNKNOWN_FEED"
+    value = f"{prefix}_{code}"
+    return value if _REASON_CODE.fullmatch(value) else "UNKNOWN_FEED_INTERVAL_INVALID"
+
+
+class AlpacaIntervalDataError(AlpacaMarketDataError):
+    """A redacted interval-read failure carrying one fixed reason code."""
+
+    def __init__(self, message: str, *, reason_code: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
+class AlpacaIntervalValueError(ValueError):
+    """A redacted interval request/record rejection carrying one fixed reason code."""
+
+    def __init__(self, message: str, *, reason_code: str) -> None:
+        super().__init__(message)
+        self.reason_code = reason_code
+
+
 @dataclass(frozen=True, slots=True)
 class AlpacaActivationSnapshot:
     symbol: str
@@ -224,7 +250,10 @@ class AlpacaMarketDataClient:
             or started_at > ended_at
             or ended_at - started_at > _MAX_INTERVAL
         ):
-            raise ValueError("Historical trade interval is invalid.")
+            raise AlpacaIntervalValueError(
+                "Historical trade interval is invalid.",
+                reason_code=_interval_code(self._feed, "TRADES_REQUEST_INVALID"),
+            )
         collected: dict[str, list[AlpacaIntervalTrade]] = {
             symbol: [] for symbol in normalized
         }
@@ -252,25 +281,34 @@ class AlpacaMarketDataClient:
             raw_trades = payload.get("trades")
             if not isinstance(raw_trades, dict):
                 diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
-                raise AlpacaMarketDataError("Alpaca historical trades response is invalid.")
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical trades response is invalid.",
+                    reason_code=_interval_code(self._feed, "TRADES_RESPONSE_INVALID"),
+                )
             if any(symbol not in normalized for symbol in raw_trades):
                 diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
-                raise AlpacaMarketDataError("Alpaca historical trades response is invalid.")
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical trades response is invalid.",
+                    reason_code=_interval_code(self._feed, "TRADES_RESPONSE_INVALID"),
+                )
             for symbol, values in raw_trades.items():
                 if not isinstance(values, list):
-                    raise AlpacaMarketDataError(
-                        "Alpaca historical trades response is invalid."
+                    raise AlpacaIntervalDataError(
+                        "Alpaca historical trades response is invalid.",
+                        reason_code=_interval_code(self._feed, "TRADES_RESPONSE_INVALID"),
                     )
                 for value in values:
-                    trade = _parse_interval_trade(value, symbol=symbol)
+                    trade = _parse_interval_trade(value, symbol=symbol, feed=self._feed)
                     if not started_at <= trade.trade_at <= ended_at:
-                        raise AlpacaMarketDataError(
-                            "Alpaca historical trade is outside the requested interval."
+                        raise AlpacaIntervalDataError(
+                            "Alpaca historical trade is outside the requested interval.",
+                            reason_code=_interval_code(self._feed, "TRADES_OUTSIDE_INTERVAL"),
                         )
                     key = (symbol, trade.exchange, trade.trade_id)
                     if key in seen_trade_keys:
-                        raise AlpacaMarketDataError(
-                            "Alpaca historical trades pagination overlaps."
+                        raise AlpacaIntervalDataError(
+                            "Alpaca historical trades pagination overlaps.",
+                            reason_code=_interval_code(self._feed, "TRADES_PAGINATION_OVERLAP"),
                         )
                     seen_trade_keys.add(key)
                     collected[symbol].append(trade)
@@ -282,20 +320,27 @@ class AlpacaMarketDataClient:
                 or not next_token
                 or next_token in seen_page_tokens
             ):
-                raise AlpacaMarketDataError(
-                    "Alpaca historical trades pagination is ambiguous."
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical trades pagination is ambiguous.",
+                    reason_code=_interval_code(self._feed, "TRADES_PAGINATION_AMBIGUOUS"),
                 )
             seen_page_tokens.add(next_token)
             page_token = next_token
         else:
-            raise AlpacaMarketDataError("Alpaca historical trades pagination is incomplete.")
+            raise AlpacaIntervalDataError(
+                "Alpaca historical trades pagination is incomplete.",
+                reason_code=_interval_code(self._feed, "TRADES_PAGINATION_INCOMPLETE"),
+            )
         ordered: dict[str, tuple[AlpacaIntervalTrade, ...]] = {}
         for symbol in normalized:
             values = tuple(collected[symbol])
             # Alpaca sorts by timestamp only; same-timestamp trades from
             # different exchanges carry unrelated ids (PS-090).
             if values != tuple(sorted(values, key=lambda item: item.trade_at)):
-                raise AlpacaMarketDataError("Alpaca historical trades are not ordered.")
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical trades are not ordered.",
+                    reason_code=_interval_code(self._feed, "TRADES_UNORDERED"),
+                )
             ordered[symbol] = values
         source = {
             "schema_version": "alpaca-interval-trades-v1",
@@ -355,7 +400,10 @@ class AlpacaMarketDataClient:
             or started_at > ended_at
             or ended_at - started_at > _MAX_INTERVAL
         ):
-            raise ValueError("Historical quote interval is invalid.")
+            raise AlpacaIntervalValueError(
+                "Historical quote interval is invalid.",
+                reason_code=_interval_code(self._feed, "QUOTES_REQUEST_INVALID"),
+            )
         collected: dict[str, list[AlpacaIntervalQuote]] = {
             symbol: [] for symbol in normalized
         }
@@ -383,20 +431,28 @@ class AlpacaMarketDataClient:
             raw_quotes = payload.get("quotes")
             if not isinstance(raw_quotes, dict):
                 diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
-                raise AlpacaMarketDataError("Alpaca historical quotes response is invalid.")
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical quotes response is invalid.",
+                    reason_code=_interval_code(self._feed, "QUOTES_RESPONSE_INVALID"),
+                )
             if any(symbol not in normalized for symbol in raw_quotes):
                 diagnostics.event("INVALID_RESPONSE", provider="alpaca_market_data")
-                raise AlpacaMarketDataError("Alpaca historical quotes response is invalid.")
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical quotes response is invalid.",
+                    reason_code=_interval_code(self._feed, "QUOTES_RESPONSE_INVALID"),
+                )
             for symbol, values in raw_quotes.items():
                 if not isinstance(values, list):
-                    raise AlpacaMarketDataError(
-                        "Alpaca historical quotes response is invalid."
+                    raise AlpacaIntervalDataError(
+                        "Alpaca historical quotes response is invalid.",
+                        reason_code=_interval_code(self._feed, "QUOTES_RESPONSE_INVALID"),
                     )
                 for value in values:
-                    quote = _parse_interval_quote(value, symbol=symbol)
+                    quote = _parse_interval_quote(value, symbol=symbol, feed=self._feed)
                     if not started_at <= quote.quote_at <= ended_at:
-                        raise AlpacaMarketDataError(
-                            "Alpaca historical quote is outside the requested interval."
+                        raise AlpacaIntervalDataError(
+                            "Alpaca historical quote is outside the requested interval.",
+                            reason_code=_interval_code(self._feed, "QUOTES_OUTSIDE_INTERVAL"),
                         )
                     key = (
                         symbol,
@@ -411,8 +467,9 @@ class AlpacaMarketDataClient:
                         quote.tape,
                     )
                     if key in seen_quote_keys:
-                        raise AlpacaMarketDataError(
-                            "Alpaca historical quotes pagination overlaps."
+                        raise AlpacaIntervalDataError(
+                            "Alpaca historical quotes pagination overlaps.",
+                            reason_code=_interval_code(self._feed, "QUOTES_PAGINATION_OVERLAP"),
                         )
                     seen_quote_keys.add(key)
                     if quote.ask <= quote.bid:
@@ -429,18 +486,25 @@ class AlpacaMarketDataClient:
                 or not next_token
                 or next_token in seen_page_tokens
             ):
-                raise AlpacaMarketDataError(
-                    "Alpaca historical quotes pagination is ambiguous."
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical quotes pagination is ambiguous.",
+                    reason_code=_interval_code(self._feed, "QUOTES_PAGINATION_AMBIGUOUS"),
                 )
             seen_page_tokens.add(next_token)
             page_token = next_token
         else:
-            raise AlpacaMarketDataError("Alpaca historical quotes pagination is incomplete.")
+            raise AlpacaIntervalDataError(
+                "Alpaca historical quotes pagination is incomplete.",
+                reason_code=_interval_code(self._feed, "QUOTES_PAGINATION_INCOMPLETE"),
+            )
         ordered: dict[str, tuple[AlpacaIntervalQuote, ...]] = {}
         for symbol in normalized:
             values = tuple(collected[symbol])
             if values != tuple(sorted(values, key=lambda item: item.quote_at)):
-                raise AlpacaMarketDataError("Alpaca historical quotes are not ordered.")
+                raise AlpacaIntervalDataError(
+                    "Alpaca historical quotes are not ordered.",
+                    reason_code=_interval_code(self._feed, "QUOTES_UNORDERED"),
+                )
             ordered[symbol] = values
         source = {
             "schema_version": "alpaca-interval-quotes-v2",
@@ -566,7 +630,23 @@ def _payload_hash(payload: dict[str, Any]) -> str:
     ).hexdigest()
 
 
-def _parse_interval_trade(value: Any, *, symbol: str) -> AlpacaIntervalTrade:
+def _parse_interval_trade(
+    value: Any, *, symbol: str, feed: str
+) -> AlpacaIntervalTrade:
+    try:
+        return _parse_interval_trade_fields(value, symbol=symbol)
+    except AlpacaIntervalValueError as error:
+        raise AlpacaIntervalValueError(
+            str(error), reason_code=_interval_code(feed, error.reason_code)
+        ) from None
+    except ValueError:
+        raise AlpacaIntervalValueError(
+            "Alpaca historical trade value is invalid.",
+            reason_code=_interval_code(feed, "TRADE_VALUE_INVALID"),
+        ) from None
+
+
+def _parse_interval_trade_fields(value: Any, *, symbol: str) -> AlpacaIntervalTrade:
     trade = _object(value, "trade")
     trade_id = trade.get("i")
     size = trade.get("s")
@@ -582,7 +662,10 @@ def _parse_interval_trade(value: Any, *, symbol: str) -> AlpacaIntervalTrade:
         or not isinstance(tape, str)
         or not tape
     ):
-        raise ValueError("Alpaca historical trade identity is invalid.")
+        raise AlpacaIntervalValueError(
+            "Alpaca historical trade identity is invalid.",
+            reason_code="TRADE_IDENTITY_INVALID",
+        )
     return AlpacaIntervalTrade(
         symbol=symbol,
         trade_id=trade_id,
@@ -595,7 +678,23 @@ def _parse_interval_trade(value: Any, *, symbol: str) -> AlpacaIntervalTrade:
     )
 
 
-def _parse_interval_quote(value: Any, *, symbol: str) -> AlpacaIntervalQuote:
+def _parse_interval_quote(
+    value: Any, *, symbol: str, feed: str
+) -> AlpacaIntervalQuote:
+    try:
+        return _parse_interval_quote_fields(value, symbol=symbol)
+    except AlpacaIntervalValueError as error:
+        raise AlpacaIntervalValueError(
+            str(error), reason_code=_interval_code(feed, error.reason_code)
+        ) from None
+    except ValueError:
+        raise AlpacaIntervalValueError(
+            "Alpaca historical quote value is invalid.",
+            reason_code=_interval_code(feed, "QUOTE_VALUE_INVALID"),
+        ) from None
+
+
+def _parse_interval_quote_fields(value: Any, *, symbol: str) -> AlpacaIntervalQuote:
     quote = _object(value, "quote")
     ask_exchange = quote.get("ax")
     bid_exchange = quote.get("bx")
@@ -614,7 +713,10 @@ def _parse_interval_quote(value: Any, *, symbol: str) -> AlpacaIntervalQuote:
         or not isinstance(tape, str)
         or not tape
     ):
-        raise ValueError("Alpaca historical quote identity is invalid.")
+        raise AlpacaIntervalValueError(
+            "Alpaca historical quote identity is invalid.",
+            reason_code="QUOTE_IDENTITY_INVALID",
+        )
     bid = _positive_decimal(quote.get("bp"), "quote.bp")
     ask = _positive_decimal(quote.get("ap"), "quote.ap")
     # A locked or crossed quote (ask <= bid) is routine on the consolidated SIP

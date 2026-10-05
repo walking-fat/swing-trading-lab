@@ -13,9 +13,11 @@ the rest of the session and every worker cycle wrote the hourly
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -30,6 +32,9 @@ from test_shadow_runtime import (
     _worker,
 )
 
+from scripts.cloud_healthcheck import sanitize_execution_diagnostic
+from swing_trading_assistant import execution_diagnostics
+from swing_trading_assistant.paper_worker_runtime import PostgresShadowObservationAdapter
 from swing_trading_assistant.providers import AlpacaMarketDataClient, AlpacaMarketDataError
 from swing_trading_assistant.strategy.shadow_challenger import (
     ShadowCycleCursor,
@@ -38,9 +43,12 @@ from swing_trading_assistant.strategy.shadow_challenger import (
 )
 from swing_trading_assistant.strategy.shadow_runtime import (
     ProviderShadowIntervalSource,
+    ShadowObservationCycleResult,
+    ShadowObservationFailedClosed,
     ShadowObservationRunner,
     ShadowPlanCycleContext,
 )
+from swing_trading_assistant.worker import _observe_shadow
 
 LAST_CUTOFF = NOW - timedelta(seconds=30)
 
@@ -288,3 +296,141 @@ def test_ps_090_interval_source_reads_sip_open_position_realtime() -> None:
     assert evidence is not None
     assert evidence.cutoff_at == NOW
     assert evidence.min_ask == Decimal("100.04")
+
+
+# --- Sanitized fail-closed reasons (coordinator follow-up to PS-090) ---------
+
+
+def test_ps_090_runner_names_fixed_failure_reasons() -> None:
+    backwards = [list(reversed(SIP_TRADES))]
+    result, _ = _run(_sip_client(trades=backwards, quotes=[SIP_QUOTES]))
+    assert result.status == "FAILED_CLOSED"
+    assert result.failure_reasons == ("SHADOW_NO_OBSERVATION", "SIP_TRADES_UNORDERED")
+
+    locked_only = [SIP_QUOTES[1], SIP_QUOTES[2]]
+    result, _ = _run(_sip_client(trades=[SIP_TRADES], quotes=[locked_only]))
+    assert result.failure_reasons == ("SHADOW_INTERVAL_EVIDENCE_EMPTY", "SHADOW_NO_OBSERVATION")
+
+    bad = dict(SIP_QUOTES[0])
+    bad["as"] = 0
+    result, _ = _run(_sip_client(trades=[SIP_TRADES], quotes=[[bad]]))
+    assert result.failure_reasons == ("SHADOW_NO_OBSERVATION", "SIP_QUOTE_IDENTITY_INVALID")
+
+    result, _ = _run(_sip_client(trades=[SIP_TRADES], quotes=[SIP_QUOTES]))
+    assert result.status == "COMPLETE"
+    assert result.failure_reasons == ()
+
+
+class _FailingObserver:
+    def __init__(self, error: Exception) -> None:
+        self.error = error
+        self.failures: list[datetime] = []
+
+    def observe(self, *, preflight: object, now: datetime) -> None:
+        del preflight, now
+        raise self.error
+
+    def record_failure(self, *, observed_at: datetime) -> None:
+        self.failures.append(observed_at)
+
+
+def _observe_and_capture(error: Exception) -> tuple[list[dict[str, Any]], _FailingObserver]:
+    lines: list[str] = []
+    observer = _FailingObserver(error)
+    with execution_diagnostics.cycle(lines.append):
+        _observe_shadow(
+            runtime=SimpleNamespace(shadow_observer=observer),  # type: ignore[arg-type]
+            preflight=object(),  # type: ignore[arg-type]
+            now=NOW,
+        )
+    records = [json.loads(line) for line in lines]
+    return (
+        [item for item in records if item.get("stage") == "cycle_research_observation"],
+        observer,
+    )
+
+
+def test_ps_090_worker_logs_sanitized_shadow_failure_and_still_records_audit() -> None:
+    error = ShadowObservationFailedClosed(("SIP_TRADES_UNORDERED", "SHADOW_NO_OBSERVATION"))
+    records, observer = _observe_and_capture(error)
+
+    assert observer.failures == [NOW]
+    assert len(records) == 1
+    record = records[0]
+    assert record["event_type"] == "execution_diagnostic"
+    assert record["reason"] == "VALIDATION_FAILED"
+    assert record["shadow_failure_codes"] == ["SHADOW_NO_OBSERVATION", "SIP_TRADES_UNORDERED"]
+    assert record["exception_type"].endswith("ShadowObservationFailedClosed")
+    assert "failed closed" not in json.dumps(record)
+    # Health tooling parses it as an ordinary diagnostic, never as a cycle report.
+    assert sanitize_execution_diagnostic(record) is not None
+
+
+def test_ps_090_untyped_shadow_exception_never_leaks_its_message() -> None:
+    secret = "https://data.alpaca.markets/v2?apikey=SECRET-123 payload={'ap': 1}"
+    records, observer = _observe_and_capture(RuntimeError(secret))
+
+    assert observer.failures == [NOW]
+    assert len(records) == 1
+    assert records[0]["shadow_failure_codes"] == ["SHADOW_OBSERVER_EXCEPTION"]
+    assert records[0]["exception_type"] == "builtins.RuntimeError"
+    assert "SECRET" not in json.dumps(records[0])
+
+
+def test_ps_090_forged_reason_codes_are_dropped() -> None:
+    class _Forged(Exception):
+        reason_codes = ("ok_lower", "SIP_TRADES_UNORDERED apikey=1", "X" * 80, 7)
+
+    records, _ = _observe_and_capture(_Forged())
+    assert records[0]["shadow_failure_codes"] == ["SHADOW_OBSERVER_EXCEPTION"]
+
+
+def test_ps_090_shadow_failure_logging_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
+    original = execution_diagnostics._write
+
+    def broken(record: dict[str, object]) -> None:
+        if record.get("stage") == "cycle_research_observation":
+            raise OSError("log sink down")
+        original(record)
+
+    monkeypatch.setattr(execution_diagnostics, "_write", broken)
+    records, observer = _observe_and_capture(RuntimeError("x"))
+    assert records == []
+    assert observer.failures == [NOW]
+
+    # Outside a worker cycle there is no context: a no-op, never an error.
+    execution_diagnostics.shadow_evidence_failed(RuntimeError("x"))
+
+
+def test_ps_090_adapter_raises_typed_failure_with_runner_reasons() -> None:
+    class _Runner:
+        def __init__(self, result: ShadowObservationCycleResult) -> None:
+            self.result = result
+
+        def run(self, *, now: datetime, worker: object) -> ShadowObservationCycleResult:
+            del now, worker
+            return self.result
+
+    class _Preflight:
+        def __getattr__(self, name: str) -> object:
+            return "c" * 64 if name == "checkpoint_hash" else True
+
+    for result, expected in (
+        (
+            ShadowObservationCycleResult(
+                status="FAILED_CLOSED", failure_reasons=("SIP_QUOTES_UNORDERED",)
+            ),
+            ("SIP_QUOTES_UNORDERED",),
+        ),
+        (
+            ShadowObservationCycleResult(status="FAILED_CLOSED"),
+            ("SHADOW_FAILED_CLOSED_UNCLASSIFIED",),
+        ),
+    ):
+        adapter = PostgresShadowObservationAdapter(
+            runner=_Runner(result),  # type: ignore[arg-type]
+            failure_sink=object(),  # type: ignore[arg-type]
+        )
+        with pytest.raises(ShadowObservationFailedClosed) as raised:
+            adapter.observe(preflight=_Preflight(), now=NOW)  # type: ignore[arg-type]
+        assert raised.value.reason_codes == expected

@@ -1357,10 +1357,12 @@ def _observe_shadow(
         return
     try:
         observer.observe(preflight=preflight, now=now)
-    except Exception:
+    except Exception as error:
         # Shadow evidence grants no execution authority and must never interrupt
         # the real Paper safety path.  Its concrete adapter durably records the
-        # failure so an evidence outage is visible and remains fail-closed.
+        # failure so an evidence outage is visible and remains fail-closed; the
+        # sanitized reason goes to the diagnostics log (never raises).
+        diagnostics.shadow_evidence_failed(error)
         try:
             observer.record_failure(observed_at=now)
         except Exception:
