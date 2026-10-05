@@ -113,9 +113,24 @@ def test_cloud_advisor_has_openai_only_and_no_execution_authority() -> None:
     assert 'ALPHA_VANTAGE_API_KEY: ""' in advisor
     assert 'ADVISOR_ANALYSIS_ENABLED: "true"' in cloud_advisor
     assert 'OPENAI_RESEARCH_ENABLED: "true"' in cloud_advisor
+    assert 'EVENT_CONTEXT_ENABLED: "true"' in cloud_advisor
     assert 'PROVIDER_CONNECTIVITY_ENABLED: "false"' in cloud_advisor
     assert 'PAPER_ORDER_SUBMISSION_ENABLED: "false"' in cloud_advisor
     assert 'LIVE_EXECUTION_ENABLED: "false"' in cloud_advisor
+
+
+def test_cloud_advisor_pauses_paid_hypothesis_generation() -> None:
+    """Ledger A-07/N-05: the parameter-hypothesis loop stays off until a signed experiment."""
+    override = (ROOT / "compose.cloud-paper.yaml").read_text()
+    cloud_advisor = override.split("  advisor:\n", maxsplit=1)[1].split(
+        "\n  governor:\n", maxsplit=1
+    )[0]
+
+    assert 'STRATEGY_HYPOTHESIS_ENABLED: "false"' in cloud_advisor
+    assert 'STRATEGY_HYPOTHESIS_ENABLED: "true"' not in override
+    # The daily evidence report and weekly critique keep running.
+    assert 'ADVISOR_ANALYSIS_ENABLED: "true"' in cloud_advisor
+    assert 'OPENAI_RESEARCH_ENABLED: "true"' in cloud_advisor
 
 
 def test_alpha_vantage_key_is_available_only_to_the_paper_worker() -> None:

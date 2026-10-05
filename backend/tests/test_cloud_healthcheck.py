@@ -600,7 +600,7 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
 def test_advisor_has_analysis_only_authority() -> None:
     expected = {
         "ADVISOR_ANALYSIS_ENABLED": "true",
-        "STRATEGY_HYPOTHESIS_ENABLED": "true",
+        "STRATEGY_HYPOTHESIS_ENABLED": "false",
         "OPENAI_RESEARCH_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
@@ -608,7 +608,8 @@ def test_advisor_has_analysis_only_authority() -> None:
     }
     assert _gates_match("advisor", expected)
     assert not _gates_match("advisor", {**expected, "PAPER_ORDER_SUBMISSION_ENABLED": "true"})
-    assert not _gates_match("advisor", {**expected, "STRATEGY_HYPOTHESIS_ENABLED": "false"})
+    # Hypothesis generation is paused (ledger A-07/N-05): a silent re-enable is a gate drift.
+    assert not _gates_match("advisor", {**expected, "STRATEGY_HYPOTHESIS_ENABLED": "true"})
 
 
 def test_planner_cannot_hold_order_submission_authority() -> None:

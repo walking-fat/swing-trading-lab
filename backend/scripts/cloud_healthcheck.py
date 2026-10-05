@@ -30,7 +30,8 @@ CONTAINERS = {
 EXPECTED_GATES = {
     "advisor": {
         "ADVISOR_ANALYSIS_ENABLED": "true",
-        "STRATEGY_HYPOTHESIS_ENABLED": "true",
+        # Paused per the signed strategy plan (ledger A-07/N-05).
+        "STRATEGY_HYPOTHESIS_ENABLED": "false",
         "OPENAI_RESEARCH_ENABLED": "true",
         "PROVIDER_CONNECTIVITY_ENABLED": "false",
         "PAPER_ORDER_SUBMISSION_ENABLED": "false",
