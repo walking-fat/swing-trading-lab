@@ -1,6 +1,10 @@
+import json
 import unittest
+from datetime import date
+from decimal import Decimal
 
 from swing_trading_assistant.config import ConfigurationError, Settings
+from swing_trading_assistant.model_usage import ModelPrice
 
 
 class SettingsTest(unittest.TestCase):
@@ -290,3 +294,83 @@ class SettingsTest(unittest.TestCase):
         self.assertTrue(settings.notification_email_enabled)
         self.assertFalse(settings.provider_connectivity_enabled)
         self.assertFalse(settings.openai_research_enabled)
+
+
+class RunningCostConfigTest(unittest.TestCase):
+    """W-01f: dated running-cost and price-table config; absent means UNKNOWN."""
+
+    PRICE = {"model-a": {"input_usd_per_million": "1.5", "output_usd_per_million": 12,
+                         "as_of": "2026-10-01"}}
+
+    def test_absent_cost_config_is_none_not_zero(self) -> None:
+        for env in ({}, {"RUNNING_COST_USD_MONTHLY": "", "RUNNING_COST_AS_OF": "",
+                         "MODEL_PRICE_TABLE_JSON": ""}):
+            settings = Settings.from_env(env)
+            self.assertIsNone(settings.running_cost_usd_monthly)
+            self.assertIsNone(settings.running_cost_as_of)
+            self.assertIsNone(settings.model_price_table)
+            summary = settings.safe_summary()
+            self.assertIsNone(summary["running_cost_usd_monthly"])
+            json.dumps(summary)  # still serializable for `make config`
+
+    def test_present_cost_config_is_parsed_exactly(self) -> None:
+        settings = Settings.from_env({
+            "RUNNING_COST_USD_MONTHLY": " 42.10 ",
+            "RUNNING_COST_AS_OF": "2026-10-05",
+            "MODEL_PRICE_TABLE_JSON": json.dumps(self.PRICE),
+        })
+        self.assertEqual(settings.running_cost_usd_monthly, Decimal("42.10"))
+        self.assertEqual(settings.running_cost_as_of, date(2026, 10, 5))
+        self.assertEqual(settings.model_price_table, {
+            "model-a": ModelPrice(Decimal("1.5"), Decimal("12"), date(2026, 10, 1))})
+        summary = settings.safe_summary()
+        self.assertEqual(summary["running_cost_usd_monthly"], "42.10")
+        self.assertEqual(summary["running_cost_as_of"], "2026-10-05")
+        json.dumps(summary)
+
+    def test_json_floats_are_read_as_exact_decimals(self) -> None:
+        raw = ('{"m": {"input_usd_per_million": 0.1, "output_usd_per_million": 0.3,'
+               ' "as_of": "2026-10-01"}}')
+        table = Settings.from_env({"MODEL_PRICE_TABLE_JSON": raw}).model_price_table
+        assert table is not None
+        self.assertEqual(table["m"].input_usd_per_million, Decimal("0.1"))
+
+    def test_running_cost_must_be_dated_and_valid(self) -> None:
+        with self.assertRaisesRegex(ConfigurationError, "must be set together"):
+            Settings.from_env({"RUNNING_COST_USD_MONTHLY": "40"})
+        with self.assertRaisesRegex(ConfigurationError, "must be set together"):
+            Settings.from_env({"RUNNING_COST_AS_OF": "2026-10-05"})
+        for amount in ("forty", "-1", "NaN", "Infinity"):
+            with self.assertRaisesRegex(ConfigurationError, "RUNNING_COST_USD_MONTHLY"):
+                Settings.from_env({"RUNNING_COST_USD_MONTHLY": amount,
+                                   "RUNNING_COST_AS_OF": "2026-10-05"})
+        with self.assertRaisesRegex(ConfigurationError, "RUNNING_COST_AS_OF must be an ISO date"):
+            Settings.from_env({"RUNNING_COST_USD_MONTHLY": "40",
+                               "RUNNING_COST_AS_OF": "10/05/2026"})
+
+    def test_malformed_price_table_is_rejected_with_a_clear_error(self) -> None:
+        entry = self.PRICE["model-a"]
+        cases = {
+            "{not json": "not valid JSON",
+            "[]": "non-empty JSON object",
+            "{}": "non-empty JSON object",
+            json.dumps({"": entry}): "empty model name",
+            json.dumps({"m": "1.5"}): "must have exactly",
+            json.dumps({"m": {k: v for k, v in entry.items() if k != "as_of"}}): "exactly",
+            json.dumps({"m": {**entry, "currency": "USD"}}): "must have exactly",
+            json.dumps({"m": {**entry, "as_of": "Oct 1"}}): "as_of must be an ISO date",
+            json.dumps({"m": {**entry, "as_of": 20261001}}): "as_of must be an ISO date",
+            json.dumps({"m": {**entry, "input_usd_per_million": "cheap"}}):
+                "input_usd_per_million must be a decimal",
+            json.dumps({"m": {**entry, "output_usd_per_million": True}}):
+                "output_usd_per_million must be a decimal",
+            json.dumps({"m": {**entry, "output_usd_per_million": None}}):
+                "output_usd_per_million must be a decimal",
+            json.dumps({"m": {**entry, "input_usd_per_million": -1}}): "non-negative",
+        }
+        for raw, message in cases.items():
+            with self.subTest(raw=raw), self.assertRaisesRegex(ConfigurationError, message):
+                Settings.from_env({"MODEL_PRICE_TABLE_JSON": raw})
+            with self.subTest(raw=raw), self.assertRaisesRegex(
+                    ConfigurationError, "MODEL_PRICE_TABLE_JSON"):
+                Settings.from_env({"MODEL_PRICE_TABLE_JSON": raw})

@@ -21,6 +21,8 @@ There is one Lightsail Ubuntu 24.04 host (`us-west-2`), and the app lives in `/o
 | `governor` | Trials, Shadow, Paper autopilot promotion/rollback/freeze | 15 min poll | DB only |
 | `notifier` | Sends IMMEDIATE outbox mail (strategy change, owner BUY/withdraw/exit advice, safety, monthly scorecard on the first trading day 08:00 PT) | 5 min poll | SMTP (`.env.notification`, mode 600) |
 
+Host config for running costs (W-01f): `RUNNING_COST_USD_MONTHLY` (fixed hosting plus data cost, decimal USD per month), `RUNNING_COST_AS_OF` (ISO date that figure was set; set both or neither) and `MODEL_PRICE_TABLE_JSON` (model name to `input_usd_per_million`, `output_usd_per_million`, `as_of`) live in `.env.notification` on the host, never in git. The notifier reads them into the scorecard's `costs` data block (total, fixed, token, per-account incremental). They are not mailed and not netted out of returns. Unset values or an unpriced model read UNKNOWN, never 0. A malformed value fails the notifier's config check at startup.
+
 Strategy and risk: [Champion strategy](../backend/docs/07-champion-v1-strategy.md) and [trading and risk policy](../backend/docs/02-trading-and-risk-policy.md). The key points:
 - Sizing is `champion-paper-research-15-v2` for new plans.
 - The exit policy is bound per plan at publish time: `fixed-10-v1` for legacy plans, `conditional-hold-v1` for new ones.

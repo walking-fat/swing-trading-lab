@@ -6,8 +6,14 @@ import json
 import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 
+from swing_trading_assistant.model_usage import (
+    ModelPrice,
+    ModelPriceTableError,
+    parse_model_price_table,
+)
 from swing_trading_assistant.notification_policy import (
     NotificationPolicy,
     NotificationPolicyError,
@@ -40,6 +46,29 @@ def _as_positive_int(value: str | None, *, default: int, name: str) -> int:
     if parsed <= 0:
         raise ConfigurationError(f"{name} must be positive.")
     return parsed
+
+
+def _as_cost_usd(value: str | None) -> Decimal | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        parsed = Decimal(value.strip())
+    except InvalidOperation as error:
+        raise ConfigurationError(
+            "RUNNING_COST_USD_MONTHLY must be a decimal USD amount, e.g. 42.50."
+        ) from error
+    if not parsed.is_finite() or parsed < 0:
+        raise ConfigurationError("RUNNING_COST_USD_MONTHLY must be finite and non-negative.")
+    return parsed
+
+
+def _as_iso_date(value: str | None, *, name: str) -> date | None:
+    if value is None or not value.strip():
+        return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError as error:
+        raise ConfigurationError(f"{name} must be an ISO date (YYYY-MM-DD).") from error
 
 
 @dataclass(frozen=True, slots=True)
@@ -98,6 +127,11 @@ class Settings:
     paper_order_submission_enabled: bool = False
     action_specific_exit_evidence_enabled: bool = False
     live_execution_enabled: bool = False
+    # Running costs (W-01f, ledger M-07/N-05). Host-only values, never in git.
+    # Unset means UNKNOWN in the scorecard data, never 0.
+    running_cost_usd_monthly: Decimal | None = None  # fixed hosting + data, USD/month
+    running_cost_as_of: date | None = None  # date the fixed figure was set
+    model_price_table_json: str | None = None  # see model_usage.parse_model_price_table
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -198,6 +232,11 @@ class Settings:
                 source.get("ACTION_SPECIFIC_EXIT_EVIDENCE_ENABLED")
             ),
             live_execution_enabled=_as_bool(source.get("LIVE_EXECUTION_ENABLED")),
+            running_cost_usd_monthly=_as_cost_usd(source.get("RUNNING_COST_USD_MONTHLY")),
+            running_cost_as_of=_as_iso_date(
+                source.get("RUNNING_COST_AS_OF"), name="RUNNING_COST_AS_OF"
+            ),
+            model_price_table_json=source.get("MODEL_PRICE_TABLE_JSON") or None,
         )
         settings.validate()
         return settings
@@ -205,6 +244,14 @@ class Settings:
     @property
     def notification_policy(self) -> NotificationPolicy:
         return NotificationPolicy.from_overrides(self.notification_policy_overrides)
+
+    @property
+    def model_price_table(self) -> dict[str, ModelPrice] | None:
+        """Parsed MODEL_PRICE_TABLE_JSON; None when unset (token cost UNKNOWN)."""
+        try:
+            return parse_model_price_table(self.model_price_table_json)
+        except ModelPriceTableError as error:
+            raise ConfigurationError(str(error)) from error
 
     @property
     def effective_advisor_reasoning_effort(self) -> str:
@@ -218,6 +265,14 @@ class Settings:
         try:
             self.notification_policy.validate()
         except NotificationPolicyError as error:
+            raise ConfigurationError(str(error)) from error
+        if (self.running_cost_usd_monthly is None) != (self.running_cost_as_of is None):
+            raise ConfigurationError(
+                "RUNNING_COST_USD_MONTHLY and RUNNING_COST_AS_OF must be set together."
+            )
+        try:  # a malformed price table fails at startup, not at the monthly scorecard
+            parse_model_price_table(self.model_price_table_json)
+        except ModelPriceTableError as error:
             raise ConfigurationError(str(error)) from error
         for name, model_value in (
             ("OPENAI_ADVISOR_MODEL", self.openai_advisor_model),
@@ -374,6 +429,12 @@ class Settings:
             "configured" if self.notification_email_from else "missing"
         )
         values["notification_email_to"] = "configured" if self.notification_email_to else "missing"
+        values["running_cost_usd_monthly"] = (
+            None if self.running_cost_usd_monthly is None else str(self.running_cost_usd_monthly)
+        )
+        values["running_cost_as_of"] = (
+            None if self.running_cost_as_of is None else self.running_cost_as_of.isoformat()
+        )
         return values
 
 
