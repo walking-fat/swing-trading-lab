@@ -2,13 +2,32 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from decimal import Decimal
 
+from swing_trading_assistant.paper_universe import DYNAMIC_BUCKET
+from swing_trading_assistant.sector_classification import (
+    CANONICAL_SECTORS,
+    TECHNOLOGY_ETF_BUCKET,
+    UNKNOWN_SECTOR,
+)
+
 MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION = Decimal("1.00")
 MAX_POSITIONS_PER_BUCKET = 5
 MAX_TECHNOLOGY_ETFS = 2
+# N-05 / R-05: at most five positions per canonical sector (lower-case SPDR
+# sector-ETF id) counted across core and dynamic names; UNKNOWN names share one
+# "unknown" group under the same cap. Applies only to a candidate that carries
+# a frozen sector (published under the sector policy); legacy plans keep the
+# legacy rules for their whole life.
+MAX_POSITIONS_PER_SECTOR = 5
+SECTOR_CONCENTRATION_REASON = "PORTFOLIO_SECTOR_CONCENTRATION_LIMIT"
+# DYNAMIC_BUCKET is the legacy single bucket of every dynamic name. Under the
+# sector policy a dynamic candidate is bounded by its sector cap (or the
+# five-name unknown group) instead of this bucket's cap; core buckets keep
+# MAX_POSITIONS_PER_BUCKET.
 CORRELATION_LOOKBACK_RETURNS = 60
 MAX_PAIRWISE_CORRELATION = Decimal("0.95")
 MAX_PORTFOLIO_POLICY_EVIDENCE_BARS = 252
@@ -229,23 +248,87 @@ class PortfolioPolicyEvidence:
             raise ValueError("Portfolio-policy bar hash is invalid.")
 
 
+def validate_frozen_sector(value: object) -> str | None:
+    """A frozen plan sector: a canonical id, ``unknown``, or None (not classified)."""
+    if value is None:
+        return None
+    if not isinstance(value, str) or (
+        value not in CANONICAL_SECTORS and value != UNKNOWN_SECTOR
+    ):
+        raise ValueError("Frozen canonical sector is invalid.")
+    return value
+
+
+def effective_sector(bucket: str, frozen_sector: str | None) -> str | None:
+    """Sector group an existing commitment occupies.
+
+    A plan's frozen sector is used exactly as recorded at publication. A plan
+    published before the sector policy has none: a legacy dynamic plan stays in
+    the five-name dynamic/unknown group; a legacy core or ETF plan is counted by
+    its legacy bucket rules only and is never assigned a sector after the fact.
+    """
+    if frozen_sector is not None:
+        return frozen_sector
+    return UNKNOWN_SECTOR if bucket == DYNAMIC_BUCKET else None
+
+
+def sector_concentration_reasons(
+    existing: Sequence[tuple[str, str | None]],
+    *,
+    candidate_sector: str | None,
+) -> tuple[str, ...]:
+    """Five-per-canonical-sector cap over ``(bucket, frozen_sector)`` commitments."""
+    if validate_frozen_sector(candidate_sector) is None:
+        return ()
+    occupied = sum(
+        effective_sector(bucket, validate_frozen_sector(sector)) == candidate_sector
+        for bucket, sector in existing
+    )
+    return (SECTOR_CONCENTRATION_REASON,) if occupied >= MAX_POSITIONS_PER_SECTOR else ()
+
+
+def _bucket_cap_applies(bucket: str, candidate_sector: str | None) -> bool:
+    """Legacy core buckets always; the shared dynamic bucket only for legacy plans."""
+    return not (candidate_sector is not None and bucket == DYNAMIC_BUCKET)
+
+
 def incremental_portfolio_policy_reasons(
     existing: tuple[PortfolioPolicyEvidence, ...],
     candidate: PortfolioPolicyEvidence,
+    *,
+    existing_sectors: tuple[str | None, ...] | None = None,
+    candidate_sector: str | None = None,
 ) -> tuple[str, ...]:
-    """Return deterministic cross-session concentration/correlation violations."""
+    """Return deterministic cross-session concentration/correlation violations.
+
+    ``candidate_sector`` is the candidate's frozen canonical sector (None: the
+    candidate predates the sector policy or is an unclassified ETF, and exactly
+    the legacy rules apply). ``existing_sectors`` aligns with ``existing``.
+    """
     symbols = tuple(item.symbol for item in existing)
     if len(symbols) != len(set(symbols)):
         raise ValueError("Existing portfolio-policy symbols must be unique.")
+    sectors = (None,) * len(existing) if existing_sectors is None else existing_sectors
+    if len(sectors) != len(existing):
+        raise ValueError("Existing portfolio-policy sectors are incomplete.")
+    candidate_sector = validate_frozen_sector(candidate_sector)
     reasons: list[str] = []
     if candidate.symbol in symbols:
         reasons.append("PORTFOLIO_SYMBOL_DUPLICATE")
-    if sum(item.bucket == candidate.bucket for item in existing) >= MAX_POSITIONS_PER_BUCKET:
+    if _bucket_cap_applies(candidate.bucket, candidate_sector) and sum(
+        item.bucket == candidate.bucket for item in existing
+    ) >= MAX_POSITIONS_PER_BUCKET:
         reasons.append("PORTFOLIO_BUCKET_CONCENTRATION_LIMIT")
-    if candidate.bucket == "technology_etf" and sum(
-        item.bucket == "technology_etf" for item in existing
+    if candidate.bucket == TECHNOLOGY_ETF_BUCKET and sum(
+        item.bucket == TECHNOLOGY_ETF_BUCKET for item in existing
     ) >= MAX_TECHNOLOGY_ETFS:
         reasons.append("PORTFOLIO_ETF_OVERLAP_LIMIT")
+    reasons.extend(
+        sector_concentration_reasons(
+            tuple(zip((item.bucket for item in existing), sectors, strict=True)),
+            candidate_sector=candidate_sector,
+        )
+    )
     for item in existing:
         correlation = _aligned_evidence_correlation(candidate, item)
         if correlation is None:
@@ -259,11 +342,23 @@ def select_ranked_portfolio_candidates(
     candidates: tuple[tuple[PortfolioCandidate, PortfolioPolicyEvidence], ...],
     *,
     seed: PortfolioSelectionSeed,
+    candidate_sectors: Mapping[str, str | None] | None = None,
+    seed_sectors: tuple[str | None, ...] | None = None,
 ) -> PortfolioSelection:
-    """Select ranked candidates exactly once against an immutable starting ledger."""
+    """Select ranked candidates exactly once against an immutable starting ledger.
+
+    ``candidate_sectors`` maps a candidate symbol to its canonical sector (absent
+    or None: legacy rules only); ``seed_sectors`` aligns with the seed evidence.
+    """
     symbols = tuple(candidate.symbol for candidate, _ in candidates)
     if len(symbols) != len(set(symbols)):
         raise ValueError("Portfolio candidates must have unique symbols.")
+    sectors_so_far: list[str | None] = list(
+        (None,) * len(seed.policy_evidence) if seed_sectors is None else seed_sectors
+    )
+    if len(sectors_so_far) != len(seed.policy_evidence):
+        raise ValueError("Portfolio selection seed sectors are incomplete.")
+    sector_by_symbol = dict(candidate_sectors or {})
     if any(
         candidate.symbol != evidence.symbol
         or candidate.bucket != evidence.bucket
@@ -305,7 +400,10 @@ def select_ranked_portfolio_candidates(
                         buying_power=available_buying_power,
                     ),
                     *incremental_portfolio_policy_reasons(
-                        tuple(evidence_so_far), evidence
+                        tuple(evidence_so_far),
+                        evidence,
+                        existing_sectors=tuple(sectors_so_far),
+                        candidate_sector=sector_by_symbol.get(candidate.symbol),
                     ),
                 )
             )
@@ -321,12 +419,78 @@ def select_ranked_portfolio_candidates(
         available_cash -= candidate.maximum_notional
         available_buying_power -= candidate.maximum_notional
         evidence_so_far.append(evidence)
+        sectors_so_far.append(sector_by_symbol.get(candidate.symbol))
 
     return PortfolioSelection(
         selected_symbols=tuple(selected),
         skipped_reasons=skipped,
         pairwise_correlations=correlations,
         selection_ranks=ranks,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class SectorPolicyAdmissionDelta:
+    """Same ranked candidates selected under the legacy and the sector policy."""
+
+    legacy_selected: tuple[str, ...]
+    sector_selected: tuple[str, ...]
+    newly_blocked: dict[str, tuple[str, ...]]
+    newly_allowed: tuple[str, ...]
+    sector_counts: dict[str, int]
+
+    def snapshot(self) -> dict[str, object]:
+        return {
+            "legacy_selected": list(self.legacy_selected),
+            "sector_selected": list(self.sector_selected),
+            "newly_blocked": {key: list(value) for key, value in self.newly_blocked.items()},
+            "newly_allowed": list(self.newly_allowed),
+            "sector_counts": dict(self.sector_counts),
+        }
+
+
+def sector_policy_admission_delta(
+    candidates: tuple[tuple[PortfolioCandidate, PortfolioPolicyEvidence], ...],
+    *,
+    seed: PortfolioSelectionSeed,
+    candidate_sectors: Mapping[str, str | None],
+    seed_sectors: tuple[str | None, ...] | None = None,
+) -> SectorPolicyAdmissionDelta:
+    """Dry-run the sector policy against the legacy policy on one ranked population.
+
+    Pure and side-effect free: it changes no selection, plan or snapshot. The
+    planner records it per session before the policy takes effect, so the
+    admission change can be measured on real populations first.
+    """
+    legacy = select_ranked_portfolio_candidates(candidates, seed=seed)
+    sector = select_ranked_portfolio_candidates(
+        candidates,
+        seed=seed,
+        candidate_sectors=candidate_sectors,
+        seed_sectors=seed_sectors,
+    )
+    legacy_set = set(legacy.selected_symbols)
+    sector_set = set(sector.selected_symbols)
+    counts: dict[str, int] = {}
+    for symbol in sector.selected_symbols:
+        group = effective_sector(
+            next(item.bucket for item, _ in candidates if item.symbol == symbol),
+            validate_frozen_sector(candidate_sectors.get(symbol)),
+        )
+        if group is not None:
+            counts[group] = counts.get(group, 0) + 1
+    return SectorPolicyAdmissionDelta(
+        legacy_selected=legacy.selected_symbols,
+        sector_selected=sector.selected_symbols,
+        newly_blocked={
+            symbol: sector.skipped_reasons.get(symbol, ())
+            for symbol in legacy.selected_symbols
+            if symbol not in sector_set
+        },
+        newly_allowed=tuple(
+            symbol for symbol in sector.selected_symbols if symbol not in legacy_set
+        ),
+        sector_counts=dict(sorted(counts.items())),
     )
 
 
@@ -353,11 +517,13 @@ def select_portfolio_candidates(
     *,
     portfolio_equity: Decimal,
     settled_unreserved_cash: Decimal,
+    sectors: Mapping[str, str | None] | None = None,
 ) -> PortfolioSelection:
     """Greedily assign ranked candidates to bounded execution slots.
 
     ``candidates`` must already be in the strategy's deterministic priority
     order. The function never re-ranks them and never increases a plan size.
+    ``sectors`` maps a symbol to its canonical sector (absent: legacy rules).
     """
     if not portfolio_equity.is_finite() or portfolio_equity <= 0:
         raise ValueError("Portfolio equity must be finite and positive.")
@@ -367,6 +533,7 @@ def select_portfolio_candidates(
     if len(symbols) != len(set(symbols)):
         raise ValueError("Portfolio candidates must have unique symbols.")
 
+    sector_map = dict(sectors or {})
     risk_limit = portfolio_equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION
     notional_limit = portfolio_equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION
     selected: list[PortfolioCandidate] = []
@@ -387,17 +554,25 @@ def select_portfolio_candidates(
             reasons.append("PORTFOLIO_GROSS_NOTIONAL_LIMIT")
         if current_notional + candidate.maximum_notional > settled_unreserved_cash:
             reasons.append("PORTFOLIO_SETTLED_CASH_LIMIT")
+        candidate_sector = validate_frozen_sector(sector_map.get(candidate.symbol))
         if (
-            sum(item.bucket == candidate.bucket for item in selected)
+            _bucket_cap_applies(candidate.bucket, candidate_sector)
+            and sum(item.bucket == candidate.bucket for item in selected)
             >= MAX_POSITIONS_PER_BUCKET
         ):
             reasons.append("PORTFOLIO_BUCKET_CONCENTRATION_LIMIT")
         if (
-            candidate.bucket == "technology_etf"
-            and sum(item.bucket == "technology_etf" for item in selected)
+            candidate.bucket == TECHNOLOGY_ETF_BUCKET
+            and sum(item.bucket == TECHNOLOGY_ETF_BUCKET for item in selected)
             >= MAX_TECHNOLOGY_ETFS
         ):
             reasons.append("PORTFOLIO_ETF_OVERLAP_LIMIT")
+        reasons.extend(
+            sector_concentration_reasons(
+                tuple((item.bucket, sector_map.get(item.symbol)) for item in selected),
+                candidate_sector=candidate_sector,
+            )
+        )
 
         candidate_correlations: dict[str, str] = {}
         for existing in selected:

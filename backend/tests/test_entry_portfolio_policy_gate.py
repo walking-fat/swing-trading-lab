@@ -149,6 +149,9 @@ class FixedPolicyEvidence:
         plan = next(item for item in (AMD, FTNT, MRK) if item.decision_hash == decision_hash)
         return _evidence(plan.symbol, BUCKETS[plan.symbol])
 
+    def entry_policy_sector(self, *, decision_hash: str) -> str | None:
+        return None  # plans published before the sector policy
+
 
 def _context(
     plan: PaperTradePlan, *, with_policy: bool = True
