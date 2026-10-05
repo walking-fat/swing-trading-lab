@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -48,6 +49,13 @@ from swing_trading_assistant.execution import (
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
+
+# PS-097: after an entry ACK that is still working, re-read it a few times in
+# the same cycle so a quick fill gets its initial GTC stop within seconds rather
+# than after the next cycle's exit supervision. Read-only; 2026-09/10 Paper fills
+# landed 0.5-3.3 s after submission, so 6 reads 0.75 s apart (4.5 s) cover them.
+ENTRY_FILL_OBSERVATION_READS = 6
+ENTRY_FILL_OBSERVATION_PAUSE_SECONDS = 0.75
 
 
 class BrokerOrderMappingError(ValueError):
@@ -357,11 +365,25 @@ class PaperExecutionWorkflow:
         quote_source: ActivationQuoteSource,
         broker: PaperBroker,
         clock: Callable[[], datetime] | None = None,
+        entry_fill_observation_reads: int = 0,
+        entry_fill_observation_pause_seconds: float = ENTRY_FILL_OBSERVATION_PAUSE_SECONDS,
+        sleep: Callable[[float], None] | None = None,
     ) -> None:
+        if (
+            isinstance(entry_fill_observation_reads, bool)
+            or not isinstance(entry_fill_observation_reads, int)
+            or not 0 <= entry_fill_observation_reads <= 10
+        ):
+            raise ValueError("entry_fill_observation_reads must be an integer from 0 to 10.")
+        if not 0 <= entry_fill_observation_pause_seconds <= 1:
+            raise ValueError("entry_fill_observation_pause_seconds must be from 0 to 1.")
         self._journal = journal
         self._quote_source = quote_source
         self._broker = broker
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._entry_fill_observation_reads = entry_fill_observation_reads
+        self._entry_fill_observation_pause_seconds = entry_fill_observation_pause_seconds
+        self._sleep = sleep or time.sleep
 
     def activate(
         self,
@@ -733,7 +755,67 @@ class PaperExecutionWorkflow:
             dispatches=dispatches,
             now=now,
         )
-        return execution, 1 + calls, True, eligibility
+        execution, observe_calls = self._observe_acknowledged_entry(plan, execution)
+        return execution, 1 + calls + observe_calls, True, eligibility
+
+    def _observe_acknowledged_entry(
+        self, plan: PaperTradePlan, execution: PaperExecution,
+    ) -> tuple[PaperExecution, int]:
+        """PS-097: bounded same-cycle re-reads of a working, acknowledged entry.
+
+        Each read is a GET by broker order ID, stamped with its own receive time
+        (monotonic after the ACK). A changed order goes through the ordinary
+        journal-first path: the observation and any ENSURE_PROTECTIVE_STOP or
+        CANCEL_ENTRY_REMAINDER intent commit before the broker call, a partial
+        fill is protected for the filled quantity and its remainder canceled,
+        and an ambiguous stop is resolved by lookup. Reading stops at the first
+        change, failed read or discrepancy; the next cycle reconciles the rest.
+        """
+        calls = 0
+        for _ in range(self._entry_fill_observation_reads):
+            if not (
+                execution.state is PaperExecutionState.SUBMITTED
+                and execution.broker_order_id is not None
+                and execution.filled_quantity == 0
+                and execution.protected_quantity == 0
+                and not execution.cancel_requested
+                and not execution.discrepancy_codes
+            ):
+                break
+            self._sleep(self._entry_fill_observation_pause_seconds)
+            try:
+                order = self._broker.get_order(execution.broker_order_id)
+            except AlpacaPaperError:
+                return execution, calls + 1
+            calls += 1
+            observed_at = self._clock()
+            transition = self._transition_for_order(plan, execution, order, observed_at)
+            if (
+                transition.execution == execution
+                or (
+                    transition.execution.state is PaperExecutionState.SUBMITTED
+                    and transition.execution.filled_quantity == 0
+                    and not transition.commands
+                    and not transition.discrepancy_codes
+                )
+            ):
+                # Still working and unfilled: nothing new to journal.
+                continue
+            dispatches = self._journal.journal_transition(
+                plan=plan,
+                transition=transition,
+                broker_order=order,
+                recorded_at=observed_at,
+            )
+            execution, followup_calls = self._dispatch_followups(
+                plan=plan,
+                execution=transition.execution,
+                dispatches=dispatches,
+                now=observed_at,
+            )
+            calls += followup_calls
+            break
+        return execution, calls
 
     def _quarantine_unsent_entry(
         self, plan: PaperTradePlan, execution: PaperExecution, now: datetime,

@@ -174,6 +174,15 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
             database_factory, claimable.paper_trade_plan, portfolio_id, now,
         )
         reservation_rollback.rollback()
+    from test_entry_fill_protection import (
+        assert_postgres_pre_exit_protection_known_through_cycle_start,
+    )
+
+    with connection.begin_nested() as protection_rollback:
+        assert_postgres_pre_exit_protection_known_through_cycle_start(
+            database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        protection_rollback.rollback()
     from test_initial_protection_handoff import assert_postgres_handoff_chain
 
     assert_postgres_handoff_chain(

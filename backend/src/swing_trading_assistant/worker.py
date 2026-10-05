@@ -949,6 +949,11 @@ def _run_paper_cycle(
             ("EXIT_RECOVERY_RUNTIME_MISSING",),
         )
 
+    phase("cycle_entry_protection")
+    early_entry_results = _protect_entries_before_exit_supervision(
+        runtime=runtime, settings=settings, now=now,
+    )
+
     phase("cycle_exit_supervision")
     exit_result = _run_exit_supervision(
         recovery=runtime.exit_recovery,
@@ -1060,7 +1065,14 @@ def _run_paper_cycle(
                     ),
                 )
             recovery_preflight_codes.extend(recovery_preflight.reason_codes)
-        if work.recovery_dispatches:
+        early = early_entry_results.get(work.plan.decision_hash)
+        if early is not None:
+            # PS-097: this entry's protection already ran before exit supervision
+            # this cycle. Reuse that result: one entry read and at most one
+            # protection dispatch per plan per cycle; the next cycle reconciles
+            # anything that changed since.
+            recovery_results.append(early)
+        elif work.recovery_dispatches:
             recovery_results.append(
                 runtime.execution_workflow.recover_entry_dispatches(
                     plan=work.plan,
@@ -1347,6 +1359,132 @@ def _run_paper_cycle(
         ),
         exit_result,
     )
+
+
+_EARLY_PROTECTION_STATES = frozenset({
+    PaperExecutionState.SUBMITTED,
+    PaperExecutionState.PARTIALLY_FILLED,
+    PaperExecutionState.FILLED,
+    PaperExecutionState.CANCEL_PENDING,
+    PaperExecutionState.CANCELED,
+    PaperExecutionState.EXPIRED,
+})
+
+
+def _entry_may_need_initial_protection(work: PaperExecutionWork) -> bool:
+    """An acknowledged entry whose broker fill may still lack its initial stop.
+
+    Only risk-reducing entry work qualifies: a working order (a fill may have
+    landed since the last cycle) or a journaled fill above its confirmed stop.
+    A SUBMIT_ENTRY dispatch, an uncertain or quarantined entry, and a fully
+    protected entry keep their place after exit supervision.
+    """
+    execution = work.execution
+    if any(
+        dispatch.command.kind is CommandKind.SUBMIT_ENTRY
+        for dispatch in work.recovery_dispatches
+    ):
+        return False
+    if (
+        not execution.submission_requested
+        or execution.broker_order_id is None
+        or execution.state not in _EARLY_PROTECTION_STATES
+        or execution.discrepancy_codes
+    ):
+        return False
+    return execution.state in {
+        PaperExecutionState.SUBMITTED,
+        PaperExecutionState.PARTIALLY_FILLED,
+        PaperExecutionState.CANCEL_PENDING,
+    } or execution.filled_quantity > execution.protected_quantity
+
+
+def _exit_awaits_entry_protection(work: PaperExitRecoveryWork) -> bool:
+    """The durable exit still leaves initial protection to the entry owner.
+
+    The same exit preconditions as ``initial_protection_pending``: the pristine
+    AWAITING_ENTRY_TERMINAL owner with no exit command, chain or discrepancy.
+    """
+    exit = work.exit
+    return bool(
+        exit.phase is PaperExitPhase.AWAITING_ENTRY_TERMINAL
+        and not exit.frozen_entry_fills
+        and exit.pending_command_id is None
+        and not exit.discrepancy_codes
+        and not work.dispatches
+        and not work.transition.commands
+        and not _exit_owns_execution(work, exit.phase.value)
+    )
+
+
+def _protect_entries_before_exit_supervision(
+    *, runtime: PaperWorkerRuntime, settings: Settings, now: datetime,
+) -> dict[str, PaperExecutionWorkflowResult]:
+    """PS-097: place a filled entry's initial GTC stop before exit supervision.
+
+    A buy that fills between cycles used to wait for exit supervision, which
+    can only report INITIAL_PROTECTION_PENDING for it, before entry recovery
+    placed the stop (~38-41 s fill-to-stop on every entry). This pass runs the
+    same journal-first entry workflow (read by broker order ID, journal the
+    observation and the ENSURE_PROTECTIVE_STOP intent, then dispatch it; a SENT
+    stop is resolved by lookup only) for entries the exit does not own yet.
+
+    It never submits an entry, never changes stop price or quantity rules, and
+    reads only settings gates (protection is risk-reducing). Any failure leaves
+    the work to the ordinary recovery after exit supervision, which hydrates the
+    journal again and resumes by lookup.
+    """
+    exit_recovery = runtime.exit_recovery
+    if exit_recovery is None or runtime.exit_initializer is None:
+        return {}
+    results: dict[str, PaperExecutionWorkflowResult] = {}
+    try:
+        batch = runtime.recovery.recoverable_work(now=now)
+        if batch.blocked_dispatch_count:
+            return {}
+        candidates = tuple(
+            work for work in batch.work_items if _entry_may_need_initial_protection(work)
+        )
+        if not candidates:
+            return {}
+        exits = {
+            work.plan.decision_hash: work
+            for work in exit_recovery.recoverable_exit_work(now=now).work_items
+        }
+        gates = _execution_gates(
+            settings, PaperCyclePreflight(reason_codes=("ENTRY_PROTECTION_BEFORE_EXIT",)),
+        )
+        approval = ExecutionApproval(ApprovalStatus.NOT_REQUIRED)
+        for work in candidates:
+            exit_work = exits.get(work.plan.decision_hash)
+            if (
+                exit_work is None
+                or exit_work.plan != work.plan
+                or not _exit_awaits_entry_protection(exit_work)
+            ):
+                continue
+            if work.recovery_dispatches:
+                result = runtime.execution_workflow.recover_entry_dispatches(
+                    plan=work.plan,
+                    execution=work.execution,
+                    dispatches=work.recovery_dispatches,
+                    gates=gates,
+                    approval=approval,
+                    now=now,
+                )
+            else:
+                result = runtime.execution_workflow.reconcile(
+                    plan=work.plan,
+                    execution=work.execution,
+                    gates=gates,
+                    approval=approval,
+                    now=now,
+                )
+            results[work.plan.decision_hash] = result
+    except Exception as error:
+        diagnostics.worker_cycle_exception(error)
+        return {}
+    return results
 
 
 def _observe_shadow(
