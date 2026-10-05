@@ -48,6 +48,7 @@ from swing_trading_assistant.execution.paper_exit import (
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
+from swing_trading_assistant.strategy.exit_policy import TRAILING_V2_POLICY
 
 _BROKER_FACT_MAX_AGE = timedelta(seconds=5)
 # After a protective stop's cancel is confirmed, the replacement leg needs one
@@ -65,6 +66,9 @@ EXIT_DISCREPANCY_AUDIT_FAILED = "EXIT_DISCREPANCY_AUDIT_FAILED"
 # PS-088: a refused runner-stop replace is retried on a later cycle, bounded.
 EXIT_REPLACE_RETRY_WAITING = "EXIT_REPLACE_RETRY_WAITING_FOR_NEW_STOP"
 EXIT_REPLACE_FALLBACK = "EXIT_REPLACE_FALLBACK_CANCEL_THEN_SUBMIT"
+# W-04: a trailing-dead-money-v2 raise never falls back to cancel-then-submit.
+EXIT_V2_RAISE_REPLACE_UNAVAILABLE = "EXIT_V2_RAISE_REPLACE_UNAVAILABLE_PRIOR_STOP_KEPT"
+EXIT_V2_REPLACE_REFUSALS_EXHAUSTED = "EXIT_V2_REPLACE_REFUSALS_EXHAUSTED_PRIOR_STOP_KEPT"
 
 
 def refused_replace_code(count: int) -> str:
@@ -509,6 +513,28 @@ class PaperExitApplicationWorkflow:
                 replace_stop=replace_stop,
             )
             codes.extend(action_codes)
+        if (
+            not codes
+            and transition.commands
+            and transition.commands[0].kind is PaperExitCommandKind.RAISE_RUNNER_STOP
+            and plan.exit_lifecycle.exit_policy == TRAILING_V2_POLICY
+            and not (
+                len(actions) == 1
+                and actions[0].kind is ExitBrokerActionKind.REPLACE_STOP_SELL
+            )
+        ):
+            # W-04 / PS-093: a v2 chandelier raise is only ever the broker's atomic
+            # replace. When that is unavailable (replace capability off, several
+            # stop legs, a stop not `new`, or the PS-088 refusal bound spent)
+            # nothing is journaled or sent: the prior stop keeps protecting, the
+            # time exit still runs, and the cycle escalates as BLOCKED.
+            return self._blocked(
+                previous_exit,
+                EXIT_V2_REPLACE_REFUSALS_EXHAUSTED
+                if refusals >= MAX_REFUSED_STOP_REPLACES
+                else EXIT_V2_RAISE_REPLACE_UNAVAILABLE,
+                0,
+            )
         if codes:
             return self._quarantine(
                 plan, transition.exit, codes, now, 0, replaces=previous_exit
