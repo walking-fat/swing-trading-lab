@@ -216,6 +216,9 @@ class _PolicyEvidence:
         )
         return _ftnt_evidence(plan)
 
+    def entry_policy_sector(self, *, decision_hash: str) -> str | None:
+        return None  # plans published before the sector policy
+
 
 class _AfterSnowContext:
     """Candidate context with the 09-30 13:46Z commitment (nine ACTIVE, five core_technology)."""

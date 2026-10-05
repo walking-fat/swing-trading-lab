@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import uuid
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
@@ -43,11 +44,20 @@ from swing_trading_assistant.portfolio_policy import (
     CHAMPION_PORTFOLIO_POLICY_VERSION,
     HoldingsPolicyDecision,
     PortfolioPolicyEvidence,
+    SectorPolicyAdmissionDelta,
 )
 from swing_trading_assistant.providers import (
     MassiveDailyBarsResponse,
     MassiveFullMarketSnapshotResponse,
     MassiveTickerReferenceResponse,
+)
+from swing_trading_assistant.sector_classification import (
+    SECTOR_CLASSIFICATION_POLICY,
+    SPDR_HOLDINGS_BASE_URL,
+    SectorClassification,
+    SectorHoldingsFetch,
+    SectorHoldingsFile,
+    classify_universe_members,
 )
 from swing_trading_assistant.shadow_outcomes import (
     SHADOW_OUTCOME_HORIZONS,
@@ -80,6 +90,8 @@ VOLUME_STORAGE_QUANTUM = Decimal("0.0001")
 EXECUTABLE_ASSET_TYPE = "EQUITY_OR_ETF"
 # One append-only row per signal session freezing the holdings-dependent decision.
 HOLDINGS_POLICY_FROZEN = "CHAMPION_HOLDINGS_POLICY_FROZEN"
+# One append-only row per signal session: legacy-vs-sector admission delta.
+SECTOR_POLICY_DELTA_RECORDED = "CHAMPION_SECTOR_POLICY_DELTA_RECORDED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -266,8 +278,13 @@ class PostgresChampionRepository:
         held_symbols: frozenset[str],
         candidates: tuple[tuple[PaperTradePlan, PortfolioPolicyEvidence], ...],
         recorded_at: datetime,
+        candidate_sectors: Mapping[str, str | None] | None = None,
     ) -> HoldingsPolicyDecision:
         """Apply the ENTRY claim's portfolio rules against ACTIVE holdings, once per session.
+
+        ``candidate_sectors`` (sector-policy sessions only) are the canonical
+        sectors each candidate's plan will freeze; the claim applies the same
+        sector rule with them, so a plan the claim would block is not published.
 
         The first call for a signal session evaluates every selected candidate
         with ``entry_portfolio_policy_reasons`` (the function the claim and the
@@ -304,6 +321,7 @@ class PostgresChampionRepository:
                     signal_session=signal_session,
                     held_symbols=normalized_held,
                     candidates=candidates,
+                    candidate_sectors=candidate_sectors,
                 )
                 _append_audit(
                     session,
@@ -317,6 +335,145 @@ class PostgresChampionRepository:
         return _holdings_policy_decision_from_record(
             stored, held_symbols=normalized_held, candidates=candidates,
         )
+
+    def sector_classification_for_session(
+        self, *, signal_session: date
+    ) -> dict[str, SectorClassification] | None:
+        """The session's frozen classification, or None before it was recorded."""
+        with self._factory() as session:
+            return _load_sector_classification(session, signal_session=signal_session)
+
+    def persist_sector_classification(
+        self,
+        *,
+        signal_session: date,
+        members: tuple[tuple[str, str], ...],
+        fetch: SectorHoldingsFetch,
+        recorded_at: datetime,
+    ) -> dict[str, SectorClassification]:
+        """Archive the fetched files and freeze the session's classification once.
+
+        The first call for a signal session archives each verified file (raw
+        bytes, sha256, fetch date) and classifies every member against it; a
+        member already CLASSIFIED in an earlier session keeps that result when
+        any file is missing, every other member is UNKNOWN. Later calls return
+        the frozen result unchanged (a recompute reproduces identical decisions).
+        """
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        now = recorded_at.astimezone(UTC)
+        symbols = tuple(symbol for symbol, _ in members)
+        key = f"sector-classification:{signal_session.isoformat()}"
+        with self._factory.begin() as session:
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"), {"key": key}
+            )
+            existing = _load_sector_classification(session, signal_session=signal_session)
+            if existing is not None:
+                if set(existing) != set(symbols):
+                    raise ValueError("Frozen sector classification covers other members.")
+                return existing
+            files_evidence: dict[str, dict[str, object]] = {}
+            for item in fetch.files:
+                files_evidence[item.etf] = {
+                    "file_id": str(_archive_holdings_file(session, item, now)),
+                    "sha256": item.sha256,
+                    "fetch_date": item.fetch_date.isoformat(),
+                    "source_url": item.source_url,
+                }
+            previous_rows = session.execute(text("""
+                SELECT DISTINCT ON (symbol) *
+                FROM sector_classifications
+                WHERE signal_session < :signal_session AND symbol = ANY(:symbols)
+                ORDER BY symbol, signal_session DESC
+            """), {"signal_session": signal_session, "symbols": list(symbols)}).mappings().all()
+            previous = {
+                str(row["symbol"]): _sector_classification_from_row(row)
+                for row in previous_rows
+            }
+            classified = classify_universe_members(
+                members, signal_session=signal_session, fetch=fetch, previous=previous,
+            )
+            failures = [
+                {"etf": item.etf, "source_url": item.source_url, "reason": item.reason,
+                 "observed_at": item.observed_at.isoformat()}
+                for item in fetch.failures
+            ]
+            evidence = {
+                "signal_session": signal_session.isoformat(),
+                "policy_version": SECTOR_CLASSIFICATION_POLICY,
+                "complete": fetch.complete,
+                "files": files_evidence,
+                "failures": failures,
+                "classifications": [item.snapshot() | {"symbol": item.symbol}
+                                    for item in classified],
+            }
+            run_id = _id(key)
+            session.execute(text("""
+                INSERT INTO sector_classification_runs
+                  (id, signal_session, policy_version, complete, files, failures,
+                   member_count, snapshot_hash, created_at)
+                VALUES (:id, :signal_session, :policy_version, :complete,
+                        CAST(:files AS jsonb), CAST(:failures AS jsonb), :member_count,
+                        :snapshot_hash, :created_at)
+            """), {
+                "id": run_id, "signal_session": signal_session,
+                "policy_version": SECTOR_CLASSIFICATION_POLICY,
+                "complete": fetch.complete, "files": _json(files_evidence),
+                "failures": _json(failures), "member_count": len(classified),
+                "snapshot_hash": _hash_json(evidence), "created_at": now,
+            })
+            for member in classified:
+                session.execute(text("""
+                    INSERT INTO sector_classifications
+                      (id, run_id, signal_session, symbol, legacy_bucket, canonical_sector,
+                       status, source_sha256, fetch_date, classified_session,
+                       conflict_sectors)
+                    VALUES (:id, :run_id, :signal_session, :symbol, :legacy_bucket,
+                            :canonical_sector, :status, :source_sha256, :fetch_date,
+                            :classified_session, CAST(:conflict_sectors AS jsonb))
+                """), {
+                    "id": _id(f"{key}:{member.symbol}"), "run_id": run_id,
+                    "signal_session": signal_session, "symbol": member.symbol,
+                    "legacy_bucket": member.legacy_bucket,
+                    "canonical_sector": member.canonical_sector, "status": member.status,
+                    "source_sha256": member.source_sha256, "fetch_date": member.fetch_date,
+                    "classified_session": member.classified_session,
+                    "conflict_sectors": _json(list(member.conflict_sectors)),
+                })
+        return {member.symbol: member for member in classified}
+
+    def record_sector_policy_delta(
+        self,
+        *,
+        signal_session: date,
+        delta: SectorPolicyAdmissionDelta,
+        active: bool,
+        recorded_at: datetime,
+    ) -> None:
+        """Append the session's legacy-vs-sector admission delta once (measurement)."""
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        release = self._release
+        key = (
+            "sector-policy-delta:"
+            f"{release.strategy_id}:{release.version}:{signal_session.isoformat()}"
+        )
+        with self._factory.begin() as session:
+            _append_audit(
+                session,
+                action=SECTOR_POLICY_DELTA_RECORDED,
+                entity_type="champion_signal_session",
+                entity_id=_id(key),
+                idempotency_key=key,
+                data={
+                    "signal_session": signal_session.isoformat(),
+                    "policy_version": SECTOR_CLASSIFICATION_POLICY,
+                    "sector_policy_active": active,
+                    **delta.snapshot(),
+                },
+                occurred_at=recorded_at.astimezone(UTC),
+            )
 
     def active_champion_plan_symbols(self) -> frozenset[str]:
         """Symbols that already hold an ACTIVE Champion Paper plan."""
@@ -1697,6 +1854,42 @@ class PostgresChampionRepository:
                     ).scalar_one_or_none()
                     is not None
                 )
+                sector_record = (
+                    universe_snapshot.get("sector")
+                    if isinstance(universe_snapshot, dict)
+                    else None
+                )
+                if isinstance(sector_record, dict):
+                    # Frozen at publication for the plan's whole life (N-05).
+                    session.execute(
+                        text(
+                            """
+                            INSERT INTO paper_plan_sectors
+                              (trade_plan_id, symbol, signal_session, canonical_sector,
+                               classification_status, source_sha256, fetch_date,
+                               policy_version, recorded_at)
+                            VALUES (:trade_plan_id, :symbol, :signal_session,
+                                    :canonical_sector, :status, :source_sha256,
+                                    :fetch_date, :policy_version, :recorded_at)
+                            ON CONFLICT (trade_plan_id) DO NOTHING
+                            """
+                        ),
+                        {
+                            "trade_plan_id": trade_plan_id,
+                            "symbol": symbol,
+                            "signal_session": bars[-1].bar.session,
+                            "canonical_sector": sector_record.get("canonical_sector"),
+                            "status": sector_record.get("status"),
+                            "source_sha256": sector_record.get("source_sha256"),
+                            "fetch_date": (
+                                None
+                                if sector_record.get("fetch_date") is None
+                                else date.fromisoformat(str(sector_record["fetch_date"]))
+                            ),
+                            "policy_version": sector_record.get("policy_version"),
+                            "recorded_at": now,
+                        },
+                    )
                 _append_audit(
                     session,
                     action="PAPER_TRADE_PLAN_PUBLISHED",
@@ -2137,12 +2330,125 @@ def _audit_bar_revisions(
         )
 
 
+def _sector_classification_from_row(row: Any) -> SectorClassification:
+    conflicts = row["conflict_sectors"]
+    if not isinstance(conflicts, list):
+        raise ValueError("Stored sector conflict list is invalid.")
+    return SectorClassification(
+        symbol=str(row["symbol"]),
+        legacy_bucket=str(row["legacy_bucket"]),
+        canonical_sector=(
+            None if row["canonical_sector"] is None else str(row["canonical_sector"])
+        ),
+        status=str(row["status"]),
+        source_sha256=None if row["source_sha256"] is None else str(row["source_sha256"]),
+        fetch_date=row["fetch_date"],
+        conflict_sectors=tuple(str(item) for item in conflicts),
+        classified_session=row["classified_session"],
+    )
+
+
+def _load_sector_classification(
+    session: Session, *, signal_session: date
+) -> dict[str, SectorClassification] | None:
+    run = session.execute(
+        text(
+            "SELECT id, member_count FROM sector_classification_runs "
+            "WHERE signal_session = :signal_session"
+        ),
+        {"signal_session": signal_session},
+    ).mappings().one_or_none()
+    if run is None:
+        return None
+    rows = session.execute(
+        text("SELECT * FROM sector_classifications WHERE run_id = :run_id ORDER BY symbol"),
+        {"run_id": run["id"]},
+    ).mappings().all()
+    if len(rows) != int(run["member_count"]):
+        raise ValueError("Frozen sector classification is incomplete.")
+    return {str(row["symbol"]): _sector_classification_from_row(row) for row in rows}
+
+
+def _archive_holdings_file(
+    session: Session, item: SectorHoldingsFile, recorded_at: datetime
+) -> uuid.UUID:
+    """Archive one issuer file in the provider-evidence store and register it."""
+    if hashlib.sha256(item.content).hexdigest() != item.sha256:
+        raise ValueError("Holdings file content does not match its sha256.")
+    envelope = {
+        "request": {"etf": item.etf, "url": item.source_url},
+        "response": {
+            "content_sha256": item.sha256,
+            "content_base64": base64.b64encode(item.content).decode("ascii"),
+            "byte_size": len(item.content),
+            "fetched_at": item.fetched_at.isoformat(),
+        },
+    }
+    payload_hash = _hash_json(envelope)
+    payload_id = _id(f"raw:ssga:{payload_hash}")
+    session.execute(
+        text(
+            """
+            INSERT INTO raw_provider_payloads
+              (id, provider, endpoint, content_hash, retrieved_at, payload)
+            VALUES (:id, 'ssga', :endpoint, :content_hash, :retrieved_at,
+                    CAST(:payload AS jsonb))
+            ON CONFLICT (provider, content_hash) DO NOTHING
+            """
+        ),
+        {
+            "id": payload_id,
+            "endpoint": item.source_url.removeprefix(SPDR_HOLDINGS_BASE_URL),
+            "content_hash": payload_hash,
+            "retrieved_at": item.fetched_at.astimezone(UTC),
+            "payload": _json(envelope),
+        },
+    )
+    stored_payload: uuid.UUID = session.execute(
+        text(
+            "SELECT id FROM raw_provider_payloads "
+            "WHERE provider = 'ssga' AND content_hash = :content_hash"
+        ),
+        {"content_hash": payload_hash},
+    ).scalar_one()
+    file_id = _id(f"sector-holdings:{item.etf}:{item.sha256}:{item.fetch_date.isoformat()}")
+    session.execute(
+        text(
+            """
+            INSERT INTO sector_holdings_files
+              (id, etf, source_url, fetched_at, fetch_date, as_of_date, content_sha256,
+               byte_size, member_count, members, raw_payload_id, policy_version)
+            VALUES (:id, :etf, :source_url, :fetched_at, :fetch_date, :as_of_date,
+                    :content_sha256, :byte_size, :member_count, CAST(:members AS jsonb),
+                    :raw_payload_id, :policy_version)
+            ON CONFLICT (etf, content_sha256, fetch_date) DO NOTHING
+            """
+        ),
+        {
+            "id": file_id,
+            "etf": item.etf,
+            "source_url": item.source_url,
+            "fetched_at": item.fetched_at.astimezone(UTC),
+            "fetch_date": item.fetch_date,
+            "as_of_date": item.as_of_date,
+            "content_sha256": item.sha256,
+            "byte_size": len(item.content),
+            "member_count": len(item.members),
+            "members": _json(sorted(item.members)),
+            "raw_payload_id": stored_payload,
+            "policy_version": SECTOR_CLASSIFICATION_POLICY,
+        },
+    )
+    return file_id
+
+
 def _holdings_policy_record(
     session: Session,
     *,
     signal_session: date,
     held_symbols: frozenset[str],
     candidates: tuple[tuple[PaperTradePlan, PortfolioPolicyEvidence], ...],
+    candidate_sectors: Mapping[str, str | None] | None = None,
 ) -> dict[str, object]:
     portfolio_id = session.execute(
         text("SELECT id FROM portfolios WHERE portfolio_key = 'CHAMPION_PAPER'")
@@ -2161,11 +2467,16 @@ def _holdings_policy_record(
             if plan.symbol in held_symbols:
                 continue
             reasons = entry_portfolio_policy_reasons(
-                plan=plan, commitment=commitment, candidate_policy_evidence=evidence,
+                plan=plan,
+                commitment=commitment,
+                candidate_policy_evidence=evidence,
+                candidate_sector=(
+                    None if candidate_sectors is None else candidate_sectors.get(plan.symbol)
+                ),
             )
             if reasons:
                 blocked[plan.symbol] = list(reasons)
-    return {
+    record: dict[str, object] = {
         "signal_session": signal_session.isoformat(),
         "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
         "commitment_complete": complete,
@@ -2175,6 +2486,17 @@ def _holdings_policy_record(
         "assessed_symbols": sorted(plan.symbol for plan, _ in candidates),
         "blocked": blocked,
     }
+    if candidate_sectors is not None:
+        # Sector-policy sessions only, so legacy frozen records are unchanged.
+        record["candidate_sectors"] = {
+            plan.symbol: candidate_sectors.get(plan.symbol) for plan, _ in candidates
+        }
+        record["active_sectors"] = (
+            {} if commitment is None else dict(
+                zip(commitment.symbols, commitment.frozen_policy_sectors, strict=True)
+            )
+        )
+    return record
 
 
 def _holdings_policy_decision_from_record(

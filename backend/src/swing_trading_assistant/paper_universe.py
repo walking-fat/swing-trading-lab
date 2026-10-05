@@ -5,10 +5,13 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import date
 from typing import Any
 from uuid import UUID
+
+from swing_trading_assistant.sector_classification import SectorClassification
 
 PAPER_RESEARCH_UNIVERSE_POLICY = "paper-research-dynamic-100-v1"
 PAPER_UNAVAILABLE_COVERAGE_POLICY = "paper-research-dynamic-100-v2"
@@ -36,6 +39,54 @@ def champion_candidate_excluded(symbol: str, *, signal_session: date) -> bool:
         signal_session >= CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION
         and symbol.strip().upper() in CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS
     )
+
+
+# N-05 / R-05 canonical-sector policy (W-03). The planner archives and freezes
+# the SPDR sector classification for every session from deploy on; from this
+# signal session on, Champion evaluations record each member's frozen sector and
+# portfolio selection, the publication gate and the claim enforce the
+# five-per-sector cap. Earlier sessions keep their original admission (and
+# decision hashes) and only record the dry-run admission delta. Deploy
+# constraint: the planner must run this code before it starts this session. The
+# release deploys the night of 2026-10-05, so sessions 10-06, 10-07, 10-08,
+# 10-09 and 10-12 record legacy-vs-sector deltas before the cap applies.
+SECTOR_POLICY_EFFECTIVE_SESSION = date(2026, 10, 13)
+
+
+def sector_policy_effective(signal_session: date) -> bool:
+    return signal_session >= SECTOR_POLICY_EFFECTIVE_SESSION
+
+
+@dataclass(frozen=True, slots=True)
+class UniverseMember:
+    """One Paper-universe member: legacy bucket plus frozen canonical sector."""
+
+    symbol: str
+    legacy_bucket: str
+    classification: SectorClassification
+
+    @property
+    def canonical_sector(self) -> str | None:
+        return self.classification.canonical_sector
+
+
+def classified_universe_members(
+    buckets: tuple[tuple[str, str], ...],
+    classifications: Mapping[str, SectorClassification],
+) -> tuple[UniverseMember, ...]:
+    """(symbol, legacy_bucket, canonical_sector) for every member, fail-closed."""
+    symbols = tuple(symbol for symbol, _ in buckets)
+    if len(symbols) != len(set(symbols)) or set(symbols) != set(classifications):
+        raise ValueError("Sector classification must cover exactly the universe members.")
+    members = []
+    for symbol, bucket in buckets:
+        classification = classifications[symbol]
+        if classification.symbol != symbol or classification.legacy_bucket != bucket:
+            raise ValueError("Sector classification identity does not match the member.")
+        members.append(UniverseMember(symbol, bucket, classification))
+    return tuple(members)
+
+
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}\Z")
 
 

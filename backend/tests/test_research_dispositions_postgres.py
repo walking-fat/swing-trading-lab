@@ -91,7 +91,7 @@ def test_migration_round_trip_on_a_throwaway_database(monkeypatch: pytest.Monkey
 
     try:
         command.upgrade(config, "head")
-        assert state() == (ALEMBIC_HEAD, True) == ("0042_research_dispositions", True)
+        assert state() == (ALEMBIC_HEAD, True)
         command.downgrade(config, PREVIOUS)
         assert state() == (PREVIOUS, False)
         command.upgrade(config, "head")
@@ -110,7 +110,8 @@ def test_migration_round_trip_on_a_throwaway_database(monkeypatch: pytest.Monkey
         # A recorded ledger is never discarded by a schema rollback.
         with pytest.raises(DBAPIError, match="0042 downgrade refused"):
             command.downgrade(config, PREVIOUS)
-        assert state() == (ALEMBIC_HEAD, True)
+        # Later empty revisions may step down first; 0042 itself stays applied.
+        assert state() == ("0042_research_dispositions", True)
     finally:
         engine.dispose()
         with admin.connect() as connection:

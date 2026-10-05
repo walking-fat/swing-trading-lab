@@ -46,6 +46,7 @@ from swing_trading_assistant.portfolio_policy import (
     PortfolioPolicyEvidence,
     incremental_portfolio_policy_reasons,
     portfolio_capacity_reasons,
+    validate_frozen_sector,
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime
 
@@ -693,10 +694,22 @@ class PortfolioCommitment:
     snapshot_hash: str
     discrepancy_codes: tuple[str, ...] = ()
     policy_evidence: tuple[PortfolioPolicyEvidence, ...] = ()
+    # Frozen canonical sector of each active plan (aligned with policy_evidence);
+    # None for a plan published before the sector policy or an unclassified ETF.
+    # Empty means every plan predates the policy.
+    policy_sectors: tuple[str | None, ...] = ()
+
+    @property
+    def frozen_policy_sectors(self) -> tuple[str | None, ...]:
+        return self.policy_sectors or (None,) * len(self.policy_evidence)
 
     def __post_init__(self) -> None:
         if self.portfolio_id.int == 0:
             raise ValueError("Portfolio commitment requires a non-zero portfolio UUID.")
+        if self.policy_sectors and len(self.policy_sectors) != len(self.policy_evidence):
+            raise ValueError("Portfolio commitment sector evidence is incomplete.")
+        for sector in self.policy_sectors:
+            validate_frozen_sector(sector)
         if self.active_plan_count < 0 or self.active_plan_count != len(self.decision_hashes):
             raise ValueError("Portfolio commitment active-plan count is invalid.")
         if not (len(self.decision_hashes) == len(self.symbols) == len(self.signal_sessions)):
@@ -1663,6 +1676,18 @@ class PostgresPaperExecutionRepository:
                 session, decision_hash=decision_hash
             )
 
+    def entry_policy_sector(self, *, decision_hash: str) -> str | None:
+        """Claim-identical frozen sector of one pending plan (None: legacy plan).
+
+        Raises ValueError when the plan's sector evidence cannot be verified.
+        """
+        _decision_hash(decision_hash)
+        with self._factory.begin() as session:
+            session.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY"))
+            return _pending_entry_policy_sector_from_session(
+                session, decision_hash=decision_hash
+            )
+
     def list_pending_entry_plans(
         self, *, now: datetime, limit: int = 25
     ) -> tuple[PendingEntryPlan, ...]:
@@ -1917,6 +1942,7 @@ class PostgresPaperExecutionRepository:
                 plan.paper_trade_plan,
                 atomic_commitment,
                 candidate_policy_evidence=candidate_policy_evidence,
+                candidate_sector=_portfolio_policy_sector_from_row(row),
             )
             session.execute(
                 text(
@@ -2382,12 +2408,16 @@ def entry_portfolio_policy_reasons(
     plan: PaperTradePlan,
     commitment: PortfolioCommitment,
     candidate_policy_evidence: PortfolioPolicyEvidence,
+    candidate_sector: str | None = None,
 ) -> tuple[str, ...]:
     """Account-independent portfolio rules of the atomic ENTRY claim.
 
     The candidate gate and the claim gate both call this exact function (the
     claim through ``entry_portfolio_claim_reasons``), so a pending plan that
     the claim would reject is skipped as gate-blocked instead of triggered.
+    ``candidate_sector`` is the plan's sector frozen at publication; the
+    commitment carries each active plan's frozen sector, so a later remapping
+    can neither free nor take an occupied sector slot.
     """
     reasons: list[str] = []
     if not commitment.complete:
@@ -2403,7 +2433,10 @@ def entry_portfolio_policy_reasons(
     try:
         reasons.extend(
             incremental_portfolio_policy_reasons(
-                commitment.policy_evidence, candidate_policy_evidence
+                commitment.policy_evidence,
+                candidate_policy_evidence,
+                existing_sectors=commitment.frozen_policy_sectors,
+                candidate_sector=candidate_sector,
             )
         )
     except ValueError:
@@ -2419,6 +2452,7 @@ def entry_portfolio_claim_reasons(
     equity: Decimal,
     cash: Decimal,
     buying_power: Decimal,
+    candidate_sector: str | None = None,
 ) -> tuple[str, ...]:
     """Every portfolio rule of the atomic ENTRY claim, given exact account facts."""
     return tuple(
@@ -2428,6 +2462,7 @@ def entry_portfolio_claim_reasons(
                     plan=plan,
                     commitment=commitment,
                     candidate_policy_evidence=candidate_policy_evidence,
+                    candidate_sector=candidate_sector,
                 ),
                 *portfolio_capacity_reasons(
                     active_plan_count=commitment.active_plan_count,
@@ -2450,6 +2485,7 @@ def _validate_portfolio_claim(
     commitment: PortfolioCommitment,
     *,
     candidate_policy_evidence: PortfolioPolicyEvidence,
+    candidate_sector: str | None = None,
 ) -> None:
     try:
         equity = Decimal(row["checkpoint_equity"])
@@ -2464,6 +2500,7 @@ def _validate_portfolio_claim(
         equity=equity,
         cash=cash,
         buying_power=buying_power,
+        candidate_sector=candidate_sector,
     )
     if reasons:
         raise PortfolioPolicyClaimBlocked(reasons)
@@ -2963,6 +3000,7 @@ def _portfolio_commitment_from_session(
     maximum_notional = Decimal("0")
     evidence: list[dict[str, object]] = []
     policy_evidence: list[PortfolioPolicyEvidence] = []
+    policy_sectors: list[str | None] = []
     for row in rows:
         try:
             plan = _hydrate_paper_trade_plan(row)
@@ -3018,10 +3056,22 @@ def _portfolio_commitment_from_session(
             plan_policy_evidence = _portfolio_policy_evidence_from_row(
                 session, row=row, plan=plan
             )
+            plan_sector = _portfolio_policy_sector_from_row(row)
             identities.append((plan.decision_hash, plan.symbol, signal_session))
             policy_evidence.append(plan_policy_evidence)
+            policy_sectors.append(plan_sector)
             planned_risk += plan.planned_risk
             maximum_notional += plan.maximum_notional
+            plan_evidence: dict[str, object] = {
+                "bucket": plan_policy_evidence.bucket,
+                "sessions": plan_policy_evidence.sessions,
+                "closes": plan_policy_evidence.closes,
+                "bar_content_hashes": plan_policy_evidence.bar_content_hashes,
+            }
+            if plan_sector is not None:
+                # Only sector-policy plans add the key: legacy snapshot hashes
+                # of an unchanged commitment stay byte-identical.
+                plan_evidence["canonical_sector"] = plan_sector
             evidence.append(
                 {
                     "decision_hash": plan.decision_hash,
@@ -3037,12 +3087,7 @@ def _portfolio_commitment_from_session(
                     "unsent_reservation_hash": (
                         reservation.evidence_hash if reservation is not None else None
                     ),
-                    "policy_evidence": {
-                        "bucket": plan_policy_evidence.bucket,
-                        "sessions": plan_policy_evidence.sessions,
-                        "closes": plan_policy_evidence.closes,
-                        "bar_content_hashes": plan_policy_evidence.bar_content_hashes,
-                    },
+                    "policy_evidence": plan_evidence,
                 }
             )
         except (ArithmeticError, KeyError, TypeError, ValueError, PersistenceConflict):
@@ -3080,7 +3125,65 @@ def _portfolio_commitment_from_session(
         snapshot_hash=snapshot_hash,
         discrepancy_codes=unique_codes,
         policy_evidence=tuple(policy_evidence),
+        policy_sectors=tuple(policy_sectors),
     )
+
+
+def _pending_entry_policy_rows(session: Session, *, decision_hash: str) -> RowMapping | None:
+    rows = (
+        session.execute(
+            text(PENDING_ENTRY_POLICY_EVIDENCE_SQL),
+            {"decision_hash": decision_hash, "row_limit": 2},
+        )
+        .mappings()
+        .all()
+    )
+    return rows[0] if len(rows) == 1 else None
+
+
+def _pending_entry_policy_sector_from_session(
+    session: Session, *, decision_hash: str
+) -> str | None:
+    """One pending plan's frozen sector; ValueError if its evidence is unverifiable."""
+    try:
+        row = _pending_entry_policy_rows(session, decision_hash=decision_hash)
+        if row is None:
+            raise ValueError("Pending plan is not uniquely available.")
+        plan = _hydrate_paper_trade_plan(row)
+        _validate_hydrated_plan_columns(row, plan)
+        # Verifies the hash-bound signal snapshot the sector is read from.
+        _portfolio_policy_evidence_from_row(session, row=row, plan=plan)
+        return _portfolio_policy_sector_from_row(row)
+    except (ArithmeticError, KeyError, TypeError, PersistenceConflict) as error:
+        raise ValueError("Pending plan sector evidence is unverifiable.") from error
+
+
+def _portfolio_policy_sector_from_row(row: RowMapping) -> str | None:
+    """A plan's canonical sector frozen in its hash-bound signal snapshot.
+
+    Absent for a plan published before the sector policy (None: legacy rules).
+    The caller verifies the snapshot hash (``_portfolio_policy_evidence_from_row``).
+    """
+    snapshot = row["signal_decision_snapshot"]
+    selection = snapshot.get("portfolio_selection") if isinstance(snapshot, dict) else None
+    features = snapshot.get("features") if isinstance(snapshot, dict) else None
+    universe = features.get("universe") if isinstance(features, dict) else None
+    if not isinstance(selection, dict) or not isinstance(universe, dict):
+        raise PersistenceConflict("Portfolio-policy sector evidence is invalid.")
+    if "canonical_sector" not in selection and "sector" not in universe:
+        return None
+    recorded = universe.get("sector")
+    try:
+        sector = validate_frozen_sector(selection.get("canonical_sector"))
+    except ValueError as error:
+        raise PersistenceConflict("Portfolio-policy sector evidence is invalid.") from error
+    if (
+        "canonical_sector" not in selection
+        or not isinstance(recorded, dict)
+        or recorded.get("canonical_sector") != sector
+    ):
+        raise PersistenceConflict("Portfolio-policy sector evidence is inconsistent.")
+    return sector
 
 
 def _pending_entry_policy_evidence_from_session(
@@ -3088,19 +3191,16 @@ def _pending_entry_policy_evidence_from_session(
 ) -> PortfolioPolicyEvidence | None:
     """Verify one pending plan's claim-side policy evidence; None if unverifiable."""
     try:
-        rows = (
-            session.execute(
-                text(PENDING_ENTRY_POLICY_EVIDENCE_SQL),
-                {"decision_hash": decision_hash, "row_limit": 2},
-            )
-            .mappings()
-            .all()
-        )
-        if len(rows) != 1:
+        row = _pending_entry_policy_rows(session, decision_hash=decision_hash)
+        if row is None:
             return None
-        plan = _hydrate_paper_trade_plan(rows[0])
-        _validate_hydrated_plan_columns(rows[0], plan)
-        return _portfolio_policy_evidence_from_row(session, row=rows[0], plan=plan)
+        plan = _hydrate_paper_trade_plan(row)
+        _validate_hydrated_plan_columns(row, plan)
+        evidence = _portfolio_policy_evidence_from_row(session, row=row, plan=plan)
+        # The claim reads the frozen sector too; unverifiable sector evidence is
+        # unverifiable policy evidence.
+        _portfolio_policy_sector_from_row(row)
+        return evidence
     except (ArithmeticError, KeyError, TypeError, ValueError, PersistenceConflict):
         return None
 

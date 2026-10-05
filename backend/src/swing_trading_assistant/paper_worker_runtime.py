@@ -97,8 +97,10 @@ from swing_trading_assistant.portfolio_policy import (
     MAX_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
     MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+    MAX_POSITIONS_PER_SECTOR,
     PortfolioPolicyEvidence,
     sizing_policy,
+    validate_frozen_sector,
 )
 from swing_trading_assistant.providers import (
     AlphaVantageEarningsCalendarCache,
@@ -115,6 +117,7 @@ from swing_trading_assistant.providers.alpaca_market_data import (
     AlpacaMarketDataClient,
     AlpacaMarketDataError,
 )
+from swing_trading_assistant.sector_classification import SECTOR_CLASSIFICATION_POLICY
 from swing_trading_assistant.strategy.cancellation_study_repository import (
     PostgresCancellationStudyRepository,
 )
@@ -532,6 +535,8 @@ class PaperBootstrapInputs:
     # re-checks; preflight applies the full claim rules with fresh account facts.
     portfolio_commitment: PortfolioCommitment | None = None
     candidate_policy_evidence: PortfolioPolicyEvidence | None = None
+    # The candidate's canonical sector frozen at publication (None: legacy plan).
+    candidate_policy_sector: str | None = None
     # Account-independent claim-rule violations (bucket, correlation, slots...).
     portfolio_policy_reasons: tuple[str, ...] = ()
 
@@ -660,6 +665,10 @@ class PortfolioCommitmentSource(Protocol):
 
 class PendingPolicyEvidenceSource(Protocol):
     def entry_policy_evidence(self, *, decision_hash: str) -> PortfolioPolicyEvidence | None: ...
+
+    # The plan's frozen canonical sector (None: legacy plan); ValueError when
+    # the plan's sector evidence cannot be verified.
+    def entry_policy_sector(self, *, decision_hash: str) -> str | None: ...
 
 
 class PostgresCandidateDatabaseContextSource:
@@ -1071,6 +1080,7 @@ class VerifiedPaperCandidateContextSource:
         ):
             return None
         candidate_evidence: PortfolioPolicyEvidence | None = None
+        candidate_sector: str | None = None
         policy_reasons: tuple[str, ...] = ()
         if self._policy_evidence is not None:
             candidate_evidence = self._policy_evidence.entry_policy_evidence(
@@ -1078,11 +1088,18 @@ class VerifiedPaperCandidateContextSource:
             )
             if candidate_evidence is None:
                 return None
+            try:
+                candidate_sector = self._policy_evidence.entry_policy_sector(
+                    decision_hash=plan.decision_hash
+                )
+            except ValueError:
+                return None
             # The same account-independent rules the atomic claim enforces.
             policy_reasons = entry_portfolio_policy_reasons(
                 plan=plan,
                 commitment=commitment,
                 candidate_policy_evidence=candidate_evidence,
+                candidate_sector=candidate_sector,
             )
         return PaperBootstrapInputs(
             portfolio_id=database.portfolio_id,
@@ -1101,6 +1118,7 @@ class VerifiedPaperCandidateContextSource:
             same_symbol_active_plan=database.same_symbol_active_plan,
             portfolio_commitment=(commitment if candidate_evidence is not None else None),
             candidate_policy_evidence=candidate_evidence,
+            candidate_policy_sector=candidate_sector,
             portfolio_policy_reasons=policy_reasons,
         )
 
@@ -2017,6 +2035,7 @@ class PostgresPaperPreflightAdapter:
                 plan=plan,
                 commitment=inputs.portfolio_commitment,
                 candidate_policy_evidence=inputs.candidate_policy_evidence,
+                candidate_sector=inputs.candidate_policy_sector,
                 # Exactly the account facts this checkpoint records and the
                 # atomic claim reads back (checkpoint equity/cash/buying power).
                 equity=account.equity,
@@ -2750,15 +2769,8 @@ def _evaluation_identity_is_verified(
         or row["feature_input_hash"] != row["evaluation_input_hash"]
         or row["feature_snapshot"] != evaluation["features"]
         or set(selection)
-        != {
-            "policy_version",
-            "bucket",
-            "selected",
-            "selection_rank",
-            "reason_codes",
-            "pairwise_correlations",
-            "limits",
-        }
+        not in (_SELECTION_KEYS, _SELECTION_KEYS | _SECTOR_SELECTION_KEYS)
+        or not _valid_sector_selection(selection)
         # A plan keeps the sizing/capacity contract recorded when it was planned.
         or selection.get("policy_version") not in ACCEPTED_PLAN_POLICY_VERSIONS
         or selection.get("policy_version") != plan_snapshot.get("portfolio_policy_version")
@@ -2785,6 +2797,34 @@ def _evaluation_identity_is_verified(
     evaluation_created = _aware_datetime(row["evaluation_created_at"])
     published_at = _aware_datetime(row["published_at"])
     return feature_created <= evaluation_created <= published_at
+
+
+_SELECTION_KEYS = frozenset({
+    "policy_version",
+    "bucket",
+    "selected",
+    "selection_rank",
+    "reason_codes",
+    "pairwise_correlations",
+    "limits",
+})
+# Recorded only by sector-policy sessions (W-03, N-05).
+_SECTOR_SELECTION_KEYS = frozenset(
+    {"canonical_sector", "sector_policy_version", "positions_per_sector"}
+)
+
+
+def _valid_sector_selection(selection: Mapping[str, object]) -> bool:
+    if "canonical_sector" not in selection:
+        return True
+    try:
+        validate_frozen_sector(selection["canonical_sector"])
+    except ValueError:
+        return False
+    return (
+        selection.get("sector_policy_version") == SECTOR_CLASSIFICATION_POLICY
+        and selection.get("positions_per_sector") == MAX_POSITIONS_PER_SECTOR
+    )
 
 
 def _verified_instrument_mapping(
