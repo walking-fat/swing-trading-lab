@@ -26,6 +26,7 @@ from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.planning.champion import plan_snapshot
 from swing_trading_assistant.portfolio_policy import PortfolioPolicyEvidence
 from swing_trading_assistant.strategy.champion_v1 import Regime
+from swing_trading_assistant.strategy.exit_policy import TRAILING_V2_POLICY
 from swing_trading_assistant.strategy.paper_autopilot import CORE_SYMBOL, core_only_return
 from swing_trading_assistant.strategy.shadow_challenger import (
     CALENDAR_COVERAGE_INSUFFICIENT,
@@ -2329,6 +2330,19 @@ class PostgresShadowChallengerRepository:
                     highest_complete_close_at = highest["close_at"]
                     highest_complete_close_hash = str(highest["raw_content_hash"])
                     highest_complete_close_source_at = highest["ingested_at"]
+            close_coverage: dict[str, Any] = {}
+            if (
+                lifecycle.entry_at is not None
+                and plan.paper_plan.exit_lifecycle.exit_policy == TRAILING_V2_POLICY
+            ):
+                # W-04: the v2 chandelier raises only on current completed closes.
+                # Recorded in the settlement context of v2 plans only, so every
+                # legacy observation and replay is unchanged.
+                close_coverage = _trailing_close_coverage(
+                    session, plan_id=plan_id, entry_session=lifecycle.entry_at.date(),
+                    current_session=facts.market_session,
+                    evidence_cutoff_at=facts.evidence_cutoff_at,
+                )
             close_evidence: dict[str, Any] = {}
             if plan.paper_plan.exit_lifecycle.exit_policy == "conditional-hold-v1":
                 close_evidence = _conditional_close_evidence(
@@ -2383,6 +2397,7 @@ class PostgresShadowChallengerRepository:
                 highest_complete_close_at=highest_complete_close_at,
                 event_snapshot_current=facts.event_snapshot_current,
                 mandatory_event_exit_due=facts.mandatory_event_exit_due,
+                **close_coverage,
             )
             _append_observation(
                 session,
@@ -2392,6 +2407,7 @@ class PostgresShadowChallengerRepository:
                 cycle_key=cycle_key,
                 settlement_context={
                     **observation.completed_close_evidence,
+                    **close_coverage,
                     "holding_session": holding_session,
                     "highest_complete_close": highest_complete_close,
                     "highest_complete_close_at": highest_complete_close_at,
@@ -2932,6 +2948,72 @@ def _load_plan(session: Session, plan_id: uuid.UUID) -> ShadowPlan:
         portfolio_policy_evidence=_policy_evidence_from_value(values["portfolio_policy_evidence"]),
         selection_rank=int(values["selection_rank"]),
     )
+
+
+def _trailing_close_coverage(
+    session: Session, *, plan_id: uuid.UUID, entry_session: date, current_session: date,
+    evidence_cutoff_at: datetime,
+) -> dict[str, Any]:
+    """How far the highest-close evidence reaches (W-04, PS-096).
+
+    Calendar-first LEFT JOIN over the same lineage as the highest-close query:
+    `complete_close_through_at` is the close of the last session before which
+    every session since entry has a canonical bar known at the cutoff, and
+    `complete_close_expected_at` the latest session that has closed. A missing
+    or late bar leaves them unequal, so the v2 chandelier does not raise.
+    """
+    rows = session.execute(
+        text("""
+            WITH expected AS (
+              SELECT session_date, close_at FROM market_sessions
+              WHERE session_date >= :entry_session AND session_date <= :current_session
+                AND close_at <= :evidence_cutoff_at
+            ), lineage AS (
+              SELECT bar.session_date, bar.ingested_at
+              FROM daily_bars bar
+              JOIN paper_shadow_challenger_plans plan ON plan.id = :plan_id
+              JOIN paper_shadow_challenger_evaluations evaluation
+                ON evaluation.id = plan.source_evaluation_id
+              WHERE bar.instrument_id = evaluation.instrument_id
+                AND bar.provider = 'massive' AND bar.quality_status = 'VALID'
+                AND bar.is_complete = true
+              UNION ALL
+              SELECT revision.session_date, revision.observed_at AS ingested_at
+              FROM daily_bar_revisions revision
+              JOIN paper_shadow_challenger_plans plan ON plan.id = :plan_id
+              JOIN paper_shadow_challenger_evaluations evaluation
+                ON evaluation.id = plan.source_evaluation_id
+              WHERE revision.instrument_id = evaluation.instrument_id
+                AND revision.provider = 'massive'
+            ), known AS (
+              SELECT DISTINCT session_date FROM lineage
+              WHERE ingested_at <= :evidence_cutoff_at
+            )
+            SELECT expected.close_at, known.session_date IS NOT NULL AS covered
+            FROM expected LEFT JOIN known USING (session_date)
+            ORDER BY expected.session_date
+        """),
+        {"plan_id": plan_id, "entry_session": entry_session,
+         "current_session": current_session, "evidence_cutoff_at": evidence_cutoff_at},
+    ).mappings().all()
+    return trailing_close_coverage(
+        tuple((row["close_at"], bool(row["covered"])) for row in rows)
+    )
+
+
+def trailing_close_coverage(
+    sessions: tuple[tuple[datetime, bool], ...],
+) -> dict[str, Any]:
+    """Pure part of `_trailing_close_coverage`: ordered (close_at, covered) rows."""
+    through: datetime | None = None
+    for close_at, covered in sessions:
+        if not covered:
+            break
+        through = close_at
+    return {
+        "complete_close_through_at": through,
+        "complete_close_expected_at": sessions[-1][0] if sessions else None,
+    }
 
 
 def _conditional_close_evidence(

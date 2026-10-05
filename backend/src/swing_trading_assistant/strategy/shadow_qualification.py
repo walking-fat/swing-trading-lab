@@ -869,6 +869,10 @@ def replay_plan_lifecycle(
             )
             close = settlement["highest_complete_close"]
             close_at = settlement["highest_complete_close_at"]
+            # W-04: v2 plans record their completed-close coverage; legacy
+            # settlements have no such keys and replay exactly as before.
+            through_at = settlement.get("complete_close_through_at")
+            expected_at = settlement.get("complete_close_expected_at")
             rebuilt = apply_shadow_observation(
                 plan=plan,
                 lifecycle=lifecycle,
@@ -878,6 +882,12 @@ def replay_plan_lifecycle(
                 highest_complete_close_at=None if close_at is None else _datetime(close_at),
                 event_snapshot_current=settlement["event_snapshot_current"],
                 mandatory_event_exit_due=settlement["mandatory_event_exit_due"],
+                complete_close_through_at=(
+                    None if through_at is None else _datetime(through_at)
+                ),
+                complete_close_expected_at=(
+                    None if expected_at is None else _datetime(expected_at)
+                ),
             )
             if (
                 lifecycle.state is ShadowPlanState.WAITING
