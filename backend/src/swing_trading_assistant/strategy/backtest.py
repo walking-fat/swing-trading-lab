@@ -769,8 +769,13 @@ def _simulate_trade(
     initial_stop: Decimal,
     atr14: Decimal,
     exit_policy: str = "fixed-10-v1",
+    stop_path: list[tuple[date, Decimal]] | None = None,
 ) -> ReplayTrade | None:
     """Replay the production lifecycle from complete daily bars.
+
+    ``stop_path`` (optional, trailing policies only) receives the stop in force
+    for each held session; it is an observation hook for the W-04 parity test
+    and never changes the result.
 
     Daily OHLC evidence cannot establish intraday ordering or observe the 09:45
     activation boundary. The session open/range is only a deterministic proxy,
@@ -845,6 +850,8 @@ def _simulate_trade(
             exit_reason = "DEAD_MONEY_EXIT"
             mark_to_market_pnl.append((bar.session, realized_pnl))
             break
+        if trailing and stop_path is not None:
+            stop_path.append((bar.session, active_stop))
         if bar.low <= active_stop:
             raw_exit = min(bar.open, active_stop)
             exit_price = _price(raw_exit * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
