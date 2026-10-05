@@ -829,3 +829,37 @@ def test_risk_pass_grows_only_through_a_fresh_return_registration() -> None:
     )
     with pytest.raises(ce.RouteMismatchError):
         ce.register_share_increase(new_wave, risk_again, prior)
+
+
+# --------------------------------------------------------------------------- scorecard hook
+
+
+def test_capital_eligibility_summary_rows() -> None:
+    (empty,) = ce.capital_eligibility_summary(None)
+    assert (empty.status, empty.candidate_id, empty.earned_share) == ("UNREGISTERED", None, 0)
+    assert empty.line() == (
+        "Capital eligibility (N-06): no candidate registered; QQQ remains the default."
+    )
+    budget = _budget(
+        _registration(ce.Route.RISK, candidate="O4", slot=4, family=ce.CandidateFamily.OVERLAY),
+        _registration(ce.Route.RISK, candidate="C1", slot=1),
+    )
+    pending = ce.capital_eligibility_summary(budget)
+    assert [(row.candidate_id, row.status) for row in pending] == [
+        ("C1", "UNKNOWN"), ("O4", "UNKNOWN"),
+    ]
+    assert pending[0].terminal_date == END
+    calendar, strategy, comparator = _risk_fixture("0.5", "0.004")
+    decided = ce.evaluate_candidate(
+        budget, "C1", _evidence(calendar, strategy, comparator), route=ce.Route.RISK,
+    ).budget
+    first, second = ce.capital_eligibility_summary(decided)
+    assert (first.route, first.alpha_slot, first.status, first.earned_share) == (
+        ce.Route.RISK, 1, "PASS", Decimal("0.10"),
+    )
+    assert first.line() == (
+        "Capital eligibility (N-06): C1, RISK route, slot 1/6: PASS, share 10 % "
+        "(lower-risk qualification (not 'beats QQQ'); written owner approval still required)."
+    )
+    assert second.status == "UNKNOWN"
+    assert {row.status for row in (empty, first, second)} <= set(ce.CAPITAL_ELIGIBILITY_STATUSES)

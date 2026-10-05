@@ -1110,3 +1110,79 @@ def _consume(budget: AlphaBudget, result: CapitalEligibilityResult) -> AlphaBudg
         registrations=budget.registrations,
         decisions=(*budget.decisions, result),
     )
+
+
+# --------------------------------------------------------------------------- scorecard hook
+
+CAPITAL_UNREGISTERED = "UNREGISTERED"
+CAPITAL_UNKNOWN = "UNKNOWN"
+# Every status the scorecard's capital-eligibility output can show (W-01d extends
+# its vocabulary with these when it wires this hook in).
+CAPITAL_ELIGIBILITY_STATUSES = (
+    CAPITAL_UNREGISTERED,
+    CAPITAL_UNKNOWN,
+    Decision.PASS.value,
+    Decision.FAIL.value,
+    Decision.INCOMPLETE.value,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class CapitalEligibilitySummary:
+    """One scorecard row: candidate, route, slot, status and earned share."""
+
+    candidate_id: str | None
+    route: Route | None
+    alpha_slot: int | None
+    status: str
+    earned_share: Decimal
+    terminal_date: date | None
+    label: str
+
+    def line(self) -> str:
+        if self.candidate_id is None:
+            return f"Capital eligibility (N-06): {self.label}."
+        return (
+            f"Capital eligibility (N-06): {self.candidate_id}, {self.route} route, "
+            f"slot {self.alpha_slot}/{WAVE_SLOTS}: {self.status}, share "
+            f"{self.earned_share * 100:.0f} % ({self.label})."
+        )
+
+
+def capital_eligibility_summary(
+    budget: AlphaBudget | None,
+) -> tuple[CapitalEligibilitySummary, ...]:
+    """Rows for the scorecard's capital-eligibility output, in slot order.
+
+    No registration reads UNREGISTERED; a registered candidate before its
+    terminal read is UNKNOWN with its date (never a pass); decided candidates
+    show PASS / FAIL / INCOMPLETE with the earned share. A PASS row still says
+    owner approval is required.
+    """
+    if budget is None or not budget.registrations:
+        return (CapitalEligibilitySummary(
+            candidate_id=None, route=None, alpha_slot=None, status=CAPITAL_UNREGISTERED,
+            earned_share=ZERO, terminal_date=None,
+            label="no candidate registered; QQQ remains the default",
+        ),)
+    rows = []
+    for registration in sorted(budget.registrations, key=lambda item: item.alpha_slot):
+        decided = budget.decision(registration.candidate_id)
+        if decided is None:
+            status, share = CAPITAL_UNKNOWN, ZERO
+            label = f"no decision before the terminal read {registration.terminal_date}"
+        else:
+            status, share = decided.status.value, decided.earned_share
+            label = decided.label
+            if decided.status is Decision.PASS:
+                label += "; written owner approval still required"
+        rows.append(CapitalEligibilitySummary(
+            candidate_id=registration.candidate_id,
+            route=registration.route,
+            alpha_slot=registration.alpha_slot,
+            status=status,
+            earned_share=share,
+            terminal_date=registration.terminal_date,
+            label=label,
+        ))
+    return tuple(rows)
