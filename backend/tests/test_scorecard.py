@@ -1,15 +1,18 @@
 """T3c benchmark scorecard: known-answer math, data gaps (W-01c), the three outputs
-(W-01d: performance, safety flags, eligibility), scheduling and the owner email."""
+(W-01d: performance, safety flags, eligibility), the costs data block (W-01f),
+scheduling and the owner email."""
 
 from __future__ import annotations
 
 import math
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
 
+from swing_trading_assistant.model_usage import MODEL_USAGE_BY_MODEL_SQL, RESERVED, ModelPrice
 from swing_trading_assistant.scorecard import (
     CAPITAL_ELIGIBILITY_UNKNOWN,
     CHECKPOINTS,
@@ -17,6 +20,8 @@ from swing_trading_assistant.scorecard import (
     PAPER_ELIGIBILITY_UNREGISTERED,
     UNKNOWN,
     CheckpointReading,
+    CostInputs,
+    Costs,
     Eligibility,
     Performance,
     SafetyFlags,
@@ -600,3 +605,123 @@ def test_email_handles_missing_values_without_jargon() -> None:
     ]
     assert facts.safety_flags.drawdown_excess_vs_qqq.status == UNKNOWN  # no excess input
     assert "UNKNOWN" not in body
+
+
+# ---------------------------------------------------------------------------
+# Costs data block (W-01f; data only, never mailed)
+
+PRICES = {"model-a": ModelPrice(Decimal("2"), Decimal("8"), date(2026, 10, 1))}
+FIXED = CostInputs(Decimal("40.25"), date(2026, 10, 5), None)
+PRICED = CostInputs(Decimal("40.25"), date(2026, 10, 5), PRICES)
+OCTOBER_DAYS = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 30), date(2026, 10, 1)]
+OCTOBER_LINES = [
+    "Oct 2026: Paper +1.0%, QQQ +1.0%, Paper level with QQQ",
+    "Since Sep 10 (3 weeks, simulated money): Paper +2.0%, QQQ +2.0%, Paper level with QQQ",
+    "Same risk as Paper, in SPY: +0.5%",
+    "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
+]
+
+
+def _usage(model: str = "model-a", *, attempts: int = 2, unknown: int = 0,
+           input_tokens: int = 1_000_000, output_tokens: int = 250_000) -> dict[str, Any]:
+    return {"model": model, "attempts": attempts, "completed": attempts - unknown,
+            "failed": 0, "incomplete": 0, "pending_or_unknown": unknown,
+            "unknown_usage_attempts": unknown, "known_input_tokens": input_tokens,
+            "known_output_tokens": output_tokens}
+
+
+def _october_facts(inputs: CostInputs | None, usage: list[dict[str, Any]] | None = None,
+                   calls: list[Any] | None = None, month: str | None = None) -> ScorecardFacts:
+    base = _fixture(OCTOBER_DAYS, [100000, 100500, 101000, 102000], [0, 20000, 40000, 40000],
+                    {"SPY": [600, 603, 606, 612], "QQQ": [500, 505, 505, 510],
+                     "IEF": [95, 95, 95.5, 95.5], "BIL": [91.5, 91.51, 91.52, 91.53]})
+
+    def run(sql: str, params: Any) -> list[dict[str, Any]]:
+        if sql == MODEL_USAGE_BY_MODEL_SQL:
+            if calls is not None:
+                calls.append(params)
+            if usage is None:
+                raise RuntimeError("usage table unreadable")
+            return usage
+        return base(sql, params)
+
+    return collect_scorecard_facts(run, month_end=datetime(2026, 10, 2, tzinfo=UTC),
+                                   generated_at=datetime(2026, 10, 2, tzinfo=UTC),
+                                   month=month, cost_inputs=inputs)
+
+
+def test_costs_without_config_are_unknown_never_zero() -> None:
+    calls: list[Any] = []
+    for facts in (_october_facts(None, [_usage()], calls), ScorecardFacts(
+            datetime(2026, 10, 1, tzinfo=UTC), ())):
+        costs = facts.costs
+        assert costs.total_monthly_usd is None and costs.total_status == UNKNOWN
+        assert costs.fixed_usd is None and costs.token_usd is None
+        assert costs.token_status == UNKNOWN
+        data = costs.as_data()
+        for key in ("total_monthly_usd", "fixed_usd", "fixed_as_of", "token_usd"):
+            assert data[key] == UNKNOWN, key
+        assert data["incremental_by_account"] == {"paper_lab": UNKNOWN, "t11": UNKNOWN}
+    assert calls == []  # no price table: usage is not even read
+
+
+def test_costs_known_when_fixed_and_fully_reported_tokens_are_priced() -> None:
+    calls: list[Any] = []
+    costs = _october_facts(PRICED, [_usage()], calls).costs
+    # tokens: 1.0M x 2 + 0.25M x 8 = 4.00 USD for the reported month to date
+    assert costs.token_usd == Decimal("4") and costs.token_status == "KNOWN"
+    assert costs.fixed_usd == Decimal("40.25") and costs.fixed_as_of == date(2026, 10, 5)
+    assert costs.total_monthly_usd == Decimal("44.25") and costs.total_status == "KNOWN"
+    assert costs.incremental_by_account == {"paper_lab": Decimal("44.25"), "t11": None}
+    assert costs.token_price_as_of == {"model-a": "2026-10-01"}
+    start, until = datetime(2026, 10, 1, tzinfo=UTC), datetime(2026, 10, 2, tzinfo=UTC)
+    assert costs.token_period == (start, until)
+    assert calls == [{"action": RESERVED, "since": start, "as_of": until}]
+    data = costs.as_data()
+    assert data["total_monthly_usd"] == "44.25" and data["fixed_as_of"] == "2026-10-05"
+    assert data["incremental_by_account"] == {"paper_lab": "44.25", "t11": UNKNOWN}
+
+
+def test_costs_partial_when_some_attempts_did_not_report_usage() -> None:
+    costs = _october_facts(PRICED, [_usage(attempts=3, unknown=1)]).costs
+    assert costs.token_status == "PARTIAL" and costs.token_usd == Decimal("4")
+    assert costs.total_status == "PARTIAL"  # a lower bound, not an invoice
+    assert costs.total_monthly_usd == Decimal("44.25")
+    assert costs.incremental_by_account["paper_lab"] == Decimal("44.25")
+
+
+def test_costs_unknown_when_either_part_is_unknown() -> None:
+    fixed_only = _october_facts(FIXED, [_usage()]).costs
+    assert fixed_only.fixed_usd == Decimal("40.25") and fixed_only.token_usd is None
+    assert fixed_only.total_monthly_usd is None and fixed_only.total_status == UNKNOWN
+    tokens_only = _october_facts(CostInputs(None, None, PRICES), [_usage()]).costs
+    assert tokens_only.token_usd == Decimal("4") and tokens_only.fixed_usd is None
+    assert tokens_only.total_monthly_usd is None and tokens_only.total_status == UNKNOWN
+    unpriced = _october_facts(PRICED, [_usage(), _usage("model-x")]).costs
+    assert unpriced.token_status == UNKNOWN and unpriced.unpriced_models == ("model-x",)
+    assert unpriced.total_monthly_usd is None
+    unreadable = _october_facts(PRICED, None).costs
+    assert unreadable.token_status == UNKNOWN and unreadable.total_monthly_usd is None
+    assert unreadable.incremental_by_account == {"paper_lab": None, "t11": None}
+
+
+def test_costs_cover_the_reported_month_only() -> None:
+    calls: list[Any] = []
+    costs = _october_facts(PRICED, [], calls, month="2026-09").costs
+    end = datetime(2026, 10, 1, tzinfo=UTC) - timedelta(microseconds=1)
+    assert costs.token_period == (datetime(2026, 9, 1, tzinfo=UTC), end)
+    assert calls[0]["as_of"] == end
+    assert costs.token_usd == Decimal(0) and costs.token_status == "KNOWN"
+    assert costs.total_monthly_usd == Decimal("40.25")
+
+
+def test_owner_mail_is_unchanged_by_costs() -> None:
+    plain = _october_facts(None)
+    for inputs, usage in ((PRICED, [_usage()]), (PRICED, [_usage(unknown=1)]), (FIXED, [])):
+        facts = _october_facts(inputs, usage)
+        assert facts.costs != Costs()
+        assert render_scorecard_email(facts, month="2026-10") == render_scorecard_email(
+            plain, month="2026-10")
+        subject, body = render_scorecard_email(facts, month="2026-10")
+        assert body.splitlines() == OCTOBER_LINES
+        assert "cost" not in body.lower() and "$" not in body and "USD" not in body

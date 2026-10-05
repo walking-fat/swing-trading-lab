@@ -16,7 +16,14 @@ Metrics per window (month-to-date and since Paper start):
 * Sharpe: daily excess over BIL, annualized with sqrt(252) (rf = 0 when BIL is
   missing, flagged).
 
-Running costs: field present, excluded (owner decision 2026-09-28).
+Running costs (W-01f, ledger M-07/N-05): not netted out of any return and not
+mailed (owner decision 2026-09-28; owner-decisions "Email"). They are carried as
+data in ``ScorecardFacts.costs`` (``Costs``): the fixed monthly figure from host
+config ``RUNNING_COST_USD_MONTHLY`` / ``RUNNING_COST_AS_OF`` plus token cost for
+the reported calendar month (UTC, up to ``as_of``) from ``model_usage`` priced
+with ``MODEL_PRICE_TABLE_JSON``. Missing config or a missing price is UNKNOWN
+(``None``), never 0. The token part is PARTIAL (a lower bound) when some model
+attempts did not report usage, and the total inherits that status.
 
 Data gaps (W-01c). ``score_window`` carries the last observed value over an
 interior gap so the series still displays, but every gap is recorded as a
@@ -79,10 +86,21 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from zoneinfo import ZoneInfo
 
+from swing_trading_assistant.model_usage import (
+    COST_KNOWN,
+    COST_PARTIAL,
+    MODEL_USAGE_BY_MODEL_SQL,
+    RESERVED,
+    ModelPrice,
+    price_model_usage,
+)
 from swing_trading_assistant.owner_advice import is_trading_day
+
+if TYPE_CHECKING:
+    from swing_trading_assistant.config import Settings
 
 LOS_ANGELES = ZoneInfo("America/Los_Angeles")
 PAPER_START = date(2026, 9, 10)
@@ -582,6 +600,112 @@ class Eligibility:
 
 
 # ---------------------------------------------------------------------------
+# Running costs (data only; never in the mail)
+
+
+@dataclass(frozen=True, slots=True)
+class CostInputs:
+    """Host config for the costs block; every field absent means UNKNOWN."""
+
+    fixed_usd_monthly: Decimal | None = None
+    fixed_as_of: date | None = None
+    price_table: Mapping[str, ModelPrice] | None = None
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> CostInputs:
+        return cls(settings.running_cost_usd_monthly, settings.running_cost_as_of,
+                   settings.model_price_table)
+
+
+@dataclass(frozen=True, slots=True)
+class Costs:
+    """Monthly running cost (ledger M-07). ``None`` amounts are UNKNOWN, never 0."""
+
+    total_monthly_usd: Decimal | None = None  # fixed + token; UNKNOWN if either is
+    total_status: str = UNKNOWN  # KNOWN | PARTIAL (lower bound) | UNKNOWN
+    fixed_usd: Decimal | None = None
+    fixed_as_of: date | None = None
+    token_usd: Decimal | None = None
+    token_status: str = UNKNOWN  # KNOWN | PARTIAL | UNKNOWN (model_usage)
+    token_price_as_of: Mapping[str, str] = field(default_factory=dict)  # model -> ISO date
+    token_period: tuple[datetime, datetime] | None = None  # [month start, until], UTC
+    unpriced_models: tuple[str, ...] = ()
+    # Incremental cost per account. The Paper lab is the only account the platform
+    # runs today, so it carries the whole total. T11 is charged the full platform
+    # cost in its own gate under ledger N-05; that is a hurdle for T11, not a second
+    # bill: a consolidated owner view counts shared cost once, never paper_lab + t11.
+    # T11 stays UNKNOWN until it exists.
+    incremental_by_account: Mapping[str, Decimal | None] = field(
+        default_factory=lambda: {"paper_lab": None, "t11": None})
+
+    def as_data(self) -> dict[str, Any]:
+        """JSON-safe view: exact decimal text, ISO dates, ``"UNKNOWN"`` for missing."""
+        def amount(value: Decimal | None) -> str:
+            return UNKNOWN if value is None else str(value)
+        return {
+            "total_monthly_usd": amount(self.total_monthly_usd),
+            "total_status": self.total_status,
+            "fixed_usd": amount(self.fixed_usd),
+            "fixed_as_of": UNKNOWN if self.fixed_as_of is None else self.fixed_as_of.isoformat(),
+            "token_usd": amount(self.token_usd),
+            "token_status": self.token_status,
+            "token_price_as_of": dict(self.token_price_as_of),
+            "token_period": (None if self.token_period is None
+                             else [moment.isoformat() for moment in self.token_period]),
+            "unpriced_models": list(self.unpriced_models),
+            "incremental_by_account": {
+                account: amount(value) for account, value in self.incremental_by_account.items()
+            },
+        }
+
+
+def _month_start(year: int, month: int) -> datetime:
+    return datetime(year, month, 1, tzinfo=UTC)
+
+
+def collect_costs(run: QueryRunner, inputs: CostInputs | None, *, year: int, month: int,
+                  as_of: datetime) -> Costs:
+    """Fixed monthly figure plus token cost for the reported month up to ``as_of``.
+
+    The usage query runs only when a price table is configured; without one the
+    token part is UNKNOWN whatever the usage. A failed read degrades to UNKNOWN.
+    """
+    inputs = inputs or CostInputs()
+    start = _month_start(year, month)
+    next_start = _month_start(year + month // 12, month % 12 + 1)
+    until = min(as_of.astimezone(UTC), next_start - timedelta(microseconds=1))
+    token_usd: Decimal | None = None
+    token_status = UNKNOWN
+    price_as_of: dict[str, str] = {}
+    unpriced: tuple[str, ...] = ()
+    if inputs.price_table is not None:
+        try:
+            rows = run(MODEL_USAGE_BY_MODEL_SQL, {"action": RESERVED, "since": start,
+                                                  "as_of": until})
+        except Exception:  # cost data is informational: degrade, never fail the scorecard
+            rows = None
+        if rows is not None:
+            priced = price_model_usage(rows, inputs.price_table)
+            token_status = priced["cost_status"]
+            token_usd = None if priced["cost_usd"] is None else Decimal(priced["cost_usd"])
+            price_as_of = priced["price_as_of"]
+            unpriced = tuple(priced["unpriced_models"])
+    fixed = inputs.fixed_usd_monthly
+    if fixed is None or token_usd is None:
+        total, total_status = None, UNKNOWN
+    else:
+        total = fixed + token_usd
+        total_status = COST_PARTIAL if token_status == COST_PARTIAL else COST_KNOWN
+    return Costs(
+        total_monthly_usd=total, total_status=total_status,
+        fixed_usd=fixed, fixed_as_of=inputs.fixed_as_of if fixed is not None else None,
+        token_usd=token_usd, token_status=token_status, token_price_as_of=price_as_of,
+        token_period=(start, until), unpriced_models=unpriced,
+        incremental_by_account={"paper_lab": total, "t11": None},
+    )
+
+
+# ---------------------------------------------------------------------------
 # Facts
 
 
@@ -593,7 +717,7 @@ class ScorecardFacts:
     safety_flags: SafetyFlags = field(default_factory=SafetyFlags.unknown)
     eligibility: Eligibility = field(default_factory=Eligibility)
     flags: tuple[str, ...] = ()
-    running_costs: str = "EXCLUDED (owner decision 2026-09-28)"
+    costs: Costs = field(default_factory=Costs)  # data only; not a fourth output, not mailed
     extra: Mapping[str, Any] = field(default_factory=dict)
 
     @property
@@ -661,10 +785,11 @@ def six_months_before(day: date) -> date:
 
 def collect_scorecard_facts(
     run: QueryRunner, *, month_end: datetime, generated_at: datetime,
-    month: str | None = None,
+    month: str | None = None, cost_inputs: CostInputs | None = None,
 ) -> ScorecardFacts:
     """Month-to-date (``month`` or the month of the last session <= ``month_end``)
-    and since-start windows, all ending at the last completed session."""
+    and since-start windows, all ending at the last completed session. Costs cover
+    the same reported month (``cost_inputs`` absent: every cost is UNKNOWN)."""
     as_of = month_end.astimezone(UTC)
     base_start = PAPER_START - timedelta(days=10)
     rows = run(SERIES_SQL, {
@@ -692,8 +817,16 @@ def collect_scorecard_facts(
             bars.setdefault(str(row["symbol"]), {})[day] = value
     flags: list[str] = []
     windows: list[WindowScore] = []
+    def costs_for(year: int, number: int) -> Costs:
+        return collect_costs(run, cost_inputs, year=year, month=number, as_of=as_of)
+
     if not sessions_all:
-        return ScorecardFacts(as_of, (), flags=("NO_SESSIONS",))
+        if month is not None:
+            empty_year, empty_month = (int(part) for part in month.split("-"))
+        else:
+            empty_year, empty_month = as_of.year, as_of.month
+        return ScorecardFacts(as_of, (), flags=("NO_SESSIONS",),
+                              costs=costs_for(empty_year, empty_month))
     last = sessions_all[-1]
     before_start = [s for s in sessions_all if s < PAPER_START]
     month_prior = [s for s in sessions_all if (s.year, s.month) < (last.year, last.month)]
@@ -759,6 +892,7 @@ def collect_scorecard_facts(
         safety_flags=safety_flags(windows[0], readings, trade_summary),
         eligibility=Eligibility(),
         flags=tuple(flags),
+        costs=costs_for(last.year, last.month),
         extra={"generated_at": generated_at.astimezone(UTC).isoformat(),
                "exit_comparison": exit_line,
                "closed_trades": trade_summary},

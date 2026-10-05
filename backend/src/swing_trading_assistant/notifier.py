@@ -68,6 +68,7 @@ from swing_trading_assistant.recommendations import (
     recommendation_snapshot_is_current,
 )
 from swing_trading_assistant.scorecard import (
+    CostInputs,
     collect_scorecard_facts,
     due_scorecard_slot,
     render_scorecard_email,
@@ -214,10 +215,12 @@ class PostgresNotificationRepository:
         *,
         policy: NotificationPolicy | None = None,
         health_incident_log: Path | None = None,
+        cost_inputs: CostInputs | None = None,
     ) -> None:
         self._factory = factory
         self._policy = policy or NotificationPolicy.default()
         self._health_incident_log = health_incident_log
+        self._cost_inputs = cost_inputs
 
     def enqueue_advisor_reports(
         self, *, recipient_hash: str, not_before: datetime, now: datetime
@@ -663,7 +666,8 @@ class PostgresNotificationRepository:
             def run(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
                 return [dict(row) for row in session.execute(text(sql), dict(params)).mappings()]
 
-            facts = collect_scorecard_facts(run, month_end=slot.as_of, generated_at=now)
+            facts = collect_scorecard_facts(run, month_end=slot.as_of, generated_at=now,
+                                            cost_inputs=self._cost_inputs)
             subject, body = render_scorecard_email(facts, month=slot.month)
             return self._insert_notification(
                 session, dedupe_key=slot.dedupe_key, source_type="MONTHLY_SCORECARD",
@@ -1834,6 +1838,7 @@ def main() -> None:
         build_session_factory(settings),
         policy=settings.notification_policy,
         health_incident_log=Path(settings.notification_health_incident_log),
+        cost_inputs=CostInputs.from_settings(settings),
     )
     sender = SmtpEmailSender(settings) if settings.notification_email_enabled else None
     run_notification_loop(settings=settings, repository=repository, sender=sender)
