@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0043_sector_classification"
+ALEMBIC_HEAD = "0044_shadow_generation"
 
 
 @dataclass(frozen=True, slots=True)

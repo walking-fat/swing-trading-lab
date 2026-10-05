@@ -30,6 +30,7 @@ from swing_trading_assistant.strategy.exit_policy import TRAILING_V2_POLICY
 from swing_trading_assistant.strategy.paper_autopilot import CORE_SYMBOL, core_only_return
 from swing_trading_assistant.strategy.shadow_challenger import (
     CALENDAR_COVERAGE_INSUFFICIENT,
+    LEGACY_LIFECYCLE_VERSION,
     PRODUCTION_PLANNING_POLICY_HASH,
     PRODUCTION_RISK_ENVELOPE_HASH,
     FrozenShadowProgram,
@@ -102,8 +103,9 @@ class QualifiedShadowPromotion:
     program: FrozenShadowProgram
     assessment_id: uuid.UUID
     assessment: ShadowPromotionAssessment
-    source_trial_id: uuid.UUID
-    hypothesis_id: uuid.UUID
+    # None for a shadow-generation-v2 program (registered by its manifest).
+    source_trial_id: uuid.UUID | None
+    hypothesis_id: uuid.UUID | None
 
 
 def _json(value: object) -> str:
@@ -2858,6 +2860,18 @@ def _program_from_row(row: dict[str, Any]) -> FrozenShadowProgram:
         holdout_started_on=row["holdout_started_on"],
         holdout_planning_ends_on=row["holdout_planning_ends_on"],
         frozen_at=row["frozen_at"],
+        lifecycle_version=str(row.get("lifecycle_version") or LEGACY_LIFECYCLE_VERSION),
+        admission_sessions=row.get("admission_sessions"),
+        maturation_sessions=row.get("maturation_sessions"),
+        terminal_session_index=row.get("terminal_session_index"),
+        descriptive_read_indexes=(
+            None
+            if row.get("descriptive_read_indexes") is None
+            else tuple(int(value) for value in row["descriptive_read_indexes"])
+        ),
+        frozen_calendar_hash=row.get("frozen_calendar_hash"),
+        generation_id=row.get("generation_id"),
+        cohort_label=row.get("cohort_label"),
     )
 
 

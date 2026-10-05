@@ -68,7 +68,35 @@ MAX_OBSERVATION_GAP = timedelta(minutes=6)
 MAX_CHECKPOINT_AGE = timedelta(minutes=10)
 MINIMUM_CHALLENGER_TRADES = SHADOW_MINIMUM_TRADES
 MINIMUM_CHALLENGER_EXIT_SESSIONS = 5
-FIXED_HOLDOUT_SESSIONS = 15
+# Lifecycle versions (W-05; ledger N-01/N-02). Frozen legacy programs keep the
+# 15-session semantics and hashes they were registered with; new generations
+# use the long frozen lifecycle. Program-driven values replace every fixed
+# 15-session check (FrozenShadowProgram.planning_window_sessions).
+LEGACY_LIFECYCLE_VERSION = "prospective-shadow-v1"
+GENERATION_LIFECYCLE_VERSION = "shadow-generation-v2"
+LIFECYCLE_VERSIONS = frozenset((LEGACY_LIFECYCLE_VERSION, GENERATION_LIFECYCLE_VERSION))
+# prospective-shadow-v1 only: 15 admission sessions out of a 30-session lookahead.
+LEGACY_HOLDOUT_SESSIONS = 15
+LEGACY_CALENDAR_LOOKAHEAD_SESSIONS = 30
+LEGACY_MINIMUM_CALENDAR_SESSIONS = 25
+# Retained name: the legacy window, read only through legacy programs.
+FIXED_HOLDOUT_SESSIONS = LEGACY_HOLDOUT_SESSIONS
+# shadow-generation-v2 (N-01): 1,008 admission sessions, then 62 maturation
+# sessions (two entry-activation sessions plus the 60-session maximum hold);
+# the sole eligibility read is at session 1,070, earlier reads are descriptive.
+GENERATION_SCHEMA_VERSION = "shadow-generation-program-v2"
+GENERATION_ADMISSION_SESSIONS = 1008
+GENERATION_ENTRY_ACTIVATION_SESSIONS = 2
+GENERATION_MAXIMUM_HOLD_SESSIONS = 60
+GENERATION_MATURATION_SESSIONS = (
+    GENERATION_ENTRY_ACTIVATION_SESSIONS + GENERATION_MAXIMUM_HOLD_SESSIONS
+)
+GENERATION_TERMINAL_SESSION_INDEX = (
+    GENERATION_ADMISSION_SESSIONS + GENERATION_MATURATION_SESSIONS
+)
+GENERATION_DESCRIPTIVE_READ_INDEXES = (126, 252, 504, 756)
+GENERATION_INITIAL_EQUITY = Decimal("100000")
+GENERATION_COHORT_LABELS = ("B0", "V1", "V2", "V3")
 RESEARCH_STARTING_CAPITAL = Decimal("100000")
 PRODUCTION_RISK_ENVELOPE = {
     "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
@@ -192,8 +220,9 @@ class ShadowPlanState(StrEnum):
 @dataclass(frozen=True, slots=True)
 class FrozenShadowProgram:
     id: uuid.UUID
-    hypothesis_id: uuid.UUID
-    source_trial_id: uuid.UUID
+    # None only for shadow-generation-v2 programs (registered by a manifest).
+    hypothesis_id: uuid.UUID | None
+    source_trial_id: uuid.UUID | None
     strategy_id: str
     base_strategy_version: str
     base_parameter_hash: str
@@ -213,8 +242,39 @@ class FrozenShadowProgram:
     frozen_at: datetime
     paper_authority: bool = False
     live_authority: bool = False
+    # Lifecycle (migration 0044). Legacy programs leave the v2 fields empty.
+    lifecycle_version: str = LEGACY_LIFECYCLE_VERSION
+    admission_sessions: int | None = None
+    maturation_sessions: int | None = None
+    terminal_session_index: int | None = None
+    descriptive_read_indexes: tuple[int, ...] | None = None
+    frozen_calendar_hash: str | None = None
+    generation_id: uuid.UUID | None = None
+    cohort_label: str | None = None
 
     def __post_init__(self) -> None:
+        if self.lifecycle_version not in LIFECYCLE_VERSIONS:
+            raise ValueError("Frozen Shadow program lifecycle version is unknown.")
+        if self.is_generation:
+            self._validate_generation()
+        elif (
+            self.hypothesis_id is None
+            or self.source_trial_id is None
+            or self.base_parameter_hash == self.challenger_parameter_hash
+            or any(
+                value is not None
+                for value in (
+                    self.admission_sessions,
+                    self.maturation_sessions,
+                    self.terminal_session_index,
+                    self.descriptive_read_indexes,
+                    self.frozen_calendar_hash,
+                    self.generation_id,
+                    self.cohort_label,
+                )
+            )
+        ):
+            raise ValueError("Legacy Shadow program identity is invalid.")
         for value, name in (
             (self.base_parameter_hash, "base_parameter_hash"),
             (self.challenger_parameter_hash, "challenger_parameter_hash"),
@@ -230,11 +290,10 @@ class FrozenShadowProgram:
         parameters = TrendPullbackParameters.from_mapping(self.challenger_parameters)
         if (
             self.id.int == 0
-            or self.hypothesis_id.int == 0
-            or self.source_trial_id.int == 0
+            or (self.hypothesis_id is not None and self.hypothesis_id.int == 0)
+            or (self.source_trial_id is not None and self.source_trial_id.int == 0)
             or not self.strategy_id
             or not self.base_strategy_version
-            or self.base_parameter_hash == self.challenger_parameter_hash
             or parameters.parameter_hash != self.challenger_parameter_hash
             or frozen_at.date() > self.holdout_started_on
             or self.holdout_planning_ends_on < self.holdout_started_on
@@ -253,8 +312,83 @@ class FrozenShadowProgram:
         ):
             raise ValueError("Frozen Shadow program identity or authority is invalid.")
 
+    def _validate_generation(self) -> None:
+        if self.frozen_calendar_hash is not None:
+            _digest(self.frozen_calendar_hash, "frozen_calendar_hash")
+        if (
+            self.hypothesis_id is not None
+            or self.source_trial_id is not None
+            or self.admission_sessions != GENERATION_ADMISSION_SESSIONS
+            or self.maturation_sessions != GENERATION_MATURATION_SESSIONS
+            or self.terminal_session_index != GENERATION_TERMINAL_SESSION_INDEX
+            or self.descriptive_read_indexes != GENERATION_DESCRIPTIVE_READ_INDEXES
+            or self.frozen_calendar_hash is None
+            or self.frozen_calendar_hash != self.market_calendar_hash
+            or self.generation_id is None
+            or self.generation_id.int == 0
+            or self.cohort_label not in GENERATION_COHORT_LABELS
+            or self.initial_equity != GENERATION_INITIAL_EQUITY
+            or self.initial_cash != GENERATION_INITIAL_EQUITY
+            or self.initial_buying_power != GENERATION_INITIAL_EQUITY
+        ):
+            raise ValueError("Shadow generation program identity is invalid.")
+
+    @property
+    def is_generation(self) -> bool:
+        return self.lifecycle_version == GENERATION_LIFECYCLE_VERSION
+
+    @property
+    def planning_window_sessions(self) -> int:
+        """Admission sessions this program plans for (its own frozen value)."""
+        if self.is_generation:
+            assert self.admission_sessions is not None
+            return self.admission_sessions
+        return LEGACY_HOLDOUT_SESSIONS
+
+    @property
+    def cohorts(self) -> tuple[ShadowCohort, ...]:
+        """Legacy programs pair BASE with CHALLENGER; a generation program runs
+        only its own parameter set (CHALLENGER) and B0 is a separate program."""
+        if self.is_generation:
+            return (ShadowCohort.CHALLENGER,)
+        return (ShadowCohort.BASE, ShadowCohort.CHALLENGER)
+
     @property
     def program_hash(self) -> str:
+        if self.is_generation:
+            return _hash(
+                {
+                    "schema_version": GENERATION_SCHEMA_VERSION,
+                    "lifecycle_version": self.lifecycle_version,
+                    "generation_id": str(self.generation_id),
+                    "cohort_label": self.cohort_label,
+                    "strategy_id": self.strategy_id,
+                    "base_strategy_version": self.base_strategy_version,
+                    "base_parameter_hash": self.base_parameter_hash,
+                    "challenger_parameter_hash": self.challenger_parameter_hash,
+                    "challenger_parameters": dict(self.challenger_parameters),
+                    "risk_envelope_hash": self.risk_envelope_hash,
+                    "universe_release_hash": self.universe_release_hash,
+                    "market_calendar_hash": self.market_calendar_hash,
+                    "frozen_calendar_hash": self.frozen_calendar_hash,
+                    "planning_policy_hash": self.planning_policy_hash,
+                    "historical_evidence_hash": self.historical_evidence_hash,
+                    "initial_checkpoint_hash": self.initial_checkpoint_hash,
+                    "initial_equity": self.initial_equity,
+                    "initial_cash": self.initial_cash,
+                    "initial_buying_power": self.initial_buying_power,
+                    "holdout_started_on": self.holdout_started_on,
+                    "holdout_planning_ends_on": self.holdout_planning_ends_on,
+                    "admission_sessions": self.admission_sessions,
+                    "maturation_sessions": self.maturation_sessions,
+                    "terminal_session_index": self.terminal_session_index,
+                    "descriptive_read_indexes": self.descriptive_read_indexes,
+                    "frozen_at": self.frozen_at,
+                    "paper_authority": False,
+                    "live_authority": False,
+                }
+            )
+        # Legacy: the exact v1 payload, so every frozen program hash recomputes.
         return _hash(
             {
                 "schema_version": SHADOW_SCHEMA_VERSION,
@@ -451,6 +585,7 @@ class ShadowPlan:
             or self.planning_policy_hash != self.program.planning_policy_hash
             or self.portfolio_policy_evidence.symbol != self.paper_plan.symbol
             or self.selection_rank <= 0
+            or self.cohort not in self.program.cohorts
         ):
             raise ValueError("Shadow plan identity, holdout, or authority is invalid.")
 
@@ -1767,7 +1902,14 @@ def assess_shadow_promotion(
     context: ShadowPromotionContext,
     now: datetime,
 ) -> ShadowPromotionAssessment:
-    """Gate Paper promotion on complete, future, paired Shadow evidence only."""
+    """Gate Paper promotion on complete, future, paired Shadow evidence only.
+
+    Legacy (prospective-shadow-v1) programs only. A generation program is
+    judged once, at its terminal read, under paper-auto-promotion-v3.
+    """
+    if program.is_generation:
+        raise ValueError("Generation programs are assessed only at their terminal read.")
+    window = program.planning_window_sessions
     current = _aware(now, "now")
     checkpoint_at = _aware(context.checkpoint_observed_at, "checkpoint_observed_at")
     source_hashes = tuple(sorted(outcome.outcome_hash for outcome in outcomes))
@@ -1825,14 +1967,14 @@ def assess_shadow_promotion(
     rejected: list[str] = []
     promotion_blocked: list[str] = []
     session_window_complete = bool(
-        context.holdout_sessions == FIXED_HOLDOUT_SESSIONS
+        context.holdout_sessions == window
         and tuple(sorted(context.complete_session_dates))
         == tuple(sorted(context.expected_session_dates))
-        and len(set(context.expected_session_dates)) == FIXED_HOLDOUT_SESSIONS
+        and len(set(context.expected_session_dates)) == window
     )
     if not _paired_equity_curves_complete(program, context, evidence_cutoff=current):
         incomplete.append("SHADOW_PORTFOLIO_EQUITY_CURVE_INCOMPLETE")
-    if context.holdout_sessions != FIXED_HOLDOUT_SESSIONS:
+    if context.holdout_sessions != window:
         incomplete.append("SHADOW_HOLDOUT_SESSIONS_INSUFFICIENT")
     expected_base = set(context.expected_base_plan_ids)
     expected_challenger = set(context.expected_challenger_plan_ids)
@@ -2090,6 +2232,25 @@ def _integer_metric(metrics: Mapping[str, object], key: str) -> int:
 
 def shadow_program_id(*, hypothesis_id: uuid.UUID, source_trial_id: uuid.UUID) -> uuid.UUID:
     return uuid.uuid5(SHADOW_NAMESPACE, f"program:{hypothesis_id}:{source_trial_id}")
+
+
+def generation_program_id(*, generation_id: uuid.UUID, cohort_label: str) -> uuid.UUID:
+    if cohort_label not in GENERATION_COHORT_LABELS:
+        raise ValueError("Shadow generation cohort label is invalid.")
+    return uuid.uuid5(SHADOW_NAMESPACE, f"generation-program:{generation_id}:{cohort_label}")
+
+
+def shadow_program_identity(program: FrozenShadowProgram) -> uuid.UUID:
+    """The deterministic ID a program must carry for its lifecycle version."""
+    if program.is_generation:
+        assert program.generation_id is not None and program.cohort_label is not None
+        return generation_program_id(
+            generation_id=program.generation_id, cohort_label=program.cohort_label
+        )
+    assert program.hypothesis_id is not None and program.source_trial_id is not None
+    return shadow_program_id(
+        hypothesis_id=program.hypothesis_id, source_trial_id=program.source_trial_id
+    )
 
 
 def shadow_plan_id(*, program_id: uuid.UUID, cohort: ShadowCohort, decision_hash: str) -> uuid.UUID:

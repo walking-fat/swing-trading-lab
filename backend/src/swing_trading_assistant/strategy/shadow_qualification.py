@@ -38,7 +38,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_evaluation_id,
     shadow_plan_id,
     shadow_planning_run_id,
-    shadow_program_id,
+    shadow_program_identity,
 )
 
 if TYPE_CHECKING:
@@ -417,6 +417,13 @@ def verify_nomination_source(*, program: FrozenShadowProgram, source: Mapping[st
         isinstance(hypothesis, dict) and isinstance(metrics, dict),
         "Missing Shadow nomination source payload.",
     )
+    _require(
+        not program.is_generation
+        and program.hypothesis_id is not None
+        and program.source_trial_id is not None,
+        "Only a legacy Shadow program has a historical nomination source.",
+    )
+    assert program.hypothesis_id is not None and program.source_trial_id is not None
     hypothesis_hash = evidence_hash(hypothesis)
     trial_hash = evidence_hash(
         {
@@ -1212,16 +1219,14 @@ def verify_planning_manifest(
     source references. Merely passing this manifest check is not qualification.
     """
     _require(
-        program.id
-        == shadow_program_id(
-            hypothesis_id=program.hypothesis_id, source_trial_id=program.source_trial_id
-        ),
-        "Shadow program ID does not bind its nomination.",
+        program.id == shadow_program_identity(program),
+        "Shadow program ID does not bind its nomination or generation manifest.",
     )
     sessions = tuple(expected_sessions)
     _require(
         bool(sessions)
-        and len(sessions) == 15
+        # The program's own frozen admission window (15 legacy, 1,008 generation).
+        and len(sessions) == program.planning_window_sessions
         and sessions == tuple(sorted(set(sessions)))
         and sessions[0] == program.holdout_started_on
         and sessions[-1] == program.holdout_planning_ends_on,
