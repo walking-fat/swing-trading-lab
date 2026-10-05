@@ -14,7 +14,16 @@ TRAILING_DEAD_MONEY_POLICY = "trailing-dead-money-v1"
 TRAILING_V2_POLICY = "trailing-dead-money-v2"
 TRAILING_POLICIES = frozenset((TRAILING_DEAD_MONEY_POLICY, TRAILING_V2_POLICY))
 # Policies the Paper exit engine can run for a real (or Shadow) position.
-EXECUTABLE_EXIT_POLICIES = frozenset((FIXED_EXIT_POLICY, CONDITIONAL_EXIT_POLICY))
+# W-04: v2 is executable (worker exit engine and Shadow lifecycle, replay
+# parity); v1 stays design-only.
+EXECUTABLE_EXIT_POLICIES = frozenset(
+    (FIXED_EXIT_POLICY, CONDITIONAL_EXIT_POLICY, TRAILING_V2_POLICY)
+)
+# Policies a Paper Champion authority may carry (activation, promotion and
+# Champion planning). Executable is not enough: v2 becomes a Champion exit only
+# through N-03 terminal qualification plus the safety and authority gates, so
+# until that path exists it runs only in Shadow programs.
+CHAMPION_ACTIVATABLE_EXIT_POLICIES = frozenset((FIXED_EXIT_POLICY, CONDITIONAL_EXIT_POLICY))
 # Every policy a parameter set may name (hypotheses, trials, replay).
 EXIT_POLICIES = EXECUTABLE_EXIT_POLICIES | TRAILING_POLICIES
 
@@ -29,6 +38,51 @@ CHANDELIER_ATR_MULTIPLE = Decimal("3")
 # trailing-dead-money-v2 contract (immutable once plans record it).
 TRAILING_V2_MAX_SESSIONS = 60
 TRAILING_V2_ATR_MULTIPLE = Decimal("4")
+
+# Policy-dependent fields of a published plan's immutable exit lifecycle
+# (planning.champion.ExitLifecycle). Legacy policies keep the exact values every
+# existing plan recorded; v2 binds its own contract (W-04): no first target or
+# reduction, raise-only trail after the first completed close >= entry + 1 R,
+# 4 x ATR14 fixed at signal, hard exit on holding day 60.
+_LEGACY_PLAN_CONTRACT: dict[str, str | int] = {
+    "first_target_r_multiple": "1.50",
+    "first_reduction_fraction": "0.50_FLOOR",
+    "runner_floor": "ACTUAL_ENTRY",
+    "runner_trailing_atr_multiple": "2.00",
+    "time_exit_holding_day": 10,
+}
+_TRAILING_V2_PLAN_CONTRACT: dict[str, str | int] = {
+    "first_target_r_multiple": "NONE",
+    "first_reduction_fraction": "NONE",
+    "runner_floor": "RAISE_ONLY_AFTER_1R_COMPLETED_CLOSE",
+    "runner_trailing_atr_multiple": "4.00",
+    "time_exit_holding_day": TRAILING_V2_MAX_SESSIONS,
+}
+
+
+def plan_exit_contract(policy: str) -> dict[str, str | int]:
+    """Lifecycle fields a plan published under an executable policy must carry."""
+    if policy not in EXECUTABLE_EXIT_POLICIES:
+        raise ValueError("Exit policy is not executable")
+    if policy == TRAILING_V2_POLICY:
+        return dict(_TRAILING_V2_PLAN_CONTRACT)
+    return dict(_LEGACY_PLAN_CONTRACT)
+
+
+def first_reduction_enabled(policy: str) -> bool:
+    """Only the legacy executable policies sell half at +1.5 R."""
+    return policy in {FIXED_EXIT_POLICY, CONDITIONAL_EXIT_POLICY}
+
+
+def time_exit_cutoff_days(policy: str) -> frozenset[int]:
+    """Holding days whose 15:45 ET (or early-close) cutoff can force a time exit.
+
+    Legacy policies keep their day-10 and day-15 boundaries; v2 has only its
+    hard cap. Reporting deadlines use this; it never delays an obligation.
+    """
+    if policy == TRAILING_V2_POLICY:
+        return frozenset((TRAILING_V2_MAX_SESSIONS,))
+    return frozenset((10, 15))
 
 
 def chandelier_atr_multiple(policy: str) -> Decimal:

@@ -17,6 +17,7 @@ from swing_trading_assistant.portfolio_policy import (
     PaperSizingPolicy,
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
+from swing_trading_assistant.strategy.exit_policy import plan_exit_contract
 from swing_trading_assistant.strategy.release import BASELINE_RELEASE, StrategyRelease
 
 CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
@@ -72,6 +73,37 @@ class PaperTradePlan:
     decision_hash: str
     portfolio_policy_version: str = CHAMPION_PORTFOLIO_POLICY_VERSION
     state: str = "PUBLISHED_NO_SUBMISSION"
+
+
+def exit_lifecycle_for(
+    exit_policy: str,
+    *,
+    initial_stop: Decimal,
+    pullback_low: Decimal,
+    fixed_atr14: Decimal,
+) -> ExitLifecycle:
+    """The immutable per-plan exit contract (T6 pattern, W-04 for v2).
+
+    Legacy policies keep the exact fields every existing plan recorded, so their
+    decision hashes are unchanged. A trailing-dead-money-v2 plan binds its own
+    contract: no first target or reduction, a raise-only 4 x ATR14 trail (ATR
+    fixed at signal) after the first completed close >= entry + 1 R, and the
+    hard time exit on holding day 60.
+    """
+    contract = plan_exit_contract(exit_policy)
+    return ExitLifecycle(
+        initial_protection="GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL",
+        initial_stop=str(initial_stop),
+        pullback_low=str(pullback_low),
+        first_target_r_multiple=str(contract["first_target_r_multiple"]),
+        first_reduction_fraction=str(contract["first_reduction_fraction"]),
+        runner_floor=str(contract["runner_floor"]),
+        runner_trailing_atr_multiple=str(contract["runner_trailing_atr_multiple"]),
+        fixed_atr14=str(fixed_atr14),
+        time_exit_holding_day=int(contract["time_exit_holding_day"]),
+        after_hours_disabled=True,
+        exit_policy=exit_policy,
+    )
 
 
 def size_paper_plan_values(
@@ -147,18 +179,11 @@ def build_paper_trade_plan(
             candidate.signal_session.isoformat(),
         )
     )
-    exit_lifecycle = ExitLifecycle(
-        initial_protection="GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL",
-        initial_stop=str(candidate.initial_stop),
-        pullback_low=str(candidate.pullback_low),
-        first_target_r_multiple="1.50",
-        first_reduction_fraction="0.50_FLOOR",
-        runner_floor="ACTUAL_ENTRY",
-        runner_trailing_atr_multiple="2.00",
-        fixed_atr14=str(candidate.atr14),
-        time_exit_holding_day=10,
-        after_hours_disabled=True,
-        exit_policy=release.parameters.exit_policy,
+    exit_lifecycle = exit_lifecycle_for(
+        release.parameters.exit_policy,
+        initial_stop=candidate.initial_stop,
+        pullback_low=candidate.pullback_low,
+        fixed_atr14=candidate.atr14,
     )
     canonical = {
         "strategy_id": release.strategy_id,

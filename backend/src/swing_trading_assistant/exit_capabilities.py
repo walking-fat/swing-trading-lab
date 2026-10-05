@@ -28,7 +28,11 @@ from swing_trading_assistant.execution.paper_exit import (
     last_full_trade_observation,
 )
 from swing_trading_assistant.persistence.paper_execution import canonical_hash
-from swing_trading_assistant.strategy.exit_policy import time_exit_due
+from swing_trading_assistant.strategy.exit_policy import (
+    TRAILING_V2_POLICY,
+    time_exit_cutoff_days,
+    time_exit_due,
+)
 from swing_trading_assistant.workflows.paper_exit_application import PaperExitBrokerSnapshot
 
 if TYPE_CHECKING:
@@ -88,7 +92,7 @@ def _deadline_sources(
     candidates = [("BOUND_EVENT_CONTEXT", events_until),
                   ("BOUND_SESSION_CLOSE", session_close),
                   ("BOUND_BROKER_AGE", observed + timedelta(minutes=2))]
-    if holding_day in {10, 15}:
+    if holding_day in time_exit_cutoff_days(policy):
         source = "BOUND_DAY_TEN_CUTOFF" if policy == "fixed-10-v1" else "BOUND_SESSION_CLOSE"
         candidates.append((source, _hold_cutoff(policy, observed, session_close)))
     return tuple(source for source, value in candidates if value == deadline)
@@ -98,7 +102,8 @@ def _hold_cutoff(policy: str, observed: datetime, session_close: datetime) -> da
     cutoff = observed.astimezone(ZoneInfo("America/New_York")).replace(
         hour=15, minute=45, second=0, microsecond=0,
     )
-    if policy == "conditional-hold-v1":
+    # Conditional-hold and v2 (day 60) end 15 minutes before an early close.
+    if policy in {"conditional-hold-v1", TRAILING_V2_POLICY}:
         return min(cutoff, session_close - timedelta(minutes=15))
     return cutoff
 
@@ -229,7 +234,7 @@ def broker_protection_observation(
         return None
     deadline = min(observed + timedelta(minutes=2),
                    facts.events_valid_until, facts.session_close_at)
-    if facts.holding_day in {10, 15}:
+    if facts.holding_day in time_exit_cutoff_days(plan.exit_lifecycle.exit_policy):
         cutoff = _hold_cutoff(plan.exit_lifecycle.exit_policy, observed, facts.session_close_at)
         if observed < cutoff:
             deadline = min(deadline, cutoff)
@@ -254,7 +259,7 @@ def protection_observation(
 ) -> ProtectionObservation | None:
     """Verify protection at collection, without asserting unseen trade history."""
     o, snapshot, current = facts.observation, facts.broker_snapshot, work.exit
-    if work.plan.exit_lifecycle.exit_policy == "conditional-hold-v1":
+    if work.plan.exit_lifecycle.exit_policy in {"conditional-hold-v1", TRAILING_V2_POLICY}:
         # Legacy observations may omit the optional close. The enclosing facts
         # still carry the verified session; never silently use a later cutoff.
         closes = [o.session_close_at]
@@ -373,7 +378,7 @@ def protection_observation(
         diagnostics.reporting_rejection("PROOF_FULL_UNAVAILABLE", work.plan.symbol)
         return None
     deadline = min(facts.events_valid_until, facts.session_close_at)
-    if o.holding_day in {10, 15}:
+    if o.holding_day in time_exit_cutoff_days(work.plan.exit_lifecycle.exit_policy):
         cutoff = _hold_cutoff(
             work.plan.exit_lifecycle.exit_policy, o.observed_at, facts.session_close_at,
         )
