@@ -109,6 +109,8 @@ class AlpacaIntervalQuotes:
     page_hashes: tuple[str, ...]
     source_hash: str
     complete: bool = True
+    # Locked or crossed quotes (ask <= bid) dropped from ``quotes``; hashed.
+    skipped_non_positive_spread: int = 0
 
 
 _MAX_INTERVAL = timedelta(days=1)
@@ -226,7 +228,8 @@ class AlpacaMarketDataClient:
         collected: dict[str, list[AlpacaIntervalTrade]] = {
             symbol: [] for symbol in normalized
         }
-        seen_trade_keys: set[tuple[str, int]] = set()
+        # SIP trade ids are unique per reporting exchange, not per symbol.
+        seen_trade_keys: set[tuple[str, str, int]] = set()
         seen_page_tokens: set[str] = set()
         page_token: str | None = None
         page_count = 0
@@ -264,7 +267,7 @@ class AlpacaMarketDataClient:
                         raise AlpacaMarketDataError(
                             "Alpaca historical trade is outside the requested interval."
                         )
-                    key = (symbol, trade.trade_id)
+                    key = (symbol, trade.exchange, trade.trade_id)
                     if key in seen_trade_keys:
                         raise AlpacaMarketDataError(
                             "Alpaca historical trades pagination overlaps."
@@ -289,7 +292,9 @@ class AlpacaMarketDataClient:
         ordered: dict[str, tuple[AlpacaIntervalTrade, ...]] = {}
         for symbol in normalized:
             values = tuple(collected[symbol])
-            if values != tuple(sorted(values, key=lambda item: (item.trade_at, item.trade_id))):
+            # Alpaca sorts by timestamp only; same-timestamp trades from
+            # different exchanges carry unrelated ids (PS-090).
+            if values != tuple(sorted(values, key=lambda item: item.trade_at)):
                 raise AlpacaMarketDataError("Alpaca historical trades are not ordered.")
             ordered[symbol] = values
         source = {
@@ -355,6 +360,7 @@ class AlpacaMarketDataClient:
             symbol: [] for symbol in normalized
         }
         seen_quote_keys: set[tuple[object, ...]] = set()
+        skipped_non_positive_spread = 0
         seen_page_tokens: set[str] = set()
         page_token: str | None = None
         page_count = 0
@@ -409,6 +415,11 @@ class AlpacaMarketDataClient:
                             "Alpaca historical quotes pagination overlaps."
                         )
                     seen_quote_keys.add(key)
+                    if quote.ask <= quote.bid:
+                        # Not a usable two-sided quote; never evidence for a
+                        # fill or a spread, but counted and hashed.
+                        skipped_non_positive_spread += 1
+                        continue
                     collected[symbol].append(quote)
             next_token = payload.get("next_page_token")
             if next_token is None:
@@ -432,7 +443,7 @@ class AlpacaMarketDataClient:
                 raise AlpacaMarketDataError("Alpaca historical quotes are not ordered.")
             ordered[symbol] = values
         source = {
-            "schema_version": "alpaca-interval-quotes-v1",
+            "schema_version": "alpaca-interval-quotes-v2",
             "symbols": normalized,
             "feed": self._feed,
             "started_at": started_at,
@@ -454,6 +465,7 @@ class AlpacaMarketDataClient:
                 ]
                 for symbol, values in ordered.items()
             },
+            "skipped_non_positive_spread": skipped_non_positive_spread,
             "page_count": page_count,
             "page_hashes": page_hashes,
             "complete": True,
@@ -470,6 +482,7 @@ class AlpacaMarketDataClient:
             page_count=page_count,
             page_hashes=tuple(page_hashes),
             source_hash=source_hash,
+            skipped_non_positive_spread=skipped_non_positive_spread,
         )
 
     def _request_payload(self, path: str, *, params: dict[str, str]) -> dict[str, Any]:
@@ -604,8 +617,9 @@ def _parse_interval_quote(value: Any, *, symbol: str) -> AlpacaIntervalQuote:
         raise ValueError("Alpaca historical quote identity is invalid.")
     bid = _positive_decimal(quote.get("bp"), "quote.bp")
     ask = _positive_decimal(quote.get("ap"), "quote.ap")
-    if ask <= bid:
-        raise ValueError("Alpaca historical quote must have ask greater than bid.")
+    # A locked or crossed quote (ask <= bid) is routine on the consolidated SIP
+    # feed.  The caller drops it from the interval and counts it instead of
+    # rejecting the whole interval (PS-090).
     return AlpacaIntervalQuote(
         symbol=symbol,
         ask_exchange=ask_exchange,
