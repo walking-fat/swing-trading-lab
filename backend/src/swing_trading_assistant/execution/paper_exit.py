@@ -21,6 +21,9 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
 )
 from swing_trading_assistant.strategy.exit_policy import (
     EXECUTABLE_EXIT_POLICIES,
+    TRAILING_V2_POLICY,
+    chandelier_stop,
+    plan_exit_contract,
     time_exit_due,
 )
 
@@ -117,6 +120,10 @@ class ExitObservation:
     completed_closes_at: datetime | None = None
     completed_closes_expected_at: datetime | None = None
     session_close_at: datetime | None = None
+    # Close time of the latest completed session covered by the highest
+    # complete close (W-04). A trailing-dead-money-v2 raise requires it to equal
+    # completed_closes_expected_at; anything older is stale and never raises.
+    complete_close_through_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -632,6 +639,9 @@ def _apply_exit_observation(
         return _observe_runner_stop(current, plan, observation)
     if current.phase is PaperExitPhase.RUNNER:
         return _consider_runner_stop(current, plan, observation)
+    if _trailing_v2(plan):
+        # No +1.5 R half-sell: the whole position trails from initial protection.
+        return _consider_runner_stop(current, plan, observation)
 
     assert current.first_target is not None
     if (
@@ -720,6 +730,10 @@ def _while_entry_working(
     observation: ExitObservation,
 ) -> PaperExitTransition:
     if exit.phase is PaperExitPhase.ENTRY_CANCEL_PENDING:
+        return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if _trailing_v2(plan):
+        # The remainder cancel exists only to free the +1.5 R reduction; v2 has
+        # none, so a working entry simply runs to its own terminal state.
         return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
     if not observation.entry_fills or not observation.regular_session_open:
         return PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
@@ -850,11 +864,122 @@ def _observe_first_reduction(
     return _consider_runner_stop(runner, plan, observation)
 
 
+def _trailing_v2(plan: PaperTradePlan) -> bool:
+    return plan.exit_lifecycle.exit_policy == TRAILING_V2_POLICY
+
+
+def _trailing_v2_highest_close(observation: ExitObservation) -> Decimal | None:
+    """The highest completed close since entry, only when it is current.
+
+    Current means: it covers every session completed before this observation
+    (through == expected latest completed close) and nothing from the session in
+    progress. Missing, partial or lagging close data is stale: no raise and no
+    failure; the existing stop keeps protecting (PS-099).
+    """
+    close = observation.highest_complete_close
+    close_at = observation.highest_complete_close_at
+    through = observation.complete_close_through_at
+    expected = observation.completed_closes_expected_at
+    if close is None or close_at is None or through is None or expected is None:
+        return None
+    if any(value.tzinfo is None or value.utcoffset() is None
+           for value in (close_at, through, expected)):
+        return None
+    if (
+        through != expected
+        or not close_at <= through < observation.observed_at
+        or through.astimezone(_NEW_YORK).date()
+        >= observation.observed_at.astimezone(_NEW_YORK).date()
+    ):
+        return None
+    return close
+
+
+def _consider_trailing_v2_stop(
+    exit: PaperExit,
+    plan: PaperTradePlan,
+    observation: ExitObservation,
+) -> PaperExitTransition:
+    """trailing-dead-money-v2 chandelier (W-04), same arithmetic as the replay.
+
+    After the first completed close >= entry + 1 R the stop is
+    max(previous stop, highest completed close - 4 x ATR14 fixed at signal),
+    rounded down to the cent, raised only. The raise reuses RAISE_RUNNER_STOP
+    (atomic broker replace, PS-087/088); the stop is never lowered.
+    """
+    held = PaperExitTransition(replace(exit, last_observed_at=observation.observed_at))
+    if (
+        observation.action_evidence is not None
+        and observation.action_evidence.action is ExitEvidenceAction.BROKER_RECONCILIATION
+    ):
+        return held
+    if not observation.regular_session_open:
+        return held
+    if (
+        observation.highest_complete_close_at is not None
+        and observation.highest_complete_close_at > observation.observed_at
+    ):
+        return _quarantine(exit, ["COMPLETE_CLOSE_FROM_FUTURE"])
+    if (
+        exit.actual_entry is None
+        or exit.initial_risk is None
+        or observation.confirmed_stop is None
+    ):
+        return _quarantine(exit, ["RUNNER_STOP_INPUT_MISSING"])
+    if (
+        exit.previous_confirmed_stop is not None
+        and observation.confirmed_stop != exit.previous_confirmed_stop
+    ):
+        return _quarantine(exit, ["CONFIRMED_STOP_MISMATCH"])
+    highest = _trailing_v2_highest_close(observation)
+    if highest is None:
+        return held
+    lifecycle = plan.exit_lifecycle
+    trail = round_down_cent(chandelier_stop(
+        initial_stop=plan.initial_stop,
+        previous_stop=observation.confirmed_stop,
+        highest_close=highest,
+        entry=exit.actual_entry,
+        initial_risk=exit.initial_risk,
+        atr14=Decimal(lifecycle.fixed_atr14),
+        atr_multiple=Decimal(lifecycle.runner_trailing_atr_multiple),
+    ))
+    current = replace(
+        exit,
+        previous_confirmed_stop=observation.confirmed_stop,
+        last_observed_at=observation.observed_at,
+    )
+    if trail <= observation.confirmed_stop:
+        # Not activated yet, or no higher close: never lowered, nothing sent.
+        return PaperExitTransition(current)
+    command = _sell_command(
+        current,
+        observation,
+        PaperExitCommandKind.RAISE_RUNNER_STOP,
+        observation.broker_position_quantity,
+        stop_price=trail,
+        protective_release=observation.confirmed_protective_quantity,
+    )
+    if isinstance(command, PaperExitTransition):
+        return command
+    return PaperExitTransition(
+        replace(
+            current,
+            phase=PaperExitPhase.RUNNER_STOP_PENDING,
+            pending_runner_stop=trail,
+            pending_command_id=command.command_id,
+        ),
+        (command,),
+    )
+
+
 def _consider_runner_stop(
     exit: PaperExit,
     plan: PaperTradePlan,
     observation: ExitObservation,
 ) -> PaperExitTransition:
+    if _trailing_v2(plan):
+        return _consider_trailing_v2_stop(exit, plan, observation)
     if (
         observation.action_evidence is not None
         and observation.action_evidence.action is ExitEvidenceAction.BROKER_RECONCILIATION
@@ -1276,15 +1401,22 @@ def _validate_plan_lifecycle(plan: PaperTradePlan) -> None:
     lifecycle = plan.exit_lifecycle
     if plan.portfolio != CHAMPION_PORTFOLIO or plan.side != "BUY_LONG":
         raise ValueError("Paper exit requires a Champion long plan.")
+    contract = (
+        plan_exit_contract(lifecycle.exit_policy)
+        if lifecycle.exit_policy in EXECUTABLE_EXIT_POLICIES
+        else None
+    )
+    # Each executable policy has exactly one bound contract (planning.champion
+    # exit_lifecycle_for); a plan mixing fields of two policies is refused.
     expected = (
-        lifecycle.initial_protection == "GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL"
+        contract is not None
+        and lifecycle.initial_protection == "GTC_STOP_MARKET_AFTER_EACH_CONFIRMED_FILL"
         and Decimal(lifecycle.initial_stop) == plan.initial_stop
-        and lifecycle.first_target_r_multiple == "1.50"
-        and lifecycle.first_reduction_fraction == "0.50_FLOOR"
-        and lifecycle.runner_floor == "ACTUAL_ENTRY"
-        and lifecycle.runner_trailing_atr_multiple == "2.00"
-        and lifecycle.time_exit_holding_day == 10
-        and lifecycle.exit_policy in EXECUTABLE_EXIT_POLICIES
+        and lifecycle.first_target_r_multiple == contract["first_target_r_multiple"]
+        and lifecycle.first_reduction_fraction == contract["first_reduction_fraction"]
+        and lifecycle.runner_floor == contract["runner_floor"]
+        and lifecycle.runner_trailing_atr_multiple == contract["runner_trailing_atr_multiple"]
+        and lifecycle.time_exit_holding_day == contract["time_exit_holding_day"]
         and lifecycle.after_hours_disabled
     )
     fixed_atr = Decimal(lifecycle.fixed_atr14)

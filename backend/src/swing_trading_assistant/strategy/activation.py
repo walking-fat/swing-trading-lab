@@ -79,9 +79,11 @@ def _release_from_authority_row(row: dict[str, Any]) -> StrategyRelease:
     if not isinstance(values, dict):
         raise RuntimeError("Paper strategy authority parameters are unavailable.")
     parameters = TrendPullbackParameters.from_mapping(values)
-    from swing_trading_assistant.strategy.exit_policy import EXECUTABLE_EXIT_POLICIES
+    from swing_trading_assistant.strategy.exit_policy import CHAMPION_ACTIVATABLE_EXIT_POLICIES
 
-    if parameters.exit_policy not in EXECUTABLE_EXIT_POLICIES:
+    # An executable policy is not automatically a Champion policy: v2 (W-04)
+    # runs in Shadow programs only until N-03 terminal qualification exists.
+    if parameters.exit_policy not in CHAMPION_ACTIVATABLE_EXIT_POLICIES:
         raise PaperStrategyFrozen("Active exit policy is research-only; planning is blocked.")
     return StrategyRelease(
         strategy_id=str(row["strategy_id"]),

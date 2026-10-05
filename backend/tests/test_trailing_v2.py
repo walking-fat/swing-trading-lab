@@ -1,13 +1,23 @@
-"""T9 D2 trailing-dead-money-v2 contract: replay known answers (research-only)."""
+"""T9 D2 trailing-dead-money-v2 contract: replay known answers; W-04 executable status."""
 
+from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
+import pytest
+
+from swing_trading_assistant.strategy import promotion
+from swing_trading_assistant.strategy.activation import (
+    PaperStrategyFrozen,
+    _release_from_authority_row,
+)
 from swing_trading_assistant.strategy.backtest import _simulate_trade
 from swing_trading_assistant.strategy.champion_v1 import DEFAULT_PARAMETERS, DailyBar
 from swing_trading_assistant.strategy.exit_policy import (
+    CHAMPION_ACTIVATABLE_EXIT_POLICIES,
     EXECUTABLE_EXIT_POLICIES,
     EXIT_POLICIES,
+    TRAILING_DEAD_MONEY_POLICY,
     TRAILING_V2_POLICY,
     chandelier_atr_multiple,
     chandelier_stop,
@@ -48,8 +58,14 @@ def _replay(values):
                            atr14=D(2), exit_policy=POLICY)
 
 
-def test_contract_constants_and_research_only_status():
-    assert POLICY in EXIT_POLICIES and POLICY not in EXECUTABLE_EXIT_POLICIES
+def test_contract_constants_and_executable_but_not_champion_status():
+    # W-04: the exit engine runs v2 (Shadow programs); v1 stays design-only and
+    # neither may be carried by a Champion authority before N-03 qualification.
+    assert POLICY in EXIT_POLICIES and POLICY in EXECUTABLE_EXIT_POLICIES
+    assert TRAILING_DEAD_MONEY_POLICY not in EXECUTABLE_EXIT_POLICIES
+    assert frozenset(
+        ("fixed-10-v1", "conditional-hold-v1")
+    ) == CHAMPION_ACTIVATABLE_EXIT_POLICIES
     assert max_holding_sessions(POLICY) == 60
     assert chandelier_atr_multiple(POLICY) == D(4)
     assert not dead_money_rule_enabled(POLICY)
@@ -99,10 +115,71 @@ def test_time_exit_is_cap_only_at_1545_on_day_60():
     assert time_exit_due(policy=POLICY, holding_day=61, observed_at=early)
 
 
-def test_v2_is_in_the_hypothesis_space_but_stays_non_executable():
-    """T14: the loop may propose v2; activation, planner and worker still refuse it."""
+def test_v2_is_in_the_hypothesis_space_but_never_champion_activatable():
+    """T14: the loop may propose v2; W-04 makes it executable for Shadow programs,
+    but Champion activation, promotion and Champion planning still refuse it."""
     assert POLICY in PARAMETER_PROPERTIES["exit_policy"]["enum"]
-    assert POLICY in EXIT_POLICIES and POLICY not in EXECUTABLE_EXIT_POLICIES
+    assert POLICY in EXECUTABLE_EXIT_POLICIES
+    assert POLICY not in CHAMPION_ACTIVATABLE_EXIT_POLICIES
     assert "trailing-dead-money-v2" in HYPOTHESIS_INSTRUCTIONS
     assert "4 ATR14" in HYPOTHESIS_INSTRUCTIONS and "60 sessions" in HYPOTHESIS_INSTRUCTIONS
     assert "250 trades" in HYPOTHESIS_INSTRUCTIONS
+
+
+def test_v2_cannot_become_the_champion_exit():
+    """W-04: executable for Shadow programs, but no Champion authority may carry v2."""
+    parameters = replace(promotion.RESEARCH_PARAMETERS, exit_policy=POLICY)
+    with pytest.raises(RuntimeError, match="research-only"):
+        promotion._activate_parameters(
+            None, active={}, parameters=parameters, hypothesis_id=None,  # type: ignore[arg-type]
+            source_trial_id=None, evidence_hash="a" * 64, reason_code="X",
+            now=datetime(2026, 10, 5, tzinfo=UTC), assessment=None, version="v",
+            activation_action="PROMOTED",
+        )
+    from swing_trading_assistant.strategy.champion_v1.identity import CODE_HASH, STRATEGY_ID
+    from swing_trading_assistant.strategy.champion_v1.models import PARAMETER_SCHEMA_VERSION
+
+    with pytest.raises(PaperStrategyFrozen):
+        _release_from_authority_row({
+            "action": "PROMOTED", "paper_authority": True, "live_authority": False,
+            "strategy_id": STRATEGY_ID, "code_hash": CODE_HASH,
+            "schema_version": PARAMETER_SCHEMA_VERSION, "family": "trend_pullback_v1",
+            "parameter_hash": parameters.parameter_hash,
+            "stored_parameter_hash": parameters.parameter_hash,
+            "parameters": parameters.as_json_value(), "version": "v",
+        })
+
+
+def test_plan_exit_contract_is_versioned_per_policy():
+    from swing_trading_assistant.strategy.exit_policy import (
+        first_reduction_enabled,
+        plan_exit_contract,
+        time_exit_cutoff_days,
+    )
+
+    assert plan_exit_contract(POLICY) == {
+        "first_target_r_multiple": "NONE",
+        "first_reduction_fraction": "NONE",
+        "runner_floor": "RAISE_ONLY_AFTER_1R_COMPLETED_CLOSE",
+        "runner_trailing_atr_multiple": "4.00",
+        "time_exit_holding_day": 60,
+    }
+    legacy = {
+        "first_target_r_multiple": "1.50",
+        "first_reduction_fraction": "0.50_FLOOR",
+        "runner_floor": "ACTUAL_ENTRY",
+        "runner_trailing_atr_multiple": "2.00",
+        "time_exit_holding_day": 10,
+    }
+    assert plan_exit_contract("fixed-10-v1") == legacy
+    assert plan_exit_contract("conditional-hold-v1") == legacy
+    with pytest.raises(ValueError):
+        plan_exit_contract(TRAILING_DEAD_MONEY_POLICY)
+    assert not first_reduction_enabled(POLICY)
+    assert first_reduction_enabled("conditional-hold-v1")
+    assert time_exit_cutoff_days(POLICY) == frozenset((60,))
+    assert time_exit_cutoff_days("conditional-hold-v1") == frozenset((10, 15))
+    # The plan contract string and the replay constant are the same number.
+    assert D(str(plan_exit_contract(POLICY)["runner_trailing_atr_multiple"])) == (
+        chandelier_atr_multiple(POLICY)
+    )

@@ -762,11 +762,12 @@ def _activate_parameters(
         raise RuntimeError("Paper activation evidence identity is invalid.")
     if activation_action not in {"PROMOTED", "EXPERIMENTAL"}:
         raise RuntimeError("Paper activation action is invalid.")
-    from swing_trading_assistant.strategy.exit_policy import EXECUTABLE_EXIT_POLICIES
+    from swing_trading_assistant.strategy.exit_policy import CHAMPION_ACTIVATABLE_EXIT_POLICIES
 
-    if parameters.exit_policy not in EXECUTABLE_EXIT_POLICIES:
-        # Design-only exit policies (e.g. trailing-dead-money-v1) are replay
-        # research; the Paper exit engine cannot run them yet.
+    if parameters.exit_policy not in CHAMPION_ACTIVATABLE_EXIT_POLICIES:
+        # Design-only exit policies (trailing-dead-money-v1) are replay research;
+        # trailing-dead-money-v2 is executable (W-04) but becomes a Champion exit
+        # only through N-03 terminal qualification and the authority gates.
         raise RuntimeError("Exit policy is research-only and cannot be activated.")
     strategy_version_id = uuid.uuid5(
         ACTIVATION_NAMESPACE, f"strategy-version:{STRATEGY_ID}:{version}"

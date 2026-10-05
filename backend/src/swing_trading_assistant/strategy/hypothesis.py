@@ -29,8 +29,9 @@ MAX_CHANGED_PARAMETERS = 3
 PARAMETER_PROPERTIES: dict[str, Any] = {
     "exit_policy": {
         "type": "string",
-        # trailing-dead-money-v1 (T6) and -v2 (T9 D2, T14) are design-only:
-        # replay research, never activatable until an exit-engine runner exists.
+        # trailing-dead-money-v1 (T6) is design-only replay research. -v2
+        # (T9 D2, T14) is executable since W-04 but runs only in Shadow
+        # programs; it is never Champion-activatable before N-03 qualification.
         "enum": [
             "fixed-10-v1",
             "conditional-hold-v1",
