@@ -750,6 +750,10 @@ FAILURE_SUMMARY_REASONS = frozenset({
     # cancel-then-submit): degraded worker warnings that name the bound.
     "EXIT_REPLACE_REFUSED_1_OF_2", "EXIT_REPLACE_REFUSED_2_OF_2",
     "EXIT_REPLACE_RETRY_WAITING_FOR_NEW_STOP", "EXIT_REPLACE_FALLBACK_CANCEL_THEN_SUBMIT",
+    # PS-096 (W-04): a trailing-dead-money-v2 raise is replace-only; when the
+    # replace is unavailable the prior stop stays and the cycle is blocked.
+    "EXIT_V2_RAISE_REPLACE_UNAVAILABLE_PRIOR_STOP_KEPT",
+    "EXIT_V2_REPLACE_REFUSALS_EXHAUSTED_PRIOR_STOP_KEPT",
 })
 
 

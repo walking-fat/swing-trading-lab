@@ -634,6 +634,7 @@ class PostgresPaperExitObservationSource:
             completed_closes=slow.completed_closes,
             completed_closes_at=slow.completed_closes_at,
             completed_closes_expected_at=slow.completed_closes_expected_at,
+            complete_close_through_at=slow.complete_close_through_at,
             first_reduction_filled_quantity=broker_facts.first_reduction_filled,
             first_reduction_client_order_id=broker_facts.first_reduction_client_id,
             first_reduction_order_terminal=broker_facts.first_reduction_terminal,
@@ -770,6 +771,10 @@ class PostgresPaperExitObservationSource:
             refreshed_at=now,
             expires_at=_slow_facts_expiry(sessions, now),
             expiry_sources=_slow_facts_expiry_sources(sessions, now),
+            complete_close_through_at=(
+                None if highest_close is None
+                else _complete_close_through(sessions, entry_fills, now)
+            ),
         )
         return result
 
@@ -794,6 +799,7 @@ class _SlowFacts:
     completed_closes: tuple[Decimal, ...] = ()
     completed_closes_at: datetime | None = None
     completed_closes_expected_at: datetime | None = None
+    complete_close_through_at: datetime | None = None
 
 
 class PaperExitSlowFactsCache:
@@ -1587,6 +1593,24 @@ def _complete_close_history(
     ordered = sorted(normalized, key=lambda item: item.bar.session)
     closes = tuple(item.bar.close for item in ordered[-6:]) if len(ordered) >= 6 else ()
     return highest, session.close_at, closes, complete[-1].close_at if closes else None
+
+
+def _complete_close_through(
+    sessions: tuple[MarketSession, ...], fills: tuple[EntryFillFact, ...], now: datetime,
+) -> datetime | None:
+    """Latest completed session the highest close covers (W-04 freshness proof).
+
+    `_complete_close_history` normalizes bars against exactly these sessions and
+    fails otherwise, so a returned highest close covers through this close.
+    """
+    if not fills:
+        return None
+    entry_date = fills[0].filled_at.astimezone(_NEW_YORK).date()
+    complete = [
+        s.close_at for s in sessions
+        if s.session_date >= entry_date and s.close_at + timedelta(minutes=20) <= now
+    ]
+    return max(complete) if complete else None
 
 
 def _expected_complete_close(sessions: tuple[MarketSession, ...], now: datetime) -> datetime | None:

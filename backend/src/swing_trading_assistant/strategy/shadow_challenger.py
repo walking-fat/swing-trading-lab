@@ -1122,8 +1122,14 @@ def apply_shadow_observation(
     event_snapshot_current: bool = False,
     mandatory_event_exit_due: bool = False,
     research_entry_plan: PaperTradePlan | None = None,
+    complete_close_through_at: datetime | None = None,
+    complete_close_expected_at: datetime | None = None,
 ) -> ShadowLifecycle:
-    """Apply ordered facts, reusing the exact production entry eligibility machine."""
+    """Apply ordered facts, reusing the exact production entry eligibility machine.
+
+    The two close-coverage times are recorded for trailing-dead-money-v2 plans
+    only (W-04) and feed the production exit machine's freshness check.
+    """
     if research_entry_plan is not None and (
         isinstance(plan, ShadowPlan)
         or research_entry_plan != replace(
@@ -1265,6 +1271,8 @@ def apply_shadow_observation(
         event_snapshot_current=event_snapshot_current,
         mandatory_event_exit_due=mandatory_event_exit_due,
         source_hashes=source_hashes,
+        complete_close_through_at=complete_close_through_at,
+        complete_close_expected_at=complete_close_expected_at,
     )
 
 
@@ -1385,6 +1393,8 @@ def _apply_shadow_exit(
     event_snapshot_current: bool,
     mandatory_event_exit_due: bool,
     source_hashes: tuple[str, ...],
+    complete_close_through_at: datetime | None = None,
+    complete_close_expected_at: datetime | None = None,
 ) -> ShadowLifecycle:
     assert lifecycle.entry_price is not None
     assert lifecycle.entry_at is not None
@@ -1493,7 +1503,13 @@ def _apply_shadow_exit(
         highest_complete_close_at=highest_complete_close_at,
         completed_closes=observation.completed_closes,
         completed_closes_at=observation.completed_closes_at,
-        completed_closes_expected_at=observation.completed_closes_expected_at,
+        # Only v2 plans record a coverage pair (W-04); legacy plans keep theirs.
+        completed_closes_expected_at=(
+            complete_close_expected_at
+            if complete_close_expected_at is not None
+            else observation.completed_closes_expected_at
+        ),
+        complete_close_through_at=complete_close_through_at,
         session_close_at=observation.regular_window_ended_at,
         first_reduction_filled_quantity=first_reduction_filled,
         first_reduction_client_order_id=first_reduction_client,

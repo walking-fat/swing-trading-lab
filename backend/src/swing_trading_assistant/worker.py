@@ -60,6 +60,10 @@ from swing_trading_assistant.paper_account_policy import (
 )
 from swing_trading_assistant.plan_only_state import PLANNER_DEGRADED_REASON_CODES
 from swing_trading_assistant.planning import PaperTradePlan
+from swing_trading_assistant.strategy.exit_policy import (
+    TRAILING_V2_MAX_SESSIONS,
+    TRAILING_V2_POLICY,
+)
 from swing_trading_assistant.workflows.paper_execution import (
     JournaledDispatch,
     PaperExecutionWorkflowResult,
@@ -1985,6 +1989,7 @@ def _degraded_exit_assessment_impl(
     o, snapshot, exit, plan = facts.observation, facts.broker_snapshot, work.exit, work.plan
     last_full = last_full_trade_observation(exit)
     invalid = (None, ("PROTECTED_EXIT_DEGRADATION_INVALID",))
+    trailing_v2 = plan.exit_lifecycle.exit_policy == TRAILING_V2_POLICY
     # Preserve every ordinary observation invariant except the two explicit
     # stale-market flags. Future/invalid trades are rejected separately below.
     if set(_observation_codes(exit, plan, o)) != {"MARKET_SNAPSHOT_STALE", "LAST_TRADE_STALE"}:
@@ -2029,7 +2034,9 @@ def _degraded_exit_assessment_impl(
         or o.entry_fills != exit.frozen_entry_fills
         or o.emergency_exit_required
         or o.mandatory_event_exit_due
-        or _time_exit_due(o)
+        # Legacy plans keep the fixed day-10 check unchanged; a v2 plan's only
+        # time obligation is its own day-60 cap (W-04).
+        or (_time_exit_due(o, plan, exit) if trailing_v2 else _time_exit_due(o))
         or o.protective_triggered_or_filled
         or not o.regular_session_open
         or o.confirmed_stop != plan.initial_stop
@@ -2119,6 +2126,11 @@ def _degraded_exit_assessment_impl(
 
     local = o.observed_at.astimezone(ZoneInfo("America/New_York"))
     time_boundary = local.replace(hour=15, minute=45, second=0, microsecond=0)
+    cutoff_day = 10
+    if trailing_v2:
+        # v2's hard exit is day 60, 15:45 ET or 15 minutes before an early close.
+        cutoff_day = TRAILING_V2_MAX_SESSIONS
+        time_boundary = min(time_boundary, facts.session_close_at - timedelta(minutes=15))
     deadline = min(
         facts.quote_at + MAX_EXIT_FACT_AGE,
         facts.facts_started_at + MAX_EXIT_FACT_AGE,
@@ -2126,7 +2138,7 @@ def _degraded_exit_assessment_impl(
         last_full + timedelta(seconds=60),
         facts.events_valid_until,
         facts.session_close_at,
-        time_boundary if o.holding_day == 10 else facts.session_close_at,
+        time_boundary if o.holding_day == cutoff_day else facts.session_close_at,
     )
     if deadline <= o.observed_at:
         diagnostics.event("DEGRADATION_EXPIRED")

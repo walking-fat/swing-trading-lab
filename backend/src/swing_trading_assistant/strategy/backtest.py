@@ -36,9 +36,9 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
     round_up_cent,
 )
 from swing_trading_assistant.strategy.exit_policy import (
+    CHAMPION_ACTIVATABLE_EXIT_POLICIES,
     DEAD_MONEY_CHECK_DAY,
     DEAD_MONEY_SMA_SESSIONS,
-    EXECUTABLE_EXIT_POLICIES,
     TRAILING_POLICIES,
     chandelier_atr_multiple,
     chandelier_stop,
@@ -355,11 +355,14 @@ def evaluate_challenger(
     }:
         incomplete.append("CONDITIONAL_EXIT_RESEARCH_ONLY_INTRADAY_EVENT_VALIDATION_REQUIRED")
     if any(
-        policy not in EXECUTABLE_EXIT_POLICIES
+        policy not in CHAMPION_ACTIVATABLE_EXIT_POLICIES
         for policy in (base_parameters.exit_policy, challenger_parameters.exit_policy)
     ):
-        # Design-only policy: replay evidence is recorded, but the Paper exit
-        # engine cannot run it, so it is neither promotable nor Shadow-nominable.
+        # Design-only (v1) or not yet Champion-qualified (v2, W-04): replay
+        # evidence is recorded, but the trial is neither promotable nor
+        # Shadow-nominable through this loop. The reason code is kept unchanged
+        # so stored trial evidence reproduces; v2 reaches Shadow only through a
+        # registered generation program (W-05) and the Champion only through N-03.
         incomplete.append("EXIT_POLICY_DESIGN_ONLY_EXECUTION_NOT_IMPLEMENTED")
     rejected: list[str] = []
     if challenger.all_periods.trades < MINIMUM_TOTAL_TRADES:
@@ -766,8 +769,13 @@ def _simulate_trade(
     initial_stop: Decimal,
     atr14: Decimal,
     exit_policy: str = "fixed-10-v1",
+    stop_path: list[tuple[date, Decimal]] | None = None,
 ) -> ReplayTrade | None:
     """Replay the production lifecycle from complete daily bars.
+
+    ``stop_path`` (optional, trailing policies only) receives the stop in force
+    for each held session; it is an observation hook for the W-04 parity test
+    and never changes the result.
 
     Daily OHLC evidence cannot establish intraday ordering or observe the 09:45
     activation boundary. The session open/range is only a deterministic proxy,
@@ -842,6 +850,8 @@ def _simulate_trade(
             exit_reason = "DEAD_MONEY_EXIT"
             mark_to_market_pnl.append((bar.session, realized_pnl))
             break
+        if trailing and stop_path is not None:
+            stop_path.append((bar.session, active_stop))
         if bar.low <= active_stop:
             raw_exit = min(bar.open, active_stop)
             exit_price = _price(raw_exit * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
