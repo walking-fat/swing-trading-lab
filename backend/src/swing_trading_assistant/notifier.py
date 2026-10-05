@@ -679,7 +679,11 @@ class PostgresNotificationRepository:
                 return 0
 
             def run(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
-                return [dict(row) for row in session.execute(text(sql), dict(params)).mappings()]
+                # Savepoint per read: a read the scorecard degrades on (the W-01g
+                # ledger block) must not abort the transaction that stores the mail.
+                with session.begin_nested():
+                    return [dict(row)
+                            for row in session.execute(text(sql), dict(params)).mappings()]
 
             facts = collect_scorecard_facts(run, month_end=slot.as_of, generated_at=now)
             subject, body = render_scorecard_email(facts, month=slot.month)

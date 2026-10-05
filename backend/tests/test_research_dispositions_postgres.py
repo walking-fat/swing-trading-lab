@@ -13,6 +13,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -400,9 +401,54 @@ def test_activation_mail_counts_registered_experiments_since_last_promotion(
         body = connection.execute(text(
             "SELECT body FROM notification_outbox WHERE source_type='PAPER_STRATEGY_ACTIVATION'"
         )).scalar_one()
-        # 1 trial + 2 registered experiments.
-        assert "variants tried since last promotion: 3 (Bonferroni 0.05/3 = 0.0167)" in body
+        # This transaction has no earlier promotion, so the window is open-ended
+        # and also holds trials other integration tests committed to the shared
+        # database (e.g. test_postgres_runtime_integration). Count the trials in
+        # that same window; this test's own trial is one of them.
+        trials = connection.execute(text(
+            "SELECT count(*) FROM strategy_trials WHERE created_at <= :at "
+            "AND created_at > COALESCE((SELECT max(occurred_at) "
+            "FROM paper_strategy_activation_events WHERE action IN "
+            "('PROMOTED', 'EXPERIMENTAL') AND occurred_at < :at), '-infinity'::timestamptz)"),
+            {"at": promoted_at}).scalar_one()
+        assert trials >= 1
+        # The trials plus exactly the 2 registered weekly/manual experiments
+        # (the HYPOTHESIS and DEFERRED rows add nothing).
+        tried = trials + 2
+        assert (f"variants tried since last promotion: {tried} "
+                f"(Bonferroni 0.05/{tried} = {Decimal('0.05') / tried:.4f})") in body
     finally:
         outer.rollback()
         connection.close()
         engine.dispose()
+
+
+def test_scorecard_mail_is_stored_after_a_failed_read_it_degrades_on(
+    rolled_back, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ledger block degrades to None on a read error; that failed read must
+    not abort the transaction that stores the scorecard mail."""
+    from swing_trading_assistant import notifier as notifier_module
+    from swing_trading_assistant.notifier import PostgresNotificationRepository
+    from swing_trading_assistant.scorecard import ScorecardFacts, slot_for_send_month
+
+    connection, factory = rolled_back
+    slot = slot_for_send_month(2052, 3)
+    attempted: list[bool] = []
+
+    def collect(run: Any, *, month_end: datetime, generated_at: datetime) -> ScorecardFacts:
+        with pytest.raises(DBAPIError):
+            run("SELECT * FROM w01g_no_such_ledger", {})
+        attempted.append(True)
+        assert run("SELECT 1 AS one", {}) == [{"one": 1}]
+        return ScorecardFacts(month_end, (), flags=("NO_SESSIONS",))
+
+    monkeypatch.setattr(notifier_module, "collect_scorecard_facts", collect)
+    notifications = PostgresNotificationRepository(factory)
+    assert notifications.enqueue_monthly_scorecard(
+        recipient_hash="0" * 64, not_before=slot.scheduled_at - timedelta(days=1),
+        now=slot.scheduled_at) == 1
+    assert attempted == [True]
+    assert connection.execute(text(
+        "SELECT count(*) FROM notification_outbox WHERE dedupe_key = :key"),
+        {"key": slot.dedupe_key}).scalar_one() == 1
