@@ -83,6 +83,10 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from swing_trading_assistant.owner_advice import is_trading_day
+from swing_trading_assistant.persistence.research_dispositions import (
+    ResearchDispositionSummary,
+    collect_disposition_summary,
+)
 
 LOS_ANGELES = ZoneInfo("America/Los_Angeles")
 PAPER_START = date(2026, 9, 10)
@@ -595,6 +599,8 @@ class ScorecardFacts:
     flags: tuple[str, ...] = ()
     running_costs: str = "EXCLUDED (owner decision 2026-09-28)"
     extra: Mapping[str, Any] = field(default_factory=dict)
+    # W-01g data block (not mailed); None = ledger not readable.
+    research_dispositions: ResearchDispositionSummary | None = None
 
     @property
     def data_gaps(self) -> tuple[SeriesGap, ...]:
@@ -762,6 +768,7 @@ def collect_scorecard_facts(
         extra={"generated_at": generated_at.astimezone(UTC).isoformat(),
                "exit_comparison": exit_line,
                "closed_trades": trade_summary},
+        research_dispositions=_research_dispositions(run, as_of, last),
     )
 
 
@@ -794,6 +801,23 @@ def _exit_comparison(run: QueryRunner, as_of: datetime) -> tuple[str, dict[str, 
         "conditional_average_r": _decimal_text(averages.get(CONDITIONAL_EXIT_POLICY)),
     }
     return comparison.summary_line(), summary
+
+
+def _research_dispositions(
+    run: QueryRunner, as_of: datetime, last: date,
+) -> ResearchDispositionSummary | None:
+    """W-01g: dispositions recorded in the reported month (UTC calendar month of
+    the last session) and proposals past the 7-day due window at ``as_of``.
+    Data only, never mailed; degrades to None, never fails the scorecard."""
+    start = datetime(last.year, last.month, 1, tzinfo=UTC)
+    end = datetime(last.year + last.month // 12, last.month % 12 + 1, 1, tzinfo=UTC)
+    try:
+        return collect_disposition_summary(
+            run, as_of=as_of, month_start=start, month_end=end,
+            month=f"{last.year}-{last.month:02d}",
+        )
+    except Exception:  # read-only research evidence: degrade, never fail the email
+        return None
 
 
 def _decimal_text(value: Decimal | None) -> str | None:

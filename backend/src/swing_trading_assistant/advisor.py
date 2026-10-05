@@ -50,6 +50,13 @@ from swing_trading_assistant.paper_universe_coverage import (
     operational_release_usable,
     release_coverage_facts,
 )
+from swing_trading_assistant.persistence.research_dispositions import (
+    ADVISOR_REVIEWER,
+    MODEL_REVIEW_PENDING_REASON,
+    ResearchDisposition,
+    append_disposition,
+    weekly_experiment_proposal_id,
+)
 from swing_trading_assistant.recommendations import (
     RECOMMENDATION_RANKING_RULE,
     RECOMMENDATION_SCHEMA_VERSION,
@@ -1203,6 +1210,13 @@ class PostgresAdvisorRepository:
                     "created_at": created_at.astimezone(UTC),
                 },
             ).scalar_one_or_none()
+            if created_id is not None:
+                record = weekly_experiment_disposition(
+                    report, report_id=report_id, source=source,
+                    created_at=created_at.astimezone(UTC),
+                )
+                if record is not None:
+                    append_disposition(session, record)
         return created_id is not None
 
     def latest(self) -> dict[str, Any] | None:
@@ -1224,6 +1238,31 @@ class PostgresAdvisorRepository:
                 .one_or_none()
             )
         return None if row is None else _json_safe_mapping(dict(row))
+
+
+def weekly_experiment_disposition(
+    report: AdvisorReport, *, report_id: uuid.UUID, source: AdvisorInput, created_at: datetime,
+) -> ResearchDisposition | None:
+    """W-01g: a stored weekly critique's ``next_experiment`` is a proposal; it is
+    DEFERRED (awaiting model review) in the report's own transaction. The same
+    experiment re-proposed later keeps its first row (same idempotency key)."""
+    critique = report.weekly_critique
+    experiment = None if not isinstance(critique, Mapping) else critique.get("next_experiment")
+    if not isinstance(experiment, Mapping):
+        return None
+    proposal_id = weekly_experiment_proposal_id(experiment)
+    return ResearchDisposition(
+        proposal_id=proposal_id,
+        proposal_source="WEEKLY_CRITIQUE",
+        proposed_at=created_at,
+        disposition="DEFERRED",
+        reason=MODEL_REVIEW_PENDING_REASON,
+        reviewer=ADVISOR_REVIEWER,
+        recorded_at=created_at,
+        idempotency_key=f"research-disposition:weekly-critique:{proposal_id}:DEFERRED",
+        data_hash=source.source_set_hash,
+        evidence_ref=f"advisor_reports:{report_id}",
+    )
 
 
 def run_advisor_cycle(

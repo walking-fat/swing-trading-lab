@@ -25,6 +25,12 @@ from swing_trading_assistant.paper_universe_coverage import (
     SUPPORTED_UNIVERSE_POLICIES,
     research_release_complete,
 )
+from swing_trading_assistant.persistence.research_dispositions import (
+    GOVERNOR_REVIEWER,
+    ResearchDisposition,
+    append_disposition,
+    trial_disposition,
+)
 from swing_trading_assistant.strategy.backtest import (
     EVALUATOR_VERSION as REPLAY_EVALUATOR_VERSION,
 )
@@ -717,7 +723,48 @@ class PostgresTrialRepository:
                     "idempotency_key": idempotency_key,
                 },
             )
+            _append_trial_disposition(
+                session, source=source, trial=trial, trial_id=trial_id,
+                record_hash=record_hash, occurred_at=occurred_at,
+            )
         return True
+
+
+def _append_trial_disposition(
+    session: Session,
+    *,
+    source: TrialInput,
+    trial: ChallengerTrial,
+    trial_id: uuid.UUID,
+    record_hash: str,
+    occurred_at: datetime,
+) -> None:
+    """W-01g: a terminal trial verdict is the hypothesis's disposition, in the
+    same transaction as the verdict row (REJECTED with reason codes, or
+    DEFERRED awaiting Shadow evidence when it qualifies for nomination)."""
+    proposed_at: datetime = session.execute(
+        text("SELECT created_at FROM strategy_hypotheses WHERE id = :id"),
+        {"id": source.hypothesis_id},
+    ).scalar_one()
+    disposition, reason = trial_disposition(
+        status=trial.status, promotable=trial.promotable, reason_codes=trial.reason_codes,
+    )
+    append_disposition(
+        session,
+        ResearchDisposition(
+            proposal_id=str(source.hypothesis_id),
+            proposal_source="HYPOTHESIS",
+            proposed_at=min(proposed_at, occurred_at),
+            disposition=disposition,
+            reason=reason,
+            reviewer=GOVERNOR_REVIEWER,
+            recorded_at=occurred_at,
+            idempotency_key=f"research-disposition:strategy-trial:{record_hash}",
+            strategy_hash=source.challenger_parameters.parameter_hash,
+            data_hash=source.source_set_hash,
+            evidence_ref=f"strategy_trials:{trial_id}",
+        ),
+    )
 
 
 def run_trial_cycle(

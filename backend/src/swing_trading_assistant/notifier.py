@@ -450,6 +450,24 @@ class PostgresNotificationRepository:
                                 WHERE previous.action IN ('PROMOTED', 'EXPERIMENTAL')
                                   AND previous.occurred_at < activation.occurred_at),
                                 '-infinity'::timestamptz)
+                           ) + (
+                            -- W-01g: experiments REGISTERED in the disposition
+                            -- ledger outside the hypothesis/trial path (weekly
+                            -- critique, manual). Hypotheses are already counted
+                            -- by their trials; an empty ledger adds 0, i.e.
+                            -- the trial count alone (the previous figure).
+                            SELECT count(DISTINCT (registered.proposal_source,
+                                                   registered.proposal_id))
+                            FROM research_dispositions registered
+                            WHERE registered.disposition = 'REGISTERED'
+                              AND registered.proposal_source <> 'HYPOTHESIS'
+                              AND registered.recorded_at <= activation.occurred_at
+                              AND registered.recorded_at > COALESCE((
+                                SELECT max(previous.occurred_at)
+                                FROM paper_strategy_activation_events previous
+                                WHERE previous.action IN ('PROMOTED', 'EXPERIMENTAL')
+                                  AND previous.occurred_at < activation.occurred_at),
+                                '-infinity'::timestamptz)
                            ) AS variants_tried_since_last_promotion
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
