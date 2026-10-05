@@ -1,11 +1,13 @@
 """Offline tests for tools/release. No network: ssh is monkeypatched; git runs in a temp repo."""
 from __future__ import annotations
 
+import io
 import json
 import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime
 from pathlib import Path
 from unittest import mock
 
@@ -223,6 +225,255 @@ class AcceptWindowTests(unittest.TestCase):
         found = accept_window.find_keys({"a": {"reconciliation_ok": True, "x": 1},
                                          "unprotected_positions": []})
         self.assertEqual(found, {"a.reconciliation_ok": True, "unprotected_positions": []})
+
+
+LEGACY_WINDOW_OUTPUT = (
+    '{\n  "accepted": true,\n  "reasons": [],\n  "samples": 5,\n  "max_gap_seconds": 60.0,\n'
+    '  "unhealthy": [],\n  "last_status": "healthy",\n  "last_warnings": [],\n'
+    '  "protection_reconciliation": {\n    "health.protection_status": "all_protected"\n  }\n}\n'
+)
+
+
+def at(text: str) -> float:
+    return datetime.fromisoformat(text.replace("Z", "+00:00")).timestamp()
+
+
+# Alpaca /v2/calendar rows, frozen: 2026-10-05/06 are ordinary Monday/Tuesday sessions;
+# 2026-11-26 (Thanksgiving) is absent and 2026-11-27 closes early at 13:00.
+CALENDAR = [
+    {"date": "2026-10-02", "open": "09:30", "close": "16:00"},
+    {"date": "2026-10-05", "open": "09:30", "close": "16:00"},
+    {"date": "2026-10-06", "open": "09:30", "close": "16:00"},
+    {"date": "2026-11-25", "open": "09:30", "close": "16:00"},
+    {"date": "2026-11-27", "open": "09:30", "close": "13:00"},
+    {"date": "2026-11-30", "open": "09:30", "close": "16:00"},
+]
+
+
+def session_health(status="healthy", **extra):
+    fields = {"protection_status": "all_protected", "session_open": True,
+              "worker_cycle_failed_recent": 0, "worker_cycle_failed_consecutive": 0, **extra}
+    payload = health(status, **fields)
+    payload["open_incidents"] = []
+    return payload
+
+
+def worker_page():
+    payload = session_health("unhealthy", worker_cycle_failed_recent=4,
+                             worker_cycle_failed_consecutive=4,
+                             conditions=[{"key": "worker_cycle_failed", "severity": "critical"}])
+    payload["open_incidents"] = ["worker_cycle_failed"]
+    payload["notification_action"] = "P1_EMAIL_SENT"
+    return payload
+
+
+class NextSessionTests(unittest.TestCase):
+    """Fixtures only: fake journal, fake clock, frozen calendar; the host is never touched."""
+
+    DEPLOY = at("2026-10-03T20:00:00Z")           # Saturday evening UTC
+    OPEN = at("2026-10-05T13:30:00Z")             # Monday 09:30 ET
+    CLOSE = at("2026-10-05T20:00:00Z")            # Monday 16:00 ET
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.calendar = self.write_calendar(CALENDAR)
+        # The wall clock must never be consulted in next-session mode.
+        patcher = mock.patch.object(accept_window.time, "time",
+                                    side_effect=AssertionError("wall clock used"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write_calendar(self, rows, name="sessions.json"):
+        path = Path(self.tmp.name) / name
+        path.write_text(json.dumps(rows))
+        return path
+
+    def journal(self, entries, start):
+        """fetch(since) that only returns samples already written at the fake clock time."""
+        clock = {"t": start}
+        calls = []
+
+        def fetch(since):
+            calls.append(since)
+            return [(t, p) for t, p in entries if since <= t <= clock["t"]]
+
+        def sleep(seconds):
+            clock["t"] += seconds
+        return (lambda: clock["t"]), sleep, fetch, calls
+
+    def scenario(self, session_until=None, failure_at=None, deploy=None, open_at=None,
+                 close_at=None):
+        deploy = self.DEPLOY if deploy is None else deploy
+        open_at = self.OPEN if open_at is None else open_at
+        close_at = self.CLOSE if close_at is None else close_at
+        entries = [(deploy + 60 * (i + 1), health("healthy", protection_status="all_protected"))
+                   for i in range(5)]
+        t = open_at + 60
+        while t <= (close_at if session_until is None else session_until):
+            entries.append((t, worker_page() if failure_at is not None and t == failure_at
+                            else session_health()))
+            t += 60
+        return entries
+
+    def run_mode(self, entries, deploy=None, calendar=None, sleep_hook=None):
+        deploy = self.DEPLOY if deploy is None else deploy
+        clock, sleep, fetch, calls = self.journal(entries, deploy)
+        if sleep_hook is not None:
+            inner = sleep
+
+            def sleep(seconds):  # noqa: F811
+                inner(seconds)
+                sleep_hook(clock())
+        result = accept_window.run_next_session(
+            5, 60, 150, calendar or self.calendar, deployed_at=deploy,
+            clock=clock, sleep=sleep, fetch=fetch, log=mock.Mock())
+        return result, clock, calls
+
+    def test_healthy_window_then_worker_failure_in_session_fails(self):
+        failure_at = self.OPEN + 40 * 60
+        result, clock, _ = self.run_mode(self.scenario(failure_at=failure_at))
+        self.assertEqual(result["outcome"], "FAILED")
+        self.assertFalse(result["accepted"])
+        self.assertTrue(result["window"]["accepted"], result["window"])
+        self.assertIn("worker_cycle_failed page at 2026-10-05T14:10:00Z", result["reasons"])
+        self.assertIn("critical sample at 2026-10-05T14:10:00Z (unhealthy)", result["reasons"])
+        self.assertEqual(result["session"]["worker_cycle_failed_pages"], ["2026-10-05T14:10:00Z"])
+        self.assertLess(clock(), failure_at + 120)  # stopped sampling right after the page
+        self.assertEqual(result["protection_reconciliation"],
+                         {"health.protection_status": "all_protected"})
+        # The same fixture without the failure is the accepted baseline.
+        result, clock, _ = self.run_mode(self.scenario())
+        self.assertEqual(result["outcome"], "ACCEPTED")
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["reasons"], [])
+        self.assertEqual(result["calendar"]["sessions"], ["2026-10-05"])
+        self.assertEqual(result["session"]["coverage"][0]["samples"], 390)
+        self.assertTrue(result["session"]["coverage"][0]["complete"])
+        self.assertEqual(result["last_status"], "healthy")
+
+    def test_partial_session_coverage_is_pending(self):
+        result, _, _ = self.run_mode(self.scenario(session_until=self.OPEN + 2 * 3600))
+        self.assertEqual(result["outcome"], "PENDING")
+        self.assertFalse(result["accepted"])
+        self.assertTrue(result["window"]["accepted"])
+        self.assertEqual(len(result["reasons"]), 1)
+        self.assertRegex(result["reasons"][0], r"^sample gap \d+s > 150s in session 2026-10-05$")
+        self.assertFalse(result["session"]["coverage"][0]["complete"])
+
+    def test_interrupted_sampling_is_pending(self):
+        def interrupt(now):
+            if now > self.OPEN + 3600:
+                raise KeyboardInterrupt
+        result, _, _ = self.run_mode(self.scenario(), sleep_hook=interrupt)
+        self.assertEqual(result["outcome"], "PENDING")
+        self.assertIn("sampling stopped early", result["reasons"])
+        self.assertIn("session 2026-10-05 not observed to its close", result["reasons"])
+        self.assertTrue(result["session"]["stopped_early"])
+
+    def test_unknown_calendar_is_pending_without_sampling(self):
+        stale = self.write_calendar(CALENDAR[:1], "stale.json")
+        result, _, calls = self.run_mode(self.scenario(), calendar=stale)
+        self.assertEqual(result["outcome"], "PENDING")
+        self.assertEqual(calls, [])
+        self.assertRegex(result["reasons"][0], r"^calendar unknown: calendar has no full session")
+        self.assertIsNone(result["window"])
+        broken = self.write_calendar([{"date": "2026-10-05", "open": "09:30"}], "broken.json")
+        result, _, _ = self.run_mode(self.scenario(), calendar=broken)
+        self.assertRegex(result["reasons"][0], r"^calendar unknown: invalid calendar row")
+        result, _, _ = self.run_mode(self.scenario(), calendar=Path(self.tmp.name) / "missing.json")
+        self.assertEqual(result["outcome"], "PENDING")
+
+    def test_session_open_never_reported_is_pending(self):
+        entries = [(t, health(p["health"]["status"], protection_status="all_protected"))
+                   for t, p in self.scenario()]
+        result, _, _ = self.run_mode(entries)
+        self.assertEqual(result["outcome"], "PENDING")
+        self.assertEqual(result["reasons"], ["no sample reported session_open=true"])
+
+    def test_failed_window_fails_before_the_session(self):
+        entries = self.scenario()
+        entries[2] = (entries[2][0], health("degraded"))
+        result, clock, _ = self.run_mode(entries)
+        self.assertEqual(result["outcome"], "FAILED")
+        self.assertEqual(result["reasons"][0], "window: unhealthy sample")  # fast fail, as today
+        self.assertIsNone(result["session"])
+        self.assertLess(clock(), self.DEPLOY + 600)
+
+    def test_holiday_and_early_close_come_from_the_calendar(self):
+        deploy = at("2026-11-25T22:00:00Z")      # Wednesday after the close
+        open_at = at("2026-11-27T14:30:00Z")     # Friday 09:30 ET; Thursday is absent
+        close_at = at("2026-11-27T18:00:00Z")    # 13:00 ET early close
+        result, clock, _ = self.run_mode(self.scenario(deploy=deploy, open_at=open_at,
+                                                       close_at=close_at), deploy=deploy)
+        self.assertEqual(result["outcome"], "ACCEPTED", result["reasons"])
+        self.assertEqual(result["calendar"]["sessions"], ["2026-11-27"])
+        coverage = result["session"]["coverage"]
+        self.assertEqual([c["session"] for c in coverage], ["2026-11-27"])
+        self.assertEqual((coverage[0]["open_local"], coverage[0]["close_local"]), ("09:30", "13:00"))
+        self.assertEqual(coverage[0]["samples"], 210)
+        self.assertLessEqual(clock(), close_at + 60)  # stopped at the early close
+
+    def test_in_session_deploy_requires_remainder_plus_next_full_session(self):
+        sessions = accept_window.load_sessions(self.calendar)
+        intervals = accept_window.coverage_intervals(sessions, at("2026-10-05T18:00:00Z"))
+        self.assertEqual([(i["session"], i["partial"]) for i in intervals],
+                         [("2026-10-05", True), ("2026-10-06", False)])
+        self.assertEqual(intervals[0]["from"], at("2026-10-05T18:00:00Z"))
+        self.assertEqual(intervals[0]["to"], at("2026-10-05T20:00:00Z"))
+        self.assertEqual(intervals[1]["from"], at("2026-10-06T13:30:00Z"))
+        before_open = accept_window.coverage_intervals(sessions, at("2026-10-05T12:00:00Z"))
+        self.assertEqual([i["session"] for i in before_open], ["2026-10-05"])
+        with self.assertRaises(ValueError):
+            accept_window.coverage_intervals(sessions[:2], at("2026-10-05T18:00:00Z"))
+
+    def test_page_detected_from_open_incidents_alone(self):
+        payload = session_health()
+        payload["open_incidents"] = ["worker_cycle_failed"]
+        self.assertTrue(accept_window.worker_cycle_failed_page(payload))
+        self.assertFalse(accept_window.worker_cycle_failed_page(session_health()))
+        self.assertFalse(accept_window.sample_fails(session_health("degraded")))
+
+    def test_main_exit_codes(self):
+        orig = accept_window.run_next_session
+
+        def main_with(entries, deploy=None):
+            deploy = self.DEPLOY if deploy is None else deploy
+            clock, sleep, fetch, _ = self.journal(entries, deploy)
+            with mock.patch.object(accept_window, "run_next_session",
+                                   lambda *a, **k: orig(*a, clock=clock, sleep=sleep, fetch=fetch,
+                                                        log=mock.Mock(), **k)), \
+                    mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                code = accept_window.main(["--minutes", "5", "--next-session", "--sessions-json",
+                                           str(self.calendar), "--deployed-at",
+                                           "2026-10-03T20:00:00Z"])
+            return code, json.loads(out.getvalue())
+        code, result = main_with(self.scenario())
+        self.assertEqual((code, result["outcome"]), (0, "ACCEPTED"))
+        code, result = main_with(self.scenario(failure_at=self.OPEN + 40 * 60))
+        self.assertEqual((code, result["outcome"]), (1, "FAILED"))
+        code, result = main_with(self.scenario(session_until=self.OPEN + 3600))
+        self.assertEqual((code, result["outcome"]), (2, "PENDING"))
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr", new_callable=io.StringIO):
+            accept_window.main(["--next-session"])
+        self.assertEqual(accept_window.parse_when("2026-10-03T20:00:00Z"), self.DEPLOY)
+        self.assertEqual(accept_window.parse_when(str(int(self.DEPLOY))), self.DEPLOY)
+
+    def test_legacy_window_output_is_unchanged(self):
+        entries = [json.dumps({"__REALTIME_TIMESTAMP": str(int((1000.0 + 60 * (i + 1)) * 1e6)),
+                               "MESSAGE": json.dumps(health("healthy", protection_status="all_protected"))})
+                   for i in range(5)]
+        orig_ssh, orig_run = _common.ssh, accept_window.run
+        self.addCleanup(setattr, _common, "ssh", orig_ssh)
+        self.addCleanup(setattr, accept_window, "run", orig_run)
+        _common.ssh = lambda cmd, timeout=60: "\n".join(entries)
+        clock = {"t": 1000.0}
+        accept_window.run = lambda m, i, g: orig_run(
+            m, i, g, clock=lambda: clock["t"], sleep=lambda s: clock.__setitem__("t", clock["t"] + s))
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+            code = accept_window.main(["--minutes", "5"])
+        self.assertEqual(code, 0)
+        self.assertEqual(out.getvalue(), LEGACY_WINDOW_OUTPUT)
 
 
 class GitRepoCase(unittest.TestCase):
