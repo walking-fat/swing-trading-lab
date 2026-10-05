@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from typing import Any
 
 from sqlalchemy import text
@@ -26,6 +26,20 @@ from swing_trading_assistant.strategy.shadow_generation import (
     early_stop_index,
     validate_early_stop,
 )
+from swing_trading_assistant.strategy.shadow_generation_manifest import (
+    ADMISSION_ALREADY_OPEN,
+    ADMISSION_AUTHORITY_UNAVAILABLE,
+    ADMISSION_CALENDAR_MISMATCH,
+    ADMISSION_IDENTITY_CONFLICT,
+    ADMISSION_LEGACY_PROGRAM_OPEN,
+    ADMISSION_NOT_PROSPECTIVE,
+    ActiveAuthority,
+    GenerationAdmissionRefused,
+    GenerationManifest,
+    GenerationRegistration,
+    build_generation_manifest,
+    verify_generation_members,
+)
 
 OPEN_GENERATIONS_SQL = """
 SELECT manifest.generation_id
@@ -38,6 +52,12 @@ WHERE manifest.strategy_id = :strategy_id
   )
 ORDER BY manifest.frozen_at, manifest.generation_id
 """
+
+
+def _aware(value: datetime) -> datetime:
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Generation times must be timezone-aware.")
+    return value.astimezone(UTC)
 
 
 def lock_strategy_generations(session: Session, *, strategy_id: str) -> None:
@@ -55,43 +75,53 @@ def open_generation_ids(session: Session, *, strategy_id: str) -> tuple[uuid.UUI
 
 
 def load_open_generation_programs(session: Session) -> tuple[FrozenShadowProgram, ...]:
-    """Programs of every open generation, B0 first, then V1, V2, V3."""
-    from swing_trading_assistant.strategy.shadow_repository import _program_from_row
-
-    rows = session.execute(
-        text(
-            """
-            SELECT program.*
-            FROM paper_shadow_challenger_programs program
-            JOIN paper_shadow_generation_manifests manifest
-              ON manifest.generation_id = program.generation_id
-            WHERE program.lifecycle_version = 'shadow-generation-v2'
-              AND program.state = 'FROZEN'
-              AND NOT EXISTS (
-                SELECT 1 FROM paper_shadow_generation_reads closing
-                WHERE closing.generation_id = manifest.generation_id
-                  AND closing.read_kind IN ('TERMINAL', 'EARLY_STOP')
-              )
-            ORDER BY manifest.frozen_at, manifest.generation_id, program.cohort_label
-            """
-        )
-    ).mappings()
-    return tuple(_program_from_row(dict(row)) for row in rows)
+    """Verified members of every open generation, B0 first, then V1, V2, V3."""
+    generation_ids: tuple[uuid.UUID, ...] = tuple(
+        session.execute(
+            text(
+                """
+                SELECT manifest.generation_id
+                FROM paper_shadow_generation_manifests manifest
+                WHERE NOT EXISTS (
+                  SELECT 1 FROM paper_shadow_generation_reads closing
+                  WHERE closing.generation_id = manifest.generation_id
+                    AND closing.read_kind IN ('TERMINAL', 'EARLY_STOP')
+                )
+                ORDER BY manifest.frozen_at, manifest.generation_id
+                """
+            )
+        ).scalars()
+    )
+    return tuple(
+        program
+        for generation_id in generation_ids
+        for program in load_generation_programs(session, generation_id=generation_id)
+    )
 
 
 def load_generation_programs(
     session: Session, *, generation_id: uuid.UUID
 ) -> tuple[FrozenShadowProgram, ...]:
+    """The four members, verified against the manifest (identity fails closed)."""
     from swing_trading_assistant.strategy.shadow_repository import _program_from_row
 
-    rows = session.execute(
-        text(
-            "SELECT * FROM paper_shadow_challenger_programs "
-            "WHERE generation_id = :generation_id ORDER BY cohort_label"
-        ),
-        {"generation_id": generation_id},
-    ).mappings()
-    return tuple(_program_from_row(dict(row)) for row in rows)
+    rows = tuple(
+        dict(row)
+        for row in session.execute(
+            text(
+                "SELECT * FROM paper_shadow_challenger_programs "
+                "WHERE generation_id = :generation_id ORDER BY cohort_label"
+            ),
+            {"generation_id": generation_id},
+        ).mappings()
+    )
+    programs = tuple(_program_from_row(row) for row in rows)
+    verify_generation_members(
+        manifest_row=load_generation_manifest_row(session, generation_id=generation_id),
+        programs=programs,
+        stored_program_hashes={row["id"]: str(row["program_hash"]) for row in rows},
+    )
+    return programs
 
 
 def load_generation_manifest_row(
@@ -274,3 +304,257 @@ def stop_generation(
         report={"status": "INCOMPLETE", "reason_codes": list(codes), "promotable": False},
         created_at=now,
     )
+
+
+# --- registration and admission (N-02) --------------------------------------
+
+LEGACY_OPEN_PROGRAMS_SQL = """
+SELECT candidate.id
+FROM paper_shadow_challenger_programs candidate
+WHERE candidate.state = 'FROZEN'
+  AND candidate.lifecycle_version = 'prospective-shadow-v1'
+  AND candidate.strategy_id = :strategy_id
+  AND NOT EXISTS (
+    SELECT 1 FROM paper_shadow_challenger_promotions promotion
+    WHERE promotion.program_id = candidate.id
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM paper_shadow_challenger_assessments terminal
+    WHERE terminal.program_id = candidate.id AND terminal.status = 'REJECTED'
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM paper_shadow_challenger_plans plan
+    JOIN LATERAL (
+      SELECT event.state FROM paper_shadow_challenger_lifecycle_events event
+      WHERE event.shadow_plan_id = plan.id ORDER BY event.sequence DESC LIMIT 1
+    ) latest ON true
+    WHERE plan.program_id = candidate.id AND latest.state = 'INCOMPLETE'
+  )
+"""
+
+
+def read_active_authority(session: Session) -> ActiveAuthority | None:
+    """The latest Paper activation (the actual incumbent), if it holds authority."""
+    row = (
+        session.execute(
+            text(
+                """
+                SELECT strategy.strategy_id, strategy.version, strategy.parameter_hash,
+                       activation.action, activation.paper_authority,
+                       activation.live_authority
+                FROM paper_strategy_activation_events activation
+                JOIN strategy_versions strategy ON strategy.id = activation.strategy_version_id
+                ORDER BY activation.occurred_at DESC, activation.id DESC
+                LIMIT 1
+                """
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if (
+        row is None
+        or row["paper_authority"] is not True
+        or row["live_authority"] is not False
+        or row["action"] == "FROZEN"
+    ):
+        return None
+    return ActiveAuthority(
+        strategy_id=str(row["strategy_id"]),
+        strategy_version=str(row["version"]),
+        parameter_hash=str(row["parameter_hash"]),
+    )
+
+
+def _calendar_reasons(
+    session: Session, *, calendar: GenerationCalendar, frozen_at: datetime
+) -> tuple[str, ...]:
+    """The frozen calendar must agree with every stored provider session it covers.
+
+    The start session must be the first stored session after the freeze, every
+    stored session up to the terminal date must be in the calendar with the same
+    open and close, and no frozen date may be missing among stored dates.
+    """
+    rows = tuple(
+        session.execute(
+            text(
+                """
+                SELECT session_date, open_at, close_at FROM market_sessions
+                WHERE open_at > :frozen_at AND session_date <= :terminal
+                ORDER BY session_date
+                """
+            ),
+            {"frozen_at": frozen_at, "terminal": calendar.terminal_session},
+        ).mappings()
+    )
+    if not rows or rows[0]["session_date"] != calendar.start_session:
+        return (ADMISSION_CALENDAR_MISMATCH,)
+    frozen = {item.session_date: item for item in calendar.sessions}
+    for row in rows:
+        item = frozen.get(row["session_date"])
+        if item is None or item.open_at != row["open_at"] or item.close_at != row["close_at"]:
+            return (ADMISSION_CALENDAR_MISMATCH,)
+    stored = {row["session_date"] for row in rows}
+    last = rows[-1]["session_date"]
+    if any(day not in stored for day in frozen if day <= last):
+        return (ADMISSION_CALENDAR_MISMATCH,)
+    return ()
+
+
+def register_generation(
+    session: Session, *, registration: GenerationRegistration, now: datetime
+) -> GenerationManifest:
+    """Admit B0, V1, V2 and V3 on one start session, or refuse without writing.
+
+    Identical re-registration is idempotent. A second, different generation
+    while one is open, an open legacy program, a non-prospective start, a
+    calendar that disagrees with the stored provider sessions or a missing
+    Paper authority is refused. The real Paper Champion is never changed.
+    """
+    from swing_trading_assistant.strategy.shadow_repository import _json
+
+    current = now.astimezone(UTC)
+    lock_strategy_generations(session, strategy_id=registration.strategy_id)
+    authority = read_active_authority(session)
+    if authority is None or authority.strategy_id != registration.strategy_id:
+        raise GenerationAdmissionRefused(
+            ADMISSION_AUTHORITY_UNAVAILABLE, "No Paper authority to archive for B0."
+        )
+    manifest = build_generation_manifest(registration, authority=authority)
+    stored = session.execute(
+        text(
+            "SELECT generation_id FROM paper_shadow_generation_manifests "
+            "WHERE manifest_hash = :manifest_hash"
+        ),
+        {"manifest_hash": manifest.manifest_hash},
+    ).scalar_one_or_none()
+    if stored is not None:
+        programs = load_generation_programs(session, generation_id=stored)
+        if stored != manifest.generation_id or programs != manifest.programs:
+            raise GenerationAdmissionRefused(
+                ADMISSION_IDENTITY_CONFLICT, "Stored generation differs from its manifest."
+            )
+        return manifest
+    calendar = registration.calendar
+    if (
+        _aware(registration.frozen_at) > current
+        or current >= _aware(calendar.sessions[0].open_at)
+    ):
+        raise GenerationAdmissionRefused(
+            ADMISSION_NOT_PROSPECTIVE, "A generation is admitted before its start session opens."
+        )
+    if open_generation_ids(session, strategy_id=registration.strategy_id):
+        raise GenerationAdmissionRefused(
+            ADMISSION_ALREADY_OPEN, "One open generation per base strategy."
+        )
+    if session.execute(
+        text(LEGACY_OPEN_PROGRAMS_SQL), {"strategy_id": registration.strategy_id}
+    ).first():
+        raise GenerationAdmissionRefused(
+            ADMISSION_LEGACY_PROGRAM_OPEN, "A legacy Shadow program is still open."
+        )
+    if _calendar_reasons(session, calendar=calendar, frozen_at=_aware(registration.frozen_at)):
+        raise GenerationAdmissionRefused(
+            ADMISSION_CALENDAR_MISMATCH, "Frozen calendar disagrees with stored sessions."
+        )
+    session.execute(
+        text(
+            """
+            INSERT INTO paper_shadow_generation_manifests
+              (generation_id, strategy_id, lifecycle_version, manifest_hash, manifest,
+               registration_doc_path, registration_doc_hash, b0_documented_hash,
+               b0_active_authority_hash, b0_active_strategy_version,
+               b0_is_research_reference, frozen_calendar_hash, frozen_calendar,
+               start_session, admission_end_session, terminal_session, state,
+               frozen_at, created_at)
+            VALUES
+              (:generation_id, :strategy_id, 'shadow-generation-v2', :manifest_hash,
+               CAST(:manifest AS jsonb), :doc_path, :doc_hash, :b0_documented_hash,
+               :b0_active_authority_hash, :b0_active_strategy_version,
+               :b0_is_research_reference, :calendar_hash, CAST(:calendar AS jsonb),
+               :start_session, :admission_end_session, :terminal_session, 'FROZEN',
+               :frozen_at, :created_at)
+            """
+        ),
+        {
+            "generation_id": manifest.generation_id,
+            "strategy_id": registration.strategy_id,
+            "manifest_hash": manifest.manifest_hash,
+            "manifest": canonical_json(manifest.manifest),
+            "doc_path": registration.registration_doc_path,
+            "doc_hash": registration.registration_doc_hash,
+            "b0_documented_hash": manifest.b0_documented_hash,
+            "b0_active_authority_hash": manifest.b0_active_authority_hash,
+            "b0_active_strategy_version": authority.strategy_version,
+            "b0_is_research_reference": manifest.b0_is_research_reference,
+            "calendar_hash": calendar.calendar_hash,
+            "calendar": canonical_json(calendar.as_json()),
+            "start_session": calendar.start_session,
+            "admission_end_session": calendar.admission_end_session,
+            "terminal_session": calendar.terminal_session,
+            "frozen_at": _aware(registration.frozen_at),
+            "created_at": current,
+        },
+    )
+    for program in manifest.programs:
+        session.execute(
+            text(
+                """
+                INSERT INTO paper_shadow_challenger_programs
+                  (id, hypothesis_id, source_trial_id, strategy_id,
+                   base_strategy_version, base_parameter_hash,
+                   challenger_parameter_hash, challenger_parameters,
+                   risk_envelope_hash, universe_release_hash,
+                   market_calendar_hash, planning_policy_hash,
+                   historical_evidence_hash, initial_checkpoint_hash,
+                   initial_equity, initial_cash, initial_buying_power,
+                   holdout_started_on, holdout_planning_ends_on, frozen_at,
+                   program_hash, state, paper_authority, live_authority, created_at,
+                   lifecycle_version, admission_sessions, maturation_sessions,
+                   terminal_session_index, descriptive_read_indexes,
+                   frozen_calendar_hash, generation_id, cohort_label)
+                VALUES
+                  (:id, NULL, NULL, :strategy_id,
+                   :base_strategy_version, :base_parameter_hash,
+                   :challenger_parameter_hash, CAST(:challenger_parameters AS jsonb),
+                   :risk_envelope_hash, :universe_release_hash,
+                   :market_calendar_hash, :planning_policy_hash,
+                   :historical_evidence_hash, :initial_checkpoint_hash,
+                   :initial_equity, :initial_cash, :initial_buying_power,
+                   :holdout_started_on, :holdout_planning_ends_on, :frozen_at,
+                   :program_hash, 'FROZEN', false, false, :created_at,
+                   :lifecycle_version, :admission_sessions, :maturation_sessions,
+                   :terminal_session_index, CAST(:descriptive_read_indexes AS jsonb),
+                   :frozen_calendar_hash, :generation_id, :cohort_label)
+                """
+            ),
+            {
+                **{
+                    key: getattr(program, key)
+                    for key in (
+                        "id", "strategy_id", "base_strategy_version", "base_parameter_hash",
+                        "challenger_parameter_hash", "risk_envelope_hash",
+                        "universe_release_hash", "market_calendar_hash",
+                        "planning_policy_hash", "historical_evidence_hash",
+                        "initial_checkpoint_hash", "initial_equity", "initial_cash",
+                        "initial_buying_power", "holdout_started_on",
+                        "holdout_planning_ends_on", "frozen_at", "lifecycle_version",
+                        "admission_sessions", "maturation_sessions",
+                        "terminal_session_index", "frozen_calendar_hash", "generation_id",
+                        "cohort_label",
+                    )
+                },
+                "challenger_parameters": _json(program.challenger_parameters),
+                "descriptive_read_indexes": _json(list(program.descriptive_read_indexes or ())),
+                "program_hash": program.program_hash,
+                "created_at": current,
+            },
+        )
+    # Read back through the verifier: what was written is exactly the manifest.
+    if load_generation_programs(session, generation_id=manifest.generation_id) != (
+        manifest.programs
+    ):
+        raise GenerationAdmissionRefused(
+            ADMISSION_IDENTITY_CONFLICT, "Admitted programs do not reproduce the manifest."
+        )
+    return manifest

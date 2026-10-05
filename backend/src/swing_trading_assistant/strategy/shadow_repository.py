@@ -63,11 +63,16 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_planning_run_id,
 )
 from swing_trading_assistant.strategy.shadow_generation import GenerationCalendar
+from swing_trading_assistant.strategy.shadow_generation_manifest import (
+    GenerationManifest,
+    GenerationRegistration,
+)
 from swing_trading_assistant.strategy.shadow_generation_store import (
     load_generation_calendar,
     load_open_generation_programs,
     lock_strategy_generations,
     open_generation_ids,
+    register_generation,
     stop_generation,
 )
 
@@ -1004,6 +1009,13 @@ class PostgresShadowChallengerRepository:
     def generation_calendar(self, generation_id: uuid.UUID) -> GenerationCalendar:
         with self._factory() as session:
             return load_generation_calendar(session, generation_id=generation_id)
+
+    def register_generation(
+        self, registration: GenerationRegistration, *, now: datetime
+    ) -> GenerationManifest:
+        """Admit the four generation programs on one start session (W-11 calls this)."""
+        with self._factory.begin() as session:
+            return register_generation(session, registration=registration, now=now)
 
     def stop_generation(
         self, *, generation_id: uuid.UUID, reason_codes: tuple[str, ...], now: datetime
