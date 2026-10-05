@@ -683,3 +683,16 @@ class StageReleaseTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DumpSessionsTests(unittest.TestCase):
+    def test_rows_from_psql_reads_the_json_line(self):
+        import dump_sessions
+        out = "BEGIN\n[{\"date\": \"2026-10-05\", \"open\": \"09:30\", \"close\": \"16:00\"}]\nCOMMIT\n"
+        self.assertEqual(dump_sessions.rows_from_psql(out),
+                         [{"date": "2026-10-05", "open": "09:30", "close": "16:00"}])
+
+    def test_rows_from_psql_rejects_empty(self):
+        import dump_sessions
+        with self.assertRaises(ValueError):
+            dump_sessions.rows_from_psql("BEGIN\n\nCOMMIT\n")
