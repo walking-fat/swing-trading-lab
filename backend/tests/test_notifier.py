@@ -910,6 +910,33 @@ def test_every_immediate_owner_subject_passes_the_smtp_sender(monkeypatch) -> No
     assert _FakeSmtp.sent == list(subjects.values())
 
 
+def test_lab_signal_subjects_pass_the_prefix_guard(monkeypatch) -> None:
+    """Ledger N-05/R-01: relabeled BUY/withdrawal subjects keep the "[Swing] " guard prefix."""
+    subjects = _immediate_subjects()
+    lab = {key: subjects[key] for key in ("buy", "withdrawn", "expired")}
+    assert lab == {
+        "buy": "[Swing] LAB signal (unproven): BUY NVDA \u2264 101",
+        "withdrawn": "[Swing] LAB signal (unproven): WITHDRAWN NVDA",
+        "expired": "[Swing] LAB signal (unproven): EXPIRED NVDA",
+    }
+    for subject in lab.values():
+        notifier.require_owner_subject_prefix(subject)  # raises OwnerSubjectRejected if not
+    # Exit advice and the scorecard are not relabeled.
+    assert not subjects["exit"].startswith("[Swing] LAB")
+    assert not subjects["scorecard"].startswith("[Swing] LAB")
+    monkeypatch.setattr(notifier.smtplib, "SMTP_SSL", _FakeSmtp)
+    _FakeSmtp.sent = []
+    for subject in lab.values():
+        repository = _Repository(PendingNotification(uuid.uuid4(), subject, "body", 1))
+        result = run_notification_cycle(
+            settings=_settings(), repository=repository, sender=SmtpEmailSender(_settings()),
+            now=datetime(2042, 1, 2, tzinfo=UTC),
+        )
+        assert "SUBJECT_PREFIX_REJECTED" not in result.reason_codes
+        assert repository.failed is None and repository.sent
+    assert _FakeSmtp.sent == list(lab.values())
+
+
 def test_smtp_sender_still_accepts_legacy_lowercase_prefix(monkeypatch) -> None:
     monkeypatch.setattr(notifier.smtplib, "SMTP_SSL", _FakeSmtp)
     _FakeSmtp.sent = []

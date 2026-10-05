@@ -46,17 +46,44 @@ def _bar(day: str, o: str, h: str, low: str, c: str) -> Bar:
     return Bar(date.fromisoformat(day), Decimal(o), Decimal(h), Decimal(low), Decimal(c))
 
 
+LAB_FIRST_LINE = (
+    "Lab signal from the Paper strategy, which has no demonstrated edge on clean data "
+    "(strategy plan 2026-10-02). Executing it is your choice; the caps below are unchanged."
+)
+
+
 def test_buy_email_subject_and_at_most_ten_lines_with_full_exit_plan() -> None:
     subject, body = render_buy_email(_allocation())
-    assert subject == "[Swing] BUY NVDA ≤ 101"
+    assert subject == "[Swing] LAB signal (unproven): BUY NVDA ≤ 101"
     lines = body.splitlines()
     assert len(lines) <= 10
-    assert lines[0].startswith("Entry: 100-101 USD")
-    assert "25 shares = $2525.00" in lines[1] and "$5,000/$100" in lines[1]
+    assert lines[0] == LAB_FIRST_LINE
+    assert lines[1].startswith("Entry: 100-101 USD")
+    assert "25 shares = $2525.00" in lines[2] and "$5,000/$100" in lines[2]
     assert "Stop: 96" in body and "GTC stop at Robinhood" in body
     assert "sell half at 106.00" in body  # 100 + 1.5 * (100 - 96)
     assert "Exit date: 2026-10-15" in body  # session 10 counting 10-02 as session 1
     assert "expires" in body
+
+
+def test_buy_email_is_the_pre_label_mail_with_only_the_lab_line_added() -> None:
+    """Ledger N-05/R-01: only the subject prefix and first line change; every field stays."""
+    subject, body = render_buy_email(_allocation())
+    lines = body.splitlines()
+    assert lines[0] == LAB_FIRST_LINE
+    assert lines[1:] == [
+        "Entry: 100-101 USD (buy-stop at 100; never above 101), from Fri 10-02 06:30 PT",
+        "Size: 25 shares = $2525.00 at max, planned risk $125.00 (USD 100k basis; "
+        "$5,000/$100 each, $15,000/$300 total, 3 slots)",
+        "Stop: 96 - place immediately as a GTC stop at Robinhood after the fill",
+        "Partial profit: sell half at 106.00 (+1.5R from entry), then stop to at least entry",
+        "Exit date: 2026-10-15 by 15:45 ET (session 10) if still held",
+        "Recommendation expires Mon 10-05 13:00 PT; skip if above 101, below "
+        "pullback low 95.5, or close < SMA50",
+        "Ref 12345678; paper-v5 Paper signal 2026-10-01. Exit alerts follow "
+        "(assumed fill at 100).",
+    ]
+    assert subject.removeprefix("[Swing] LAB signal (unproven): ") == "BUY NVDA ≤ 101"
 
 
 def test_conditional_hold_buy_email_names_reassess_and_hard_exit() -> None:
@@ -66,10 +93,15 @@ def test_conditional_hold_buy_email_names_reassess_and_hard_exit() -> None:
 
 def test_withdrawal_is_one_line() -> None:
     subject, body = render_withdrawal_email(_allocation(), "EXPIRED_EXECUTION_UNKNOWN")
-    assert subject == "[Swing] EXPIRED NVDA"
-    assert len(body.splitlines()) == 1
-    subject, _ = render_withdrawal_email(_allocation(), "EVIDENCE_OR_BUDGET_CHANGED")
-    assert subject == "[Swing] WITHDRAWN NVDA"
+    assert subject == "[Swing] LAB signal (unproven): EXPIRED NVDA"
+    assert body == (
+        "NVDA recommendation (ref 12345678) expired: do not enter from the earlier email."
+    )
+    subject, body = render_withdrawal_email(_allocation(), "EVIDENCE_OR_BUDGET_CHANGED")
+    assert subject == "[Swing] LAB signal (unproven): WITHDRAWN NVDA"
+    assert body == (
+        "NVDA recommendation (ref 12345678) withdrawn: do not enter from the earlier email."
+    )
 
 
 def test_nth_session_skips_weekends_and_holidays() -> None:

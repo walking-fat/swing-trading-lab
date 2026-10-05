@@ -4,6 +4,9 @@ Owner policy 2026-09-28: every owner email is short and actionable.
 
 * ``BUY`` email per qualified owner opportunity (<= 10 body lines).
 * Withdrawal/expiry: one line.
+* Signed strategy plan 2026-10-02 (ledger N-05/R-01): BUY and withdrawal/expiry
+  subjects carry ``LAB_SIGNAL_PREFIX`` and the BUY body opens with
+  ``LAB_SIGNAL_NOTICE``; the Paper strategy has no demonstrated edge on clean data.
 * ``EXIT`` email when the recommended position (ASSUMED filled at the
   recommended entry; no account data exists until T10) hits its stop, reaches
   the partial-profit level, or reaches its time exit, using the same exit rules
@@ -34,6 +37,11 @@ from sqlalchemy.orm import Session
 from swing_trading_assistant.strategy.exit_policy import extension_conditions_met
 
 SUBJECT_PREFIX = "[Swing]"
+LAB_SIGNAL_PREFIX = f"{SUBJECT_PREFIX} LAB signal (unproven):"
+LAB_SIGNAL_NOTICE = (
+    "Lab signal from the Paper strategy, which has no demonstrated edge on clean data "
+    "(strategy plan 2026-10-02). Executing it is your choice; the caps below are unchanged."
+)
 NEW_YORK = ZoneInfo("America/New_York")
 LOS_ANGELES = ZoneInfo("America/Los_Angeles")
 PARTIAL_R = Decimal("1.5")
@@ -115,6 +123,7 @@ def render_buy_email(allocation: Mapping[str, Any]) -> tuple[str, str]:
     else:
         exit_line = "Exit date: session 10 after entry (15:45 ET)"
     lines = [
+        LAB_SIGNAL_NOTICE,
         f"Entry: {trigger}-{maximum} USD (buy-stop at {trigger}; never above {maximum})"
         + (f", from {_pt(windows[0][0])}" if windows else ""),
         f"Size: {quantity} shares = ${_money(quantity * maximum)} at max, planned risk "
@@ -129,14 +138,14 @@ def render_buy_email(allocation: Mapping[str, Any]) -> tuple[str, str]:
         f"Ref {str(allocation['id'])[:8]}; {item['strategy_version']} Paper signal "
         f"{item['signal_session']}. Exit alerts follow (assumed fill at {trigger}).",
     ]
-    return f"{SUBJECT_PREFIX} BUY {symbol} ≤ {maximum}", "\n".join(lines[:BUY_MAX_LINES])
+    return f"{LAB_SIGNAL_PREFIX} BUY {symbol} ≤ {maximum}", "\n".join(lines[:BUY_MAX_LINES])
 
 
 def render_withdrawal_email(allocation: Any, status: str) -> tuple[str, str]:
     symbol = str(allocation["symbol"])
     word = "EXPIRED" if status.startswith("EXPIRED") else "WITHDRAWN"
     return (
-        f"{SUBJECT_PREFIX} {word} {symbol}",
+        f"{LAB_SIGNAL_PREFIX} {word} {symbol}",
         f"{symbol} recommendation (ref {str(allocation['id'])[:8]}) {word.lower()}: "
         "do not enter from the earlier email.",
     )
