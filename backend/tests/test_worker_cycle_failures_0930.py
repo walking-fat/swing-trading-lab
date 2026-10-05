@@ -190,7 +190,7 @@ def test_0930_mechanism_untyped_conflict_failed_the_cycle_closed() -> None:
     events, report = _cycle(
         PersistenceConflict("Triggered ENTRY violates the Paper research portfolio policy.")
     )
-    assert events == ["exit-recovery", "preflight", "recovery", "claim"]
+    assert events == ["recovery", "exit-recovery", "preflight", "recovery", "claim"]
     assert report.status == WorkerCycleStatus.FAILED_CLOSED  # type: ignore[attr-defined]
     assert report.reason_codes == ("WORKER_CYCLE_FAILED",)  # type: ignore[attr-defined]
 
@@ -202,7 +202,7 @@ def test_0930_fixed_claim_block_ends_the_cycle_blocked_not_failed() -> None:
             ("PLAN_CONTEXT_GATES_BLOCKED", "PORTFOLIO_BUCKET_CONCENTRATION_LIMIT")
         )
     )
-    assert events == ["exit-recovery", "preflight", "recovery", "claim"]
+    assert events == ["recovery", "exit-recovery", "preflight", "recovery", "claim"]
     assert report.status == WorkerCycleStatus.BLOCKED  # type: ignore[attr-defined]
     assert report.reason_codes == ("EXPOSURE_INELIGIBLE",)  # type: ignore[attr-defined]
     assert report.claimed_new_intent is False  # type: ignore[attr-defined]

@@ -883,6 +883,15 @@ STALE_CONSEQUENCE_REASONS = frozenset({
 # not) means a position's required exit facts were unavailable that cycle. One
 # cycle is not health, but a sustained run is (``exit_data_unavailable``).
 EXIT_DATA_REASONS = STALE_CONSEQUENCE_REASONS - {"SKIPPED_STALE_DATA"}
+# PS-092: transient protection codes judged by the newest covering worker cycle.
+# INITIAL_PROTECTION_PENDING (exit supervision) and EXISTING_INTENT_REQUIRES_
+# ATTENTION (entry recovery) both appear in the one cycle that places a new
+# entry's stop; every cycle covers every plan, so a newer cycle that ran both
+# exit supervision with complete facts and entry recovery, and no longer carries
+# the code, proves it cleared. Without such a cycle every report still counts.
+TRANSIENT_PROTECTION_REASONS = frozenset({
+    "INITIAL_PROTECTION_PENDING", "EXISTING_INTENT_REQUIRES_ATTENTION",
+})
 BENIGN_WORKER_REASONS = frozenset({
     "MARKET_SESSION_CLOSED", "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN",
     "EXISTING_INTENTS_RECOVERED",
@@ -941,13 +950,65 @@ def _notifier_auth_failed(report: Mapping[str, Any] | None) -> bool:
     )
 
 
+def latest_protection_evidence(
+    reports: Sequence[Mapping[str, Any]],
+) -> dict[str, Any] | None:
+    """PS-092: what the newest classified worker cycle proves about protection.
+
+    ``covering`` is true only for a PAPER cycle that is not failed closed, ran
+    exit supervision over every exit with complete facts (no exit-data code,
+    one status per recovered exit) and reached entry recovery (not the PS-079
+    preflight deferral, no untyped code). ``reason_codes`` are the transient
+    protection codes that cycle still carries.
+    """
+    latest = _latest_classified_report(reports)
+    if latest is None:
+        return None
+    summary = _worker_failure_summary(latest)
+    codes = set(_string_codes(summary.get("reason_codes")))
+    raw = latest.get("reason_codes")
+    statuses = latest.get("exit_application_statuses")
+    exits = latest.get("recovered_exits")
+    if _deferred_entry_with_exit_progress(latest):
+        covering = False  # Entry recovery did not run in a PS-079 deferral.
+    elif _runtime_report_healthy("worker", latest):
+        covering = True  # A healthy cycle ran both with every exit APPLIED.
+    else:
+        covering = bool(
+            summary.get("status") in {
+                "IDLE", "BLOCKED", "PAPER_CYCLE_COMPLETE", "RECOVERY_COMPLETE",
+            }
+            and isinstance(raw, list) and len(raw) <= 20
+            and not codes & (EXIT_DATA_REASONS | {ENTRY_DEFERRAL_REASON, "UNKNOWN"})
+            and isinstance(statuses, list) and type(exits) is int and len(statuses) == exits
+        )
+    return {"covering": covering, "reason_codes": sorted(codes & TRANSIENT_PROTECTION_REASONS)}
+
+
+def _cleared_transient_reasons(evidence: object) -> frozenset[str]:
+    """Transient codes the newest covering cycle no longer carries (else none)."""
+    if not isinstance(evidence, Mapping) or set(evidence) != {"covering", "reason_codes"}:
+        return frozenset()
+    codes = evidence.get("reason_codes")
+    if (
+        evidence.get("covering") is not True
+        or not isinstance(codes, list)
+        or len(_string_codes(codes)) != len(codes)
+        or not set(codes) <= TRANSIENT_PROTECTION_REASONS
+    ):
+        return frozenset()
+    return TRANSIENT_PROTECTION_REASONS - set(codes)
+
+
 def _worker_signals(
     failures: list[Mapping[str, Any]], diagnostics: list[Mapping[str, Any]],
+    latest_protection: object = None,
 ) -> dict[str, Any]:
     """Derive root-cause signals from sanitized failure summaries only.
 
     Live collection and offline journal replay share this path, so the replay
-    classifies exactly what the host classifies.
+    classifies exactly what the host classifies. ``latest_protection`` is the
+    recorded PS-092 evidence; absent (older journal rows) it changes nothing.
     """
     codes: set[str] = set()
     unprotected: set[str] = set()
@@ -955,8 +1016,11 @@ def _worker_signals(
     quarantine: set[str] = set()
     other_failure = False
     stale_only_cycles = 0
+    cleared = _cleared_transient_reasons(latest_protection)
     for failure in failures:
         reasons = _string_codes(failure.get("reason_codes"))
+        resolved = set(reasons) & cleared
+        reasons = [code for code in reasons if code not in cleared]
         codes.update(reasons)
         actions = failure.get("required_exit_actions")
         for action in actions if isinstance(actions, list) else ():
@@ -967,6 +1031,10 @@ def _worker_signals(
         quarantine.update(
             set(_string_codes(failure.get("exit_application_statuses"))) & QUARANTINE_STATUSES
         )
+        if resolved and not abnormal and failure.get("status") != "FAILED_CLOSED":
+            # PS-092: this cycle failed only on protection that the newest
+            # covering cycle shows resolved (the stop went in): no failure now.
+            continue
         if failure.get("status") == "FAILED_CLOSED" or "UNKNOWN" in abnormal:
             other_failure = True
         elif abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
@@ -1204,7 +1272,9 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
                 if isinstance(item, Mapping)]
     diagnostics = [item for item in report.get("execution_diagnostics", []) or []
                    if isinstance(item, Mapping)]
-    signals = _worker_signals(failures, diagnostics)
+    signals = _worker_signals(
+        failures, diagnostics, report.get("worker_latest_protection_evidence"),
+    )
     session_open = report.get("session_open")
     if not isinstance(session_open, bool):
         session_open = regular_session_clock_open(now) and not any(
@@ -1347,6 +1417,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     worker_exit_data_symbols: list[str] = []
     worker_cycle_failed_recent = 0
     worker_cycle_failed_consecutive = 0
+    latest_protection: dict[str, Any] | None = None
     for role, name in CONTAINERS.items():
         checks[f"{role}_running"] = _container_running(name)
 
@@ -1388,6 +1459,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
                     CONTAINERS[role], since=(at - WORKER_CYCLE_FAILED_WINDOW).isoformat(),
                 ))
             )
+            latest_protection = latest_protection_evidence(reports)
             latest_classified = _latest_classified_report(reports)
             if latest_classified is not None and _exit_data_unavailable(latest_classified):
                 worker_exit_data_symbols = _exit_data_unavailable_sustained(
@@ -1437,6 +1509,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "execution_diagnostics": diagnostics,
         "worker_failure_reports": worker_failures,
         "worker_failure_report_count": worker_failure_count,
+        "worker_latest_protection_evidence": latest_protection,
         "notifier_auth_failed": notifier_auth_failed,
         "session_open": session_open,
         "worker_exit_data_unavailable": bool(worker_exit_data_symbols),

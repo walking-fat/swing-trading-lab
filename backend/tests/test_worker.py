@@ -785,7 +785,7 @@ def test_new_claim_stays_disabled_without_trigger_before_claim_capability() -> N
         now=NOW,
     )
 
-    assert events == ["exit-recovery", "preflight", "recovery"]
+    assert events == ["recovery", "exit-recovery", "preflight", "recovery"]
     assert report.status == WorkerCycleStatus.BLOCKED
     assert report.reason_codes == ("SAFE_NEW_CLAIM_NOT_INTEGRATED",)
 
@@ -806,7 +806,7 @@ def test_bootstrap_and_freshness_block_before_recovery_or_claim() -> None:
         )
 
         assert report.status == WorkerCycleStatus.BLOCKED
-        assert events == ["exit-recovery", "preflight", "recovery"]
+        assert events == ["recovery", "exit-recovery", "preflight", "recovery"]
 
 
 def test_ps_013_existing_intents_are_recovered_and_prevent_a_new_claim() -> None:
@@ -832,6 +832,8 @@ def test_ps_013_existing_intents_are_recovered_and_prevent_a_new_claim() -> None
     )
 
     assert events == [
+        "recovery",
+        "exit-recovery",
         "exit-recovery",
         "preflight",
         "recovery",
@@ -869,6 +871,7 @@ def test_ps_033_exit_supervision_precedes_entry_preflight_failure() -> None:
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "exit-observe",
         "exit-journal-observations",
@@ -924,7 +927,10 @@ def test_ps_079_preflight_refusal_after_exit_broker_calls_is_a_benign_deferral()
     assert "ENTRY_PREFLIGHT_FAILED" not in report.reason_codes
     assert report.claimed_new_intent is False
     assert report.submission_attempted is False
-    assert "recovery" not in events and "claim" not in " ".join(events)
+    # PS-091 reads entry work before exit supervision; no entry recovery runs.
+    assert events.count("recovery") == 1 and events[0] == "recovery"
+    assert "reconcile" not in events and "recover-dispatch" not in events
+    assert "claim" not in " ".join(events)
     assert "Known open-order" not in repr(report)
     exit_application = runtime.exit_application_workflow
     assert isinstance(exit_application, FakeExitApplication)
@@ -977,10 +983,21 @@ def test_initial_protection_handoff_reconciles_even_with_blocked_entry_preflight
             settings=_settings(provider=True, paper=True),
             factory=FakeFactory(paper=runtime), now=NOW,
         )
-        assert events == [
-            "exit-recovery", "exit-observe", "exit-journal-observations",
-            "preflight", "recovery", "exit-init", "reconcile",
-        ]
+        if legacy_quarantine:
+            # The legacy quarantine is not the pristine owner: no early pass.
+            assert events == [
+                "recovery", "exit-recovery",
+                "exit-recovery", "exit-observe", "exit-journal-observations",
+                "preflight", "recovery", "exit-init", "reconcile",
+            ]
+        else:
+            # PS-091: the entry is reconciled (and would be protected) before
+            # exit supervision; the later pass reuses that result.
+            assert events == [
+                "recovery", "exit-recovery", "reconcile",
+                "exit-recovery", "exit-observe", "exit-journal-observations",
+                "preflight", "recovery", "exit-init",
+            ]
         assert report.recovered_intents == 1
         assert not report.claimed_new_intent
         assert not report.submission_attempted
@@ -1373,6 +1390,7 @@ def test_ps_015_stable_exit_is_observed_before_a_new_entry_claim() -> None:
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "exit-observe",
         "exit-journal-observations",
@@ -1412,6 +1430,8 @@ def test_exit_owner_prevents_legacy_entry_reconciliation_of_exit_orders() -> Non
     )
 
     assert events == [
+        "recovery",
+        "exit-recovery",
         "exit-recovery",
         "exit-observe",
         "exit-journal-observations",
@@ -1454,6 +1474,9 @@ def test_initialized_awaiting_exit_keeps_partial_fill_under_entry_owner() -> Non
     )
 
     assert events == [
+        "recovery",
+        "exit-recovery",
+        "reconcile",
         "exit-recovery",
         "exit-observe",
         "exit-journal-observations",
@@ -1461,7 +1484,6 @@ def test_initialized_awaiting_exit_keeps_partial_fill_under_entry_owner() -> Non
         "preflight",
         "recovery",
         "exit-init",
-        "reconcile",
     ]
     assert report.status == WorkerCycleStatus.BLOCKED
     assert report.claimed_new_intent is False
@@ -1493,6 +1515,7 @@ def test_ps_015_pending_exit_chain_recovers_and_blocks_new_entry() -> None:
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "exit-observe",
         "exit-journal-observations",
@@ -1529,6 +1552,7 @@ def test_ps_015_stale_exit_facts_fail_closed_before_application_or_claim() -> No
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "exit-observe",
         "preflight",
@@ -1558,7 +1582,7 @@ def test_outstanding_dispatch_blocks_before_workflow_or_new_claim() -> None:
         now=NOW,
     )
 
-    assert events == ["exit-recovery", "preflight", "recovery", "exit-init"]
+    assert events == ["recovery", "exit-recovery", "preflight", "recovery", "exit-init"]
     assert report.status == WorkerCycleStatus.BLOCKED
     assert report.reason_codes == ("UNSUPPORTED_OUTSTANDING_DISPATCH_BLOCKED",)
     assert report.claimed_new_intent is False
@@ -1615,6 +1639,7 @@ def test_worker_routes_recoverable_entry_dispatch_to_lookup_workflow() -> None:
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "preflight",
         "recovery",
@@ -1647,6 +1672,7 @@ def test_uncertain_recovery_blocks_and_is_never_activated_as_new() -> None:
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "preflight",
         "recovery",
@@ -1697,6 +1723,7 @@ def test_clear_cycle_claims_after_preflight_and_recovery_then_activates_once() -
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "preflight",
         "recovery",
@@ -1755,6 +1782,7 @@ def test_ps_022_claim_is_not_activated_when_exit_initialization_fails() -> None:
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "preflight",
         "recovery",
@@ -1805,6 +1833,7 @@ def test_worker_rechecks_account_capacity_before_activation() -> None:
     )
 
     assert events == [
+        "recovery",
         "exit-recovery",
         "preflight",
         "recovery",

@@ -412,7 +412,7 @@ def _cycle(error: Exception) -> tuple[list[str], object]:
 def test_claim_gate_block_completes_the_cycle_without_claim_or_order() -> None:
     events, report = _cycle(EntryClaimGateBlocked(("PLAN_CONTEXT_GATES_BLOCKED",)))
 
-    assert events == ["exit-recovery", "preflight", "recovery", "claim"]
+    assert events == ["recovery", "exit-recovery", "preflight", "recovery", "claim"]
     assert report.status == WorkerCycleStatus.BLOCKED  # type: ignore[attr-defined]
     assert report.reason_codes == ("EXPOSURE_INELIGIBLE",)  # type: ignore[attr-defined]
     assert report.claimed_new_intent is False  # type: ignore[attr-defined]
@@ -422,6 +422,6 @@ def test_claim_gate_block_completes_the_cycle_without_claim_or_order() -> None:
 def test_other_claim_conflict_still_fails_the_cycle_closed() -> None:
     events, report = _cycle(PersistenceConflict("Triggered ENTRY replay changed."))
 
-    assert events == ["exit-recovery", "preflight", "recovery", "claim"]
+    assert events == ["recovery", "exit-recovery", "preflight", "recovery", "claim"]
     assert report.status == WorkerCycleStatus.FAILED_CLOSED  # type: ignore[attr-defined]
     assert report.reason_codes == ("WORKER_CYCLE_FAILED",)  # type: ignore[attr-defined]

@@ -162,6 +162,7 @@ from swing_trading_assistant.workflows.paper_bootstrap import (
     PaperBootstrapWorkflow,
 )
 from swing_trading_assistant.workflows.paper_execution import (
+    ENTRY_FILL_OBSERVATION_READS,
     ActivationQuoteSource,
     JournaledDispatch,
     PaperExecutionWorkflow,
@@ -2468,6 +2469,9 @@ class PostgresPaperRuntimeFactory:
                     journal=entry_journal,
                     quote_source=market_data,
                     broker=alpaca,
+                    # PS-091: observe a working entry briefly after its ACK so a
+                    # quick fill gets its GTC stop in the same cycle.
+                    entry_fill_observation_reads=ENTRY_FILL_OBSERVATION_READS,
                 ),
                 exit_recovery=PostgresPaperExitRecoveryAdapter(exit_journal),
                 exit_observations=exit_observations,
