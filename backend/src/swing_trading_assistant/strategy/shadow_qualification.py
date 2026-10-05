@@ -21,6 +21,9 @@ from sqlalchemy.orm import Session
 from swing_trading_assistant.execution.paper import ActivationObservation, PaperExecutionGates
 from swing_trading_assistant.planning.champion import plan_snapshot
 from swing_trading_assistant.strategy.shadow_challenger import (
+    LEGACY_CALENDAR_LOOKAHEAD_SESSIONS,
+    LEGACY_HOLDOUT_SESSIONS,
+    LEGACY_MINIMUM_CALENDAR_SESSIONS,
     FrozenShadowProgram,
     ShadowCohort,
     ShadowCycleObservation,
@@ -286,16 +289,18 @@ def _verify_frozen_sources(session: Session, *, program: FrozenShadowProgram) ->
           'session_date',session_date,'open_at',open_at,'close_at',close_at,
           'source',source,'calendar_version',calendar_version) ORDER BY session_date)
         FROM (SELECT * FROM market_sessions WHERE open_at > :frozen_at
-              ORDER BY session_date LIMIT 30) future
+              ORDER BY session_date LIMIT :lookahead) future
     """),
-        {"frozen_at": program.frozen_at},
+        {"frozen_at": program.frozen_at, "lookahead": LEGACY_CALENDAR_LOOKAHEAD_SESSIONS},
     ).scalar_one()
+    window = program.planning_window_sessions
     _require(
-        isinstance(calendar, list)
-        and len(calendar) >= 25
+        window == LEGACY_HOLDOUT_SESSIONS
+        and isinstance(calendar, list)
+        and len(calendar) >= LEGACY_MINIMUM_CALENDAR_SESSIONS
         and evidence_hash(calendar) == program.market_calendar_hash
         and calendar[0]["session_date"] == program.holdout_started_on.isoformat()
-        and calendar[14]["session_date"] == program.holdout_planning_ends_on.isoformat(),
+        and calendar[window - 1]["session_date"] == program.holdout_planning_ends_on.isoformat(),
         "Frozen Shadow calendar or fixed planning window changed.",
     )
 

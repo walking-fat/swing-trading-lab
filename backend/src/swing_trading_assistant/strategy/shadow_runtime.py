@@ -85,6 +85,14 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_plan_id,
     shadow_planning_run_id,
 )
+from swing_trading_assistant.strategy.shadow_generation import (
+    GenerationCalendar,
+    GenerationIdentityError,
+    GenerationSession,
+    admission_open,
+    planning_calendar_reasons,
+    verify_program_calendar,
+)
 from swing_trading_assistant.workflows.champion_daily import (
     SENSORS,
     STRATEGY_INPUT_SESSIONS,
@@ -314,6 +322,10 @@ class ShadowRepository(ShadowObservationRepository, Protocol):
     def nominate_program(self, nomination: ShadowNomination) -> FrozenShadowProgram | None: ...
 
     def active_program(self) -> FrozenShadowProgram | None: ...
+
+    def planning_programs(self) -> tuple[FrozenShadowProgram, ...]: ...
+
+    def generation_calendar(self, generation_id: uuid.UUID) -> GenerationCalendar: ...
 
     def append_plan(self, plan: ShadowPlan, *, created_at: datetime) -> bool: ...
 
@@ -792,17 +804,64 @@ class PostgresShadowSourceEvaluationReader:
         return result if set(result) == set(symbols) else None
 
 
+def _generation_session(value: MarketSession) -> GenerationSession:
+    return GenerationSession(value.session_date, value.open_at, value.close_at)
+
+
 class ShadowClosePlanner:
-    """Create independent BASE and CHALLENGER plans from one daily data cut."""
+    """Create independent cohort plans from one daily data cut.
+
+    A legacy program pairs BASE and CHALLENGER; each program of an open
+    generation plans its own single cohort on its own frozen USD 100,000 ledger.
+    Every program sees the same population, sizing and 15-slot/risk envelope.
+    """
 
     def __init__(self, repository: ShadowRepository) -> None:
         self._repository = repository
 
     def run(self, inputs: ShadowClosePlanInputs) -> ShadowClosePlanResult:
         now = _aware(inputs.now, "now")
-        program = self._repository.active_program()
-        if program is None:
+        programs = self._repository.planning_programs()
+        if not programs:
             return ShadowClosePlanResult(status="IDLE")
+        results = tuple(self._run_program(program, inputs, now) for program in programs)
+        statuses = {result.status for result in results}
+        status = (
+            "FAILED_CLOSED" if "FAILED_CLOSED" in statuses
+            else "COMPLETE" if "COMPLETE" in statuses
+            else "IDLE"
+        )
+        return ShadowClosePlanResult(
+            status=status,
+            base_plans=sum(result.base_plans for result in results),
+            challenger_plans=sum(result.challenger_plans for result in results),
+        )
+
+    def _generation_reasons(
+        self, program: FrozenShadowProgram, inputs: ShadowClosePlanInputs
+    ) -> tuple[str, ...] | None:
+        """None: outside the admission window. (): plan. Codes: fail closed."""
+        assert program.generation_id is not None
+        try:
+            calendar = self._repository.generation_calendar(program.generation_id)
+            verify_program_calendar(program, calendar)
+        except GenerationIdentityError:
+            return ("SHADOW_GENERATION_IDENTITY_INVALID",)
+        signal = inputs.history_sessions[-1]
+        if not admission_open(calendar, signal.session_date):
+            return None
+        return planning_calendar_reasons(
+            calendar,
+            signal=_generation_session(signal),
+            activation=tuple(_generation_session(item) for item in inputs.activation_sessions),
+        )
+
+    def _run_program(
+        self, program: FrozenShadowProgram, inputs: ShadowClosePlanInputs, now: datetime
+    ) -> ShadowClosePlanResult:
+        # For a generation program the base release is the frozen active
+        # authority recorded at registration (the source population); any
+        # mid-run change of that identity fails closed (N-02).
         if (
             inputs.base_release.strategy_id != program.strategy_id
             or inputs.base_release.version != program.base_strategy_version
@@ -818,6 +877,12 @@ class ShadowClosePlanner:
             or signal_session > program.holdout_planning_ends_on
         ):
             return ShadowClosePlanResult(status="IDLE")
+        if program.is_generation:
+            reasons = self._generation_reasons(program, inputs)
+            if reasons is None:
+                return ShadowClosePlanResult(status="IDLE")
+            if reasons:
+                return ShadowClosePlanResult(status="FAILED_CLOSED")
         completed = self._repository.completed_planning_pair(
             program_id=program.id, signal_session=signal_session
         )
@@ -865,10 +930,12 @@ class ShadowClosePlanner:
         paired_runs: list[ShadowPlanningRun] = []
         paired_evaluations: list[ShadowEvaluation] = []
         paired_plans: list[ShadowPlan] = []
-        for cohort, release in (
-            (ShadowCohort.BASE, inputs.base_release),
-            (ShadowCohort.CHALLENGER, challenger_release),
-        ):
+        releases = {
+            ShadowCohort.BASE: inputs.base_release,
+            ShadowCohort.CHALLENGER: challenger_release,
+        }
+        for cohort in program.cohorts:
+            release = releases[cohort]
             commitments = self._repository.planning_commitments(
                 program_id=program.id,
                 cohort=cohort,
@@ -1017,7 +1084,7 @@ class PostgresShadowCloseCoordinator:
         activation_sessions: tuple[MarketSession, MarketSession],
         now: datetime,
     ) -> ShadowClosePlanResult:
-        if self._repository.active_program() is None:
+        if not self._repository.planning_programs():
             return ShadowClosePlanResult(status="IDLE")
         source_evaluations = self._sources.read(
             release=base_release,

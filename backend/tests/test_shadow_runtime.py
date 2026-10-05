@@ -198,6 +198,10 @@ class _Repository:
     def active_program(self) -> FrozenShadowProgram | None:
         return self.plans[0].program if self.plans else None
 
+    def planning_programs(self) -> tuple[FrozenShadowProgram, ...]:
+        program = self.active_program()
+        return () if program is None else (program,)
+
     def append_plan(self, plan: ShadowPlan, *, created_at: datetime) -> bool:
         del plan, created_at
         return True
@@ -1264,6 +1268,9 @@ class _HoldoutPlanningRepository:
 
     def active_program(self) -> FrozenShadowProgram:
         return self.program
+
+    def planning_programs(self) -> tuple[FrozenShadowProgram, ...]:
+        return (self.program,)
 
     def completed_planning_pair(self, **values: object) -> None:
         raise _PlanningReached

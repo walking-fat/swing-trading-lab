@@ -30,7 +30,10 @@ from swing_trading_assistant.strategy.exit_policy import TRAILING_V2_POLICY
 from swing_trading_assistant.strategy.paper_autopilot import CORE_SYMBOL, core_only_return
 from swing_trading_assistant.strategy.shadow_challenger import (
     CALENDAR_COVERAGE_INSUFFICIENT,
+    LEGACY_CALENDAR_LOOKAHEAD_SESSIONS,
+    LEGACY_HOLDOUT_SESSIONS,
     LEGACY_LIFECYCLE_VERSION,
+    LEGACY_MINIMUM_CALENDAR_SESSIONS,
     PRODUCTION_PLANNING_POLICY_HASH,
     PRODUCTION_RISK_ENVELOPE_HASH,
     FrozenShadowProgram,
@@ -58,6 +61,14 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     nominate_shadow_program,
     shadow_canonical_json,
     shadow_planning_run_id,
+)
+from swing_trading_assistant.strategy.shadow_generation import GenerationCalendar
+from swing_trading_assistant.strategy.shadow_generation_store import (
+    load_generation_calendar,
+    load_open_generation_programs,
+    lock_strategy_generations,
+    open_generation_ids,
+    stop_generation,
 )
 
 # One historical point pairs each plan row with its latest effective lifecycle row.
@@ -655,7 +666,7 @@ class PostgresShadowChallengerRepository:
                             FROM market_sessions
                             WHERE open_at > :now
                             ORDER BY session_date
-                            LIMIT 30
+                            LIMIT :calendar_lookahead
                           ) future
                         ), latest_universe AS (
                           SELECT decision_hash
@@ -752,7 +763,10 @@ class PostgresShadowChallengerRepository:
                         LIMIT 1
                         """
                     ),
-                    {"now": frozen_at},
+                    {
+                        "now": frozen_at,
+                        "calendar_lookahead": LEGACY_CALENDAR_LOOKAHEAD_SESSIONS,
+                    },
                 )
                 .mappings()
                 .one_or_none()
@@ -768,7 +782,7 @@ class PostgresShadowChallengerRepository:
                 CALENDAR_COVERAGE_INSUFFICIENT,
                 "Future market calendar evidence is unavailable.",
             )
-        if len(calendar_sessions) < 25:
+        if len(calendar_sessions) < LEGACY_MINIMUM_CALENDAR_SESSIONS:
             raise ShadowNominationDeferred(
                 CALENDAR_COVERAGE_INSUFFICIENT,
                 "Future Shadow planning/maturation calendar is incomplete.",
@@ -796,13 +810,19 @@ class PostgresShadowChallengerRepository:
             initial_cash=Decimal(str(row["cash"])),
             initial_buying_power=Decimal(str(row["non_marginable_buying_power"])),
             next_market_session=row["next_market_session"],
-            holdout_planning_ends_on=date.fromisoformat(str(calendar_sessions[14]["session_date"])),
+            # Legacy nominations keep their frozen 15-session admission window.
+            holdout_planning_ends_on=date.fromisoformat(
+                str(calendar_sessions[LEGACY_HOLDOUT_SESSIONS - 1]["session_date"])
+            ),
             frozen_at=frozen_at,
         )
 
     def nominate_program(self, nomination: ShadowNomination) -> FrozenShadowProgram | None:
         program = nominate_shadow_program(nomination)
         with self._factory.begin() as session:
+            # Manifest identity (W-05): one open generation per base strategy.
+            # The strategy-wide lock is shared with generation registration.
+            lock_strategy_generations(session, strategy_id=program.strategy_id)
             scope = (
                 "shadow-generation:"
                 f"{program.strategy_id}:{program.base_strategy_version}:"
@@ -834,6 +854,7 @@ class PostgresShadowChallengerRepository:
                     SELECT candidate.id
                     FROM paper_shadow_challenger_programs candidate
                     WHERE candidate.state='FROZEN'
+                      AND candidate.lifecycle_version='prospective-shadow-v1'
                       AND candidate.strategy_id=:strategy_id
                       AND candidate.base_strategy_version=:base_strategy_version
                       AND candidate.base_parameter_hash=:base_parameter_hash
@@ -867,7 +888,9 @@ class PostgresShadowChallengerRepository:
                     "base_parameter_hash": program.base_parameter_hash,
                 },
             ).scalar_one_or_none()
-            if active_generation is not None:
+            if active_generation is not None or open_generation_ids(
+                session, strategy_id=program.strategy_id
+            ):
                 return None
             inserted = session.execute(
                 text(
@@ -927,6 +950,7 @@ class PostgresShadowChallengerRepository:
                         JOIN strategy_versions active
                           ON active.id = authority.strategy_version_id
                         WHERE program.state = 'FROZEN'
+                          AND program.lifecycle_version = 'prospective-shadow-v1'
                           AND authority.paper_authority = true
                           AND authority.live_authority = false
                           AND authority.action <> 'FROZEN'
@@ -966,6 +990,30 @@ class PostgresShadowChallengerRepository:
                 .one_or_none()
             )
         return None if row is None else _program_from_row(dict(row))
+
+    def active_generation_programs(self) -> tuple[FrozenShadowProgram, ...]:
+        """Members of the open generation (no terminal read, no early stop)."""
+        with self._factory() as session:
+            return load_open_generation_programs(session)
+
+    def planning_programs(self) -> tuple[FrozenShadowProgram, ...]:
+        """Every program the daily close planner serves: legacy or one generation."""
+        legacy = self.active_program()
+        return (*(() if legacy is None else (legacy,)), *self.active_generation_programs())
+
+    def generation_calendar(self, generation_id: uuid.UUID) -> GenerationCalendar:
+        with self._factory() as session:
+            return load_generation_calendar(session, generation_id=generation_id)
+
+    def stop_generation(
+        self, *, generation_id: uuid.UUID, reason_codes: tuple[str, ...], now: datetime
+    ) -> str:
+        """Safety/spending review stop: terminal INCOMPLETE, never a promotion."""
+        with self._factory.begin() as session:
+            return stop_generation(
+                session, generation_id=generation_id, reason_codes=reason_codes,
+                now=now.astimezone(UTC),
+            )
 
     def pending_plans(self, *, now: datetime) -> tuple[ShadowPlan, ...]:
         with self._factory() as session:
@@ -1410,9 +1458,13 @@ class PostgresShadowChallengerRepository:
         plans: tuple[ShadowPlan, ...],
         created_at: datetime,
     ) -> tuple[int, int]:
-        """Publish both cohorts atomically, including empty-plan days and concurrent retries."""
-        if len(runs) != 2:
-            raise ValueError("Shadow planning requires a complete BASE/CHALLENGER pair.")
+        """Publish every cohort of the program atomically, including empty-plan days.
+
+        A legacy program publishes its BASE/CHALLENGER pair; a generation
+        program publishes its own single cohort (verified against the program).
+        """
+        if not runs or len(runs) > 2:
+            raise ValueError("Shadow planning requires the program's complete cohort set.")
         program_id, signal_session = runs[0].program_id, runs[0].signal_session
         with self._factory.begin() as session:
             _lock_planning_pair(session, program_id=program_id, signal_session=signal_session)
@@ -1581,10 +1633,15 @@ class PostgresShadowChallengerRepository:
                         FROM market_sessions
                         WHERE session_date >= :started AND close_at <= :cutoff
                         ORDER BY session_date
-                        LIMIT 30
+                        LIMIT :lookahead
                         """
                     ),
-                    {"started": program.holdout_started_on, "cutoff": current},
+                    {
+                        "started": program.holdout_started_on,
+                        "cutoff": current,
+                        # Legacy intraday equity curves span the frozen lookahead.
+                        "lookahead": LEGACY_CALENDAR_LOOKAHEAD_SESSIONS,
+                    },
                 ).mappings()
             )
             plan_rows = tuple(
@@ -2620,8 +2677,8 @@ def _verify_planning_pair(
     )
 
     if (
-        len(runs) != 2
-        or {run.cohort for run in runs} != {ShadowCohort.BASE, ShadowCohort.CHALLENGER}
+        len(runs) != len(program.cohorts)
+        or {run.cohort for run in runs} != set(program.cohorts)
         or len({run.signal_session for run in runs}) != 1
         or len({item.id for item in evaluations}) != len(evaluations)
         or len({plan.id for plan in plans}) != len(plans)
