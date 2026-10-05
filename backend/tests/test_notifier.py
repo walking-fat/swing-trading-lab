@@ -42,7 +42,7 @@ from swing_trading_assistant.recommendations import (
     parse_recommendation_snapshot,
     recommendation_snapshot_is_current,
 )
-from swing_trading_assistant.scorecard import UNKNOWN, ScorecardFacts, render_scorecard_email
+from swing_trading_assistant.scorecard import ScorecardFacts, render_scorecard_email
 
 
 def test_evidence_failure_email_is_sanitized_and_not_an_execution_instruction() -> None:
@@ -885,7 +885,7 @@ def _immediate_subjects() -> dict[str, str]:
             current_price=Decimal("95"), allocation_id=allocation["id"],
         )[0],
         "scorecard": render_scorecard_email(
-            ScorecardFacts(datetime(2026, 10, 1, tzinfo=UTC), (), UNKNOWN, "n/a"),
+            ScorecardFacts(datetime(2026, 10, 1, tzinfo=UTC), ()),
             month="2026-09",
         )[0],
     }

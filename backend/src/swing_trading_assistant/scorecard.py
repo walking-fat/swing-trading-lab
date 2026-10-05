@@ -18,23 +18,52 @@ Metrics per window (month-to-date and since Paper start):
 
 Running costs: field present, excluded (owner decision 2026-09-28).
 
-T6: one extra line compares fixed-10-v1 vs conditional-hold-v1 on closed Paper
-trades (actual vs replayed counterfactual; see ``exit_comparison.py``).
+Data gaps (W-01c). ``score_window`` carries the last observed value over an
+interior gap so the series still displays, but every gap is recorded as a
+``SeriesGap`` (symbol, count, dates) on ``WindowScore.gaps`` and, merged over the
+windows, on ``ScorecardFacts.data_gaps``. A terminal gap (no observed value on
+the window's last session, so the last mark would be a carried, stale value)
+makes that series' metrics UNKNOWN (``None``) for the window, and with it every
+series derived from it (60/40 from SPY and bonds, ExpMatch from SPY and Paper).
+A missing base close is UNKNOWN as before. Later eligibility code refuses
+incomplete sources through this metadata.
 
-The email (2026-10-01 owner request) is plain English for a non-expert: since-start
-returns of Paper vs QQQ (the owner's bar), SPY, 60/40, cash and the same-risk SPY
-mix, the biggest drop, closed trades, the exit-rule comparison and a verdict worded
-against QQQ in percentage points. Sharpe, flags and the raw exit line stay in the
+Three outputs (W-01d), each its own dataclass on ``ScorecardFacts``. None of
+them is a verdict word; the former ON_TRACK / BEHIND / STOP_OR_PIVOT verdict is
+gone (nothing outside this module read it) and the stop rule lives on as flags.
+
+* ``performance``: total return, max drawdown and Sharpe for Paper, QQQ, SPY,
+  60/40, T-bill (BIL) and ExpMatch, since start and for the reported month, plus
+  the Paper-minus-QQQ total-return gap in percentage points. Report only.
+* ``safety_flags``: the four docs/19 §6 kill conditions as independent
+  ``SafetyFlag`` values (``triggered`` True / False / None = UNKNOWN) with the
+  inputs they were decided on. A missing input gives UNKNOWN, never False.
+  A checkpoint that has not been reached yet is not a missing input: the
+  rolling-6-month flag is False with ``checkpoints_reached`` in its inputs until
+  two checkpoints exist. Closed-trade R comes from the T6 exit comparison
+  (``exit_comparison.py`` over ``paper_performance.py`` realized R multiples).
+* ``eligibility``: placeholders with a fixed vocabulary that later rows fill in
+  (W-06 Shadow generation program, W-10 capital).
+  ``paper_eligibility`` takes a value from ``PAPER_ELIGIBILITY_VOCABULARY``:
+  ``UNREGISTERED`` = no Shadow generation program is registered (today's only
+  value; there is no such program and no date for one).
+  ``capital_eligibility`` takes a value from ``CAPITAL_ELIGIBILITY_VOCABULARY``:
+  ``NONE`` = no real capital is eligible (today's only value).
+
+The email is plain English for a non-expert, at most 14 lines, in this order:
+the reported month vs QQQ in points; since start vs QQQ in points; the same-risk
+SPY line; one line per safety flag that is TRUE (none if none); the lab status
+line (no Shadow generation registered, next formal review date); one line listing
+data gaps if any. Sharpe, collection flags and the raw exit line stay in the
 computed facts only.
 
 Pre-registered checkpoints: 3 and 6 months from the Paper start (first fill
-2026-09-10). Before 6 months the verdict is ON_TRACK/BEHIND; from 6 months, if
-Paper does not beat the better of SPY or 60/40 and its max drawdown is not
-clearly lower, the verdict is STOP_OR_PIVOT.
+2026-09-10).
 """
 
 from __future__ import annotations
 
+import calendar
 import math
 import uuid
 from collections.abc import Callable, Mapping, Sequence
@@ -50,18 +79,27 @@ LOS_ANGELES = ZoneInfo("America/Los_Angeles")
 PAPER_START = date(2026, 9, 10)
 CHECKPOINT_3M = date(2026, 12, 10)
 CHECKPOINT_6M = date(2027, 3, 10)
+CHECKPOINTS = (CHECKPOINT_3M, CHECKPOINT_6M)
 BENCHMARK_SYMBOLS = ("SPY", "QQQ", "IEF", "AGG", "BIL")
 SCORECARD_LOCAL_TIME = time(8, 0)
 SCORECARD_GRACE = timedelta(days=3)
 SCORECARD_NAMESPACE = uuid.UUID("0c4f3b7e-6f39-4a55-9d0e-3b1e2a7c5d11")
 TRADING_DAYS = 252
-# "Clearly lower" risk: at least 25% lower max drawdown and at least 2pp lower.
-CLEARLY_LOWER_RATIO = 0.75
-CLEARLY_LOWER_POINTS = 0.02
 MAX_BODY_LINES = 14
 SUBJECT_PREFIX = "[Swing]"
 UNKNOWN = "UNKNOWN"
-ON_TRACK, BEHIND, STOP_OR_PIVOT = "ON_TRACK", "BEHIND", "STOP_OR_PIVOT"
+# docs/19 §6 kill conditions (fixed; not tunable after seeing results).
+ROLLING_BEHIND_POINTS = -3.0  # Paper minus QQQ, percentage points, rolling 6 months
+ROLLING_BEHIND_CHECKPOINTS = 2  # consecutive checkpoints
+AVERAGE_R_FLOOR = Decimal("-0.10")
+AVERAGE_R_FLOOR_TRADES = 100
+NO_EDGE_TRADES = 150
+DRAWDOWN_EXCESS_POINTS = 0.08
+# Eligibility vocabulary (placeholders; W-06 / W-10 extend these tuples).
+PAPER_ELIGIBILITY_UNREGISTERED = "UNREGISTERED"
+PAPER_ELIGIBILITY_VOCABULARY = (PAPER_ELIGIBILITY_UNREGISTERED,)
+CAPITAL_ELIGIBILITY_NONE = "NONE"
+CAPITAL_ELIGIBILITY_VOCABULARY = (CAPITAL_ELIGIBILITY_NONE,)
 
 QueryRunner = Callable[[str, Mapping[str, Any]], list[dict[str, Any]]]
 
@@ -137,6 +175,23 @@ def max_drawdown(values: Sequence[float]) -> float | None:
     return worst
 
 
+def drawdown_path(values: Sequence[float]) -> list[float]:
+    """Drawdown from the running peak on each session (0.0 at a new high)."""
+    peak, path = values[0] if values else 0.0, []
+    for value in values:
+        peak = max(peak, value)
+        path.append(1 - value / peak if peak > 0 else 0.0)
+    return path
+
+
+def excess_drawdown(paper: Sequence[float], benchmark: Sequence[float]) -> float | None:
+    """Largest same-session excess of Paper's drawdown over the benchmark's
+    (docs/19 §6 "Paper drawdown > core drawdown + 8 pp at any time")."""
+    if len(paper) < 2 or len(paper) != len(benchmark):
+        return None
+    return max(p - b for p, b in zip(drawdown_path(paper), drawdown_path(benchmark), strict=True))
+
+
 def sharpe(returns: Sequence[float], risk_free: Sequence[float] | None = None) -> float | None:
     if len(returns) < 2:
         return None
@@ -182,7 +237,7 @@ def exposure_matched(
 
 
 # ---------------------------------------------------------------------------
-# Window metrics and verdict
+# Window metrics and data gaps
 
 
 @dataclass(frozen=True, slots=True)
@@ -192,28 +247,37 @@ class SeriesMetrics:
     sharpe: float | None
 
 
+EMPTY_METRICS = SeriesMetrics(None, None, None)
+SERIES_KEYS = ("Paper", "SPY", "QQQ", "60/40", "T-bill", "ExpMatch")
+
+
+@dataclass(frozen=True, slots=True)
+class SeriesGap:
+    """Sessions of a window with no observed value for one series.
+
+    ``terminal`` is True when the window's last session is among them: the last
+    mark would be carried, so that series' metrics are UNKNOWN for the window."""
+
+    symbol: str
+    count: int
+    dates: tuple[date, ...]
+    terminal: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class WindowScore:
     label: str
     start: date | None
     end: date | None
     series: Mapping[str, SeriesMetrics]
-
-
-@dataclass(frozen=True, slots=True)
-class ScorecardFacts:
-    as_of: datetime
-    windows: tuple[WindowScore, ...]
-    verdict: str
-    verdict_note: str
-    flags: tuple[str, ...] = ()
-    running_costs: str = "EXCLUDED (owner decision 2026-09-28)"
-    extra: Mapping[str, Any] = field(default_factory=dict)
+    gaps: tuple[SeriesGap, ...] = ()
+    # Largest same-session excess of Paper's drawdown over QQQ's; None = UNKNOWN.
+    excess_drawdown_vs_qqq: float | None = None
 
 
 def _metrics(path: Sequence[float] | None, rf: Sequence[float] | None) -> SeriesMetrics:
     if path is None or len(path) < 2:
-        return SeriesMetrics(None, None, None)
+        return EMPTY_METRICS
     return SeriesMetrics(total_return(path), max_drawdown(path), sharpe(daily_returns(path), rf))
 
 
@@ -226,19 +290,31 @@ def score_window(
 ) -> tuple[WindowScore, tuple[str, ...]]:
     """All inputs aligned on ``sessions``; the first session is the base close."""
     flags: list[str] = []
+    gaps: list[SeriesGap] = []
 
-    def complete(values: Sequence[float | None] | None) -> list[float] | None:
-        """Carry the last known value over interior gaps; a missing base is UNKNOWN."""
+    def complete(symbol: str, values: Sequence[float | None] | None) -> list[float] | None:
+        """Carry the last observed value over interior gaps and record them; a
+        missing base is UNKNOWN; a missing last mark is recorded as a terminal
+        gap and makes the series UNKNOWN (its last value would be stale)."""
         if values is None or len(values) < 2 or values[0] is None or values[0] <= 0:
             return None
         result: list[float] = []
-        for value in values:
-            result.append(float(value) if value is not None and value > 0 else result[-1])
-        return result
+        missing: list[date] = []
+        for day, value in zip(sessions, values, strict=True):
+            if value is not None and value > 0:
+                result.append(float(value))
+            else:
+                result.append(result[-1])
+                missing.append(day)
+        if not missing:
+            return result
+        terminal = missing[-1] == sessions[-1]
+        gaps.append(SeriesGap(symbol, len(missing), tuple(missing), terminal))
+        return None if terminal else result
 
-    paper = complete(equity)
-    spy, qqq = complete(closes.get("SPY")), complete(closes.get("QQQ"))
-    ief, agg, bil = (complete(closes.get(s)) for s in ("IEF", "AGG", "BIL"))
+    paper = complete("Paper", equity)
+    spy, qqq = complete("SPY", closes.get("SPY")), complete("QQQ", closes.get("QQQ"))
+    ief, agg, bil = (complete(s, closes.get(s)) for s in ("IEF", "AGG", "BIL"))
     bonds = ief or agg
     if ief is None and agg is not None:
         flags.append("60/40 uses AGG (IEF bars missing)")
@@ -258,44 +334,232 @@ def score_window(
         "SPY": _metrics(spy, rf),
         "QQQ": _metrics(qqq, rf),
         "60/40": _metrics(blend, rf),
-        "T-bill": _metrics(bil, None) if bil is not None else SeriesMetrics(None, None, None),
+        "T-bill": _metrics(bil, None) if bil is not None else EMPTY_METRICS,
         "ExpMatch": _metrics(matched, rf),
     }
+    excess = excess_drawdown(paper, qqq) if paper is not None and qqq is not None else None
     window = WindowScore(label, sessions[0] if sessions else None,
-                         sessions[-1] if sessions else None, series)
+                         sessions[-1] if sessions else None, series, tuple(gaps), excess)
     return window, tuple(flags)
 
 
-def verdict(since_start: WindowScore, *, as_of: date) -> tuple[str, str]:
-    paper = since_start.series["Paper"]
-    candidates = [
-        (name, since_start.series[name]) for name in ("SPY", "60/40")
-        if since_start.series[name].total_return is not None
-    ]
-    if paper.total_return is None or not candidates:
-        return UNKNOWN, "Paper or SPY history missing"
-    best_name, best = max(candidates, key=lambda item: item[1].total_return or 0.0)
-    assert best.total_return is not None
-    beats = paper.total_return > best.total_return
-    clearly_lower = (
-        paper.max_drawdown is not None and best.max_drawdown is not None
-        and paper.max_drawdown <= best.max_drawdown * CLEARLY_LOWER_RATIO
-        and best.max_drawdown - paper.max_drawdown >= CLEARLY_LOWER_POINTS
+def merge_gaps(windows: Sequence[WindowScore]) -> tuple[SeriesGap, ...]:
+    """One ``SeriesGap`` per series over all windows (dates merged, terminal if any)."""
+    dates: dict[str, set[date]] = {}
+    terminal: dict[str, bool] = {}
+    for window in windows:
+        for gap in window.gaps:
+            dates.setdefault(gap.symbol, set()).update(gap.dates)
+            terminal[gap.symbol] = terminal.get(gap.symbol, False) or gap.terminal
+    return tuple(
+        SeriesGap(symbol, len(days), tuple(sorted(days)), terminal[symbol])
+        for symbol, days in dates.items()
     )
-    comparison = f"vs {best_name} {_pct(best.total_return)}"
-    if as_of >= CHECKPOINT_6M:
-        if not beats and not clearly_lower:
-            return STOP_OR_PIVOT, (
-                f"6-month checkpoint: no excess return, risk not lower ({comparison})"
-            )
-        return (ON_TRACK if beats else BEHIND), f"6-month checkpoint passed ({comparison})"
-    stage = (
-        "3-month checkpoint reached; 6-month decision " + CHECKPOINT_6M.isoformat()
-        if as_of >= CHECKPOINT_3M
-        else f"insufficient time; checkpoints {CHECKPOINT_3M.isoformat()} / "
-        f"{CHECKPOINT_6M.isoformat()}"
+
+
+# ---------------------------------------------------------------------------
+# Output 1: performance (report only)
+
+
+@dataclass(frozen=True, slots=True)
+class Performance:
+    """Paper vs QQQ, SPY, 60/40, T-bill (BIL) and ExpMatch; no verdict word.
+
+    ``*_vs_qqq_pp`` is Paper minus QQQ total return in percentage points of the
+    displayed (one-decimal) values; None when either side is UNKNOWN."""
+
+    since_start: Mapping[str, SeriesMetrics]
+    month: Mapping[str, SeriesMetrics]
+    since_start_vs_qqq_pp: float | None
+    month_vs_qqq_pp: float | None
+
+    @classmethod
+    def empty(cls) -> Performance:
+        return cls({}, {}, None, None)
+
+
+def _qqq_gap(series: Mapping[str, SeriesMetrics]) -> float | None:
+    paper = series.get("Paper", EMPTY_METRICS).total_return
+    qqq = series.get("QQQ", EMPTY_METRICS).total_return
+    if paper is None or qqq is None:
+        return None
+    return round(round(paper * 100, 1) - round(qqq * 100, 1), 1)
+
+
+def performance_from_windows(windows: Sequence[WindowScore]) -> Performance:
+    """``windows[0]`` is since start, ``windows[1]`` the reported month (falls back
+    to since start when there is only one window)."""
+    if not windows:
+        return Performance.empty()
+    since = windows[0].series
+    month = windows[1].series if len(windows) > 1 else since
+    return Performance(since, month, _qqq_gap(since), _qqq_gap(month))
+
+
+# ---------------------------------------------------------------------------
+# Output 2: safety flags (docs/19 §6 kill conditions, independent, with inputs)
+
+
+@dataclass(frozen=True, slots=True)
+class CheckpointReading:
+    """Rolling-6-month Paper vs QQQ total return ending at a pre-registered checkpoint
+    (window clipped to the Paper start while less than 6 months of history exist)."""
+
+    checkpoint: date
+    start: date | None
+    end: date | None
+    paper_return: float | None
+    qqq_return: float | None
+
+    @property
+    def gap_pp(self) -> float | None:
+        if self.paper_return is None or self.qqq_return is None:
+            return None
+        return round(round(self.paper_return * 100, 1) - round(self.qqq_return * 100, 1), 1)
+
+
+@dataclass(frozen=True, slots=True)
+class SafetyFlag:
+    name: str
+    triggered: bool | None  # None = UNKNOWN: a required input is missing
+    inputs: Mapping[str, Any]
+    rule: str
+
+    @property
+    def status(self) -> str:
+        if self.triggered is None:
+            return UNKNOWN
+        return "TRUE" if self.triggered else "FALSE"
+
+
+@dataclass(frozen=True, slots=True)
+class SafetyFlags:
+    behind_qqq_two_checkpoints: SafetyFlag
+    average_r_below_floor: SafetyFlag
+    no_edge_after_many_trades: SafetyFlag
+    drawdown_excess_vs_qqq: SafetyFlag
+
+    def all(self) -> tuple[SafetyFlag, ...]:
+        return (self.behind_qqq_two_checkpoints, self.average_r_below_floor,
+                self.no_edge_after_many_trades, self.drawdown_excess_vs_qqq)
+
+    @classmethod
+    def unknown(cls) -> SafetyFlags:
+        return safety_flags(None, (), None)
+
+
+RULE_BEHIND = (f"rolling 6-month Paper < QQQ {ROLLING_BEHIND_POINTS:+.0f} pp at "
+               f"{ROLLING_BEHIND_CHECKPOINTS} consecutive checkpoints")
+RULE_AVERAGE_R = f"sleeve average R < {AVERAGE_R_FLOOR} after >= {AVERAGE_R_FLOOR_TRADES} trades"
+RULE_NO_EDGE = f">= {NO_EDGE_TRADES} closed trades with average R <= 0"
+RULE_DRAWDOWN = f"Paper drawdown > QQQ drawdown + {DRAWDOWN_EXCESS_POINTS * 100:.0f} pp at any time"
+
+
+def _average_r(trades: Mapping[str, Any] | None) -> tuple[int | None, Decimal | None]:
+    if trades is None:
+        return None, None
+    closed = int(trades["closed"])
+    average = trades.get("average_r")
+    return closed, (None if average is None else Decimal(str(average)))
+
+
+def _trade_flag(
+    name: str, rule: str, trades: Mapping[str, Any] | None, *, minimum: int,
+    breach: Callable[[Decimal], bool],
+) -> SafetyFlag:
+    closed, average = _average_r(trades)
+    inputs: dict[str, Any] = {"closed_trades": closed, "minimum_trades": minimum,
+                              "average_r": None if average is None else str(average)}
+    if closed is None:
+        return SafetyFlag(name, None, inputs, rule)
+    if closed < minimum:
+        return SafetyFlag(name, False, inputs, rule)
+    if average is None:
+        return SafetyFlag(name, None, inputs, rule)
+    return SafetyFlag(name, breach(average), inputs, rule)
+
+
+def safety_flags(
+    since: WindowScore | None,
+    readings: Sequence[CheckpointReading],
+    trades: Mapping[str, Any] | None,
+) -> SafetyFlags:
+    """``since`` is the since-start window (drawdown rule); ``readings`` the checkpoints
+    reached so far in date order; ``trades`` the closed-trade summary from the T6 exit
+    comparison (``closed``, ``average_r``) or None when unavailable."""
+    ordered = sorted(readings, key=lambda reading: reading.checkpoint)
+    recent = ordered[-ROLLING_BEHIND_CHECKPOINTS:]
+    behind_inputs: dict[str, Any] = {
+        "checkpoints_reached": len(ordered),
+        "checkpoints_required": ROLLING_BEHIND_CHECKPOINTS,
+        "threshold_pp": ROLLING_BEHIND_POINTS,
+        "readings": tuple(
+            {"checkpoint": r.checkpoint.isoformat(), "start": r.start, "end": r.end,
+             "paper_return": r.paper_return, "qqq_return": r.qqq_return, "gap_pp": r.gap_pp}
+            for r in ordered
+        ),
+    }
+    if len(ordered) < ROLLING_BEHIND_CHECKPOINTS:
+        behind: bool | None = False
+    elif any(reading.gap_pp is None for reading in recent):
+        behind = None
+    else:
+        behind = all(
+            reading.gap_pp is not None and reading.gap_pp < ROLLING_BEHIND_POINTS
+            for reading in recent
+        )
+    paper_dd = since.series.get("Paper", EMPTY_METRICS).max_drawdown if since else None
+    qqq_dd = since.series.get("QQQ", EMPTY_METRICS).max_drawdown if since else None
+    excess = since.excess_drawdown_vs_qqq if since is not None else None
+    drawdown_inputs = {"paper_max_drawdown": paper_dd, "qqq_max_drawdown": qqq_dd,
+                       "max_excess_drawdown": excess, "threshold": DRAWDOWN_EXCESS_POINTS}
+    return SafetyFlags(
+        SafetyFlag("behind_qqq_two_checkpoints", behind, behind_inputs, RULE_BEHIND),
+        _trade_flag("average_r_below_floor", RULE_AVERAGE_R, trades,
+                    minimum=AVERAGE_R_FLOOR_TRADES, breach=lambda r: r < AVERAGE_R_FLOOR),
+        _trade_flag("no_edge_after_many_trades", RULE_NO_EDGE, trades,
+                    minimum=NO_EDGE_TRADES, breach=lambda r: r <= 0),
+        SafetyFlag("drawdown_excess_vs_qqq",
+                   None if excess is None else excess > DRAWDOWN_EXCESS_POINTS,
+                   drawdown_inputs, RULE_DRAWDOWN),
     )
-    return (ON_TRACK if beats else BEHIND), f"{stage} ({comparison})"
+
+
+# ---------------------------------------------------------------------------
+# Output 3: eligibility (placeholders with fixed vocabulary; W-06 / W-10 fill in)
+
+
+@dataclass(frozen=True, slots=True)
+class Eligibility:
+    paper_eligibility: str = PAPER_ELIGIBILITY_UNREGISTERED
+    capital_eligibility: str = CAPITAL_ELIGIBILITY_NONE
+    note: str = "no Shadow generation program registered"
+
+    def __post_init__(self) -> None:
+        if self.paper_eligibility not in PAPER_ELIGIBILITY_VOCABULARY:
+            raise ValueError(f"unknown paper_eligibility {self.paper_eligibility!r}")
+        if self.capital_eligibility not in CAPITAL_ELIGIBILITY_VOCABULARY:
+            raise ValueError(f"unknown capital_eligibility {self.capital_eligibility!r}")
+
+
+# ---------------------------------------------------------------------------
+# Facts
+
+
+@dataclass(frozen=True, slots=True)
+class ScorecardFacts:
+    as_of: datetime
+    windows: tuple[WindowScore, ...]  # (since start, reported month)
+    performance: Performance = field(default_factory=Performance.empty)
+    safety_flags: SafetyFlags = field(default_factory=SafetyFlags.unknown)
+    eligibility: Eligibility = field(default_factory=Eligibility)
+    flags: tuple[str, ...] = ()
+    running_costs: str = "EXCLUDED (owner decision 2026-09-28)"
+    extra: Mapping[str, Any] = field(default_factory=dict)
+
+    @property
+    def data_gaps(self) -> tuple[SeriesGap, ...]:
+        return merge_gaps(self.windows)
 
 
 # ---------------------------------------------------------------------------
@@ -343,6 +607,13 @@ def _float(value: object) -> float | None:
     return number if math.isfinite(number) else None
 
 
+def six_months_before(day: date) -> date:
+    month, year = day.month - 6, day.year
+    if month < 1:
+        month, year = month + 12, year - 1
+    return date(year, month, min(day.day, calendar.monthrange(year, month)[1]))
+
+
 def collect_scorecard_facts(
     run: QueryRunner, *, month_end: datetime, generated_at: datetime,
     month: str | None = None,
@@ -377,7 +648,7 @@ def collect_scorecard_facts(
     flags: list[str] = []
     windows: list[WindowScore] = []
     if not sessions_all:
-        return ScorecardFacts(as_of, (), UNKNOWN, "no completed sessions", ("NO_SESSIONS",))
+        return ScorecardFacts(as_of, (), flags=("NO_SESSIONS",))
     last = sessions_all[-1]
     before_start = [s for s in sessions_all if s < PAPER_START]
     month_prior = [s for s in sessions_all if (s.year, s.month) < (last.year, last.month)]
@@ -388,8 +659,11 @@ def collect_scorecard_facts(
         f"Since {PAPER_START.strftime('%m-%d')}": since_base,
         f"MTD {last.year}-{last.month:02d}": month_base,
     }
-    for label, start in starts.items():
-        indexes = [i for i, s in enumerate(sessions_all) if start <= s <= last]
+
+    def window_for(label: str, start: date, end: date) -> tuple[WindowScore, tuple[str, ...],
+                                                              dict[str, list[float | None]],
+                                                              list[float | None]]:
+        indexes = [i for i, s in enumerate(sessions_all) if start <= s <= end]
         sessions = [sessions_all[i] for i in indexes]
         equity = [_float(rows[i]["equity"]) for i in indexes]
         invested = [_float(rows[i]["invested"]) for i in indexes]
@@ -398,6 +672,10 @@ def collect_scorecard_facts(
             for symbol in BENCHMARK_SYMBOLS
         }
         window, window_flags = score_window(label, sessions, equity, invested, closes)
+        return window, window_flags, closes, equity
+
+    for label, start in starts.items():
+        window, window_flags, closes, equity = window_for(label, start, last)
         windows.append(window)
         flags.extend(flag for flag in window_flags if flag not in flags)
         for symbol in ("SPY", "QQQ"):
@@ -411,17 +689,35 @@ def collect_scorecard_facts(
             message = "IEF and AGG bars missing: 60/40 UNKNOWN"
             if message not in flags:
                 flags.append(message)
-    code, note = verdict(windows[0], as_of=last)
+    readings: list[CheckpointReading] = []
+    for checkpoint in CHECKPOINTS:
+        if checkpoint > last:
+            continue
+        end = max(s for s in sessions_all if s <= checkpoint)
+        lookback = [s for s in sessions_all if s <= six_months_before(checkpoint)]
+        start = max(lookback[-1] if lookback else since_base, since_base)
+        window, _, _, _ = window_for(f"6M to {checkpoint.isoformat()}", start, end)
+        readings.append(CheckpointReading(
+            checkpoint, window.start, window.end,
+            window.series["Paper"].total_return, window.series["QQQ"].total_return,
+        ))
     exit_line, trade_summary = _exit_comparison(run, as_of)
-    return ScorecardFacts(as_of, tuple(windows), code, note, tuple(flags),
-                          extra={"generated_at": generated_at.astimezone(UTC).isoformat(),
-                                 "exit_comparison": exit_line,
-                                 "closed_trades": trade_summary})
+    return ScorecardFacts(
+        as_of, tuple(windows),
+        performance=performance_from_windows(windows),
+        safety_flags=safety_flags(windows[0], readings, trade_summary),
+        eligibility=Eligibility(),
+        flags=tuple(flags),
+        extra={"generated_at": generated_at.astimezone(UTC).isoformat(),
+               "exit_comparison": exit_line,
+               "closed_trades": trade_summary},
+    )
 
 
 def _exit_comparison(run: QueryRunner, as_of: datetime) -> tuple[str, dict[str, Any] | None]:
-    """T6 paired fixed-10 vs conditional-hold line plus closed-trade counts for the
-    email; never blocks the scorecard (``None`` = not available)."""
+    """T6 paired fixed-10 vs conditional-hold line plus closed-trade counts and
+    average realized R (the safety-flag inputs); never blocks the scorecard
+    (``None`` = not available, which makes the trade flags UNKNOWN)."""
     from swing_trading_assistant.exit_comparison import collect_exit_comparison
     from swing_trading_assistant.strategy.exit_policy import (
         CONDITIONAL_EXIT_POLICY,
@@ -457,17 +753,9 @@ def _decimal_text(value: Decimal | None) -> str | None:
 # Rendering
 
 NOT_AVAILABLE = "not available yet"
-EMAIL_ROWS = (  # (series, label, note)
-    ("Paper", "Paper", ""),
-    ("QQQ", "QQQ", "(the bar to beat)"),
-    ("SPY", "SPY", ""),
-    ("60/40", "60/40", "(60% SPY, 40% bonds)"),
-    ("T-bill", "Cash", "(T-bills)"),
-)
-
-
-def _pct(value: float | None) -> str:
-    return UNKNOWN if value is None else f"{value * 100:+.1f}%"
+GAP_LABELS = {"Paper": "Paper", "SPY": "SPY", "QQQ": "QQQ", "IEF": "bonds (IEF)",
+              "AGG": "bonds (AGG)", "BIL": "cash (BIL)"}
+MAX_GAP_DATES_SHOWN = 3
 
 
 def _signed(value: float | None) -> str:
@@ -486,10 +774,6 @@ def _day(value: date) -> str:
     return f"{value:%b} {value.day}"
 
 
-def _long_day(value: date) -> str:
-    return f"{_day(value)}, {value.year}"
-
-
 def _span(start: date, end: date) -> str:
     days = (end - start).days + 1
     if days < 7:
@@ -500,17 +784,6 @@ def _span(start: date, end: date) -> str:
     return f"{round(days / 30.44)} months"
 
 
-def _qqq_gap(window: WindowScore | None) -> float | None:
-    """Paper minus QQQ since start, in percentage points of the displayed values."""
-    if window is None:
-        return None
-    paper = window.series["Paper"].total_return
-    qqq = window.series["QQQ"].total_return
-    if paper is None or qqq is None:
-        return None
-    return round(round(paper * 100, 1) - round(qqq * 100, 1), 1)
-
-
 def _versus_qqq(gap: float | None) -> str:
     if gap is None:
         return "Paper vs QQQ not available yet"
@@ -519,89 +792,76 @@ def _versus_qqq(gap: float | None) -> str:
     return f"Paper {'ahead of' if gap > 0 else 'behind'} QQQ by {abs(gap):.1f} pts"
 
 
-def _stage(facts: ScorecardFacts, end: date | None) -> str:
-    if facts.verdict == STOP_OR_PIVOT:
-        return ("6-month checkpoint: Paper did not beat SPY or 60/40 and was not clearly "
-                "safer. Stop or change the strategy.")
-    if end is None or end < CHECKPOINT_3M:
-        return f"Too early to judge; first checkpoint {_long_day(CHECKPOINT_3M)}."
-    if end < CHECKPOINT_6M:
-        return f"3-month checkpoint reached; decision at 6 months, {_long_day(CHECKPOINT_6M)}."
-    return "6-month checkpoint passed."
+def _paper_qqq(series: Mapping[str, SeriesMetrics], gap: float | None) -> str:
+    paper = _signed(series.get("Paper", EMPTY_METRICS).total_return)
+    qqq = _signed(series.get("QQQ", EMPTY_METRICS).total_return)
+    return f"Paper {paper}, QQQ {qqq}, {_versus_qqq(gap)}"
 
 
-def _trades_line(summary: Mapping[str, Any] | None) -> str:
-    if summary is None:
-        return f"Trades closed: {NOT_AVAILABLE}"
-    closed, won = int(summary["closed"]), int(summary["won"])
-    if closed == 0:
-        return "Trades closed: none yet"
-    average = Decimal(str(summary["average_r"]))
-    return (f"Trades closed: {closed}, won {won} ({won / closed:.0%}), average "
-            f"{average:+.2f}R (R = the planned loss per trade)")
+def _flag_line(flag: SafetyFlag) -> str:
+    """One plain-English line for a TRUE safety flag (the stop rules of docs/19 §6)."""
+    inputs = flag.inputs
+    if flag.name == "behind_qqq_two_checkpoints":
+        return ("Stop rule: Paper has trailed QQQ by more than 3 points over the past 6 months "
+                "at two checkpoints in a row.")
+    if flag.name == "average_r_below_floor":
+        return (f"Stop rule: after {inputs['closed_trades']} closed trades the average trade "
+                f"lost {abs(Decimal(inputs['average_r'])):.2f} times its planned risk "
+                "(worse than the 0.10 limit).")
+    if flag.name == "no_edge_after_many_trades":
+        return (f"Stop rule: {inputs['closed_trades']} trades closed and the average trade "
+                "has not made money.")
+    excess = inputs["max_excess_drawdown"]
+    return (f"Stop rule: Paper's drop from its high was {excess * 100:.1f} points worse than "
+            f"QQQ's on the same day (limit 8); biggest drops Paper "
+            f"{_drop(inputs['paper_max_drawdown'])}, QQQ {_drop(inputs['qqq_max_drawdown'])}.")
 
 
-def _exit_rules_line(summary: Mapping[str, Any] | None) -> str:
-    if summary is None:
-        return f"Exit rules: {NOT_AVAILABLE}"
-    paired = int(summary["paired"])
-    if paired == 0:
-        return "Exit rules: no finished trades to compare yet"
-    fixed, flexible = int(summary["fixed_actual"]), int(summary["conditional_actual"])
-    if flexible == 0:
-        used = f"all {paired} trades used the 10-day exit"
-    elif fixed == 0:
-        used = f"all {paired} trades used the flexible exit"
+def _status_line(facts: ScorecardFacts, end: date | None) -> str:
+    upcoming = [c for c in CHECKPOINTS if end is None or c > end]
+    review = upcoming[0].isoformat() if upcoming else "none pre-registered after 6 months"
+    if facts.eligibility.paper_eligibility == PAPER_ELIGIBILITY_UNREGISTERED:
+        status = "no Shadow generation registered yet"
     else:
-        used = f"{fixed} used the 10-day exit, {flexible} the flexible exit"
-    fixed_r, flexible_r = summary["fixed_average_r"], summary["conditional_average_r"]
-    if fixed_r is None or flexible_r is None:
-        return f"Exit rules: {NOT_AVAILABLE}"
-    fixed_value, flexible_value = Decimal(str(fixed_r)), Decimal(str(flexible_r))
-    if round(fixed_value, 2) == round(flexible_value, 2):
-        return f"Exit rules: no difference yet ({used})"
-    return (f"Exit rules: 10-day exit {fixed_value:+.2f}R vs flexible exit (may hold "
-            f"past day 10) {flexible_value:+.2f}R per trade ({used}; the other is replayed)")
+        status = f"Paper eligibility {facts.eligibility.paper_eligibility}"
+    return f"Lab status: {status}; next formal review {review}"
+
+
+def _gaps_line(gaps: Sequence[SeriesGap]) -> str:
+    parts = []
+    for gap in gaps:
+        shown = ", ".join(_day(d) for d in gap.dates[:MAX_GAP_DATES_SHOWN])
+        if gap.count > MAX_GAP_DATES_SHOWN:
+            shown += f" and {gap.count - MAX_GAP_DATES_SHOWN} more"
+        text = (f"{GAP_LABELS.get(gap.symbol, gap.symbol)} missing "
+                f"{gap.count} day{'s' if gap.count != 1 else ''} ({shown})")
+        if gap.terminal:
+            text += ", including the last day, so its numbers are not available yet"
+        parts.append(text)
+    return "Data gaps: " + "; ".join(parts) + "."
 
 
 def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, str]:
     year, number = (int(part) for part in month.split("-"))
     since = facts.windows[0] if facts.windows else None
-    gap = _qqq_gap(since)
+    performance = facts.performance
     subject = (f"{SUBJECT_PREFIX} Monthly scorecard {date(year, number, 1):%b} {year}: "
-               f"{_versus_qqq(gap)}")
+               f"{_versus_qqq(performance.since_start_vs_qqq_pp)}")
     lines: list[str] = []
     end = since.end if since is not None else None
     if since is not None and since.start is not None and end is not None:
         start = max(since.start, PAPER_START)
-        lines.append(f"Paper lab, {_day(start)} \u2013 {_day(end)} "
-                     f"({_span(start, end)}, simulated money):")
-        for key, label, note in EMAIL_ROWS:
-            value = _signed(since.series[key].total_return)
-            lines.append(f"  {label:<10}{value:>7}" + (f"   {note}" if note else ""))
-        lines.append("  Same risk as Paper, in SPY: "
-                     + _signed(since.series["ExpMatch"].total_return))
-        lines.append(f"Biggest drop: Paper {_drop(since.series['Paper'].max_drawdown)}, "
-                     f"QQQ {_drop(since.series['QQQ'].max_drawdown)}")
-        month_window = facts.windows[1] if len(facts.windows) > 1 else None
-        if month_window is not None and month_window.start != since.start:
-            lines.append(
-                f"This month: Paper {_signed(month_window.series['Paper'].total_return)}, "
-                f"QQQ {_signed(month_window.series['QQQ'].total_return)}")
+        lines.append(f"{date(year, number, 1):%b} {year}: "
+                     + _paper_qqq(performance.month, performance.month_vs_qqq_pp))
+        lines.append(f"Since {_day(start)} ({_span(start, end)}, simulated money): "
+                     + _paper_qqq(performance.since_start, performance.since_start_vs_qqq_pp))
+        lines.append("Same risk as Paper, in SPY: "
+                     + _signed(performance.since_start.get("ExpMatch", EMPTY_METRICS).total_return))
     else:
         lines.append(f"Paper lab results: {NOT_AVAILABLE}.")
-    summary = facts.extra.get("closed_trades")
-    summary = summary if isinstance(summary, Mapping) else None
-    lines.append(_trades_line(summary))
-    lines.append(_exit_rules_line(summary))
-    if gap is None:
-        position = "QQQ comparison not available yet."
-    elif gap == 0:
-        position = "LEVEL with QQQ."
-    else:
-        position = f"{'AHEAD of' if gap > 0 else 'BEHIND'} QQQ by {abs(gap):.1f} pts."
-    lines.append(f"Verdict: {position} {_stage(facts, end)}")
-    lines.append(str(facts.extra.get("live_account_line") or "Real account: not connected yet."))
-    if facts.flags:
-        lines.append("Note: some market data was missing; those numbers may be rough.")
+    lines.extend(_flag_line(flag) for flag in facts.safety_flags.all() if flag.triggered)
+    lines.append(_status_line(facts, end))
+    gaps = facts.data_gaps
+    if gaps:
+        lines.append(_gaps_line(gaps))
     return subject, "\n".join(lines[:MAX_BODY_LINES])

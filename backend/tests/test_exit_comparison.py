@@ -97,7 +97,9 @@ def test_incomplete_evidence_is_excluded_not_invented():
     assert "no completed pairs" in comparison.summary_line()
 
 
-def test_scorecard_includes_one_exit_line_within_twelve_lines():
+def test_scorecard_carries_exit_comparison_into_facts_and_safety_flags():
+    """The owner mail no longer prints the exit line (W-01d); the facts keep it and the
+    closed-trade R feeds the safety flags, UNKNOWN when the query fails."""
     days = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 30), date(2026, 10, 1)]
     series = [{"session_date": d, "equity": 100000 + i, "invested": 0}
               for i, d in enumerate(days)]
@@ -118,11 +120,13 @@ def test_scorecard_includes_one_exit_line_within_twelve_lines():
                                     generated_at=datetime(2026, 10, 2, tzinfo=UTC))
     assert facts.extra["exit_comparison"].startswith("Exit A/B n=1")
     assert facts.extra["closed_trades"]["closed"] == 1
+    flag = facts.safety_flags.average_r_below_floor
+    assert flag.status == "FALSE"  # 1 trade < 100, inputs present
+    assert flag.inputs["closed_trades"] == 1
+    assert D(flag.inputs["average_r"]) == D("-1")
     _, body = render_scorecard_email(facts, month="2026-10")
     assert len(body.splitlines()) <= 14
-    assert "Trades closed: 1, won 0 (0%), average -1.00R" in body
-    assert sum(line.startswith("Exit rules: no difference yet (all 1 trades")
-               for line in body.splitlines()) == 1
+    assert "Exit" not in body and "R" not in body.replace("QQQ", "").replace("SPY", "")
 
     def failing(sql, params):
         if sql == CLOSED_TRADE_FILLS_SQL:
@@ -132,4 +136,7 @@ def test_scorecard_includes_one_exit_line_within_twelve_lines():
     facts = collect_scorecard_facts(failing, month_end=datetime(2026, 10, 2, tzinfo=UTC),
                                     generated_at=datetime(2026, 10, 2, tzinfo=UTC))
     assert facts.extra["exit_comparison"] == "Exit A/B: UNKNOWN"
-    assert "Exit rules: not available yet" in render_scorecard_email(facts, month="2026-10")[1]
+    assert facts.extra["closed_trades"] is None
+    assert facts.safety_flags.average_r_below_floor.status == "UNKNOWN"
+    assert facts.safety_flags.no_edge_after_many_trades.status == "UNKNOWN"
+    assert "UNKNOWN" not in render_scorecard_email(facts, month="2026-10")[1]

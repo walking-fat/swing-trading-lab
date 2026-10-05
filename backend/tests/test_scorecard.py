@@ -1,32 +1,45 @@
-"""T3c benchmark scorecard: known-answer math, verdict rule, scheduling and email."""
+"""T3c benchmark scorecard: known-answer math, data gaps (W-01c), the three outputs
+(W-01d: performance, safety flags, eligibility), scheduling and the owner email."""
 
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import pytest
 
 from swing_trading_assistant.scorecard import (
-    BEHIND,
-    ON_TRACK,
-    STOP_OR_PIVOT,
+    CAPITAL_ELIGIBILITY_NONE,
+    PAPER_ELIGIBILITY_UNREGISTERED,
     UNKNOWN,
+    CheckpointReading,
+    Eligibility,
+    Performance,
+    SafetyFlags,
     ScorecardFacts,
+    SeriesGap,
     SeriesMetrics,
     WindowScore,
     collect_scorecard_facts,
+    daily_returns,
     due_scorecard_slot,
+    excess_drawdown,
     exposure_matched,
     max_drawdown,
+    performance_from_windows,
     render_scorecard_email,
+    safety_flags,
     score_window,
     sharpe,
+    six_months_before,
     sixty_forty,
     total_return,
-    verdict,
 )
+
+# ---------------------------------------------------------------------------
+# Pure math
 
 
 def test_total_return_and_max_drawdown_known_answers() -> None:
@@ -34,6 +47,15 @@ def test_total_return_and_max_drawdown_known_answers() -> None:
     assert max_drawdown([100, 110, 99, 121]) == pytest.approx(0.1)
     assert max_drawdown([100, 120, 60, 130, 65]) == pytest.approx(0.5)
     assert total_return([100]) is None
+
+
+def test_excess_drawdown_is_same_session_not_max_vs_max() -> None:
+    # Paper 10% off its high while QQQ sits at a new high: 10 pp excess on that day.
+    assert excess_drawdown([100, 110, 99], [100, 101, 102]) == pytest.approx(0.10)
+    # Both drop together: no excess even though both have a 10% max drawdown.
+    assert excess_drawdown([100, 90, 95], [100, 90, 95]) == pytest.approx(0.0)
+    assert excess_drawdown([100], [100]) is None
+    assert excess_drawdown([100, 90], [100]) is None
 
 
 def test_sharpe_known_answer_and_degenerate_cases() -> None:
@@ -65,44 +87,95 @@ def test_exposure_matched_uses_prior_close_fraction_and_bil() -> None:
     assert no_cash[1] == pytest.approx(1.05)
 
 
-def _series(total: float, dd: float) -> SeriesMetrics:
-    return SeriesMetrics(total, dd, None)
+def test_six_months_before_handles_year_wrap_and_short_months() -> None:
+    assert six_months_before(date(2026, 12, 10)) == date(2026, 6, 10)
+    assert six_months_before(date(2027, 3, 10)) == date(2026, 9, 10)
+    assert six_months_before(date(2027, 8, 31)) == date(2027, 2, 28)
 
 
-def _window(paper: SeriesMetrics, spy: SeriesMetrics, blend: SeriesMetrics) -> WindowScore:
-    empty = SeriesMetrics(None, None, None)
-    return WindowScore("Since", date(2026, 9, 9), date(2027, 3, 10), {
-        "Paper": paper, "SPY": spy, "QQQ": empty, "60/40": blend, "T-bill": empty,
-        "ExpMatch": empty,
-    })
+# ---------------------------------------------------------------------------
+# Data gaps (W-01c)
+
+SESSIONS = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 11), date(2026, 9, 14)]
+CLEAN = {
+    "equity": [100.0, 101.0, 100.0, 103.0],
+    "invested": [0.0, 50.0, 50.0, 60.0],
+    "closes": {"SPY": [10.0, 10.5, 10.4, 10.6], "QQQ": [20.0, 20.0, 21.0, 21.5],
+               "IEF": [95.0, 95.0, 95.5, 95.5], "BIL": [91.5, 91.51, 91.52, 91.53]},
+}
 
 
-def test_verdict_rule_before_and_at_six_month_checkpoint() -> None:
-    lagging = _window(_series(0.02, 0.10), _series(0.05, 0.10), _series(0.03, 0.06))
-    early, note = verdict(lagging, as_of=date(2026, 10, 30))
-    assert early == BEHIND and "insufficient time" in note
-    assert verdict(lagging, as_of=date(2027, 3, 10))[0] == STOP_OR_PIVOT
-    safer = _window(_series(0.02, 0.04), _series(0.05, 0.10), _series(0.03, 0.06))
-    assert verdict(safer, as_of=date(2027, 3, 10))[0] == BEHIND  # risk clearly lower
-    leading = _window(_series(0.08, 0.10), _series(0.05, 0.10), _series(None, None))  # type: ignore[arg-type]
-    assert verdict(leading, as_of=date(2026, 12, 11)) == (
-        ON_TRACK, "3-month checkpoint reached; 6-month decision 2027-03-10 (vs SPY +5.0%)"
+def _clean_window(**overrides: Any) -> tuple[WindowScore, tuple[str, ...]]:
+    inputs: dict[str, Any] = {k: v for k, v in CLEAN.items()}
+    inputs["closes"] = dict(CLEAN["closes"])
+    for key, value in overrides.items():
+        if key in inputs["closes"]:
+            inputs["closes"][key] = value
+        else:
+            inputs[key] = value
+    return score_window("Since", SESSIONS, inputs["equity"], inputs["invested"],
+                        inputs["closes"])
+
+
+def _reference(path: Sequence[float], bil: Sequence[float]) -> SeriesMetrics:
+    return SeriesMetrics(total_return(path), max_drawdown(path),
+                         sharpe(daily_returns(path), daily_returns(bil)))
+
+
+def test_no_gap_window_records_nothing_and_metrics_are_unchanged() -> None:
+    window, flags = _clean_window()
+    assert window.gaps == ()
+    assert flags == ()
+    bil = CLEAN["closes"]["BIL"]
+    assert window.series["Paper"] == _reference(CLEAN["equity"], bil)
+    assert window.series["QQQ"] == _reference(CLEAN["closes"]["QQQ"], bil)
+    assert window.series["Paper"].total_return == pytest.approx(0.03)
+    # 09-11: Paper 100 off its 101 high while QQQ sits at a new high.
+    assert window.excess_drawdown_vs_qqq == pytest.approx(1 - 100 / 101)
+
+
+def test_interior_gap_is_carried_for_display_and_flagged_with_dates() -> None:
+    window, _ = _clean_window(QQQ=[20.0, None, None, 21.5], equity=[100.0, 101.0, None, 103.0])
+    assert window.gaps == (
+        SeriesGap("Paper", 1, (date(2026, 9, 11),), terminal=False),
+        SeriesGap("QQQ", 2, (date(2026, 9, 10), date(2026, 9, 11)), terminal=False),
     )
-    missing = _window(_series(None, None), _series(0.05, 0.1), _series(None, None))  # type: ignore[arg-type]
-    assert verdict(missing, as_of=date(2027, 3, 10))[0] == UNKNOWN
+    # Carried values: Paper 100, 101, 101, 103; QQQ 20, 20, 20, 21.5.
+    assert window.series["Paper"].total_return == pytest.approx(0.03)
+    assert window.series["Paper"].max_drawdown == pytest.approx(0.0)
+    assert window.series["QQQ"].total_return == pytest.approx(0.075)
+    assert window.series["ExpMatch"].total_return is not None
+
+
+def test_terminal_gap_makes_the_series_and_its_dependents_unknown() -> None:
+    window, _ = _clean_window(SPY=[10.0, 10.5, 10.4, None])
+    (gap,) = window.gaps
+    assert gap == SeriesGap("SPY", 1, (date(2026, 9, 14),), terminal=True)
+    assert window.series["SPY"] == SeriesMetrics(None, None, None)
+    assert window.series["60/40"] == SeriesMetrics(None, None, None)  # needs SPY
+    assert window.series["ExpMatch"] == SeriesMetrics(None, None, None)  # needs SPY
+    assert window.series["Paper"].total_return == pytest.approx(0.03)  # unaffected
+    paper_stale, _ = _clean_window(equity=[100.0, 101.0, 100.0, None])
+    assert paper_stale.series["Paper"] == SeriesMetrics(None, None, None)
+    assert paper_stale.excess_drawdown_vs_qqq is None
+    assert paper_stale.gaps[0].terminal is True
 
 
 def test_score_window_marks_missing_bonds_and_bil_unknown() -> None:
     sessions = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 11)]
     window, flags = score_window(
-        "Since", sessions, [100.0, 101.0, None], [0.0, 50.0, 50.0],
+        "Since", sessions, [100.0, None, 101.0], [0.0, 50.0, 50.0],
         {"SPY": [10.0, 10.5, 10.4], "QQQ": [20.0, 20.0, 21.0]},
     )
-    assert window.series["Paper"].total_return == pytest.approx(0.01)  # carried forward
+    assert window.series["Paper"].total_return == pytest.approx(0.01)  # interior carried
     assert window.series["60/40"].total_return is None
     assert window.series["T-bill"].total_return is None
     assert window.series["ExpMatch"].total_return is not None
     assert any("BIL" in flag for flag in flags)
+
+
+# ---------------------------------------------------------------------------
+# Scheduling
 
 
 def test_scorecard_slot_first_trading_day_0800_pt_and_dedupe() -> None:
@@ -116,72 +189,247 @@ def test_scorecard_slot_first_trading_day_0800_pt_and_dedupe() -> None:
     assert january is not None and january.month == "2026-12"  # 01-01 holiday, 01-02/03 weekend
 
 
+# ---------------------------------------------------------------------------
+# Output 1: performance
+
+
+def _m(total: float | None, dd: float | None = None, sr: float | None = 1.23) -> SeriesMetrics:
+    return SeriesMetrics(total, dd, sr)
+
+
+SEPTEMBER_SERIES = {"Paper": _m(-0.007, 0.011), "SPY": _m(0.0, 0.012), "QQQ": _m(0.033, 0.016),
+                    "60/40": _m(-0.011, 0.013), "T-bill": _m(0.002, 0.0),
+                    "ExpMatch": _m(-0.001, 0.004)}
+
+
+def test_performance_reports_both_windows_and_points_gap_without_verdict() -> None:
+    month = dict(SEPTEMBER_SERIES, Paper=_m(0.021), QQQ=_m(0.01))
+    windows = (WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 10, 30), SEPTEMBER_SERIES),
+               WindowScore("MTD 2026-10", date(2026, 9, 30), date(2026, 10, 30), month))
+    performance = performance_from_windows(windows)
+    assert performance.since_start is SEPTEMBER_SERIES and performance.month is month
+    assert performance.since_start_vs_qqq_pp == -4.0
+    assert performance.month_vs_qqq_pp == 1.1
+    assert performance.since_start["Paper"].sharpe == 1.23  # Sharpe kept in the facts
+    assert not any(hasattr(performance, name) for name in ("verdict", "code"))
+    missing = performance_from_windows(
+        (WindowScore("Since", None, None, dict(SEPTEMBER_SERIES, QQQ=_m(None))),))
+    assert missing.since_start_vs_qqq_pp is None and missing.month is missing.since_start
+    assert performance_from_windows(()) == Performance.empty()
+
+
+# ---------------------------------------------------------------------------
+# Output 2: safety flags
+
+
+def _reading(checkpoint: date, paper: float | None, qqq: float | None) -> CheckpointReading:
+    return CheckpointReading(checkpoint, date(2026, 9, 9), checkpoint, paper, qqq)
+
+
+def _since(paper_dd: float = 0.011, qqq_dd: float = 0.016,
+           excess: float | None = 0.005) -> WindowScore:
+    series = dict(SEPTEMBER_SERIES, Paper=_m(-0.007, paper_dd), QQQ=_m(0.033, qqq_dd))
+    return WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30), series,
+                       excess_drawdown_vs_qqq=excess)
+
+
+def _trades(closed: int, average_r: str | None) -> dict[str, Any]:
+    return {"closed": closed, "won": 0, "average_r": average_r, "paired": 0,
+            "fixed_actual": 0, "conditional_actual": 0,
+            "fixed_average_r": None, "conditional_average_r": None}
+
+
+def test_safety_flags_are_unknown_when_inputs_are_missing_never_false() -> None:
+    flags = safety_flags(None, (), None)
+    assert flags == SafetyFlags.unknown()
+    statuses = {flag.name: flag.status for flag in flags.all()}
+    assert statuses == {
+        "behind_qqq_two_checkpoints": "FALSE",  # no checkpoint reached: not a missing input
+        "average_r_below_floor": UNKNOWN,
+        "no_edge_after_many_trades": UNKNOWN,
+        "drawdown_excess_vs_qqq": UNKNOWN,
+    }
+    assert flags.behind_qqq_two_checkpoints.inputs["checkpoints_reached"] == 0
+    # A reading with QQQ missing at one of the two checkpoints is UNKNOWN, not False.
+    stale = safety_flags(_since(excess=None), [
+        _reading(date(2026, 12, 10), -0.05, 0.02), _reading(date(2027, 3, 10), -0.05, None),
+    ], _trades(120, None))
+    assert stale.behind_qqq_two_checkpoints.status == UNKNOWN
+    assert stale.average_r_below_floor.status == UNKNOWN  # 120 trades but no average
+    assert stale.drawdown_excess_vs_qqq.status == UNKNOWN
+
+
+def test_safety_flags_false_below_thresholds() -> None:
+    flags = safety_flags(_since(), [_reading(date(2026, 12, 10), -0.05, 0.02)],
+                         _trades(8, "-0.6812"))
+    assert [flag.status for flag in flags.all()] == ["FALSE"] * 4
+    assert flags.behind_qqq_two_checkpoints.inputs["readings"][0]["gap_pp"] == -7.0
+    assert flags.average_r_below_floor.inputs == {
+        "closed_trades": 8, "minimum_trades": 100, "average_r": "-0.6812"}
+    # Two checkpoints, only the latest behind by more than 3 pp: not consecutive.
+    one_bad = safety_flags(_since(), [
+        _reading(date(2026, 12, 10), 0.01, 0.02), _reading(date(2027, 3, 10), -0.05, 0.02),
+    ], _trades(0, None))
+    assert one_bad.behind_qqq_two_checkpoints.status == "FALSE"
+    assert one_bad.average_r_below_floor.status == "FALSE"  # 0 trades < 100, average not needed
+
+
+def test_safety_flags_true_at_each_kill_condition_independently() -> None:
+    behind = safety_flags(_since(), [
+        _reading(date(2026, 12, 10), -0.02, 0.015), _reading(date(2027, 3, 10), -0.05, 0.02),
+    ], _trades(120, "-0.15"))
+    assert behind.behind_qqq_two_checkpoints.triggered is True  # -3.5 pp then -7.0 pp
+    assert behind.average_r_below_floor.triggered is True
+    assert behind.no_edge_after_many_trades.triggered is False  # 120 < 150
+    assert behind.drawdown_excess_vs_qqq.triggered is False
+    no_edge = safety_flags(_since(excess=0.081), (), _trades(150, "0.00"))
+    assert no_edge.no_edge_after_many_trades.triggered is True
+    assert no_edge.average_r_below_floor.triggered is False  # 0.00 is not < -0.10
+    assert no_edge.drawdown_excess_vs_qqq.triggered is True
+    assert no_edge.drawdown_excess_vs_qqq.inputs["max_excess_drawdown"] == 0.081
+    assert safety_flags(_since(excess=0.08), (), None).drawdown_excess_vs_qqq.triggered is False
+
+
+# ---------------------------------------------------------------------------
+# Output 3: eligibility
+
+
+def test_eligibility_placeholders_have_fixed_vocabulary() -> None:
+    eligibility = Eligibility()
+    assert eligibility.paper_eligibility == PAPER_ELIGIBILITY_UNREGISTERED == "UNREGISTERED"
+    assert eligibility.capital_eligibility == CAPITAL_ELIGIBILITY_NONE == "NONE"
+    with pytest.raises(ValueError):
+        Eligibility(paper_eligibility="REGISTERED")
+    with pytest.raises(ValueError):
+        Eligibility(capital_eligibility="SOME")
+
+
+# ---------------------------------------------------------------------------
+# Collection
+
+
 def _runner(rows: dict[str, list[dict[str, Any]]]) -> Any:
     def run(sql: str, params: Any) -> list[dict[str, Any]]:
         return rows["series"] if "market_sessions" in sql else rows["bars"]
     return run
 
 
-def test_collect_and_render_email_is_at_most_twelve_lines() -> None:
-    days = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 30), date(2026, 10, 1)]
+def _fixture(days: list[date], equity: list[float | None], invested: list[float],
+             closes: dict[str, list[float | None]]) -> Any:
     series = [{"session_date": d, "equity": e, "invested": i}
-              for d, e, i in zip(days, [100000, 100500, 101000, 102000], [0, 20000, 40000, 40000],
-                                 strict=True)]
-    bars = []
-    for symbol, closes in {"SPY": [600, 603, 606, 612], "QQQ": [500, 505, 505, 510],
-                           "IEF": [95, 95, 95.5, 95.5], "BIL": [91.5, 91.51, 91.52, 91.53]}.items():
-        bars += [{"symbol": symbol, "session_date": d, "close": c}
-                 for d, c in zip(days, closes, strict=True)]
-    facts = collect_scorecard_facts(_runner({"series": series, "bars": bars}),
-                                    month_end=datetime(2026, 10, 2, tzinfo=UTC),
+              for d, e, i in zip(days, equity, invested, strict=True)]
+    bars = [{"symbol": symbol, "session_date": d, "close": c}
+            for symbol, values in closes.items()
+            for d, c in zip(days, values, strict=True) if c is not None]
+    return _runner({"series": series, "bars": bars})
+
+
+def test_collect_facts_has_three_outputs_and_no_verdict() -> None:
+    days = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 30), date(2026, 10, 1)]
+    run = _fixture(days, [100000, 100500, 101000, 102000], [0, 20000, 40000, 40000],
+                   {"SPY": [600, 603, 606, 612], "QQQ": [500, 505, 505, 510],
+                    "IEF": [95, 95, 95.5, 95.5], "BIL": [91.5, 91.51, 91.52, 91.53]})
+    facts = collect_scorecard_facts(run, month_end=datetime(2026, 10, 2, tzinfo=UTC),
                                     generated_at=datetime(2026, 10, 2, tzinfo=UTC))
     since, mtd = facts.windows
     assert since.series["Paper"].total_return == pytest.approx(0.02)
     assert since.series["SPY"].total_return == pytest.approx(0.02)
     assert mtd.label == "MTD 2026-10"
     assert mtd.series["Paper"].total_return == pytest.approx(102000 / 101000 - 1)
-    assert facts.verdict == BEHIND  # not strictly above SPY
+    assert not hasattr(facts, "verdict") and not hasattr(facts, "verdict_note")
+    assert facts.performance.since_start is since.series
+    assert facts.performance.since_start_vs_qqq_pp == 0.0
+    assert facts.performance.month_vs_qqq_pp == 0.0  # +1.0% vs +1.0%
+    assert facts.safety_flags.behind_qqq_two_checkpoints.status == "FALSE"
+    assert facts.safety_flags.behind_qqq_two_checkpoints.inputs["checkpoints_reached"] == 0
+    assert facts.safety_flags.drawdown_excess_vs_qqq.status == "FALSE"
+    # This runner cannot answer the exit comparison query: trade inputs missing = UNKNOWN.
+    assert facts.safety_flags.average_r_below_floor.status == UNKNOWN
+    assert facts.safety_flags.average_r_below_floor.inputs["closed_trades"] is None
+    assert facts.extra["closed_trades"] is None
+    assert facts.eligibility == Eligibility()
+    assert facts.data_gaps == ()
     subject, body = render_scorecard_email(facts, month="2026-10")
-    # Paper +2.0% vs QQQ +2.0%: level with the owner's bar.
     assert subject == "[Swing] Monthly scorecard Oct 2026: Paper level with QQQ"
-    lines = body.splitlines()
-    assert len(lines) <= 14
-    assert lines[0] == "Paper lab, Sep 10 \u2013 Oct 1 (3 weeks, simulated money):"
-    assert "This month: Paper +1.0%, QQQ +1.0%" in lines
+    assert body.splitlines() == [
+        "Oct 2026: Paper +1.0%, QQQ +1.0%, Paper level with QQQ",
+        "Since Sep 10 (3 weeks, simulated money): Paper +2.0%, QQQ +2.0%, Paper level with QQQ",
+        "Same risk as Paper, in SPY: +0.5%",
+        "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
+    ]
     assert "Sharpe" not in body and "UNKNOWN" not in body
-    assert "Verdict: LEVEL with QQQ. Too early to judge" in body
+
+
+def test_collect_records_gaps_and_reads_two_checkpoints_for_the_rolling_flag() -> None:
+    days = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 10, 15), date(2026, 12, 10),
+            date(2027, 1, 15), date(2027, 3, 10)]
+    run = _fixture(
+        days, [100000, 100000, 99000, 96000, 95000, 92000], [0, 50000, 50000, 50000, 50000, 50000],
+        {"SPY": [600, 600, 610, 620, 625, 630], "QQQ": [500, 500, None, 520, 530, 540],
+         "IEF": [95, 95, 95, 95, 95, 95], "BIL": [91.5, 91.5, 91.6, 91.7, 91.8, 91.9]},
+    )
+    facts = collect_scorecard_facts(run, month_end=datetime(2027, 3, 11, tzinfo=UTC),
+                                    generated_at=datetime(2027, 3, 11, tzinfo=UTC))
+    assert facts.data_gaps == (SeriesGap("QQQ", 1, (date(2026, 10, 15),), terminal=False),)
+    assert "QQQ bars incomplete in Since 09-10" in facts.flags
+    flag = facts.safety_flags.behind_qqq_two_checkpoints
+    readings = flag.inputs["readings"]
+    assert [r["checkpoint"] for r in readings] == ["2026-12-10", "2027-03-10"]
+    # 3-month checkpoint: fewer than 6 months of history, window clipped to the base close.
+    assert (readings[0]["start"], readings[0]["end"]) == (date(2026, 9, 9), date(2026, 12, 10))
+    assert readings[0]["gap_pp"] == pytest.approx(-4.0 - 4.0)  # Paper -4.0%, QQQ +4.0%
+    # 6-month checkpoint: rolling window from the session on/before 2026-09-10.
+    assert (readings[1]["start"], readings[1]["end"]) == (date(2026, 9, 10), date(2027, 3, 10))
+    assert readings[1]["gap_pp"] == pytest.approx(-8.0 - 8.0)
+    assert flag.triggered is True
+    assert facts.safety_flags.drawdown_excess_vs_qqq.triggered is False  # 8.0 pp is not > 8
+    _, body = render_scorecard_email(facts, month="2027-03")
+    lines = body.splitlines()
+    assert lines[3].startswith("Stop rule: Paper has trailed QQQ by more than 3 points")
+    assert lines[4] == "Lab status: no Shadow generation registered yet; next formal review " \
+                       "none pre-registered after 6 months"
+    assert lines[5] == "Data gaps: QQQ missing 1 day (Oct 15)."
+
+
+def test_collect_without_sessions_is_unknown_everywhere() -> None:
+    facts = collect_scorecard_facts(_runner({"series": [], "bars": []}),
+                                    month_end=datetime(2026, 9, 1, tzinfo=UTC),
+                                    generated_at=datetime(2026, 9, 1, tzinfo=UTC))
+    assert facts.windows == () and facts.flags == ("NO_SESSIONS",)
+    assert facts.performance == Performance.empty()
+    assert facts.safety_flags == SafetyFlags.unknown()
+    _, body = render_scorecard_email(facts, month="2026-08")
+    assert body.splitlines() == [
+        "Paper lab results: not available yet.",
+        "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# Owner email
 
 
 SEPTEMBER_PREVIEW = """\
-Paper lab, Sep 10 \u2013 Sep 30 (3 weeks, simulated money):
-  Paper       -0.7%
-  QQQ         +3.3%   (the bar to beat)
-  SPY          0.0%
-  60/40       -1.1%   (60% SPY, 40% bonds)
-  Cash        +0.2%   (T-bills)
-  Same risk as Paper, in SPY: -0.1%
-Biggest drop: Paper 1.1%, QQQ 1.6%
-Trades closed: 8, won 2 (25%), average -0.68R (R = the planned loss per trade)
-Exit rules: no difference yet (all 8 trades used the 10-day exit)
-Verdict: BEHIND QQQ by 4.0 pts. Too early to judge; first checkpoint Dec 10, 2026.
-Real account: not connected yet."""
+Sep 2026: Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
+Since Sep 10 (3 weeks, simulated money): Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
+Same risk as Paper, in SPY: -0.1%
+Lab status: no Shadow generation registered yet; next formal review 2026-12-10"""
 
 
-def _september_facts(**extra: Any) -> ScorecardFacts:
-    def m(total: float | None, dd: float | None = None) -> SeriesMetrics:
-        return SeriesMetrics(total, dd, 1.23)
-
-    series = {"Paper": m(-0.007, 0.011), "SPY": m(0.0, 0.012), "QQQ": m(0.033, 0.016),
-              "60/40": m(-0.011, 0.013), "T-bill": m(0.002, 0.0), "ExpMatch": m(-0.001, 0.004)}
-    windows = (WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30), series),
-               WindowScore("MTD 2026-09", date(2026, 9, 9), date(2026, 9, 30), series))
-    trades = {"closed": 8, "won": 2, "average_r": "-0.6812", "paired": 8,
-              "fixed_actual": 8, "conditional_actual": 0,
-              "fixed_average_r": "-0.6812", "conditional_average_r": "-0.6812"}
-    return ScorecardFacts(datetime(2026, 10, 1, 15, tzinfo=UTC), windows, BEHIND,
-                          "insufficient time (vs SPY +0.0%)",
-                          extra={"exit_comparison": "Exit A/B n=8", "closed_trades": trades,
-                                 **extra})
+def _september_facts(
+    *, since: WindowScore | None = None, month: WindowScore | None = None,
+    readings: Sequence[CheckpointReading] = (), trades: dict[str, Any] | None = None,
+) -> ScorecardFacts:
+    since = since or WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30),
+                                 SEPTEMBER_SERIES, excess_drawdown_vs_qqq=0.005)
+    month = month or WindowScore("MTD 2026-09", since.start, since.end, since.series,
+                                 since.gaps, since.excess_drawdown_vs_qqq)
+    trades = trades if trades is not None else _trades(8, "-0.6812")
+    windows = (since, month)
+    return ScorecardFacts(datetime(2026, 10, 1, 15, tzinfo=UTC), windows,
+                          performance=performance_from_windows(windows),
+                          safety_flags=safety_flags(since, readings, trades),
+                          extra={"exit_comparison": "Exit A/B n=8", "closed_trades": trades})
 
 
 def test_september_plain_english_preview() -> None:
@@ -189,41 +437,53 @@ def test_september_plain_english_preview() -> None:
     assert subject == "[Swing] Monthly scorecard Sep 2026: Paper behind QQQ by 4.0 pts"
     assert body == SEPTEMBER_PREVIEW
     assert len(body.splitlines()) <= 14
+    assert "Sharpe" not in body and "UNKNOWN" not in body and "Verdict" not in body
 
 
-def test_plain_english_missing_values_and_exit_difference() -> None:
-    facts = _september_facts()
-    since = facts.windows[0]
-    series = dict(since.series)
-    series["QQQ"] = SeriesMetrics(None, None, None)
-    series["T-bill"] = SeriesMetrics(None, None, None)
-    trades = dict(facts.extra["closed_trades"])
-    trades.update(conditional_actual=2, fixed_actual=6, conditional_average_r="-0.41")
-    facts = ScorecardFacts(facts.as_of, (WindowScore(since.label, since.start, since.end,
-                                                     series),),
-                           UNKNOWN, "n/a", ("BIL bars missing",),
-                           extra={"closed_trades": trades})
+def test_email_line_order_with_true_flags_and_data_gaps() -> None:
+    gaps = (SeriesGap("QQQ", 4, (date(2026, 9, 15), date(2026, 9, 16), date(2026, 9, 17),
+                                 date(2026, 9, 18))),
+            SeriesGap("BIL", 1, (date(2026, 9, 30),), terminal=True))
+    series = dict(SEPTEMBER_SERIES, Paper=_m(-0.12, 0.13), QQQ=_m(0.033, 0.016),
+                  **{"T-bill": _m(None)})
+    since = WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30), series, gaps,
+                        excess_drawdown_vs_qqq=0.11)
+    month = WindowScore("MTD 2026-09", date(2026, 9, 9), date(2026, 9, 30),
+                        dict(series, Paper=_m(-0.02), QQQ=_m(0.01)), gaps, 0.11)
+    facts = _september_facts(since=since, month=month, trades=_trades(160, "-0.2"))
+    subject, body = render_scorecard_email(facts, month="2026-09")
+    assert subject == "[Swing] Monthly scorecard Sep 2026: Paper behind QQQ by 15.3 pts"
+    lines = body.splitlines()
+    assert len(lines) <= 14
+    assert lines == [
+        "Sep 2026: Paper -2.0%, QQQ +1.0%, Paper behind QQQ by 3.0 pts",
+        "Since Sep 10 (3 weeks, simulated money): Paper -12.0%, QQQ +3.3%, "
+        "Paper behind QQQ by 15.3 pts",
+        "Same risk as Paper, in SPY: -0.1%",
+        "Stop rule: after 160 closed trades the average trade lost 0.20 times its planned risk "
+        "(worse than the 0.10 limit).",
+        "Stop rule: 160 trades closed and the average trade has not made money.",
+        "Stop rule: Paper's drop from its high was 11.0 points worse than QQQ's on the same day "
+        "(limit 8); biggest drops Paper 13.0%, QQQ 1.6%.",
+        "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
+        "Data gaps: QQQ missing 4 days (Sep 15, Sep 16, Sep 17 and 1 more); cash (BIL) missing "
+        "1 day (Sep 30), including the last day, so its numbers are not available yet.",
+    ]
+    assert "Sharpe" not in body and "UNKNOWN" not in body
+
+
+def test_email_handles_missing_values_without_jargon() -> None:
+    series = dict(SEPTEMBER_SERIES, QQQ=_m(None), ExpMatch=_m(None))
+    since = WindowScore("Since 09-10", date(2026, 9, 9), date(2026, 9, 30), series)
+    facts = _september_facts(since=since, trades=None)
     subject, body = render_scorecard_email(facts, month="2026-09")
     assert subject.endswith("Paper vs QQQ not available yet")
-    assert "  QQQ       not available yet   (the bar to beat)" in body
-    assert "  Cash      not available yet   (T-bills)" in body
-    assert "Biggest drop: Paper 1.1%, QQQ not available yet" in body
-    assert ("Exit rules: 10-day exit -0.68R vs flexible exit (may hold past day 10) -0.41R "
-            "per trade (6 used the 10-day exit, 2 the flexible exit; the other is replayed)"
-            ) in body
-    assert "Verdict: QQQ comparison not available yet." in body
-    assert body.splitlines()[-1].startswith("Note: some market data was missing")
+    assert body.splitlines() == [
+        "Sep 2026: Paper -0.7%, QQQ not available yet, Paper vs QQQ not available yet",
+        "Since Sep 10 (3 weeks, simulated money): Paper -0.7%, QQQ not available yet, "
+        "Paper vs QQQ not available yet",
+        "Same risk as Paper, in SPY: not available yet",
+        "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
+    ]
+    assert facts.safety_flags.drawdown_excess_vs_qqq.status == UNKNOWN  # no excess input
     assert "UNKNOWN" not in body
-    _, empty = render_scorecard_email(
-        ScorecardFacts(facts.as_of, (), UNKNOWN, "n/a"), month="2026-09")
-    assert "Paper lab results: not available yet." in empty
-    assert "Trades closed: not available yet" in empty
-    assert "Exit rules: not available yet" in empty
-
-
-def test_six_month_stop_or_pivot_wording() -> None:
-    facts = _september_facts()
-    late = tuple(WindowScore(w.label, w.start, date(2027, 3, 31), w.series)
-                 for w in facts.windows)
-    stop = ScorecardFacts(facts.as_of, late, STOP_OR_PIVOT, "x", extra=facts.extra)
-    assert "Stop or change the strategy." in render_scorecard_email(stop, month="2027-03")[1]
