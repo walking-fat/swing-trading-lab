@@ -26,6 +26,7 @@ Strategy and risk: [Champion strategy](../backend/docs/07-champion-v1-strategy.m
 - The exit policy is bound per plan at publish time: `fixed-10-v1` for legacy plans, `conditional-hold-v1` for new ones.
 - The autopilot envelope is in `strategy/paper_autopilot.py` (`paper-auto-promotion-v2`: docs/19 §6 bar — ≥ 250 trades, avg R ≥ +0.15 and ≥ base + 0.10, PF ≥ 1.0, DD ≤ base + 2 pp, not below holding QQQ; replay promotion also needs a clean-universe gate record, which nothing produces yet, so only Shadow evidence can promote).
 - The hypothesis space (`strategy/hypothesis.py`) includes the design-only exits `trailing-dead-money-v1`/`-v2`; they are never activatable until an exit-engine runner exists.
+- Every research proposal gets a row in the append-only `research_dispositions` ledger (A-05/N-05; `persistence/research_dispositions.py`): a trial verdict records REJECTED (reason codes) or DEFERRED ("awaiting Shadow evidence"); a weekly critique's `next_experiment` records DEFERRED ("awaiting model review"); review models and the coordinator append REGISTERED/REJECTED/DEFERRED with `backend/scripts/record_disposition.py` (`--list-open` shows hypotheses past the 7-day due window). The scorecard facts carry counts and the past-due list; the owner mail does not.
 
 Execution invariants:
 - Intents commit before any broker call.
