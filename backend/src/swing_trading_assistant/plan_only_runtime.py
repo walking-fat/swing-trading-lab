@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
-from typing import Any, Protocol
+from typing import Any, Protocol, cast
 
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -55,6 +55,14 @@ from swing_trading_assistant.providers import (
     MassiveFullMarketSnapshotResponse,
     MassiveTickerProfileUnavailable,
     MassiveTickerReferenceResponse,
+)
+from swing_trading_assistant.sector_classification import (
+    SECTOR_ETFS,
+    SectorClassification,
+    SectorHoldingsFetch,
+    SectorHoldingsFetchFailure,
+    SpdrHoldingsClient,
+    holdings_url,
 )
 from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
 from swing_trading_assistant.strategy.cancellation_study_runtime import CancellationStudyPlanner
@@ -321,7 +329,18 @@ class ChampionWorkflowRunner(Protocol):
         now: datetime,
         held_symbols: frozenset[str] = ...,
         holdings_policy: HoldingsPolicyGate | None = ...,
+        universe_sectors: Mapping[str, SectorClassification] | None = ...,
     ) -> ChampionRunSummary: ...
+
+
+class SectorHoldingsSource(Protocol):
+    def fetch_all(self) -> SectorHoldingsFetch: ...
+
+    def close(self) -> None: ...
+
+
+class SectorHoldingsSourceBuilder(Protocol):
+    def __call__(self) -> SectorHoldingsSource: ...
 
 
 class MassiveClientBuilder(Protocol):
@@ -533,8 +552,10 @@ class ChampionPlanOnlyRunner:
         cancellation_study: CancellationStudyPlanner | None = None,
         event_context: EventContextPlanner | None = None,
         history_backfill: HistoryBackfillRunner | None = None,
+        sector_holdings_builder: SectorHoldingsSourceBuilder | None = None,
     ) -> None:
         self._history_backfill = history_backfill
+        self._sector_holdings_builder = sector_holdings_builder
         self._settings = settings
         self._inputs = inputs
         self._massive_builder = massive_builder
@@ -807,6 +828,19 @@ class ChampionPlanOnlyRunner:
                 # outcomes already committed before the crash.
                 source = _MemoizedDailyBarsSource(massive)
                 workflow = self._workflow_builder(source, repository, release=release)
+                universe_sectors = self._freeze_sector_classification(
+                    repository,
+                    signal_session=signal_session,
+                    members=tuple(
+                        (symbol, target_buckets[symbol]) for symbol in target_symbols
+                    ),
+                    now=now,
+                )
+                # Only passed when frozen, so legacy workflow fakes stay valid.
+                sector_arguments: dict[str, Any] = (
+                    {} if universe_sectors is None
+                    else {"universe_sectors": universe_sectors}
+                )
                 summary = workflow.run(
                     symbols=target_symbols,
                     universe_version=universe_version,
@@ -819,6 +853,10 @@ class ChampionPlanOnlyRunner:
                     # Same portfolio rules as the ENTRY claim, against ACTIVE
                     # holdings, frozen per session (no recompute conflicts).
                     holdings_policy=repository,
+                    **sector_arguments,
+                )
+                self._record_sector_policy_delta(
+                    repository, summary=summary, signal_session=signal_session, now=now,
                 )
                 _validate_champion_summary(
                     summary,
@@ -1151,6 +1189,96 @@ class ChampionPlanOnlyRunner:
                     type(error).__name__,
                 )
 
+    def _freeze_sector_classification(
+        self,
+        repository: object,
+        *,
+        signal_session: date,
+        members: tuple[tuple[str, str], ...],
+        now: datetime,
+    ) -> Mapping[str, SectorClassification] | None:
+        """Fetch, archive and freeze the session's canonical sectors once (N-05).
+
+        Issuer-file failures never fail the planner: each one is recorded and
+        leaves earlier classifications intact and new names UNKNOWN. Without a
+        configured holdings source (test wiring) no classification is used.
+        """
+        load = getattr(repository, "sector_classification_for_session", None)
+        persist = getattr(repository, "persist_sector_classification", None)
+        if self._sector_holdings_builder is None or load is None or persist is None:
+            return None
+        frozen = cast(
+            "Mapping[str, SectorClassification] | None", load(signal_session=signal_session)
+        )
+        if frozen is not None:
+            return frozen
+        try:
+            client = self._sector_holdings_builder()
+            try:
+                fetch = client.fetch_all()
+            finally:
+                client.close()
+        except Exception as error:
+            _LOGGER.warning(
+                "SECTOR_HOLDINGS_FETCH_FAILED signal_session=%s error=%s; every file is "
+                "recorded unavailable (no membership inferred).",
+                signal_session.isoformat(), type(error).__name__,
+            )
+            fetch = SectorHoldingsFetch(
+                files=(),
+                failures=tuple(
+                    SectorHoldingsFetchFailure(
+                        etf, holdings_url(etf), f"FETCH_ERROR_{type(error).__name__}", now,
+                    )
+                    for etf in SECTOR_ETFS
+                ),
+            )
+        if not fetch.complete:
+            _LOGGER.warning(
+                "SECTOR_HOLDINGS_INCOMPLETE signal_session=%s missing=%s; earlier "
+                "classifications kept, other names UNKNOWN.",
+                signal_session.isoformat(),
+                ",".join(item.etf for item in fetch.failures),
+            )
+        return cast(
+            "Mapping[str, SectorClassification]",
+            persist(
+                signal_session=signal_session, members=members, fetch=fetch, recorded_at=now,
+            ),
+        )
+
+    def _record_sector_policy_delta(
+        self,
+        repository: object,
+        *,
+        summary: ChampionRunSummary,
+        signal_session: date,
+        now: datetime,
+    ) -> None:
+        """Record the legacy-vs-sector admission delta; never a planner failure."""
+        delta = summary.sector_policy_delta
+        record = getattr(repository, "record_sector_policy_delta", None)
+        if delta is None or record is None:
+            return
+        _LOGGER.info(
+            "SECTOR_POLICY_DELTA signal_session=%s active=%s newly_blocked=%s "
+            "newly_allowed=%s",
+            signal_session.isoformat(), summary.sector_policy_active,
+            ",".join(sorted(delta.newly_blocked)) or "-",
+            ",".join(delta.newly_allowed) or "-",
+        )
+        try:
+            record(
+                signal_session=signal_session, delta=delta,
+                active=summary.sector_policy_active, recorded_at=now,
+            )
+        except Exception as error:
+            _LOGGER.warning(
+                "SECTOR_POLICY_DELTA_NOT_RECORDED signal_session=%s error=%s; "
+                "Champion output unchanged.",
+                signal_session.isoformat(), type(error).__name__,
+            )
+
     def _enroll_study_session(self, signal_session: date, now: datetime,
                               release: StrategyRelease) -> bool:
         """Return False only for an unexpected failure (a degraded post-publication step)."""
@@ -1249,6 +1377,10 @@ class DefaultWorkerRuntimeFactory:
                         build_session_factory(settings)),
                     config=HistoryBackfillConfig.from_env(self._env),
                 ) if self._default_repository else None
+            ),
+            # Free issuer holdings files for the N-05 sector classification.
+            sector_holdings_builder=(
+                SpdrHoldingsClient if self._default_repository else None
             ),
         )
 

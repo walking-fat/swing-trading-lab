@@ -19,6 +19,8 @@ from swing_trading_assistant.paper_universe import (
     CHAMPION_CANDIDATE_EXCLUSION_POLICY,
     CHAMPION_EXCLUDED_SYMBOL_REASON,
     champion_candidate_excluded,
+    classified_universe_members,
+    sector_policy_effective,
 )
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.planning import (
@@ -29,13 +31,20 @@ from swing_trading_assistant.planning import (
 from swing_trading_assistant.portfolio_policy import (
     CHAMPION_PORTFOLIO_POLICY_VERSION,
     CURRENT_SIZING_POLICY,
+    MAX_POSITIONS_PER_SECTOR,
     HoldingsPolicyDecision,
     PortfolioCandidate,
     PortfolioPolicyEvidence,
     PortfolioSelectionSeed,
+    SectorPolicyAdmissionDelta,
+    sector_policy_admission_delta,
     select_ranked_portfolio_candidates,
 )
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.sector_classification import (
+    SECTOR_CLASSIFICATION_POLICY,
+    SectorClassification,
+)
 from swing_trading_assistant.strategy.champion_v1 import (
     Evaluation,
     Regime,
@@ -67,6 +76,7 @@ class HoldingsPolicyGate(Protocol):
         held_symbols: frozenset[str],
         candidates: tuple[tuple[PaperTradePlan, PortfolioPolicyEvidence], ...],
         recorded_at: datetime,
+        candidate_sectors: Mapping[str, str | None] | None = None,
     ) -> HoldingsPolicyDecision: ...
 
 
@@ -127,6 +137,11 @@ class ChampionRunSummary:
     non_executable_plan_symbols: tuple[str, ...] = ()
     # Benchmark/sensor universe members rejected at admission (never candidates).
     excluded_candidate_symbols: tuple[str, ...] = ()
+    # The canonical-sector policy decided this session's selection and gate.
+    sector_policy_active: bool = False
+    # Legacy-vs-sector selection of this session's ranked candidates (dry run);
+    # None when no frozen classification was supplied.
+    sector_policy_delta: SectorPolicyAdmissionDelta | None = None
 
 
 class ChampionDailyWorkflow:
@@ -156,6 +171,7 @@ class ChampionDailyWorkflow:
         portfolio_selection_seed: PortfolioSelectionSeed | None = None,
         held_symbols: frozenset[str] = frozenset(),
         holdings_policy: HoldingsPolicyGate | None = None,
+        universe_sectors: Mapping[str, SectorClassification] | None = None,
     ) -> ChampionRunSummary:
         """Evaluate and publish plans; ``held_symbols`` already have an ACTIVE plan.
 
@@ -189,6 +205,18 @@ class ChampionDailyWorkflow:
             for symbol, bucket in buckets.items()
         ):
             raise ValueError("Core Universe buckets must exactly cover normalized symbols.")
+        # The session's frozen canonical sectors (N-05). Before the effective
+        # session they only feed the dry-run delta; nothing else changes.
+        sectors: dict[str, str | None] = {}
+        if universe_sectors is not None:
+            members = classified_universe_members(
+                tuple((symbol, buckets[symbol]) for symbol in normalized_symbols),
+                universe_sectors,
+            )
+            sectors = {member.symbol: member.canonical_sector for member in members}
+        sector_policy = universe_sectors is not None and sector_policy_effective(
+            signal_session
+        )
         if activation_sessions[0].session_date <= signal_session:
             raise ValueError("Activation sessions must follow the signal session.")
         if activation_sessions[1].session_date <= activation_sessions[0].session_date:
@@ -273,20 +301,24 @@ class ChampionDailyWorkflow:
                     parameters=self._release.parameters,
                 )
             )
+            universe_snapshot: dict[str, object] = {
+                "version": universe_version,
+                "bucket": buckets[symbol],
+                "listing_sessions": len(symbol_bars),
+                "minimum_listing_sessions": MIN_LISTING_SESSIONS,
+                "latest_close": str(latest_close),
+                "minimum_price": str(MIN_PRICE),
+                "median_dollar_volume_20": str(median_dollar_volume_20),
+                "minimum_median_dollar_volume_20": str(MIN_MEDIAN_DOLLAR_VOLUME_20),
+            }
+            if sector_policy and universe_sectors is not None:
+                # Only sector-policy sessions carry this key (earlier decision
+                # hashes are unchanged). Frozen per plan: the claim gate reads
+                # exactly this hash-bound record for the plan's whole life.
+                universe_snapshot["sector"] = universe_sectors[symbol].snapshot()
             snapshot = {
                 **result.decision_snapshot,
-                "universe": {
-                    "version": universe_version,
-                    "bucket": buckets[symbol],
-                    "listing_sessions": len(symbol_bars),
-                    "minimum_listing_sessions": MIN_LISTING_SESSIONS,
-                    "latest_close": str(latest_close),
-                    "minimum_price": str(MIN_PRICE),
-                    "median_dollar_volume_20": str(median_dollar_volume_20),
-                    "minimum_median_dollar_volume_20": str(
-                        MIN_MEDIAN_DOLLAR_VOLUME_20
-                    ),
-                },
+                "universe": universe_snapshot,
                 "regime_history": regime_history,
             }
             if excluded:
@@ -361,33 +393,59 @@ class ChampionDailyWorkflow:
                         ),
                     )
                 )
+        seed = (
+            portfolio_selection_seed
+            if portfolio_selection_seed is not None
+            else PortfolioSelectionSeed(
+                active_plan_count=0,
+                committed_risk=Decimal("0"),
+                committed_notional=Decimal("0"),
+                equity=portfolio.equity,
+                available_cash=portfolio.settled_unreserved_cash,
+                available_buying_power=portfolio.settled_unreserved_cash,
+            )
+        )
+        # A seed's committed plans predate this session's classification, so
+        # they carry no frozen sector here (legacy-dynamic seeds count as unknown).
         selection = select_ranked_portfolio_candidates(
             tuple(candidate_plans),
-            seed=(
-                portfolio_selection_seed
-                if portfolio_selection_seed is not None
-                else PortfolioSelectionSeed(
-                    active_plan_count=0,
-                    committed_risk=Decimal("0"),
-                    committed_notional=Decimal("0"),
-                    equity=portfolio.equity,
-                    available_cash=portfolio.settled_unreserved_cash,
-                    available_buying_power=portfolio.settled_unreserved_cash,
-                )
-            ),
+            seed=seed,
+            candidate_sectors=sectors if sector_policy else None,
+        )
+        sector_delta = (
+            sector_policy_admission_delta(
+                tuple(candidate_plans), seed=seed, candidate_sectors=sectors,
+            )
+            if universe_sectors is not None
+            else None
         )
         held = frozenset(symbol.strip().upper() for symbol in held_symbols)
         holdings_blocked: Mapping[str, tuple[str, ...]] = {}
         if holdings_policy is not None:
             evidence_by_symbol = {evidence.symbol: evidence for _, evidence in candidate_plans}
-            decision = holdings_policy.holdings_policy_decision(
-                signal_session=signal_session,
-                held_symbols=held,
-                candidates=tuple(
-                    (plans_by_symbol[symbol], evidence_by_symbol[symbol])
-                    for symbol in selection.selected_symbols
-                ),
-                recorded_at=now,
+            gate_candidates = tuple(
+                (plans_by_symbol[symbol], evidence_by_symbol[symbol])
+                for symbol in selection.selected_symbols
+            )
+            # The publication gate applies the claim's exact sector rule with
+            # each candidate's to-be-frozen sector (claimgate principle).
+            decision = (
+                holdings_policy.holdings_policy_decision(
+                    signal_session=signal_session,
+                    held_symbols=held,
+                    candidates=gate_candidates,
+                    recorded_at=now,
+                    candidate_sectors={
+                        symbol: sectors[symbol] for symbol in selection.selected_symbols
+                    },
+                )
+                if sector_policy
+                else holdings_policy.holdings_policy_decision(
+                    signal_session=signal_session,
+                    held_symbols=held,
+                    candidates=gate_candidates,
+                    recorded_at=now,
+                )
             )
             held = decision.held_symbols
             holdings_blocked = {
@@ -408,7 +466,7 @@ class ChampionDailyWorkflow:
             snapshot = dict(result.decision_snapshot)
             held_skip = symbol in held and symbol in selection.selection_ranks
             policy_skip = holdings_blocked.get(symbol, ())
-            snapshot["portfolio_selection"] = {
+            selection_snapshot: dict[str, object] = {
                 "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
                 "bucket": buckets[symbol],
                 "selected": symbol in selected_plans,
@@ -427,6 +485,12 @@ class ChampionDailyWorkflow:
                 "pairwise_correlations": selection.pairwise_correlations.get(symbol, {}),
                 "limits": CURRENT_SIZING_POLICY.limits_snapshot(),
             }
+            if sector_policy:
+                # Sector-policy sessions only (earlier decision hashes unchanged).
+                selection_snapshot["canonical_sector"] = sectors[symbol]
+                selection_snapshot["sector_policy_version"] = SECTOR_CLASSIFICATION_POLICY
+                selection_snapshot["positions_per_sector"] = MAX_POSITIONS_PER_SECTOR
+            snapshot["portfolio_selection"] = selection_snapshot
             evaluated[symbol] = Evaluation(
                 result.candidate,
                 result.rejection_reasons,
@@ -488,4 +552,6 @@ class ChampionDailyWorkflow:
             ),
             non_executable_plan_symbols=tuple(non_executable),
             excluded_candidate_symbols=tuple(excluded_symbols),
+            sector_policy_active=sector_policy,
+            sector_policy_delta=sector_delta,
         )
