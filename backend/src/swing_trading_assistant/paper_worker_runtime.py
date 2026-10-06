@@ -180,6 +180,15 @@ from swing_trading_assistant.workflows.paper_exit_application import (
 _RECENT_ORDER_LOOKBACK = timedelta(days=7)
 _IDLE_RECONCILIATION_MIN_INTERVAL = timedelta(seconds=60)
 _PENDING_QUOTE_RECEIVE_MAX_DELAY = timedelta(seconds=60)
+# PS-100: account-policy and cash outcomes also make a checkpoint not CLEAR, but
+# they are entry gates, not a broker/journal disagreement. Reporting only: the
+# entry gate still requires a fully CLEAR checkpoint.
+_CHECKPOINT_ACCOUNT_POLICY_CODES = frozenset({
+    "ACCOUNT_NOT_ACTIVE", "ACCOUNT_CURRENCY_NOT_USD", "ACCOUNT_TRADING_BLOCKED",
+    "ACCOUNT_EQUITY_NOT_POSITIVE", "INSUFFICIENT_CASH",
+    "INSUFFICIENT_NON_MARGINABLE_BUYING_POWER",
+})
+_BOOTSTRAP_ACCOUNT_POLICY_CODES = frozenset({"BROKER_ACCOUNT_POLICY_INELIGIBLE"})
 _EVENT_CALENDAR_LOOKAHEAD = timedelta(days=14)
 _NEW_YORK = ZoneInfo("America/New_York")
 _CHAMPION_PORTFOLIO = "CHAMPION_PAPER"
@@ -2030,6 +2039,22 @@ class PostgresPaperPreflightAdapter:
             and checkpoint.portfolio_commitment_snapshot_hash
             == inputs.portfolio_commitment_snapshot_hash
         )
+        # PS-100 (reporting only): the same conditions as ``checkpoint_clear``,
+        # except that account-policy/cash codes alone are not a broker/journal
+        # mismatch. Never feeds a gate.
+        checkpoint_mismatch = not checkpoint_clear and not (
+            inputs.portfolio_commitment_complete
+            and known_orders.complete
+            and known_open_orders.complete
+            and report.complete
+            and set(report.discrepancy_codes) <= _BOOTSTRAP_ACCOUNT_POLICY_CODES
+            and set(checkpoint.discrepancy_codes) <= _CHECKPOINT_ACCOUNT_POLICY_CODES
+            and checkpoint.known_terminal_recent_orders_snapshot_hash == known_orders.snapshot_hash
+            and checkpoint.recent_order_semantic_snapshot_hash == recent_semantic_hash
+            and checkpoint.known_open_orders_snapshot_hash == known_open_orders.snapshot_hash
+            and checkpoint.portfolio_commitment_snapshot_hash
+            == inputs.portfolio_commitment_snapshot_hash
+        )
         cash_eligible = plan is not None and (
             account.cash >= plan.maximum_notional
             and account.non_marginable_buying_power >= plan.maximum_notional
@@ -2076,6 +2101,7 @@ class PostgresPaperPreflightAdapter:
             reconciliation_complete=True,
             reconciliation_clear=checkpoint_clear,
             bootstrap_clear=checkpoint_clear,
+            checkpoint_mismatch=checkpoint_mismatch,
             broker_observed_at=report.snapshot.observed_at,
             checkpoint_id=checkpoint.checkpoint_id,
             checkpoint_hash=checkpoint.checkpoint_hash,

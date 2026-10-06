@@ -750,6 +750,18 @@ def _benchmark_dividends_fresh(
     return isinstance(body, dict) and body.get("passed") is True
 
 
+# PS-100: the journal-side checkpoint codes (``persistence/paper_execution.py``
+# ``record_pre_entry_checkpoint`` and the preflight in ``paper_worker_runtime``).
+# Each means the broker checkpoint could not be matched to the journal, so it is
+# the same root cause as RECONCILIATION_NOT_CLEAR: reconciliation_mismatch, critical
+# only when sustained (RECONCILIATION_SUSTAIN). One cycle after an exit fill is the
+# expected transient and must not page.
+CHECKPOINT_MISMATCH_REASONS = frozenset({
+    "KNOWN_TERMINAL_RECENT_ORDERS_INCOMPLETE", "KNOWN_OPEN_ORDERS_INCOMPLETE",
+    "KNOWN_OPEN_ORDER_SNAPSHOT_MISMATCH", "KNOWN_RECENT_ORDER_WINDOW_MISMATCH",
+    "KNOWN_RECENT_ORDER_SNAPSHOT_MISMATCH", "UNKNOWN_RECENT_ORDERS_PRESENT",
+})
+
 # Persist only known execution vocabulary; never arbitrary exception/provider text.
 FAILURE_SUMMARY_REASONS = frozenset({
     "CLOSED_SESSION_FACTS_INVALID", "CLOSED_SESSION_LOCAL_STATE_CHANGED",
@@ -759,6 +771,8 @@ FAILURE_SUMMARY_REASONS = frozenset({
     "PROTECTED_EXIT_DEGRADATION_INVALID", "PROTECTED_EXIT_DEGRADATION_EXPIRED",
     "PROTECTED_EXIT_TRADE_STALE", "ENTRY_PREFLIGHT_FAILED", "MARKET_SESSION_CLOSED",
     "RECONCILIATION_NOT_CLEAR", "BOOTSTRAP_NOT_CLEAR",
+    # PS-100: broker-checkpoint mismatch codes (reconciliation_mismatch, 600 s sustain).
+    *CHECKPOINT_MISMATCH_REASONS,
     "EXIT_REQUIRED_BLOCKED", "EXIT_REQUIRED_EVIDENCE_INVALID", "PROTECTED_DATA_LIMITED",
     "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN", "EXISTING_INTENTS_RECOVERED",
     "SKIPPED_STALE_DATA", "EXIT_FACTS_INVALID", "INITIAL_PROTECTION_PENDING",
@@ -785,6 +799,8 @@ FAILURE_SUMMARY_REASONS = frozenset({
     # PS-102: entry-preflight checkpoint codes are named in incident evidence
     # (formerly "UNKNOWN"). Naming changes no classification: none of these is
     # a benign/allowed BLOCKED code, so such a cycle stays a degraded failure.
+    # The two KNOWN_* codes are also PS-100 CHECKPOINT_MISMATCH_REASONS above,
+    # so sustained they count as reconciliation_mismatch.
     "KNOWN_OPEN_ORDERS_INCOMPLETE", "KNOWN_TERMINAL_RECENT_ORDERS_INCOMPLETE",
     "PORTFOLIO_COMMITMENT_INCOMPLETE", "PREFLIGHT_INPUT_INCOMPLETE",
     # PS-104: a full exit's own market sell is working inside its 10-minute
@@ -902,6 +918,7 @@ UNPROTECTED_REASONS = frozenset({
 })
 RECONCILIATION_REASONS = frozenset({
     "RECONCILIATION_NOT_CLEAR", "BOOTSTRAP_NOT_CLEAR", "RECONCILIATION_MISMATCH",
+    *CHECKPOINT_MISMATCH_REASONS,
 })
 REQUIRED_EXIT_REASONS = frozenset({"EXIT_REQUIRED_BLOCKED", "EXIT_REQUIRED_EVIDENCE_INVALID"})
 # An exit discrepancy the append-only exit journal could not record (PS-078/083,

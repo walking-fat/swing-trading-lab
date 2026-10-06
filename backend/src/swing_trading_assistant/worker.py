@@ -191,6 +191,10 @@ class PaperCyclePreflight:
     reconciliation_complete: bool = False
     reconciliation_clear: bool = False
     bootstrap_clear: bool = False
+    # PS-100 (reporting only): this cycle recorded a broker checkpoint and it is
+    # not CLEAR for a broker/journal reason (account-policy/cash codes alone do
+    # not count). Never set on the throttled path, which reads no broker facts.
+    checkpoint_mismatch: bool = False
     broker_observed_at: datetime | None = None
     checkpoint_id: UUID | None = None
     checkpoint_hash: str | None = None
@@ -215,6 +219,11 @@ class PaperCyclePreflight:
             or any(value not in "0123456789abcdef" for value in self.checkpoint_hash)
         ):
             raise ValueError("Paper preflight checkpoint hash is invalid.")
+        if self.checkpoint_mismatch and (
+            self.checkpoint_id is None
+            or (self.reconciliation_clear and self.bootstrap_clear)
+        ):
+            raise ValueError("A checkpoint mismatch requires a recorded, not-clear checkpoint.")
 
     @property
     def safe_for_new_entry(self) -> bool:
@@ -2506,7 +2515,20 @@ def _preflight_snapshot_fresh(preflight: PaperCyclePreflight, now: datetime) -> 
 
 def _preflight_reason_codes(preflight: PaperCyclePreflight, now: datetime) -> tuple[str, ...]:
     if preflight.reason_codes:
-        return preflight.reason_codes
+        # PS-100: an explicit reason (NO_PENDING_PLAN, MARKET_SESSION_CLOSED,
+        # KNOWN_*_INCOMPLETE, ...) must not hide this cycle's checkpoint mismatch
+        # from health. Reporting only; the cycle is blocked either way.
+        if not preflight.checkpoint_mismatch:
+            return preflight.reason_codes
+        return tuple(
+            dict.fromkeys(
+                (
+                    *preflight.reason_codes,
+                    *(() if preflight.reconciliation_clear else ("RECONCILIATION_NOT_CLEAR",)),
+                    *(() if preflight.bootstrap_clear else ("BOOTSTRAP_NOT_CLEAR",)),
+                )
+            )
+        )
     reasons: list[str] = []
     if not preflight.account_complete:
         reasons.append("ACCOUNT_SNAPSHOT_INCOMPLETE")
