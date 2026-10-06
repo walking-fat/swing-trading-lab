@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0045_benchmark_dividends"
+ALEMBIC_HEAD = "0046_generation_closures"
 
 
 @dataclass(frozen=True, slots=True)

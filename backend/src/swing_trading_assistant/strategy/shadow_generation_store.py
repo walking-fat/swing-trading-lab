@@ -1,4 +1,4 @@
-"""PostgreSQL reads, locks and appends for Shadow generations (W-05; migration 0044).
+"""PostgreSQL reads, locks and appends for Shadow generations (W-05; migrations 0044, 0046).
 
 Plain functions over a caller's session, so the planner, the governor and the
 legacy nomination path share one strategy-wide lock and one notion of "open".
@@ -25,6 +25,14 @@ from swing_trading_assistant.strategy.shadow_generation import (
     canonical_json,
     early_stop_index,
     validate_early_stop,
+)
+from swing_trading_assistant.strategy.shadow_generation_closures import (
+    CLOSURE_CONFLICT,
+    CLOSURE_GENERATION_CLOSED,
+    ClosureEvidence,
+    ClosureRefused,
+    GenerationClosure,
+    validate_closure_evidence,
 )
 from swing_trading_assistant.strategy.shadow_generation_manifest import (
     ADMISSION_ALREADY_OPEN,
@@ -304,6 +312,135 @@ def stop_generation(
         report={"status": "INCOMPLETE", "reason_codes": list(codes), "promotable": False},
         created_at=now,
     )
+
+
+# --- confirmed exchange closures (N-09; migration 0046) ----------------------
+
+_CLOSURE_COLUMNS = (
+    "session_date, original_index, calendar_response_sha256, notice_sha256, "
+    "calendar_fetched_at, notice_fetched_at, calendar_source, notice_source, recorded_at"
+)
+
+
+def _closure_from_row(row: Mapping[str, Any]) -> GenerationClosure:
+    return GenerationClosure(
+        session_date=row["session_date"],
+        original_index=int(row["original_index"]),
+        calendar_response_hash=str(row["calendar_response_sha256"]),
+        notice_hash=str(row["notice_sha256"]),
+        fetched_at=max(_aware(row["calendar_fetched_at"]), _aware(row["notice_fetched_at"])),
+        calendar_source=str(row["calendar_source"]),
+        notice_source=str(row["notice_source"]),
+        recorded_at=_aware(row["recorded_at"]),
+    )
+
+
+def load_generation_closures(
+    session: Session, *, generation_id: uuid.UUID, cutoff: datetime | None = None
+) -> tuple[GenerationClosure, ...]:
+    """Confirmed closures in date order; with ``cutoff``, only those known by then.
+
+    A closure recorded (or whose evidence was fetched) after a read's fixed
+    cutoff is not used by that read, so a late governor reproduces the read.
+    """
+    rows = session.execute(
+        text(
+            f"SELECT {_CLOSURE_COLUMNS} FROM paper_shadow_generation_closures "
+            "WHERE generation_id = :generation_id ORDER BY session_date"
+        ),
+        {"generation_id": generation_id},
+    ).mappings()
+    closures = tuple(_closure_from_row(dict(row)) for row in rows)
+    if cutoff is None:
+        return closures
+    return tuple(item for item in closures if item.available_at(cutoff))
+
+
+def closure_record_hash(generation_id: uuid.UUID, closure: GenerationClosure) -> str:
+    return canonical_hash({"generation_id": str(generation_id), **closure.as_json()})
+
+
+def record_exchange_closure(
+    session: Session,
+    *,
+    generation_id: uuid.UUID,
+    evidence: ClosureEvidence,
+    now: datetime,
+) -> GenerationClosure:
+    """Append one confirmed closure, or refuse without writing (N-09 (2), (5)).
+
+    Under the strategy-wide generation lock: a closed generation, a date
+    already recorded with different evidence, a failed/empty/truncated
+    calendar response, a date the archived response lists as a session, drift,
+    a missing notice, evidence fetched after the record or a record after the
+    terminal cutoff, and a sixth closure are each refused with a stable code.
+    An identical retry returns the stored record.
+    """
+    current = _aware(now)
+    row = load_generation_manifest_row(session, generation_id=generation_id)
+    lock_strategy_generations(session, strategy_id=str(row["strategy_id"]))
+    if any(
+        item.kind in {TERMINAL, EARLY_STOP}
+        for item in recorded_reads(session, generation_id=generation_id)
+    ):
+        raise ClosureRefused(
+            CLOSURE_GENERATION_CLOSED, "A closed generation's reads cannot be repaired."
+        )
+    calendar = load_generation_calendar(session, generation_id=generation_id)
+    prior = load_generation_closures(session, generation_id=generation_id)
+    stored = next((item for item in prior if item.session_date == evidence.session_date), None)
+    if stored is not None:
+        if (
+            stored.calendar_response_hash == evidence.calendar_response_sha256
+            and stored.notice_hash == evidence.notice_sha256
+            and stored.calendar_source == evidence.calendar_source
+            and stored.notice_source == evidence.notice_source
+        ):
+            return stored
+        raise ClosureRefused(
+            CLOSURE_CONFLICT, "This date is already confirmed closed with other evidence."
+        )
+    closure = validate_closure_evidence(calendar, evidence, recorded_at=current, prior=prior)
+    record_hash = closure_record_hash(generation_id, closure)
+    session.execute(
+        text(
+            """
+            INSERT INTO paper_shadow_generation_closures
+              (id, generation_id, closure_ordinal, session_date, original_index,
+               calendar_source, calendar_request_start, calendar_request_end,
+               calendar_http_status, calendar_response, calendar_response_sha256,
+               calendar_fetched_at, notice_source, notice_content, notice_sha256,
+               notice_fetched_at, recorded_at, record_hash)
+            VALUES
+              (:id, :generation_id, :ordinal, :session_date, :original_index,
+               :calendar_source, :request_start, :request_end, :http_status,
+               :calendar_response, :calendar_sha256, :calendar_fetched_at,
+               :notice_source, :notice_content, :notice_sha256, :notice_fetched_at,
+               :recorded_at, :record_hash)
+            """
+        ),
+        {
+            "id": uuid.uuid5(uuid.NAMESPACE_URL, f"shadow-generation-closure:{record_hash}"),
+            "generation_id": generation_id,
+            "ordinal": len(prior) + 1,
+            "session_date": closure.session_date,
+            "original_index": closure.original_index,
+            "calendar_source": evidence.calendar_source,
+            "request_start": evidence.calendar_request_start,
+            "request_end": evidence.calendar_request_end,
+            "http_status": evidence.calendar_http_status,
+            "calendar_response": evidence.calendar_response,
+            "calendar_sha256": evidence.calendar_response_sha256,
+            "calendar_fetched_at": _aware(evidence.calendar_fetched_at),
+            "notice_source": evidence.notice_source,
+            "notice_content": evidence.notice_content,
+            "notice_sha256": evidence.notice_sha256,
+            "notice_fetched_at": _aware(evidence.notice_fetched_at),
+            "recorded_at": current,
+            "record_hash": record_hash,
+        },
+    )
+    return closure
 
 
 # --- registration and admission (N-02) --------------------------------------
