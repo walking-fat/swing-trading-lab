@@ -13,6 +13,7 @@ Without ``--month`` the windows end at the last completed session before now
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import sys
 from datetime import UTC, datetime
@@ -30,6 +31,10 @@ def main(argv: list[str] | None = None) -> int:
     source.add_argument("--database-url")
     source.add_argument("--psql-command")
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--dividend-source", choices=("massive", "yahoo"),
+                        default=os.environ.get("BENCHMARK_DIVIDEND_SOURCE") or None,
+                        help="stored dividend source for total-return benchmarks "
+                             "(default: BENCHMARK_DIVIDEND_SOURCE; unset = UNKNOWN)")
     args = parser.parse_args(argv)
     if args.month and not re.fullmatch(r"\d{4}-\d{2}", args.month):
         parser.error("--month must look like 2026-09")
@@ -40,7 +45,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         run = psql_runner(args.psql_command)
     try:
-        facts = collect_scorecard_facts(run, month_end=now, generated_at=now, month=args.month)
+        facts = collect_scorecard_facts(run, month_end=now, generated_at=now, month=args.month,
+                                        dividend_source=args.dividend_source)
     finally:
         if cleanup is not None:
             connection, engine = cleanup

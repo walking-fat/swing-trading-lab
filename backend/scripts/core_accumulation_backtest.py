@@ -6,6 +6,11 @@ total-return series from split-adjusted closes and cash dividends, simulates eve
 rule x asset from every start month, and writes ``results.json`` plus the markdown
 tables pasted below "## Results" in docs/22. Never touches the DB or a broker.
 
+The DTB3 loader, the cash growth factors and the total-return index live in
+``swing_trading_assistant.total_return`` (W-01a: one implementation shared with
+the scorecard and the research replay; also standard library only) and are
+re-exported here unchanged.
+
 Usage (inside the repo test image, network off):
     python -m scripts.core_accumulation_backtest --data /work --out /work/results.json
 """
@@ -13,7 +18,6 @@ Usage (inside the repo test image, network off):
 from __future__ import annotations
 
 import argparse
-import csv
 import hashlib
 import json
 import statistics
@@ -23,7 +27,13 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-END_DATE = date(2026, 9, 25)  # T9 holdout starts after this close (docs/21 section 2)
+from swing_trading_assistant.total_return import (  # re-exported (docs/22 section 3)
+    cash_growth_factors,
+    load_dtb3,
+    total_return_index,
+)
+
+END_DATE =date(2026, 9, 25)  # T9 holdout starts after this close (docs/21 section 2)
 FIRST_START = date(1999, 4, 1)
 LOOKBACK = 252
 HORIZONS = (1, 3, 5, 10)
@@ -143,16 +153,6 @@ def load_yahoo(path: Path) -> PriceSeries:
     return PriceSeries(symbol, dates, close, adjclose, dividends, splits)
 
 
-def total_return_index(dates: Sequence[date], close: Sequence[float],
-                       dividends: dict[date, float]) -> list[float]:
-    """Growth of 1 with each cash dividend reinvested at the ex-date close."""
-    tr = [1.0]
-    for i in range(1, len(close)):
-        div = dividends.get(dates[i], 0.0)
-        tr.append(tr[-1] * (close[i] + div) / close[i - 1])
-    return tr
-
-
 def check_series(series: PriceSeries, tr: Sequence[float]) -> dict[str, Any]:
     """Docs/22 section 3 data checks. Raises on failure instead of using price-only data."""
     biggest_move = max(
@@ -189,29 +189,6 @@ def check_series(series: PriceSeries, tr: Sequence[float]) -> dict[str, Any]:
     }
 
 
-def load_dtb3(path: Path) -> dict[date, float]:
-    rates: dict[date, float] = {}
-    with path.open() as fh:
-        for row in csv.DictReader(fh):
-            value = row["DTB3"].strip()
-            if value and value != ".":
-                rates[date.fromisoformat(row["observation_date"])] = float(value)
-    return rates
-
-
-def cash_growth_factors(dates: Sequence[date], rates: dict[date, float]) -> list[float]:
-    """Factor applied to idle cash from session i-1 to session i (docs/22 section 3)."""
-    known = sorted(rates)
-    factors = [1.0]
-    ptr = 0
-    last = rates[known[0]]
-    for i in range(1, len(dates)):
-        while ptr < len(known) and known[ptr] <= dates[i - 1]:
-            last = rates[known[ptr]]
-            ptr += 1
-        days = (dates[i] - dates[i - 1]).days
-        factors.append(1.0 + last / 100.0 * days / 365.0)
-    return factors
 
 
 @dataclass

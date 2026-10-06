@@ -112,32 +112,29 @@ def total_return_closes(
         raise TotalReturnError("sessions and closes are not aligned")
     ordered = sorted(dividends.items())
     result: list[float | None] = []
-    level: float | None = None
-    previous_close: float | None = None
+    # Held units: the level is units x close, so without distributions it is the
+    # close itself, bit for bit. Reinvesting D at the close multiplies the units by
+    # (close + D) / close, i.e. level_i / level_prev = (close_i + D) / close_prev.
+    units = 1.0
     previous_session: date | None = None
     pointer = 0
     for session, close in zip(sessions, closes, strict=True):
         if close is None or close <= 0:
             result.append(None)
             continue
-        if level is None or previous_close is None or previous_session is None:
-            level = float(close)
-            while pointer < len(ordered) and ordered[pointer][0] <= session:
-                pointer += 1
-        else:
-            paid = 0.0
-            while pointer < len(ordered) and ordered[pointer][0] <= session:
-                ex_date, amount = ordered[pointer]
-                if ex_date > previous_session:
-                    paid += amount
-                pointer += 1
-            if paid and paid > MAX_DISTRIBUTION_FRACTION * close:
+        paid = 0.0
+        while pointer < len(ordered) and ordered[pointer][0] <= session:
+            ex_date, amount = ordered[pointer]
+            if previous_session is not None and ex_date > previous_session:
+                paid += amount
+            pointer += 1
+        if paid:
+            if paid > MAX_DISTRIBUTION_FRACTION * close:
                 raise TotalReturnError(
                     f"distribution {paid} on {session} exceeds "
                     f"{MAX_DISTRIBUTION_FRACTION:.0%} of the close {close}: wrong split basis?")
-            level *= (float(close) + paid) / previous_close
-        result.append(level)
-        previous_close = float(close)
+            units *= (float(close) + paid) / float(close)
+        result.append(units * float(close))
         previous_session = session
     return result
 

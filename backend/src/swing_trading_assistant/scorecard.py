@@ -6,6 +6,19 @@ and on demand via ``scripts/render_scorecard.py``.
 
 Metrics per window (month-to-date and since Paper start):
 
+* benchmark levels are total return (W-01a, ledger M-01): the split-adjusted,
+  dividend-unadjusted closes with every cash distribution of the configured
+  source (``BENCHMARK_DIVIDEND_SOURCE``, table ``benchmark_dividends``)
+  reinvested at its ex-date close (``total_return.total_return_closes``). A
+  symbol whose stored dividend fetch windows do not cover the window is
+  total-return UNKNOWN for it (flagged; never silently price-only). The
+  price-only figures stay available under ``<key>_price_only`` (SPY, QQQ,
+  60/40, T-bill, ExpMatch), computed exactly as before W-01a;
+* observed Paper equity ("Paper") is unchanged. "Paper + cash yield" (W-01b) is
+  a separate hypothetical line: observed Paper plus an interest account that
+  earns the T-bill (BIL total return) daily return on Paper's prior-close idle
+  cash (equity minus invested value, carried over invested gaps); the interest
+  account compounds at the same rate. It is never merged into "Paper";
 * total return: last / first session close value - 1;
 * 60/40: 60% SPY + 40% IEF, rebalanced at the first session close of each month
   (AGG if IEF bars are missing, UNKNOWN if both are missing);
@@ -98,10 +111,12 @@ from swing_trading_assistant.model_usage import (
     price_model_usage,
 )
 from swing_trading_assistant.owner_advice import is_trading_day
+from swing_trading_assistant.persistence.benchmark_dividends import dividend_coverage
 from swing_trading_assistant.persistence.research_dispositions import (
     ResearchDispositionSummary,
     collect_disposition_summary,
 )
+from swing_trading_assistant.total_return import TotalReturnError, total_return_closes
 
 if TYPE_CHECKING:
     from swing_trading_assistant.config import Settings
@@ -268,6 +283,22 @@ def exposure_matched(
     return path
 
 
+def paper_plus_cash_yield(
+    paper: Sequence[float], fractions: Sequence[float], cash: Sequence[float],
+) -> list[float]:
+    """Hypothetical "Paper + cash yield" (W-01b): observed Paper equity plus an
+    interest account. Each session the account earns the cash level's return on
+    Paper's prior-close idle cash ``(1 - invested fraction) x equity`` (fraction
+    clamped to [0, 1]) and on its own balance. ``paper`` itself is never changed."""
+    interest, path = 0.0, [paper[0]]
+    for i in range(1, len(paper)):
+        rate = cash[i] / cash[i - 1] - 1
+        idle = (1 - min(max(fractions[i - 1], 0.0), 1.0)) * paper[i - 1]
+        interest = interest * (1 + rate) + idle * rate
+        path.append(paper[i] + interest)
+    return path
+
+
 # ---------------------------------------------------------------------------
 # Window metrics and data gaps
 
@@ -281,6 +312,10 @@ class SeriesMetrics:
 
 EMPTY_METRICS = SeriesMetrics(None, None, None)
 SERIES_KEYS = ("Paper", "SPY", "QQQ", "60/40", "T-bill", "ExpMatch")
+PRICE_ONLY_SUFFIX = "_price_only"
+PRICE_ONLY_KEYS = tuple(f"{key}{PRICE_ONLY_SUFFIX}"
+                        for key in ("SPY", "QQQ", "60/40", "T-bill", "ExpMatch"))
+PAPER_CASH_YIELD = "Paper + cash yield"  # hypothetical (W-01b), never merged into "Paper"
 
 
 @dataclass(frozen=True, slots=True)
@@ -319,12 +354,21 @@ def score_window(
     equity: Sequence[float | None],
     invested: Sequence[float | None],
     closes: Mapping[str, Sequence[float | None]],
+    price_only: Mapping[str, Sequence[float | None]] | None = None,
 ) -> tuple[WindowScore, tuple[str, ...]]:
-    """All inputs aligned on ``sessions``; the first session is the base close."""
+    """All inputs aligned on ``sessions``; the first session is the base close.
+
+    ``closes`` are the primary benchmark levels (total return; the collection
+    passes all-None for a symbol whose total return is UNKNOWN). ``price_only``
+    are the bar closes (default: ``closes``, i.e. no distributions); bar gaps are
+    recorded from them, once per symbol, and they feed the ``*_price_only``
+    series computed exactly as before W-01a."""
     flags: list[str] = []
     gaps: list[SeriesGap] = []
+    price = closes if price_only is None else price_only
 
-    def complete(symbol: str, values: Sequence[float | None] | None) -> list[float] | None:
+    def complete(symbol: str, values: Sequence[float | None] | None,
+                 record: bool = True) -> list[float] | None:
         """Carry the last observed value over interior gaps and record them; a
         missing base is UNKNOWN; a missing last mark is recorded as a terminal
         gap and makes the series UNKNOWN (its last value would be stale)."""
@@ -341,24 +385,40 @@ def score_window(
         if not missing:
             return result
         terminal = missing[-1] == sessions[-1]
-        gaps.append(SeriesGap(symbol, len(missing), tuple(missing), terminal))
+        if record:
+            gaps.append(SeriesGap(symbol, len(missing), tuple(missing), terminal))
         return None if terminal else result
 
     paper = complete("Paper", equity)
-    spy, qqq = complete("SPY", closes.get("SPY")), complete("QQQ", closes.get("QQQ"))
-    ief, agg, bil = (complete(s, closes.get(s)) for s in ("IEF", "AGG", "BIL"))
+    # Price-only (bar) series first: they record the bar gaps (W-01c) once.
+    spy_p, qqq_p = complete("SPY", price.get("SPY")), complete("QQQ", price.get("QQQ"))
+    ief_p, agg_p, bil_p = (complete(s, price.get(s)) for s in ("IEF", "AGG", "BIL"))
+    # Primary (total-return) series: same gap pattern, nothing recorded twice.
+    spy = complete("SPY", closes.get("SPY"), record=False)
+    qqq = complete("QQQ", closes.get("QQQ"), record=False)
+    ief, agg, bil = (complete(s, closes.get(s), record=False) for s in ("IEF", "AGG", "BIL"))
     bonds = ief or agg
     if ief is None and agg is not None:
-        flags.append("60/40 uses AGG (IEF bars missing)")
+        flags.append("60/40 uses AGG (IEF bars missing)" if ief_p is None
+                     else "60/40 uses AGG (IEF total return UNKNOWN)")
     rf = daily_returns(bil) if bil is not None else None
     if bil is None:
-        flags.append("BIL bars missing: T-bill UNKNOWN, Sharpe rf=0, ExpMatch cash 0%")
+        flags.append("BIL bars missing: T-bill UNKNOWN, Sharpe rf=0, ExpMatch cash 0%"
+                     if bil_p is None else
+                     "BIL total return UNKNOWN: T-bill UNKNOWN, Sharpe rf=0, ExpMatch cash 0%")
     blend = sixty_forty(sessions, spy, bonds) if spy is not None and bonds is not None else None
-    matched = None
-    if spy is not None and paper is not None:
-        fractions = _invested_fractions(sessions, equity, invested, paper, gaps)
-        if fractions is not None:
-            matched = exposure_matched(fractions, spy, bil)
+    fractions = (_invested_fractions(sessions, equity, invested, paper, gaps)
+                 if paper is not None else None)
+    matched = (exposure_matched(fractions, spy, bil)
+               if spy is not None and fractions is not None else None)
+    with_cash = (paper_plus_cash_yield(paper, fractions, bil)
+                 if paper is not None and fractions is not None and bil is not None else None)
+    rf_p = daily_returns(bil_p) if bil_p is not None else None
+    bonds_p = ief_p or agg_p
+    blend_p = (sixty_forty(sessions, spy_p, bonds_p)
+               if spy_p is not None and bonds_p is not None else None)
+    matched_p = (exposure_matched(fractions, spy_p, bil_p)
+                 if spy_p is not None and fractions is not None else None)
     series = {
         "Paper": _metrics(paper, rf),
         "SPY": _metrics(spy, rf),
@@ -366,6 +426,13 @@ def score_window(
         "60/40": _metrics(blend, rf),
         "T-bill": _metrics(bil, None) if bil is not None else EMPTY_METRICS,
         "ExpMatch": _metrics(matched, rf),
+        PAPER_CASH_YIELD: _metrics(with_cash, rf),
+        f"SPY{PRICE_ONLY_SUFFIX}": _metrics(spy_p, rf_p),
+        f"QQQ{PRICE_ONLY_SUFFIX}": _metrics(qqq_p, rf_p),
+        f"60/40{PRICE_ONLY_SUFFIX}": _metrics(blend_p, rf_p),
+        f"T-bill{PRICE_ONLY_SUFFIX}": _metrics(bil_p, None) if bil_p is not None
+        else EMPTY_METRICS,
+        f"ExpMatch{PRICE_ONLY_SUFFIX}": _metrics(matched_p, rf_p),
     }
     excess = excess_drawdown(paper, qqq) if paper is not None and qqq is not None else None
     window = WindowScore(label, sessions[0] if sessions else None,
@@ -725,6 +792,10 @@ class ScorecardFacts:
     extra: Mapping[str, Any] = field(default_factory=dict)
     # W-01g data block (not mailed); None = ledger not readable.
     research_dispositions: ResearchDispositionSummary | None = None
+    # W-01a: dividend source used for the total-return levels (None = not
+    # configured) and the benchmarks whose total return was UNKNOWN in a window.
+    dividend_source: str | None = None
+    total_return_unknown: tuple[str, ...] = ()
 
     @property
     def data_gaps(self) -> tuple[SeriesGap, ...]:
@@ -764,6 +835,60 @@ WHERE instrument.symbol IN ('SPY', 'QQQ', 'IEF', 'AGG', 'BIL')
   AND bar.session_date <= CAST(:end_date AS date)
 ORDER BY instrument.symbol, bar.session_date, bar.ingested_at
 """
+# W-01a total-return inputs (migration 0045), configured source only.
+DIVIDENDS_SQL = """
+SELECT symbol, ex_date, split_adjusted_cash_amount
+FROM benchmark_dividends
+WHERE source = :source AND symbol IN ('SPY', 'QQQ', 'IEF', 'AGG', 'BIL')
+  AND ex_date >= CAST(:start_date AS date)
+  AND ex_date <= CAST(:end_date AS date)
+ORDER BY symbol, ex_date
+"""
+DIVIDEND_COVERAGE_SQL = """
+SELECT symbol, requested_start, requested_end
+FROM benchmark_dividend_fetches
+WHERE source = :source AND symbol IN ('SPY', 'QQQ', 'IEF', 'AGG', 'BIL')
+ORDER BY symbol, requested_start, requested_end
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class DividendInputs:
+    """Stored distributions of one source plus their fetched windows; ``error`` set
+    when they could not be read (every total return is then UNKNOWN)."""
+
+    source: str | None
+    amounts: Mapping[str, Mapping[date, float]] = field(default_factory=dict)
+    windows: Sequence[Mapping[str, Any]] = ()
+    error: str | None = None
+
+    def covered(self, symbol: str, first: date, last: date) -> bool:
+        if self.source is None or self.error is not None:
+            return False
+        end = dividend_coverage([w for w in self.windows if w["symbol"] == symbol],
+                                first).get(symbol)
+        return end is not None and end >= last
+
+
+def collect_dividend_inputs(run: QueryRunner, source: str | None, *, start: date,
+                            end: date) -> DividendInputs:
+    if source is None:
+        return DividendInputs(None)
+    params = {"source": source, "start_date": start, "end_date": end}
+    try:
+        rows = run(DIVIDENDS_SQL, params)
+        windows = run(DIVIDEND_COVERAGE_SQL, {"source": source})
+        amounts: dict[str, dict[date, float]] = {}
+        for row in rows:
+            day = row["ex_date"]
+            day = day if isinstance(day, date) else date.fromisoformat(str(day))
+            value = _float(row["split_adjusted_cash_amount"])
+            if value is None or value <= 0:
+                raise ValueError(f"invalid dividend {row['symbol']} {day}")
+            amounts.setdefault(str(row["symbol"]), {})[day] = value
+    except Exception as error:  # degrade to UNKNOWN (flagged), never fail the scorecard
+        return DividendInputs(source, error=type(error).__name__)
+    return DividendInputs(source, amounts, [dict(w) for w in windows])
 
 
 def _float(value: object) -> float | None:
@@ -792,10 +917,14 @@ def six_months_before(day: date) -> date:
 def collect_scorecard_facts(
     run: QueryRunner, *, month_end: datetime, generated_at: datetime,
     month: str | None = None, cost_inputs: CostInputs | None = None,
+    dividend_source: str | None = None,
 ) -> ScorecardFacts:
     """Month-to-date (``month`` or the month of the last session <= ``month_end``)
     and since-start windows, all ending at the last completed session. Costs cover
-    the same reported month (``cost_inputs`` absent: every cost is UNKNOWN)."""
+    the same reported month (``cost_inputs`` absent: every cost is UNKNOWN).
+    Benchmark levels are total return from ``dividend_source``'s stored
+    distributions; without a source, or where its fetched windows do not cover a
+    window, that benchmark's total return is UNKNOWN (flagged)."""
     as_of = month_end.astimezone(UTC)
     base_start = PAPER_START - timedelta(days=10)
     rows = run(SERIES_SQL, {
@@ -823,6 +952,15 @@ def collect_scorecard_facts(
             bars.setdefault(str(row["symbol"]), {})[day] = value
     flags: list[str] = []
     windows: list[WindowScore] = []
+    dividends = collect_dividend_inputs(run, dividend_source, start=base_start,
+                                        end=as_of.date())
+    if dividends.source is None:
+        flags.append("BENCHMARK_DIVIDEND_SOURCE not configured: total-return benchmarks "
+                     "UNKNOWN (price-only in *_price_only)")
+    elif dividends.error is not None:
+        flags.append(f"benchmark dividends unreadable ({dividends.error}): total-return "
+                     "benchmarks UNKNOWN (price-only in *_price_only)")
+    unknown_total_return: list[str] = []
     def costs_for(year: int, number: int) -> Costs:
         return collect_costs(run, cost_inputs, year=year, month=number, as_of=as_of)
 
@@ -832,7 +970,8 @@ def collect_scorecard_facts(
         else:
             empty_year, empty_month = as_of.year, as_of.month
         return ScorecardFacts(as_of, (), flags=("NO_SESSIONS",),
-                              costs=costs_for(empty_year, empty_month))
+                              costs=costs_for(empty_year, empty_month),
+                              dividend_source=dividend_source)
     last = sessions_all[-1]
     before_start = [s for s in sessions_all if s < PAPER_START]
     month_prior = [s for s in sessions_all if (s.year, s.month) < (last.year, last.month)]
@@ -855,7 +994,29 @@ def collect_scorecard_facts(
             symbol: [bars.get(symbol, {}).get(s) for s in sessions]
             for symbol in BENCHMARK_SYMBOLS
         }
-        window, window_flags = score_window(label, sessions, equity, invested, closes)
+        levels: dict[str, list[float | None]] = {}
+        for symbol in BENCHMARK_SYMBOLS:
+            levels[symbol] = [None] * len(sessions)
+            if not sessions:
+                continue
+            if not dividends.covered(symbol, sessions[0], sessions[-1]):
+                if dividends.source is not None and dividends.error is None:
+                    message = (f"{symbol} dividends ({dividends.source}) not covered through "
+                               f"{sessions[-1].isoformat()}: total return UNKNOWN in {label}")
+                    if message not in flags:
+                        flags.append(message)
+                if symbol not in unknown_total_return:
+                    unknown_total_return.append(symbol)
+                continue
+            try:
+                levels[symbol] = total_return_closes(
+                    sessions, closes[symbol], dividends.amounts.get(symbol, {}))
+            except TotalReturnError as error:
+                flags.append(f"{symbol} total return UNKNOWN in {label}: {error}")
+                if symbol not in unknown_total_return:
+                    unknown_total_return.append(symbol)
+        window, window_flags = score_window(label, sessions, equity, invested, levels,
+                                            price_only=closes)
         return window, window_flags, closes, equity
 
     for label, start in starts.items():
@@ -903,6 +1064,8 @@ def collect_scorecard_facts(
                "exit_comparison": exit_line,
                "closed_trades": trade_summary},
         research_dispositions=_research_dispositions(run, as_of, last),
+        dividend_source=dividend_source,
+        total_return_unknown=tuple(unknown_total_return),
     )
 
 
@@ -1038,8 +1201,10 @@ def _status_line(facts: ScorecardFacts, end: date | None) -> str:
     return f"Lab status: {status}; next formal review {review}"
 
 
-def _displayed_number_missing(gaps: Sequence[SeriesGap]) -> bool:
-    return any(gap.terminal and gap.symbol in DISPLAYED_GAP_SYMBOLS for gap in gaps)
+def _displayed_number_missing(gaps: Sequence[SeriesGap],
+                              total_return_unknown: Sequence[str] = ()) -> bool:
+    return (any(gap.terminal and gap.symbol in DISPLAYED_GAP_SYMBOLS for gap in gaps)
+            or any(symbol in DISPLAYED_GAP_SYMBOLS for symbol in total_return_unknown))
 
 
 def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, str]:
@@ -1062,6 +1227,6 @@ def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, s
         lines.append(f"Paper lab results: {NOT_AVAILABLE}.")
     lines.extend(_flag_line(flag) for flag in facts.safety_flags.all() if flag.triggered)
     lines.append(_status_line(facts, end))
-    if _displayed_number_missing(facts.data_gaps):
+    if _displayed_number_missing(facts.data_gaps, facts.total_return_unknown):
         lines.append(MISSING_DATA_SENTENCE)
     return subject, "\n".join(lines[:MAX_BODY_LINES])
