@@ -12,8 +12,13 @@ Session model of the live side: the stop working at the open is the one
 confirmed in an earlier session; at the first observation after the open the
 machine raises it from completed closes (replace acknowledged on the next
 observation); the rest of the session runs on the raised stop. A gap between
-the old and the raised stop is the one case the two sides could differ (the
-replay assumes the raise was already live at the open); no fixture opens there.
+the old and the raised stop (the open is below the raised level but above the
+stop working at the open) is the case the replay simplifies: it assumes the
+raise was already live at the open and fills at the open. Live, the old stop
+does not trigger at the open; the raise is sent at the first observation with
+the market already below the new stop price, so the synthetic broker's raised
+sell stop triggers at once and fills at the market (the open proxy). The
+`gap_between_old_and_raised_stop` fixture pins that both sides agree there.
 """
 
 from __future__ import annotations
@@ -84,6 +89,8 @@ class Outcome:
     realized_r: Decimal
     stop_path: tuple[tuple[date, Decimal], ...]
     gap_open: Decimal | None = None
+    # (stop working at the open, open, raised stop) when the open fell between them.
+    between: tuple[tuple[Decimal, Decimal, Decimal], ...] = ()
 
 
 def _replay(bars) -> Outcome:
@@ -115,6 +122,7 @@ def _live(bars, *, early_close: date | None = None) -> tuple[Outcome, list[datet
     broker_stop = INITIAL_STOP
     path: list[tuple[date, Decimal]] = []
     time_exit_at: list[datetime] = []
+    between: list[tuple[Decimal, Decimal, Decimal]] = []
 
     def observe(at, session_index, **changes):
         nonlocal exit_state
@@ -148,7 +156,8 @@ def _live(bars, *, early_close: date | None = None) -> tuple[Outcome, list[datet
     def closed(session, price, reason, gap_open=None):
         exit_price = _price(price * (1 - ROUND_TRIP_SIDE_SLIPPAGE))
         realized = QUANTITY * (exit_price - entry) / (QUANTITY * risk)
-        return Outcome(session, reason, exit_price, realized, tuple(path), gap_open)
+        return Outcome(session, reason, exit_price, realized, tuple(path), gap_open,
+                       tuple(between))
 
     for index in range(entry_index, len(bars)):
         bar = bars[index]
@@ -168,12 +177,18 @@ def _live(bars, *, early_close: date | None = None) -> tuple[Outcome, list[datet
             (raise_command,) = commands
             assert raise_command.stop_price is not None
             assert raise_command.stop_price > broker_stop  # never lowered
+            if broker_stop < bar.open < raise_command.stop_price:
+                # Opened between the old and the raised stop: the old stop did
+                # not trigger; the raised one is already above the market.
+                between.append((broker_stop, bar.open, raise_command.stop_price))
             broker_stop = raise_command.stop_price
             assert not observe(_at(bar.session, 9, 32), index,
                                runner_stop_id=raise_command.command_id)
             assert exit_state.phase is PaperExitPhase.RUNNER
         path.append((bar.session, broker_stop))
         if bar.low <= broker_stop:
+            # Touched intraday, or (gap between the stops) a raised stop above
+            # the market triggers at once: either way min(open, stop).
             reason = "TRAILING_STOP" if broker_stop > INITIAL_STOP else "INITIAL_STOP"
             observe(_at(bar.session, 12, 0), index, position=0, protective_triggered=True,
                     open_sells=0, protected=0, stop=None)
@@ -212,6 +227,15 @@ FIXTURES = {
         [D(102), D(106), D(112), D(113), D(101)] + [D(101)] * 55,
         lows={4: D(110)}, opens={5: D(100)},
     ),
+    # Activated (stop 104 on day 4; day 4 close 113 raises it to 105 for day 5).
+    # Day 5 opens at 104.50, between the old stop 104 and the raised 105, and
+    # never trades down to 104: the old stop alone would hold. Replay: the 105
+    # stop is live at the open and fills at the open. Live: the raise to 105 is
+    # sent with the market below it and triggers at once at the open proxy.
+    "gap_between_old_and_raised_stop": _bars(
+        [D(102), D(106), D(112), D(113), D(106)] + [D(106)] * 55,
+        lows={4: D(110), 5: D("104.2")}, opens={5: D("104.5")},
+    ),
 }
 
 
@@ -243,6 +267,7 @@ def test_fixture_known_answers():
         "initial_stop": ("INITIAL_STOP", D("89.91000000"), 3, D(90)),
         "day_60_without_activation": ("TIME_EXIT", D("100.39950000"), 60, D(90)),
         "gap_below_stop": ("TRAILING_STOP", D("99.90000000"), 5, D(105)),
+        "gap_between_old_and_raised_stop": ("TRAILING_STOP", D("104.39550000"), 5, D(105)),
     }
     for name, (reason, price, day, final_stop) in expected.items():
         replay = _replay(FIXTURES[name])
@@ -262,4 +287,28 @@ def test_early_close_day_60_parity_and_cutoff():
     assert time_exits == [_at(day_60, 12, 45)]
     assert (live.exit_session, live.exit_reason) == (replay.exit_session, replay.exit_reason)
     assert live.stop_path == replay.stop_path
+    assert live.realized_r == replay.realized_r
+
+
+def test_gap_between_old_and_raised_stop_parity():
+    """PS-093: the open falls between the old and the raised stop; both sides agree.
+
+    The old stop (104) never triggers that session (low 104.20), so the exit is
+    caused only by the raise to 105 at the first in-session observation. Live and
+    replay carry the same stop path and fill at the open, not at either stop.
+    """
+    bars = FIXTURES["gap_between_old_and_raised_stop"]
+    replay = _replay(bars)
+    live, _ = _live(bars)
+    exit_bar = bars[SIGNAL_INDEX + 5]
+    assert live.between == ((D(104), D("104.5"), D(105)),)
+    assert exit_bar.low > D(104)  # the old stop alone would have held
+    assert live.gap_open is None  # not a gap through the working stop
+    assert live.stop_path == replay.stop_path
+    assert live.stop_path[-2:] == ((bars[SIGNAL_INDEX + 4].session, D(104)),
+                                   (exit_bar.session, D(105)))
+    assert (live.exit_session, live.exit_reason) == (replay.exit_session, replay.exit_reason)
+    assert live.exit_session == exit_bar.session
+    assert live.exit_price == replay.exit_price == _price(
+        exit_bar.open * (1 - ROUND_TRIP_SIDE_SLIPPAGE))
     assert live.realized_r == replay.realized_r
