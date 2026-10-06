@@ -35,6 +35,7 @@ from swing_trading_assistant.strategy.shadow_generation import (
     canonical_json,
     due_reads,
 )
+from swing_trading_assistant.strategy.shadow_generation_closures import effective_grid
 from swing_trading_assistant.strategy.shadow_generation_evidence import (
     GenerationReadReport,
     LifecycleEventFact,
@@ -44,6 +45,7 @@ from swing_trading_assistant.strategy.shadow_generation_evidence import (
     build_generation_read,
     cash_factors_from_rates,
     total_return_levels,
+    uncredited_distributions,
     variant_assessment_status,
 )
 from swing_trading_assistant.strategy.shadow_generation_manifest import (
@@ -53,6 +55,7 @@ from swing_trading_assistant.strategy.shadow_generation_store import (
     append_generation_read,
     generation_read_hash,
     load_generation_calendar,
+    load_generation_closures,
     load_generation_manifest_row,
     load_generation_programs,
     lock_strategy_generations,
@@ -71,8 +74,15 @@ def no_source(session: Session, dates: tuple[date, ...], cutoff: datetime) -> No
 
 
 class GenerationMarketSource(Protocol):
-    def series(self, session: Session, *, dates: tuple[date, ...], cutoff: datetime
-               ) -> MarketSeries: ...
+    """Market series of one read.
+
+    ``dates`` is the ORIGINAL frozen prefix. When the read exempts confirmed
+    closures (N-09) they are passed as ``closed``; the series is then built on
+    the actual-session grid (``dates`` minus ``closed``).
+    """
+
+    def series(self, session: Session, *, dates: tuple[date, ...], cutoff: datetime,
+               closed: frozenset[date] = frozenset()) -> MarketSeries: ...
 
 
 _BAR_CLOSES_SQL = """
@@ -149,8 +159,20 @@ class StoredBarsMarketSource:
         }
 
     def series(
-        self, session: Session, *, dates: tuple[date, ...], cutoff: datetime
+        self,
+        session: Session,
+        *,
+        dates: tuple[date, ...],
+        cutoff: datetime,
+        closed: frozenset[date] = frozenset(),
     ) -> MarketSeries:
+        """Readers see the ORIGINAL window; levels and factors use the actual grid.
+
+        A distribution with an ex-date on a confirmed closed date is credited
+        at the next retained close and the DTB3 factor spans the whole gap
+        (N-09); one outside the grid is reported as uncredited.
+        """
+        grid = tuple(day for day in dates if day not in closed)
         qqq = session.execute(
             text("SELECT id FROM instruments WHERE symbol = :symbol"), {"symbol": CORE_SYMBOL}
         ).scalar_one_or_none()
@@ -164,10 +186,12 @@ class StoredBarsMarketSource:
                 ).items()
             }
         )
+        dividends = self._dividends(session, dates, cutoff)
         return MarketSeries(
-            qqq_levels=total_return_levels(dates, closes, self._dividends(session, dates, cutoff)),
-            cash_factors=cash_factors_from_rates(dates, self._rates(session, dates, cutoff)),
+            qqq_levels=total_return_levels(grid, closes, dividends),
+            cash_factors=cash_factors_from_rates(grid, self._rates(session, dates, cutoff)),
             sources=dict(self._sources),
+            uncredited_distributions=uncredited_distributions(dates, grid, dividends),
         )
 
 
@@ -287,6 +311,11 @@ def build_read(
     manifest_row = load_generation_manifest_row(session, generation_id=generation_id)
     calendar = load_generation_calendar(session, generation_id=generation_id)
     programs = load_generation_programs(session, generation_id=generation_id)
+    # N-09: only closures recorded (with evidence fetched) by this read's fixed
+    # cutoff are exempted; the pure read re-applies the same filter.
+    closures = load_generation_closures(session, generation_id=generation_id, cutoff=cutoff)
+    closed = effective_grid(calendar, session_index, closures, cutoff=cutoff).closed
+    dates = calendar.prefix(session_index)
     evidence = {
         str(program.cohort_label): load_program_evidence(
             session, program=program, calendar=calendar, session_index=session_index,
@@ -294,12 +323,18 @@ def build_read(
         )
         for program in programs
     }
+    # Without closures the call is exactly the W-05 one (sources need no change).
+    series = (
+        market.series(session, dates=dates, cutoff=cutoff, closed=closed)
+        if closed else market.series(session, dates=dates, cutoff=cutoff)
+    )
     report = build_generation_read(
         kind=kind,
         session_index=session_index,
         calendar=calendar,
         programs=evidence,
-        market=market.series(session, dates=calendar.prefix(session_index), cutoff=cutoff),
+        market=series,
+        closures=closures,
     )
     return manifest_row, programs, report
 

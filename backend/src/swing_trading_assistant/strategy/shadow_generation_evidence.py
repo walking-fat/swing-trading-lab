@@ -17,6 +17,16 @@ Every missing input fails closed into incompleteness: a missing mark, QQQ level
 or cash factor, a planning session without its run, an INCOMPLETE plan, an
 unresolved plan at the terminal read, or evidence from another program
 (capital or fill leakage). Incompleteness is never a statistical rejection.
+
+N-09 (W-05b): each read uses one actual-session grid, the ORIGINAL frozen
+prefix 1..index minus the full-exchange closures confirmed by the read's fixed
+cutoff (``shadow_generation_closures.effective_grid``). B0, V1, V2, V3 and QQQ
+share it; levels, paired returns, settlement and block lengths count its
+sessions; the first retained session initialises every curve; a closed read
+session values at the last retained session before it. Planning completeness
+exempts only those confirmed dates. Distributions with an ex-date on a closed
+date are credited at the next retained session, and the DTB3 factor of that
+session spans the whole calendar-day gap, so no income is lost.
 """
 
 from __future__ import annotations
@@ -58,9 +68,17 @@ from swing_trading_assistant.strategy.shadow_generation import (
     TERMINAL,
     GenerationCalendar,
     canonical_hash,
+    read_due_at,
+)
+from swing_trading_assistant.strategy.shadow_generation_closures import (
+    CLOSURE_LIMIT_EXCEEDED,
+    EffectiveGrid,
+    GenerationClosure,
+    effective_grid,
 )
 
-GENERATION_READ_SCHEMA_VERSION = "shadow-generation-read-v1"
+# v2: N-09 grid fields (original/effective calendar hashes, closures, counts).
+GENERATION_READ_SCHEMA_VERSION = "shadow-generation-read-v2"
 
 # Program evidence reasons (stable; persisted in reports).
 PLANNING_SESSION_MISSING = "SHADOW_GENERATION_PLANNING_SESSION_MISSING"
@@ -119,6 +137,10 @@ class MarketSeries:
     qqq_levels: Mapping[date, Decimal | None]
     cash_factors: Mapping[date, Decimal | None]
     sources: Mapping[str, str] = field(default_factory=dict)
+    # Distributions whose ex-date lies in the read's original window but outside
+    # its actual-session grid (before the first or after the last retained
+    # session): reported, never silently dropped.
+    uncredited_distributions: tuple[tuple[date, Decimal], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,21 +186,34 @@ def _datetime(value: object) -> datetime | None:
     return value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
 
 
-def session_of(calendar: GenerationCalendar, instant: datetime) -> date | None:
+def session_of(
+    calendar: GenerationCalendar, instant: datetime, closed: frozenset[date] = frozenset()
+) -> date | None:
     """The frozen session a fill at ``instant`` belongs to.
 
     That is the latest session whose open is at or before ``instant``: a fill
     inside a session's regular window belongs to it, and a fill observed after
     a close (before the next open) is counted at that session's close rather
     than invented on a later date. Before session 1 opens there is none.
+
+    A confirmed closed session (N-09) is skipped: an instant after its frozen
+    close belongs to the previous retained session; an instant inside its
+    frozen hours is a fill on a day the exchange did not trade (none).
     """
     opens = [item.open_at for item in calendar.sessions]
     position = bisect_right(opens, instant)
-    return None if position == 0 else calendar.sessions[position - 1].session_date
+    while position > 0:
+        item = calendar.sessions[position - 1]
+        if item.session_date not in closed:
+            return item.session_date
+        if instant <= item.close_at:
+            return None
+        position -= 1
+    return None
 
 
 def plan_fills(
-    plan: PlanEvidence, calendar: GenerationCalendar
+    plan: PlanEvidence, calendar: GenerationCalendar, closed: frozenset[date] = frozenset()
 ) -> tuple[tuple[SleeveFill, ...], tuple[str, ...]]:
     """Dated fills from the lifecycle chain: the entry, then each quantity drop.
 
@@ -201,7 +236,7 @@ def plan_fills(
             if entry_price is None or entry_price <= 0 or entry_at is None or quantity <= 0:
                 reasons.append(FILL_MALFORMED)
                 break
-            session = session_of(calendar, entry_at)
+            session = session_of(calendar, entry_at, closed)
             if session is None:
                 reasons.append(FILL_OFF_CALENDAR)
                 break
@@ -223,7 +258,7 @@ def plan_fills(
                 data.get("exit_at") if event.state == "CLOSED"
                 else data.get("last_evidence_cutoff_at")
             ) or event.occurred_at
-            session = session_of(calendar, at)
+            session = session_of(calendar, at, closed)
             if price <= 0:
                 reasons.append(FILL_MALFORMED)
                 break
@@ -286,14 +321,24 @@ def program_read(
     session_index: int,
     market: MarketSeries,
     terminal: bool,
+    grid: EffectiveGrid | None = None,
 ) -> ProgramRead:
-    """One program's evidence on the common calendar of sessions 1..index."""
+    """One program's evidence on the shared actual-session grid of a read at ``index``.
+
+    Without ``grid`` no closure is exempted: the grid is the frozen prefix 1..index.
+    """
     if evidence is None:
         return ProgramRead(label, None, None, 0, None, False, None, False, 0, None,
                            (PROGRAM_MISSING,))
+    if grid is None:
+        grid = effective_grid(
+            calendar, session_index, (), cutoff=read_due_at(calendar, session_index)
+        )
     program = evidence.program
-    dates = calendar.prefix(session_index)
+    dates = grid.sessions
     reasons: list[str] = []
+    if grid.limit_exceeded:
+        reasons.append(CLOSURE_LIMIT_EXCEEDED)
     plans = evidence.plans
     if any(
         plan.program_id != program.id
@@ -307,15 +352,20 @@ def program_read(
             if plan.program_id == program.id and plan.program_hash == program.program_hash
             and all(event.program_hash == program.program_hash for event in plan.events)
         )
-    admission = dates[: min(session_index, GENERATION_ADMISSION_SESSIONS)]
+    # ORIGINAL-index admission prefix; only confirmed closures are exempt.
+    admission = tuple(
+        day for day in grid.original[: min(session_index, GENERATION_ADMISSION_SESSIONS)]
+        if day not in grid.closed
+    )
     if any(day not in evidence.planned_sessions for day in admission):
         reasons.append(PLANNING_SESSION_MISSING)
     if any(plan.state == "INCOMPLETE" for plan in plans):
         reasons.append(PLAN_INCOMPLETE)
     fills: dict[uuid.UUID, tuple[SleeveFill, ...]] = {}
+    retained = set(dates)
     for plan in plans:
-        plan_result, plan_reasons = plan_fills(plan, calendar)
-        fills[plan.plan_id] = tuple(item for item in plan_result if item.session in set(dates))
+        plan_result, plan_reasons = plan_fills(plan, calendar, grid.closed)
+        fills[plan.plan_id] = tuple(item for item in plan_result if item.session in retained)
         reasons.extend(plan_reasons)
     inputs = CoreSatelliteInputs(
         calendar=tuple(dates),
@@ -411,8 +461,14 @@ def build_generation_read(
     programs: Mapping[str, ProgramEvidence],
     market: MarketSeries,
     family_assessor: FamilyAssessor = evidence_stats.assess_family,
+    closures: Sequence[GenerationClosure] = (),
 ) -> GenerationReadReport:
-    """A descriptive read (diagnostics only) or the sole terminal read (v3)."""
+    """A descriptive read (diagnostics only) or the sole terminal read (v3).
+
+    ``closures`` are the generation's confirmed closures; only those known at
+    this read's fixed cutoff (the ORIGINAL index session's close + 12 h) are
+    exempted. Later evidence never changes this read.
+    """
     if not (
         (kind == TERMINAL and session_index == GENERATION_TERMINAL_SESSION_INDEX)
         or (kind == DESCRIPTIVE and session_index in GENERATION_DESCRIPTIVE_READ_INDEXES)
@@ -421,11 +477,14 @@ def build_generation_read(
             "Reads are descriptive at 126/252/504/756 and terminal only at session 1,070."
         )
     terminal = kind == TERMINAL
-    dates = calendar.prefix(session_index)
+    grid = effective_grid(
+        calendar, session_index, closures, cutoff=read_due_at(calendar, session_index)
+    )
+    dates = grid.sessions
     reads = {
         label: program_read(
             programs.get(label), label=label, calendar=calendar,
-            session_index=session_index, market=market, terminal=terminal,
+            session_index=session_index, market=market, terminal=terminal, grid=grid,
         )
         for label in GENERATION_COHORT_LABELS
     }
@@ -437,8 +496,11 @@ def build_generation_read(
         "autopilot_policy_version": AUTOPILOT_POLICY_VERSION_V3,
         "kind": kind,
         "session_index": session_index,
-        "calendar_hash": canonical_hash(list(dates)),
+        # N-09: original prefix hash ("calendar_hash"), signed calendar hash,
+        # effective grid hash, exclusions and actual session / return counts.
+        **grid.report(),
         "market_sources": dict(market.sources),
+        "uncredited_distributions": [list(item) for item in market.uncredited_distributions],
         "qqq_comparator": {
             "status": qqq.status,
             "terminal_value": qqq.curve.get(dates[-1]) if qqq.curve else None,
@@ -544,28 +606,61 @@ def total_return_levels(
 
     ``dividends is None`` means no distribution source exists: total return
     cannot be built, so every level is unavailable (never price-only).
+
+    ``dates`` is the actual-session grid. A distribution is credited at the
+    first grid session on or after its ex-date, i.e. every ex-date in
+    (previous session, session] counts at that session: an ex-date on a
+    confirmed closed date (N-09) reaches the next retained close, never lost.
     """
     levels: dict[date, Decimal | None] = {day: None for day in dates}
     if dividends is None:
         return levels
     level: Decimal | None = None
     previous: Decimal | None = None
+    previous_day: date | None = None
     for day in dates:
         close = closes.get(day)
         if close is None or not close.is_finite() or close <= 0:
             break  # the chain is broken: this and every later level is unavailable.
-        level = close if level is None or previous is None else (
-            level * (close + dividends.get(day, Decimal("0"))) / previous
-        )
-        levels[day], previous = level, close
+        if level is None or previous is None or previous_day is None:
+            level = close
+        else:
+            distribution = sum(
+                (amount for ex_date, amount in dividends.items()
+                 if previous_day < ex_date <= day),
+                Decimal("0"),
+            )
+            level = level * (close + distribution) / previous
+        levels[day], previous, previous_day = level, close, day
     return levels
+
+
+def uncredited_distributions(
+    original: Sequence[date], grid: Sequence[date], dividends: Mapping[date, Decimal] | None
+) -> tuple[tuple[date, Decimal], ...]:
+    """Distributions in the original window that no grid session can credit.
+
+    Before or on the first retained session the curves start from that close;
+    after the last one (a closed read session) there is no retained close to
+    credit it in this read. Both are reported, never silently dropped.
+    """
+    if not dividends or not original or not grid:
+        return ()
+    return tuple(
+        (ex_date, dividends[ex_date]) for ex_date in sorted(dividends)
+        if original[0] <= ex_date <= original[-1] and not grid[0] < ex_date <= grid[-1]
+    )
 
 
 def cash_factors_from_rates(
     dates: Sequence[date], rates: Mapping[date, Decimal] | None
 ) -> dict[date, Decimal | None]:
     """P-01 DTB3 accrual: 1 + rate/100 x calendar days/365 for cash held from the
-    previous close, using the latest rate dated no later than the previous session."""
+    previous close, using the latest rate dated no later than the previous session.
+
+    ``dates`` is the actual-session grid, so across a confirmed closure the
+    factor of the next retained session spans the whole calendar-day gap.
+    """
     factors: dict[date, Decimal | None] = {day: None for day in dates}
     if rates is None:
         return factors
