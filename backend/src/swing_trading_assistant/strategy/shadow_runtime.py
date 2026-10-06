@@ -93,6 +93,11 @@ from swing_trading_assistant.strategy.shadow_generation import (
     planning_calendar_reasons,
     verify_program_calendar,
 )
+from swing_trading_assistant.strategy.shadow_generation_manifest import (
+    GenerationAdmissionRefused,
+    GenerationManifest,
+    GenerationRegistration,
+)
 from swing_trading_assistant.workflows.champion_daily import (
     SENSORS,
     STRATEGY_INPUT_SESSIONS,
@@ -1906,33 +1911,126 @@ class ShadowGovernanceCycleResult:
     nomination_skipped_reason: str | None = None
     # Set only with status FAILED_CLOSED: a stable reason code, never a message.
     failure_reason: str | None = None
+    # Generation reads appended this cycle (descriptive or the terminal read).
+    generation_reads: int = 0
+    # True when a generation was admitted from its manifest this cycle.
+    generation_admitted: bool = False
+
+
+class GenerationReadSource(Protocol):
+    def run(self, *, now: datetime) -> int: ...
+
+
+@dataclass(frozen=True, slots=True)
+class GenerationAdmissionResult:
+    # True only when this call wrote a new generation (an identical retry is False).
+    admitted: bool = False
+    # Stable reason code when the registration was refused; nothing was written.
+    refused_reason: str | None = None
+
+
+class GenerationAdmissionSource(Protocol):
+    def admit(self, *, now: datetime) -> GenerationAdmissionResult: ...
+
+
+class GenerationRegistrar(Protocol):
+    def generation_registered(self, registration: GenerationRegistration) -> bool: ...
+
+    def register_generation(
+        self, registration: GenerationRegistration, *, now: datetime
+    ) -> GenerationManifest: ...
+
+
+class ManifestGenerationAdmission:
+    """Admit a generation only from its registered manifest (N-02; W-11 supplies it).
+
+    ``registration`` returns the frozen registration (the W-11 document's
+    parameters, calendar and hashes) or None when nothing is registered. The
+    repository builds and verifies the manifest, refuses a duplicate or a
+    non-prospective start, and is idempotent for an identical retry.
+    """
+
+    def __init__(
+        self,
+        repository: GenerationRegistrar,
+        registration: Callable[[], GenerationRegistration | None],
+    ) -> None:
+        self._repository = repository
+        self._registration = registration
+
+    def admit(self, *, now: datetime) -> GenerationAdmissionResult:
+        registration = self._registration()
+        if registration is None:
+            return GenerationAdmissionResult()
+        existed = self._repository.generation_registered(registration)
+        try:
+            self._repository.register_generation(registration, now=now)
+        except GenerationAdmissionRefused as refused:
+            return GenerationAdmissionResult(refused_reason=refused.reason_code)
+        return GenerationAdmissionResult(admitted=not existed)
 
 
 class ShadowGovernanceRunner:
-    """Drive nomination and assessment without any broker execution boundary."""
+    """Drive Shadow admission, expiry, assessment and reads; never a broker boundary.
 
-    def __init__(self, repository: ShadowRepository) -> None:
+    Admission is only through a generation manifest (W-05; ledger N-01/N-02):
+    the 15-session legacy nomination path no longer freezes new programs unless
+    ``legacy_nomination`` is set explicitly. A legacy program that is already
+    frozen keeps its v1 semantics and is still expired and assessed here. An
+    open generation is read only at its fixed descriptive and terminal sessions.
+    """
+
+    def __init__(
+        self,
+        repository: ShadowRepository,
+        *,
+        generation_reads: GenerationReadSource | None = None,
+        generation_admission: GenerationAdmissionSource | None = None,
+        legacy_nomination: bool = False,
+    ) -> None:
         self._repository = repository
         self._assessment = ShadowAssessmentRunner(repository)
+        self._generation_reads = generation_reads
+        self._generation_admission = generation_admission
+        self._legacy_nomination = legacy_nomination
 
     def run(self, *, now: datetime) -> ShadowGovernanceCycleResult:
         current = _aware(now, "now")
         skipped_reason: str | None = None
-        try:
-            nomination = self._repository.next_nomination(now=current)
-        except ShadowNominationDeferred as deferred:
-            # A data gap skips nomination this cycle; nothing is frozen or promoted.
-            nomination = None
-            skipped_reason = deferred.reason_code
-        nominated = (
-            nomination is not None and self._repository.nominate_program(nomination) is not None
+        nominated = False
+        if self._legacy_nomination:
+            try:
+                nomination = self._repository.next_nomination(now=current)
+            except ShadowNominationDeferred as deferred:
+                # A data gap skips nomination this cycle; nothing is frozen or promoted.
+                nomination = None
+                skipped_reason = deferred.reason_code
+            nominated = (
+                nomination is not None
+                and self._repository.nominate_program(nomination) is not None
+            )
+        admission = (
+            GenerationAdmissionResult()
+            if self._generation_admission is None
+            else self._generation_admission.admit(now=current)
         )
+        if admission.refused_reason is not None:
+            skipped_reason = admission.refused_reason
         expired = self._repository.expire_waiting_plans(now=current)
         assessed = self._assessment.run(now=current) is not None
+        reads = (
+            0 if self._generation_reads is None else self._generation_reads.run(now=current)
+        )
         return ShadowGovernanceCycleResult(
-            status=("COMPLETE" if nominated or expired or assessed else "IDLE"),
-            nominated=nominated,
+            status=(
+                "COMPLETE"
+                if nominated or admission.admitted or expired or assessed or reads
+                else "IDLE"
+            ),
+            nominated=nominated or admission.admitted,
             expired_plans=expired,
             assessed=assessed,
             nomination_skipped_reason=skipped_reason,
+            generation_reads=reads,
+            generation_admitted=admission.admitted,
         )

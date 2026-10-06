@@ -993,13 +993,15 @@ class _ShortCalendarRepository(_Repository):
 def test_ps_071_short_future_calendar_skips_nomination_but_keeps_governance() -> None:
     repository = _ShortCalendarRepository((_plan(),), expired_plans=1)
 
-    result = ShadowGovernanceRunner(repository).run(now=NOW)
+    result = ShadowGovernanceRunner(repository, legacy_nomination=True).run(now=NOW)
 
     assert result.status == "COMPLETE"
     assert result.nominated is False
     assert result.expired_plans == 1
     assert result.nomination_skipped_reason == CALENDAR_COVERAGE_INSUFFICIENT
-    idle = ShadowGovernanceRunner(_ShortCalendarRepository(())).run(now=NOW)
+    idle = ShadowGovernanceRunner(
+        _ShortCalendarRepository(()), legacy_nomination=True
+    ).run(now=NOW)
     assert idle.status == "IDLE"
     assert idle.nomination_skipped_reason == CALENDAR_COVERAGE_INSUFFICIENT
 

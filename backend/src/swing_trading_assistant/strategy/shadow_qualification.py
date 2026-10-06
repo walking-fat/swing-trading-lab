@@ -106,6 +106,7 @@ def qualified_for_promotion(
         ) assessment ON true
         WHERE program.strategy_id=:strategy_id AND program.base_strategy_version=:version
           AND program.base_parameter_hash=:parameter_hash AND program.state='FROZEN'
+          AND program.lifecycle_version='prospective-shadow-v1'
           AND assessment.status='QUALIFIED'
           AND assessment.evidence_cutoff <= :now
           AND NOT EXISTS (SELECT 1 FROM paper_shadow_challenger_promotions promotion
@@ -123,7 +124,11 @@ def qualified_for_promotion(
         .one_or_none()
     )
     if row is None:
-        return None
+        # A generation (shadow-generation-v2) winner qualifies only through its
+        # sole terminal read under paper-auto-promotion-v3.
+        return qualified_generation_promotion(
+            repository=repository, session=session, active=active, now=current
+        )
     program = _program_from_row(dict(row))
     _require(
         row["program_hash"] == program.program_hash
@@ -1429,4 +1434,178 @@ def verify_plan_identity(
         and plan.paper_authority is False
         and plan.live_authority is False,
         "Shadow plan snapshot or source evaluation identity mismatch.",
+    )
+
+
+GENERATION_PROMOTION_BLOCKERS = (
+    "SHADOW_GENERATION_B0_RESEARCH_REFERENCE",
+    "SHADOW_GENERATION_INCUMBENT_CHANGED",
+    "SHADOW_GENERATION_EXIT_NOT_CHAMPION_ACTIVATABLE",
+)
+
+
+def generation_promotion_blockers(
+    *, manifest_row: Mapping[str, Any], program: FrozenShadowProgram, active: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """Reasons an ELIGIBLE winner still may not replace the incumbent automatically.
+
+    N-02: when the documented B0 differs from the actual authority archived at
+    registration, B0 is a research reference and no winner replaces that
+    different incumbent automatically. A changed incumbent is never replaced
+    by a comparison against another baseline. An exit policy the Champion
+    cannot carry (trailing-dead-money-v2 today) is not activated here.
+    """
+    from swing_trading_assistant.strategy.champion_v1.models import TrendPullbackParameters
+    from swing_trading_assistant.strategy.exit_policy import CHAMPION_ACTIVATABLE_EXIT_POLICIES
+
+    reasons: list[str] = []
+    if manifest_row["b0_is_research_reference"] is not False:
+        reasons.append(GENERATION_PROMOTION_BLOCKERS[0])
+    if (
+        active.get("parameter_hash") != manifest_row["b0_active_authority_hash"]
+        or active.get("version") != manifest_row["b0_active_strategy_version"]
+    ):
+        reasons.append(GENERATION_PROMOTION_BLOCKERS[1])
+    parameters = TrendPullbackParameters.from_mapping(program.challenger_parameters)
+    if parameters.exit_policy not in CHAMPION_ACTIVATABLE_EXIT_POLICIES:
+        reasons.append(GENERATION_PROMOTION_BLOCKERS[2])
+    return tuple(reasons)
+
+
+def qualified_generation_promotion(
+    *,
+    repository: PostgresShadowChallengerRepository,
+    session: Session,
+    active: Mapping[str, Any],
+    now: datetime,
+) -> QualifiedShadowPromotion | None:
+    """Rebuild the sole terminal read from immutable evidence before any promotion.
+
+    The stored read and the winner's assessment must reproduce exactly from the
+    frozen manifest, the verified members and the stored ledgers at the read's
+    own cutoff. Safety, zero-position, cooldown, checkpoint, rollback and freeze
+    gates stay with the governor (promotion.py).
+    """
+    from swing_trading_assistant.strategy.shadow_generation_reads import (
+        build_read,
+        program_outcome_hashes,
+        read_hash,
+        variant_assessment,
+    )
+    from swing_trading_assistant.strategy.shadow_generation_store import (
+        load_generation_calendar,
+        load_generation_manifest_row,
+    )
+    from swing_trading_assistant.strategy.shadow_repository import (
+        QualifiedShadowPromotion,
+        _program_from_row,
+    )
+
+    row = (
+        session.execute(
+            text("""
+        SELECT program.*, assessment.id AS assessment_id,
+               assessment.evidence_cutoff, assessment.evidence_hash,
+               assessment.status AS assessment_status,
+               assessment.reason_codes AS assessment_reasons,
+               assessment.metrics AS assessment_metrics,
+               assessment.complete AS assessment_complete,
+               assessment.promotable AS assessment_promotable
+        FROM paper_shadow_challenger_programs program
+        JOIN LATERAL (
+          SELECT * FROM paper_shadow_challenger_assessments
+          WHERE program_id=program.id
+          ORDER BY evidence_cutoff DESC, id DESC LIMIT 1
+        ) assessment ON true
+        WHERE program.lifecycle_version='shadow-generation-v2'
+          AND program.strategy_id=:strategy_id AND program.base_strategy_version=:version
+          AND program.base_parameter_hash=:parameter_hash AND program.state='FROZEN'
+          AND assessment.status='QUALIFIED' AND assessment.evidence_cutoff <= :now
+          AND NOT EXISTS (SELECT 1 FROM paper_shadow_challenger_promotions promotion
+                          WHERE promotion.program_id=program.id)
+        ORDER BY program.frozen_at, program.id LIMIT 1
+    """),
+            {
+                "strategy_id": active["strategy_id"],
+                "version": active["version"],
+                "parameter_hash": active["parameter_hash"],
+                "now": now,
+            },
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        return None
+    program = _program_from_row(dict(row))
+    _require(
+        program.is_generation
+        and program.generation_id is not None
+        and row["program_hash"] == program.program_hash
+        and row["paper_authority"] is False
+        and row["live_authority"] is False
+        and row["assessment_complete"] is True
+        and row["assessment_promotable"] is True
+        and row["assessment_reasons"] == [],
+        "Stored generation program or assessment has invalid identity/authority.",
+    )
+    assert program.generation_id is not None
+    manifest_row = load_generation_manifest_row(session, generation_id=program.generation_id)
+    if generation_promotion_blockers(manifest_row=manifest_row, program=program, active=active):
+        return None
+    read = (
+        session.execute(
+            text(
+                "SELECT * FROM paper_shadow_generation_reads "
+                "WHERE generation_id=:id AND read_kind='TERMINAL'"
+            ),
+            {"id": program.generation_id},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    _require(
+        read is not None
+        and read["status"] == "ELIGIBLE"
+        and read["winner"] == program.cohort_label
+        and read["session_index"] == program.terminal_session_index
+        and read["evidence_cutoff"] == row["evidence_cutoff"],
+        "Generation winner lacks its sole ELIGIBLE terminal read.",
+    )
+    assert read is not None
+    market = repository.generation_market
+    _require(market is not None, "Generation market source is not configured.")
+    assert market is not None
+    cutoff = read["evidence_cutoff"]
+    _, _, report = build_read(
+        session, generation_id=program.generation_id, kind="TERMINAL",
+        session_index=int(read["session_index"]), cutoff=cutoff, market=market,
+    )
+    calendar = load_generation_calendar(session, generation_id=program.generation_id)
+    digest = read_hash(manifest_row, calendar, report, cutoff)
+    _require(
+        digest == read["report_hash"] and report.winner == program.cohort_label,
+        "Stored terminal read does not reproduce from immutable generation evidence.",
+    )
+    assessment = variant_assessment(
+        program=program,
+        manifest_hash=str(manifest_row["manifest_hash"]),
+        terminal_read_hash=digest,
+        report=report,
+        source_outcome_hashes=program_outcome_hashes(session, program_id=program.id, cutoff=cutoff),
+        cutoff=cutoff,
+    )
+    _require(
+        assessment.status == "QUALIFIED"
+        and assessment.evidence_hash == row["evidence_hash"]
+        and row["assessment_id"] == uuid.uuid5(uuid.NAMESPACE_URL, assessment.evidence_hash)
+        and evidence_hash(assessment.metrics) == evidence_hash(row["assessment_metrics"]),
+        "Stored generation qualification does not reproduce from its terminal read.",
+    )
+    return QualifiedShadowPromotion(
+        program=program,
+        assessment_id=row["assessment_id"],
+        assessment=assessment,
+        source_trial_id=None,
+        hypothesis_id=None,
     )

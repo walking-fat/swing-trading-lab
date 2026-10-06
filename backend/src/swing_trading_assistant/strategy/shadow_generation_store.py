@@ -401,6 +401,25 @@ def _calendar_reasons(
     return ()
 
 
+def generation_registered(session: Session, *, registration: GenerationRegistration) -> bool:
+    """Whether this registration (document hash, frozen calendar) was already admitted."""
+    return (
+        session.execute(
+            text(
+                "SELECT 1 FROM paper_shadow_generation_manifests "
+                "WHERE strategy_id = :strategy_id AND registration_doc_hash = :doc_hash "
+                "AND frozen_calendar_hash = :calendar_hash LIMIT 1"
+            ),
+            {
+                "strategy_id": registration.strategy_id,
+                "doc_hash": registration.registration_doc_hash,
+                "calendar_hash": registration.calendar.calendar_hash,
+            },
+        ).first()
+        is not None
+    )
+
+
 def register_generation(
     session: Session, *, registration: GenerationRegistration, now: datetime
 ) -> GenerationManifest:

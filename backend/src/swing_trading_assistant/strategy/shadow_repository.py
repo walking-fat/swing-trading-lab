@@ -9,7 +9,7 @@ from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
@@ -68,6 +68,7 @@ from swing_trading_assistant.strategy.shadow_generation_manifest import (
     GenerationRegistration,
 )
 from swing_trading_assistant.strategy.shadow_generation_store import (
+    generation_registered,
     load_generation_calendar,
     load_open_generation_programs,
     lock_strategy_generations,
@@ -75,6 +76,9 @@ from swing_trading_assistant.strategy.shadow_generation_store import (
     register_generation,
     stop_generation,
 )
+
+if TYPE_CHECKING:
+    from swing_trading_assistant.strategy.shadow_generation_reads import GenerationMarketSource
 
 # One historical point pairs each plan row with its latest effective lifecycle row.
 type _EquityPlanState = tuple[Mapping[str, Any], Mapping[str, Any] | None]
@@ -626,8 +630,16 @@ def _append_raw_cycle(
 class PostgresShadowChallengerRepository:
     """Own strict source joins and append-only Shadow evidence writes."""
 
-    def __init__(self, factory: sessionmaker[Session]) -> None:
+    def __init__(
+        self,
+        factory: sessionmaker[Session],
+        *,
+        generation_market: GenerationMarketSource | None = None,
+    ) -> None:
         self._factory = factory
+        # The market series the generation terminal read used; qualification
+        # rebuilds that read with the same source before any promotion.
+        self.generation_market = generation_market
 
     def next_nomination(self, *, now: datetime) -> ShadowNomination | None:
         if now.tzinfo is None or now.utcoffset() is None:
@@ -1009,6 +1021,11 @@ class PostgresShadowChallengerRepository:
     def generation_calendar(self, generation_id: uuid.UUID) -> GenerationCalendar:
         with self._factory() as session:
             return load_generation_calendar(session, generation_id=generation_id)
+
+    def generation_registered(self, registration: GenerationRegistration) -> bool:
+        """A manifest from this registration document and frozen calendar exists."""
+        with self._factory() as session:
+            return generation_registered(session, registration=registration)
 
     def register_generation(
         self, registration: GenerationRegistration, *, now: datetime

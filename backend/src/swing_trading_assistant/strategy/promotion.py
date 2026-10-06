@@ -29,11 +29,15 @@ from swing_trading_assistant.strategy.champion_v1.models import (
 )
 from swing_trading_assistant.strategy.release import BASELINE_RELEASE
 from swing_trading_assistant.strategy.shadow_challenger import (
+    GENERATION_SCHEMA_VERSION,
     PRODUCTION_PLANNING_POLICY_HASH,
     PRODUCTION_RISK_ENVELOPE_HASH,
     SHADOW_EVALUATOR_VERSION,
     SHADOW_SCHEMA_VERSION,
     shadow_promotion_link_hash,
+)
+from swing_trading_assistant.strategy.shadow_generation_manifest import (
+    GENERATION_EVALUATOR_VERSION,
 )
 from swing_trading_assistant.strategy.shadow_repository import QualifiedShadowPromotion
 from swing_trading_assistant.strategy.trials import (
@@ -666,6 +670,15 @@ def _promote_shadow(
     program = shadow.program
     verdict = shadow.assessment
     parameters = TrendPullbackParameters.from_mapping(program.challenger_parameters)
+    # A generation winner carries the v3 terminal-read identity; a legacy
+    # program keeps its original v2 verdict identity.
+    expected_identity = (
+        (GENERATION_EVALUATOR_VERSION, GENERATION_SCHEMA_VERSION,
+         paper_autopilot.AUTOPILOT_POLICY_VERSION_V3)
+        if program.is_generation
+        else (SHADOW_EVALUATOR_VERSION, SHADOW_SCHEMA_VERSION,
+              verdict.metrics.get("autopilot_policy_version"))
+    )
     if (
         program.strategy_id != active["strategy_id"]
         or program.base_strategy_version != active["version"]
@@ -683,8 +696,9 @@ def _promote_shadow(
         or verdict.paper_authority is not False
         or verdict.live_authority is not False
         or verdict.metrics.get("program_hash") != program.program_hash
-        or verdict.metrics.get("evaluator_version") != SHADOW_EVALUATOR_VERSION
-        or verdict.metrics.get("schema_version") != SHADOW_SCHEMA_VERSION
+        or verdict.metrics.get("evaluator_version") != expected_identity[0]
+        or verdict.metrics.get("schema_version") != expected_identity[1]
+        or verdict.metrics.get("autopilot_policy_version") != expected_identity[2]
         or verdict.reason_codes
         or not program.frozen_at < verdict.evidence_cutoff <= now
     ):
@@ -693,7 +707,11 @@ def _promote_shadow(
         session, active=active, parameters=parameters,
         hypothesis_id=shadow.hypothesis_id, source_trial_id=shadow.source_trial_id,
         evidence_hash=verdict.evidence_hash,
-        reason_code="DETERMINISTIC_PROSPECTIVE_SHADOW_QUALIFIED",
+        reason_code=(
+            "DETERMINISTIC_SHADOW_GENERATION_ELIGIBLE"
+            if program.is_generation
+            else "DETERMINISTIC_PROSPECTIVE_SHADOW_QUALIFIED"
+        ),
         now=now, assessment=assessment,
     )
     version_id = uuid.uuid5(

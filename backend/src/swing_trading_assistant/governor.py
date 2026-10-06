@@ -131,6 +131,9 @@ def run_governor_loop(
 
 
 def main() -> None:
+    from swing_trading_assistant.strategy.shadow_generation_reads import (
+        PostgresShadowGenerationReadRunner,
+    )
     from swing_trading_assistant.strategy.shadow_repository import (
         PostgresShadowChallengerRepository,
     )
@@ -138,7 +141,10 @@ def main() -> None:
 
     settings = Settings.from_env()
     factory = build_session_factory(settings)
-    shadow_repository = PostgresShadowChallengerRepository(factory)
+    generation_reads = PostgresShadowGenerationReadRunner(factory)
+    shadow_repository = PostgresShadowChallengerRepository(
+        factory, generation_market=generation_reads.market
+    )
     run_governor_loop(
         settings=settings,
         trial_repository=build_trial_runtime(settings),
@@ -146,7 +152,16 @@ def main() -> None:
             factory,
             shadow_repository=shadow_repository,
         ),
-        shadow_governance=ShadowGovernanceRunner(shadow_repository),
+        # Admission only through a generation manifest (W-05). No registration
+        # source is wired until W-11 commits docs/24-shadow-generation-1.md, so
+        # nothing new is admitted; a frozen legacy program is still expired and
+        # assessed under its own 15-session semantics.
+        shadow_governance=ShadowGovernanceRunner(
+            shadow_repository,
+            generation_reads=generation_reads,
+            generation_admission=None,
+            legacy_nomination=False,
+        ),
     )
 
 

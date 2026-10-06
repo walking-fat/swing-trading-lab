@@ -626,7 +626,8 @@ def test_ps_074_shadow_exception_fails_closed_without_stopping_trial_or_activati
         assert report["shadow"] == {
             "status": "FAILED_CLOSED", "nominated": False, "expired_plans": 0,
             "assessed": False, "nomination_skipped_reason": None,
-            "failure_reason": "SHADOW_GOVERNANCE_EXCEPTION",
+            "failure_reason": "SHADOW_GOVERNANCE_EXCEPTION", "generation_reads": 0,
+            "generation_admitted": False,
         }
         assert report["trial"]["status"] == "IDLE"
         assert report["activation"]["status"] == "IDLE"
