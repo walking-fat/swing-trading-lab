@@ -12,7 +12,7 @@ only through the end of the contiguous fetched windows of the configured source.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date
 from decimal import Decimal
@@ -23,7 +23,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ingestion.dividends import DividendFetch, FetchPurpose
 
-QueryRunner = Callable[[str, Mapping[str, Any]], list[dict[str, Any]]]
 DIVIDEND_NAMESPACE = uuid.UUID("8f1c2d3e-4b5a-4c6d-9e8f-0a1b2c3d4e5f")
 
 
@@ -180,4 +179,3 @@ class PostgresBenchmarkDividendRepository:
             rows = session.execute(text(COVERAGE_SQL), {
                 "source": source, "symbol": symbol}).mappings().all()
         return dividend_coverage([dict(row) for row in rows], start).get(symbol)
-
