@@ -95,7 +95,7 @@ def test_legacy_snapshot_omits_audit_and_keeps_original_hash():
     legacy = asdict(original)
     for field in ('hold_evaluation', 'restore_context', 'restored_actions',
                   'observation_evidence_version', 'last_full_trade_observed_at',
-                  'refused_stop_replaces'):
+                  'refused_stop_replaces', 'refused_stop_targets'):
         legacy.pop(field)
     assert canonical_hash(_exit_snapshot(original)) == canonical_hash(legacy)
     result = apply_exit_observation(original, plan, observation(plan))
