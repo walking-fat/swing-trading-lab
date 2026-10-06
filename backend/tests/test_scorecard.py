@@ -8,12 +8,14 @@ import math
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
+from functools import partial
 from typing import Any
 
 import pytest
 
 from swing_trading_assistant.model_usage import MODEL_USAGE_BY_MODEL_SQL, RESERVED, ModelPrice
 from swing_trading_assistant.scorecard import (
+    BENCHMARK_SYMBOLS,
     CAPITAL_ELIGIBILITY_UNKNOWN,
     CHECKPOINTS,
     MISSING_DATA_SENTENCE,
@@ -354,10 +356,23 @@ def test_eligibility_placeholders_have_fixed_vocabulary() -> None:
 # Collection
 
 
+FULL_COVERAGE = [{"symbol": s, "requested_start": date(2021, 9, 29),
+                   "requested_end": date(2027, 12, 31)} for s in BENCHMARK_SYMBOLS]
+
+
 def _runner(rows: dict[str, list[dict[str, Any]]]) -> Any:
     def run(sql: str, params: Any) -> list[dict[str, Any]]:
+        if "benchmark_dividend_fetches" in sql:
+            return rows.get("coverage", FULL_COVERAGE)
+        if "benchmark_dividends" in sql:
+            return rows.get("dividends", [])
         return rows["series"] if "market_sessions" in sql else rows["bars"]
     return run
+
+
+# Every collection below reads total-return levels from the configured source;
+# with no distributions stored they equal the price closes.
+_collect = partial(collect_scorecard_facts, dividend_source="massive")
 
 
 def _fixture(days: list[date], equity: list[float | None], invested: list[float],
@@ -375,7 +390,7 @@ def test_collect_facts_has_three_outputs_and_no_verdict() -> None:
     run = _fixture(days, [100000, 100500, 101000, 102000], [0, 20000, 40000, 40000],
                    {"SPY": [600, 603, 606, 612], "QQQ": [500, 505, 505, 510],
                     "IEF": [95, 95, 95.5, 95.5], "BIL": [91.5, 91.51, 91.52, 91.53]})
-    facts = collect_scorecard_facts(run, month_end=datetime(2026, 10, 2, tzinfo=UTC),
+    facts = _collect(run, month_end=datetime(2026, 10, 2, tzinfo=UTC),
                                     generated_at=datetime(2026, 10, 2, tzinfo=UTC))
     since, mtd = facts.windows
     assert since.series["Paper"].total_return == pytest.approx(0.02)
@@ -414,7 +429,7 @@ def test_collect_records_gaps_and_reads_two_checkpoints_for_the_rolling_flag() -
         {"SPY": [600, 600, 610, 620, 625, 630], "QQQ": [500, 500, None, 520, 530, 540],
          "IEF": [95, 95, 95, 95, 95, 95], "BIL": [91.5, 91.5, 91.6, 91.7, 91.8, 91.9]},
     )
-    facts = collect_scorecard_facts(run, month_end=datetime(2027, 3, 11, tzinfo=UTC),
+    facts = _collect(run, month_end=datetime(2027, 3, 11, tzinfo=UTC),
                                     generated_at=datetime(2027, 3, 11, tzinfo=UTC))
     assert facts.data_gaps == (SeriesGap("QQQ", 1, (date(2026, 10, 15),), terminal=False),)
     assert "QQQ bars incomplete in Since 09-10" in facts.flags
@@ -445,7 +460,7 @@ def test_reached_checkpoint_without_data_is_unknown_never_false() -> None:
                    {"SPY": [600, 600, 610, 620], "QQQ": [500, 500, 510, 520],
                     "IEF": [95] * 4, "BIL": [91.5, 91.5, 91.6, 91.7]})
     # Slot date 2027-03-11: both checkpoints reached, but sessions stop on 2026-12-10.
-    facts = collect_scorecard_facts(run, month_end=datetime(2027, 3, 11, tzinfo=UTC),
+    facts = _collect(run, month_end=datetime(2027, 3, 11, tzinfo=UTC),
                                     generated_at=datetime(2027, 3, 11, tzinfo=UTC))
     flag = facts.safety_flags.behind_qqq_two_checkpoints
     assert flag.status == UNKNOWN
@@ -459,12 +474,12 @@ def test_reached_checkpoint_without_data_is_unknown_never_false() -> None:
     short = _fixture(days[:3] + [date(2026, 12, 9)], [100000, 100000, 99000, 96000], [0] * 4,
                      {"SPY": [600, 600, 610, 620], "QQQ": [500, 500, 510, 520],
                       "IEF": [95] * 4, "BIL": [91.5, 91.5, 91.6, 91.7]})
-    facts = collect_scorecard_facts(short, month_end=datetime(2026, 12, 11, tzinfo=UTC),
+    facts = _collect(short, month_end=datetime(2026, 12, 11, tzinfo=UTC),
                                     generated_at=datetime(2026, 12, 11, tzinfo=UTC))
     reading = facts.safety_flags.behind_qqq_two_checkpoints.inputs["readings"][0]
     assert (reading["end"], reading["gap_raw_pp"]) == (date(2026, 12, 9), None)
     # Not reached by slot date: no reading at all, even though data exists on 12-10.
-    early = collect_scorecard_facts(run, month_end=datetime(2026, 12, 9, tzinfo=UTC),
+    early = _collect(run, month_end=datetime(2026, 12, 9, tzinfo=UTC),
                                     generated_at=datetime(2026, 12, 9, tzinfo=UTC))
     assert early.safety_flags.behind_qqq_two_checkpoints.inputs["checkpoints_reached"] == 0
 
@@ -479,7 +494,7 @@ def test_third_checkpoint_keeps_the_rolling_flag_reading_after_six_months() -> N
         {"SPY": [600, 600, 620, 630, 640, 650], "QQQ": [500, 500, 520, 540, 560, 594],
          "IEF": [95] * 6, "BIL": [91.5, 91.5, 91.6, 91.7, 91.8, 91.9]},
     )
-    facts = collect_scorecard_facts(run, month_end=datetime(2027, 9, 11, tzinfo=UTC),
+    facts = _collect(run, month_end=datetime(2027, 9, 11, tzinfo=UTC),
                                     generated_at=datetime(2027, 9, 11, tzinfo=UTC))
     flag = facts.safety_flags.behind_qqq_two_checkpoints
     readings = flag.inputs["readings"]
@@ -496,7 +511,7 @@ def test_third_checkpoint_keeps_the_rolling_flag_reading_after_six_months() -> N
 
 
 def test_collect_without_sessions_is_unknown_everywhere() -> None:
-    facts = collect_scorecard_facts(_runner({"series": [], "bars": []}),
+    facts = _collect(_runner({"series": [], "bars": []}),
                                     month_end=datetime(2026, 9, 1, tzinfo=UTC),
                                     generated_at=datetime(2026, 9, 1, tzinfo=UTC))
     assert facts.windows == () and facts.flags == ("NO_SESSIONS",)
@@ -645,7 +660,7 @@ def _october_facts(inputs: CostInputs | None, usage: list[dict[str, Any]] | None
             return usage
         return base(sql, params)
 
-    return collect_scorecard_facts(run, month_end=datetime(2026, 10, 2, tzinfo=UTC),
+    return _collect(run, month_end=datetime(2026, 10, 2, tzinfo=UTC),
                                    generated_at=datetime(2026, 10, 2, tzinfo=UTC),
                                    month=month, cost_inputs=inputs)
 

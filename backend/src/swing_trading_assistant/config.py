@@ -132,6 +132,10 @@ class Settings:
     running_cost_usd_monthly: Decimal | None = None  # fixed hosting + data, USD/month
     running_cost_as_of: date | None = None  # date the fixed figure was set
     model_price_table_json: str | None = None  # see model_usage.parse_model_price_table
+    # W-01a: which stored dividend source the scorecard's total-return levels use
+    # (massive | yahoo). Unset means total-return benchmarks are UNKNOWN (flagged),
+    # never a silent price-only fallback.
+    benchmark_dividend_source: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -237,6 +241,9 @@ class Settings:
                 source.get("RUNNING_COST_AS_OF"), name="RUNNING_COST_AS_OF"
             ),
             model_price_table_json=source.get("MODEL_PRICE_TABLE_JSON") or None,
+            benchmark_dividend_source=(
+                source.get("BENCHMARK_DIVIDEND_SOURCE") or ""
+            ).strip().lower() or None,
         )
         settings.validate()
         return settings
@@ -274,6 +281,8 @@ class Settings:
             parse_model_price_table(self.model_price_table_json)
         except ModelPriceTableError as error:
             raise ConfigurationError(str(error)) from error
+        if self.benchmark_dividend_source not in (None, "massive", "yahoo"):
+            raise ConfigurationError("BENCHMARK_DIVIDEND_SOURCE must be massive or yahoo.")
         for name, model_value in (
             ("OPENAI_ADVISOR_MODEL", self.openai_advisor_model),
             ("OPENAI_STRATEGY_MODEL", self.openai_strategy_model),

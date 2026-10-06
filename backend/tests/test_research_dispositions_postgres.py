@@ -438,7 +438,7 @@ def test_scorecard_mail_is_stored_after_a_failed_read_it_degrades_on(
     attempted: list[bool] = []
 
     def collect(run: Any, *, month_end: datetime, generated_at: datetime,
-                cost_inputs: Any = None) -> ScorecardFacts:
+                cost_inputs: Any = None, dividend_source: Any = None) -> ScorecardFacts:
         with pytest.raises(DBAPIError):
             run("SELECT * FROM w01g_no_such_ledger", {})
         attempted.append(True)
