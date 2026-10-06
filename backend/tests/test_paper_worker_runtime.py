@@ -1805,6 +1805,33 @@ def test_candidate_context_rejects_invalid_or_missing_selection_rank(rank: objec
     assert _context_from_candidate_rows(rows) is None
 
 
+def _rows_with_exit_policy(policy: str) -> dict[str, object]:
+    """Candidate rows whose parameter set (and every hash bound to it) names policy."""
+    rows = _candidate_database_rows()
+    plan = dict(rows["plan"])  # type: ignore[arg-type]
+    parameters = replace(DEFAULT_PARAMETERS, exit_policy=policy)
+    evaluation = dict(plan["evaluation_snapshot"])  # type: ignore[arg-type]
+    evaluation["parameter_hash"] = parameters.parameter_hash
+    evaluation_hash = canonical_hash(evaluation)
+    plan.update(
+        strategy_parameters=parameters.as_json_value(),
+        parameter_hash=parameters.parameter_hash,
+        stored_parameter_hash=parameters.parameter_hash,
+        evaluation_snapshot=evaluation,
+        signal_snapshot=evaluation,
+        evaluation_decision_hash=evaluation_hash,
+        signal_decision_hash=evaluation_hash,
+    )
+    rows["plan"] = plan
+    return rows
+
+
+def test_candidate_context_requires_a_champion_activatable_exit_policy() -> None:
+    """W-04 follow-up: executable is not enough; v2 is not Champion-activatable."""
+    assert _context_from_candidate_rows(_rows_with_exit_policy("conditional-hold-v1")) is not None
+    assert _context_from_candidate_rows(_rows_with_exit_policy("trailing-dead-money-v2")) is None
+
+
 def test_candidate_context_accepts_exact_append_only_bar_revision() -> None:
     rows = _candidate_database_rows()
     bars = list(rows["bars"])  # type: ignore[arg-type]
