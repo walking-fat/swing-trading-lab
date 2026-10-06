@@ -100,6 +100,11 @@ class ReplayTrade:
     exit_policy: str = "fixed-10-v1"
     fixed_baseline_realized_r: Decimal | None = None
     fixed_baseline_exit_session: date | None = None
+    # W-01a (corrected wealth path only): fraction of ``quantity`` still held after
+    # each held session's close, entry through exit (0 at the exit session). It is
+    # an observation of the lifecycle above and never changes a price, a P&L or a
+    # selection; excluded from equality so every existing contract is unchanged.
+    held_fraction_path: tuple[tuple[date, Decimal], ...] = field(default=(), compare=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -817,6 +822,7 @@ def _simulate_trade(
     )
     active_stop = initial_stop
     target_hit = False
+    target_session: date | None = None  # observation only (held_fraction_path)
     highest_complete_close: Decimal | None = None
     realized_pnl = Decimal(0)
     remaining = Decimal(1)
@@ -925,6 +931,7 @@ def _simulate_trade(
             realized_pnl += Decimal("0.5") * (target_exit - entry_price)
             remaining = Decimal("0.5")
             target_hit = True
+            target_session = bar.session
             active_stop = round_down_cent(entry_price)
             if bar.low <= active_stop:
                 runner_exit = _price(active_stop * (Decimal(1) - ROUND_TRIP_SIDE_SLIPPAGE))
@@ -988,6 +995,16 @@ def _simulate_trade(
         exit_policy=exit_policy,
         fixed_baseline_realized_r=None if baseline is None else baseline.realized_r,
         fixed_baseline_exit_session=None if baseline is None else baseline.exit_session,
+        held_fraction_path=tuple(
+            (
+                bars[index].session,
+                Decimal(0) if index == exit_index
+                else Decimal("0.5") if target_session is not None
+                and bars[index].session >= target_session
+                else Decimal(1),
+            )
+            for index in range(entry_index, exit_index + 1)
+        ),
     )
 
 

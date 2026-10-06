@@ -216,11 +216,13 @@ class PostgresNotificationRepository:
         policy: NotificationPolicy | None = None,
         health_incident_log: Path | None = None,
         cost_inputs: CostInputs | None = None,
+        benchmark_dividend_source: str | None = None,
     ) -> None:
         self._factory = factory
         self._policy = policy or NotificationPolicy.default()
         self._health_incident_log = health_incident_log
         self._cost_inputs = cost_inputs
+        self._benchmark_dividend_source = benchmark_dividend_source
 
     def enqueue_advisor_reports(
         self, *, recipient_hash: str, not_before: datetime, now: datetime
@@ -689,7 +691,8 @@ class PostgresNotificationRepository:
                             for row in session.execute(text(sql), dict(params)).mappings()]
 
             facts = collect_scorecard_facts(run, month_end=slot.as_of, generated_at=now,
-                                            cost_inputs=self._cost_inputs)
+                                            cost_inputs=self._cost_inputs,
+                                            dividend_source=self._benchmark_dividend_source)
             subject, body = render_scorecard_email(facts, month=slot.month)
             return self._insert_notification(
                 session, dedupe_key=slot.dedupe_key, source_type="MONTHLY_SCORECARD",
@@ -1861,6 +1864,7 @@ def main() -> None:
         policy=settings.notification_policy,
         health_incident_log=Path(settings.notification_health_incident_log),
         cost_inputs=CostInputs.from_settings(settings),
+        benchmark_dividend_source=settings.benchmark_dividend_source,
     )
     sender = SmtpEmailSender(settings) if settings.notification_email_enabled else None
     run_notification_loop(settings=settings, repository=repository, sender=sender)

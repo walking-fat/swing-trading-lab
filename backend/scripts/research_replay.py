@@ -16,6 +16,27 @@ Usage (inside the test image, from backend/, with ``src`` on PYTHONPATH):
 
 Caveats (docs/19 section 2): daily-bar proxy, split-adjusted prices without
 dividends, 0.10 %/side slippage, no commissions, hindsight-biased core universe.
+
+Total return and cash (W-01a/W-01b; ledger M-01, P-01, N-03):
+
+    # 3. Cash distributions of every symbol (ex-dates <= 2026-09-25, hard cap).
+    MASSIVE_API_KEY=... python -m scripts.research_replay fetch-dividends \
+        --dividends /work/div --dividend-source massive
+    # 4. Completion test: TR vs Yahoo adjclose <= 0.1 %, BIL vs DTB3 +-1 pp.
+    python -m scripts.research_replay validate-tr --bars /work/bars --dividends /work/div \
+        --dividend-source massive --dtb3 /work/DTB3.csv --yahoo-cache /work/yahoo
+    # 5. Corrected run (cash accrual is a research flag, default off).
+    python -m scripts.research_replay run --bars /work/bars --universe core \
+        --dividends /work/div --dividend-source massive --cash-accrual dtb3 --dtb3 /work/DTB3.csv
+
+Without ``--dividends`` the run is the legacy one: ``strategy`` (price-only, cash
+0 %) is the +5.39 % reproduction gate and is computed exactly as before; the
+benchmarks appear only as ``*_price_only``. With it, the benchmarks under their
+plain names are total return and ``strategy_corrected`` adds every held symbol's
+split-adjusted distributions and, with ``--cash-accrual dtb3``, the P-01 accrual
+on idle cash (``strategy_corrected_definition.eligibility_grade``: the N-03/N-04
+eligibility paths require it on). Signals and selection always use the
+split-adjusted price bars; nothing here feeds back into a trade.
 """
 
 from __future__ import annotations
@@ -38,6 +59,13 @@ from typing import Any
 from swing_trading_assistant.strategy import backtest as bt
 from swing_trading_assistant.strategy import exit_policy as ep
 from swing_trading_assistant.strategy.champion_v1 import DailyBar, TrendPullbackParameters
+from swing_trading_assistant.total_return import (
+    TotalReturnError,
+    checked_cash_growth_factors,
+    compounded,
+    load_dtb3,
+    total_return_closes,
+)
 
 CORE_CONFIG = Path(__file__).resolve().parents[1] / "config" / "core-universe-tech-v1.json"
 # Massive's pre-2022-06 META/FB history is corrupt (docs/19 section 2).
@@ -296,6 +324,96 @@ def equity_and_exposure(
     return [START_CAPITAL + p for p in pnl], expo
 
 
+# ---------------------------------------------------------------------------
+# Corrected wealth path (W-01a step 4, W-01b): distributions and cash accrual.
+# The legacy curve above (price-only, cash 0 %) is untouched and stays the
+# +5.39 % reproduction gate; this one is reported beside it, labelled.
+
+CASH_ACCRUAL_OFF = "off"
+CASH_ACCRUAL_DTB3 = "dtb3"
+CASH_ACCRUALS = (CASH_ACCRUAL_OFF, CASH_ACCRUAL_DTB3)
+
+
+@dataclass(frozen=True)
+class CorrectedCurve:
+    """``wealth``: legacy P&L + distributions + (flag) cash accrual on idle cash.
+    ``with_distributions``: the same without cash accrual (for curves whose idle
+    dollars are invested elsewhere, so no dollar accrues twice)."""
+
+    wealth: list[float]
+    with_distributions: list[float]
+    distributions: float
+    interest: float
+    events: int
+    cash_accrual: str
+
+
+def _held_after(trade: bt.ReplayTrade) -> dict[date, float]:
+    if not trade.held_fraction_path:
+        raise ValueError(f"{trade.symbol} {trade.entry_session}: no held-fraction path")
+    return {session: float(fraction) for session, fraction in trade.held_fraction_path}
+
+
+def corrected_sleeve_curve(
+    trades: Sequence[bt.ReplayTrade], sessions: Sequence[date],
+    closes_by_symbol: Mapping[str, Sequence[float]],
+    dividends: Mapping[str, Mapping[date, float]],
+    cash_factors: Sequence[float] | None = None, *, start: int = 0,
+) -> CorrectedCurve:
+    """Legacy sleeve equity plus every cash distribution of every held symbol and,
+    when ``cash_factors`` is given (P-01 DTB3 proxy), interest on idle cash.
+
+    Distributions are split-adjusted per share (the bars are split-adjusted, so
+    quantities are in current shares) and credited to cash on the ex-date for the
+    shares held after the previous session's close (entry < ex-date <= exit).
+    Idle cash at a close = wealth minus the marked value of open positions (the
+    legacy mark, close x (1 - 0.10 %)); it accrues ``factor - 1`` to the next
+    close, never below zero. A distribution credited once may then earn interest
+    as cash; nothing accrues twice. Accrual and credits start after ``start``.
+    A held symbol without a dividend record, or an ex-date inside a holding period
+    that is not a replay session, stops the run (never assumed to be zero)."""
+    n = len(sessions)
+    index = {d: i for i, d in enumerate(sessions)}
+    legacy, _ = equity_and_exposure(trades, sessions)
+    credit = [0.0] * n
+    value = [0.0] * n
+    slip = 1 - float(bt.ROUND_TRIP_SIDE_SLIPPAGE)
+    events = 0
+    for trade in trades:
+        if trade.symbol not in dividends:
+            raise ValueError(f"{trade.symbol}: no dividend record (fetch-dividends first)")
+        held = _held_after(trade)
+        entry, exit_ = index[trade.entry_session], index[trade.exit_session]
+        prices = closes_by_symbol[trade.symbol]
+        for i in range(entry, exit_ + 1):
+            value[i] += trade.quantity * held[sessions[i]] * prices[i] * slip
+        for ex_date, amount in dividends[trade.symbol].items():
+            if not trade.entry_session < ex_date <= trade.exit_session:
+                continue
+            if ex_date not in index:
+                raise ValueError(f"{trade.symbol}: ex-date {ex_date} is not a replay session")
+            i = index[ex_date]
+            if i <= start:
+                continue
+            shares = trade.quantity * held[sessions[i - 1]]
+            if shares:
+                credit[i] += shares * amount
+                events += 1
+    if cash_factors is not None and len(cash_factors) != n:
+        raise ValueError("cash factors are not aligned with the sessions")
+    wealth, with_distributions = [], []
+    distributions = interest = 0.0
+    for i in range(n):
+        if i > start and cash_factors is not None:
+            idle = wealth[-1] - value[i - 1]
+            interest += max(0.0, idle) * (cash_factors[i] - 1)
+        distributions += credit[i]
+        with_distributions.append(legacy[i] + distributions)
+        wealth.append(legacy[i] + distributions + interest)
+    return CorrectedCurve(wealth, with_distributions, distributions, interest, events,
+                          CASH_ACCRUAL_OFF if cash_factors is None else CASH_ACCRUAL_DTB3)
+
+
 def trade_stats(trades: Sequence[bt.ReplayTrade]) -> dict[str, Any]:
     if not trades:
         return {"trades": 0}
@@ -384,8 +502,33 @@ def closes(loaded: LoadedBars, symbol: str) -> list[float]:
     return [float(b.close) for b in loaded.bars[symbol]]
 
 
+@dataclass(frozen=True)
+class Income:
+    """Research income inputs (W-01a/W-01b). ``dividends``: split-adjusted cash
+    amount per ex-date for every symbol (``fetch-dividends``); ``cash_factors``: the
+    P-01 DTB3 factors aligned on the sessions, or None (cash accrual off)."""
+
+    dividends: Mapping[str, Mapping[date, float]]
+    cash_factors: Sequence[float] | None = None
+    source: str = ""
+
+    @property
+    def cash_accrual(self) -> str:
+        return CASH_ACCRUAL_OFF if self.cash_factors is None else CASH_ACCRUAL_DTB3
+
+
+def tr_closes(loaded: LoadedBars, symbol: str, income: Income) -> list[float]:
+    """Total-return level on the replay calendar (no gaps by the alignment contract)."""
+    if symbol not in income.dividends:
+        raise ValueError(f"{symbol}: no dividend record (fetch-dividends first)")
+    levels = total_return_closes(loaded.sessions, closes(loaded, symbol),
+                                 income.dividends[symbol])
+    return [float(level) for level in levels if level is not None]
+
+
 def evaluate_window(
     loaded: LoadedBars, trades: Sequence[bt.ReplayTrade], i0: int, i1: int,
+    income: Income | None = None,
 ) -> dict[str, Any]:
     sessions = loaded.sessions
     equity, expo = equity_and_exposure(trades, sessions)
@@ -406,23 +549,64 @@ def evaluate_window(
     for core in ("QQQ", "SPY"):
         curve = core_satellite(eq, ex, closes(loaded, core)[i0:i1 + 1])
         block[f"core_satellite_{core}"] = series_metrics(curve, bil, win)
+    if income is None:
+        return block
+    # Corrected (W-01a step 4 / W-01b): every held symbol's distributions, optional
+    # DTB3 accrual on idle cash; comparators on total-return levels.
+    held = {t.symbol for t in trades}
+    corrected = corrected_sleeve_curve(
+        trades, sessions, {s: closes(loaded, s) for s in held}, income.dividends,
+        income.cash_factors, start=i0)
+    bil_tr = tr_closes(loaded, "BIL", income)[i0:i1 + 1]
+    spy_tr = tr_closes(loaded, "SPY", income)[i0:i1 + 1]
+    wealth = corrected.wealth[i0:i1 + 1]
+    with_distributions = corrected.with_distributions[i0:i1 + 1]
+    block["strategy_corrected"] = series_metrics(wealth, bil_tr, win)
+    block["strategy_corrected_definition"] = {
+        "distributions": "every held symbol, split-adjusted, credited at the ex-date",
+        "cash_accrual": corrected.cash_accrual,
+        "cash_proxy": ("DTB3 x calendar days / 365, latest rate <= previous session (P-01)"
+                       if corrected.cash_accrual == CASH_ACCRUAL_DTB3 else "none (cash 0 %)"),
+        "distributions_usd": corrected.distributions,
+        "distribution_events": corrected.events,
+        "interest_usd": corrected.interest,
+        # N-03 / N-04 eligibility paths require the declared cash accrual on.
+        "eligibility_grade": corrected.cash_accrual == CASH_ACCRUAL_DTB3,
+        "dividend_source": income.source,
+    }
+    block["exposure_matched_SPY_BIL_tr"] = series_metrics(
+        exposure_matched(with_distributions, ex, spy_tr, bil_tr), bil_tr, win)
+    for core in ("QQQ", "SPY"):
+        # Idle dollars are in the core: sleeve with distributions, no cash accrual.
+        curve = core_satellite(with_distributions, ex, tr_closes(loaded, core, income)[i0:i1 + 1])
+        block[f"core_satellite_{core}_tr"] = series_metrics(curve, bil_tr, win)
     return block
 
 
-def benchmark_block(loaded: LoadedBars, i0: int, i1: int) -> dict[str, Any]:
+def benchmark_block(loaded: LoadedBars, i0: int, i1: int,
+                    income: Income | None = None) -> dict[str, Any]:
+    """Price-only benchmarks labelled ``*_price_only`` (always, computed as before
+    W-01a); total-return benchmarks under the plain names when ``income`` is given."""
     win = loaded.sessions[i0:i1 + 1]
-    px = {s: closes(loaded, s)[i0:i1 + 1] for s in BENCHMARKS if s in loaded.bars}
-    bil = px["BIL"]
-    levels: dict[str, Sequence[float]] = {"SPY": px["SPY"], "QQQ": px["QQQ"], "BIL": bil}
-    if "IEF" in px:
-        levels["60/40 SPY-IEF"] = rebalanced_mix(px, {"SPY": 0.6, "IEF": 0.4}, win)
-    if "AGG" in px:
-        levels["60/40 SPY-AGG"] = rebalanced_mix(px, {"SPY": 0.6, "AGG": 0.4}, win)
-    return {k: series_metrics(v, bil, win) for k, v in levels.items()}
+
+    def block(px: Mapping[str, Sequence[float]], suffix: str) -> dict[str, Any]:
+        bil = px["BIL"]
+        levels: dict[str, Sequence[float]] = {"SPY": px["SPY"], "QQQ": px["QQQ"], "BIL": bil}
+        if "IEF" in px:
+            levels["60/40 SPY-IEF"] = rebalanced_mix(px, {"SPY": 0.6, "IEF": 0.4}, win)
+        if "AGG" in px:
+            levels["60/40 SPY-AGG"] = rebalanced_mix(px, {"SPY": 0.6, "AGG": 0.4}, win)
+        return {f"{k}{suffix}": series_metrics(v, bil, win) for k, v in levels.items()}
+
+    present = [s for s in BENCHMARKS if s in loaded.bars]
+    result = block({s: closes(loaded, s)[i0:i1 + 1] for s in present}, "_price_only")
+    if income is not None:
+        result.update(block({s: tr_closes(loaded, s, income)[i0:i1 + 1] for s in present}, ""))
+    return result
 
 
 def run_universe(
-    loaded: LoadedBars, variant_labels: Sequence[str],
+    loaded: LoadedBars, variant_labels: Sequence[str], income: Income | None = None,
 ) -> dict[str, Any]:
     sessions = loaded.sessions
     i0 = bt.STRATEGY_LOOKBACK_SESSIONS - 1
@@ -436,15 +620,30 @@ def run_universe(
             "new_window": [str(sessions[new0]), str(sessions[-1])],
             "evaluator_version": bt.EVALUATOR_VERSION,
         },
-        "benchmarks": benchmark_block(loaded, i0, i1),
-        "new_window_benchmarks": benchmark_block(loaded, new0 - 1, len(sessions) - 1),
+        "benchmarks": benchmark_block(loaded, i0, i1, income),
+        "new_window_benchmarks": benchmark_block(loaded, new0 - 1, len(sessions) - 1, income),
         "strategies": {}, "new_window": {},
     }
+    # Three named curves (W-01b): the scorecard's observed Paper equity is not part
+    # of a replay; "strategy" is the legacy price-only replay (cash 0 %, the +5.39 %
+    # reproduction gate); "strategy_corrected" is the corrected wealth path.
+    result["meta"]["curves"] = {
+        "observed_paper_equity": "scorecard 'Paper' (observed; not produced here)",
+        "legacy_price_only_replay": "strategy",
+        "corrected": "strategy_corrected" if income is not None
+        else "UNAVAILABLE (run without --dividends)",
+    }
+    result["meta"]["benchmark_levels"] = (
+        "total return (plain names) + price-only (*_price_only)" if income is not None
+        else "price-only only (*_price_only); total return needs --dividends")
+    if income is not None:
+        result["meta"]["cash_accrual"] = income.cash_accrual
+        result["meta"]["dividend_source"] = income.source
     for label in variant_labels:
         variant = VARIANTS[label]
         started = time.time()
         trades = run_variant(loaded, variant)
-        block = evaluate_window(loaded, trades, i0, i1)
+        block = evaluate_window(loaded, trades, i0, i1, income)
         result["strategies"][label] = block
         s, t = block["strategy"], block["trade_stats"]
         log(f"{label:32s} tot {s['total_return']:+.2%} dd {s['max_drawdown']:.1%} "
@@ -453,12 +652,177 @@ def run_universe(
             f"em {block['exposure_matched_SPY_BIL']['total_return']:+.1%} "
             f"csQQQ {block['core_satellite_QQQ']['total_return']:+.1%} "
             f"({time.time() - started:.0f}s)")
+        if income is not None:
+            c = block["strategy_corrected"]
+            log(f"{label:32s} corrected tot {c['total_return']:+.2%} "
+                f"(cash accrual {income.cash_accrual}, distributions "
+                f"{block['strategy_corrected_definition']['distributions_usd']:.0f} USD)")
         # New window: signals from 2026-05-14 with a full forward horizon; the curve
         # runs to the last session (open trades are truncated by the horizon rule).
         new_trades = run_variant(loaded, variant, signal_range=(new0, len(sessions)))
         result["new_window"][label] = evaluate_window(
-            loaded, new_trades, new0 - 1, len(sessions) - 1)
+            loaded, new_trades, new0 - 1, len(sessions) - 1, income)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Income inputs: dividend cache, DTB3, validation (W-01a / W-01b)
+
+# docs/21 common window, used for the BIL vs compounded DTB3 sanity check (+-1 pp).
+BIL_CHECK_WINDOW = (date(2022, 7, 29), date(2026, 5, 13))
+BIL_CHECK_TOLERANCE_PP = 1.0
+
+
+def fetch_dividend_cache(div_dir: Path, symbols: Sequence[str], source_name: str,
+                         start: date, end: date) -> list[str]:
+    """One JSON per symbol (records + splits), capped at 2026-09-25 in the loader.
+    A failed symbol writes nothing and is returned; ``run`` then refuses to start."""
+    from swing_trading_assistant.ingestion import dividends as dv
+
+    client = None
+    if source_name == dv.MASSIVE:
+        from swing_trading_assistant.providers.massive import MassiveClient
+
+        key = os.environ.get("MASSIVE_API_KEY")
+        if not key:
+            raise SystemExit("MASSIVE_API_KEY is required for --dividend-source massive")
+        client = MassiveClient(key)
+    source = dv.source_for(source_name, massive_client=client)
+    div_dir.mkdir(parents=True, exist_ok=True)
+    failed: list[str] = []
+    try:
+        for symbol in symbols:
+            path = div_dir / f"{symbol}.json"
+            if path.exists():
+                continue
+            try:
+                fetch = dv.fetch_dividends(source, symbol, start, end, dv.FetchPurpose.BACKFILL)
+            except (dv.DividendSourceError, dv.DividendCapError, ValueError) as error:
+                log("DIVIDENDS FAILED", symbol, f"{type(error).__name__}: {error}")
+                failed.append(symbol)
+                continue
+            path.write_text(json.dumps({
+                "symbol": symbol, "source": fetch.source, "start": str(fetch.start),
+                "end": str(fetch.end), "fetched_at": fetch.fetched_at.isoformat(),
+                "raw_payload_sha256": fetch.raw_payload_sha256,
+                "records": [{"ex_date": str(r.ex_date), "cash_amount": str(r.cash_amount),
+                             "split_adjusted_cash_amount": str(r.split_adjusted_cash_amount),
+                             "amount_basis": r.amount_basis, "components": r.components}
+                            for r in fetch.records],
+                "splits": [{"execution_date": str(s.execution_date),
+                            "split_from": str(s.split_from), "split_to": str(s.split_to)}
+                           for s in fetch.splits],
+            }, indent=1))
+            log("dividends", symbol, len(fetch.records), "splits", len(fetch.splits))
+    finally:
+        if client is not None:
+            client.close()
+    return failed
+
+
+def load_dividend_cache(div_dir: Path, symbols: Sequence[str],
+                        source_name: str) -> dict[str, dict[date, float]]:
+    """Stop (never assume zero) when a symbol's file is missing, from another source,
+    or reaches past the cap."""
+    missing = [s for s in symbols if not (div_dir / f"{s}.json").exists()]
+    if missing:
+        raise SystemExit(f"no dividend record for {missing}; run fetch-dividends first")
+    result: dict[str, dict[date, float]] = {}
+    for symbol in symbols:
+        payload = json.loads((div_dir / f"{symbol}.json").read_text())
+        if payload["source"] != source_name:
+            raise SystemExit(f"{symbol}: dividends from {payload['source']}, not {source_name}")
+        amounts = {date.fromisoformat(r["ex_date"]): float(r["split_adjusted_cash_amount"])
+                   for r in payload["records"]}
+        late = [d for d in amounts if d > DEFAULT_END]
+        if late or date.fromisoformat(payload["end"]) > DEFAULT_END:
+            raise SystemExit(f"{symbol}: dividend data past the {DEFAULT_END} cap")
+        result[symbol] = amounts
+    return result
+
+
+def load_dtb3_capped(path: Path) -> dict[date, float]:
+    return {d: r for d, r in load_dtb3(path).items() if d <= DEFAULT_END}
+
+
+def build_income(loaded: LoadedBars, div_dir: Path, source_name: str,
+                 cash_accrual: str, dtb3: Path | None) -> Income:
+    symbols = sorted({*loaded.bars})
+    dividends = load_dividend_cache(div_dir, symbols, source_name)
+    factors = None
+    if cash_accrual == CASH_ACCRUAL_DTB3:
+        if dtb3 is None:
+            raise SystemExit("--cash-accrual dtb3 needs --dtb3 <FRED DTB3 csv>")
+        try:
+            factors = checked_cash_growth_factors(loaded.sessions, load_dtb3_capped(dtb3))
+        except TotalReturnError as error:
+            raise SystemExit(f"DTB3: {error}") from None
+    return Income(dividends, factors, source_name)
+
+
+def bil_vs_dtb3(sessions: Sequence[date], bil_tr: Sequence[float],
+                rates: Mapping[date, float]) -> dict[str, Any]:
+    """BIL total return over the docs/21 common window vs compounded DTB3 (+-1 pp)."""
+    start, end = BIL_CHECK_WINDOW
+    idx = [i for i, d in enumerate(sessions) if start <= d <= end]
+    if not idx or sessions[idx[0]] != start or sessions[idx[-1]] != end:
+        return {"passed": False, "error": f"sessions do not cover {start}..{end}"}
+    window = [sessions[i] for i in idx]
+    factors = checked_cash_growth_factors(window, rates)
+    bil_return = bil_tr[idx[-1]] / bil_tr[idx[0]] - 1
+    dtb3_return = compounded(factors) - 1
+    gap_pp = (bil_return - dtb3_return) * 100
+    return {"window": [str(start), str(end)], "bil_total_return": bil_return,
+            "dtb3_compounded": dtb3_return, "difference_pp": gap_pp,
+            "tolerance_pp": BIL_CHECK_TOLERANCE_PP,
+            "passed": abs(gap_pp) <= BIL_CHECK_TOLERANCE_PP}
+
+
+def validate_tr(bars_dir: Path, div_dir: Path, source_name: str, dtb3: Path | None,
+                yahoo_cache: Path | None) -> dict[str, Any]:
+    """Completion test on the research cache: TR (Massive bars + cached dividends) vs
+    Yahoo adjclose <= 0.1 % at every date, per benchmark; BIL vs DTB3 +-1 pp."""
+    from swing_trading_assistant.ingestion import dividends as dv
+
+    client = dv.YahooChartClient()
+    report: dict[str, Any] = {"source": source_name, "cap": str(DEFAULT_END), "symbols": {}}
+    dividends = load_dividend_cache(div_dir, BENCHMARKS, source_name)
+    passed = True
+    bil_levels: tuple[list[date], list[float]] | None = None
+    for symbol in BENCHMARKS:
+        rows = json.loads((bars_dir / f"{symbol}.json").read_text())
+        closes_by_day = {row_session(r): float(r["c"]) for r in rows}
+        closes_by_day = {d: c for d, c in closes_by_day.items() if d <= DEFAULT_END}
+        first = min(closes_by_day)
+        cached = yahoo_cache / f"{symbol}.json" if yahoo_cache else None
+        if cached is not None and cached.exists():
+            raw = json.loads(cached.read_text())
+        else:
+            raw = client.chart_payload(symbol, first, DEFAULT_END)
+            if cached is not None:
+                cached.parent.mkdir(parents=True, exist_ok=True)
+                cached.write_text(json.dumps(raw))
+        chart = dv.chart_within(dv.parse_yahoo_chart(raw), first, DEFAULT_END)
+        outcome = dv.validate_total_return(symbol, source_name, closes_by_day,
+                                           dividends[symbol], chart)
+        report["symbols"][symbol] = outcome.as_data()
+        report["symbols"][symbol]["yahoo_payload_sha256"] = dv.payload_sha256(raw)
+        passed = passed and outcome.passed
+        if symbol == "BIL":
+            days = sorted(closes_by_day)
+            levels = total_return_closes(days, [closes_by_day[d] for d in days],
+                                         dividends["BIL"])
+            bil_levels = (days, [float(v) for v in levels if v is not None])
+    if dtb3 is not None and bil_levels is not None:
+        try:
+            report["bil_vs_dtb3"] = bil_vs_dtb3(*bil_levels, load_dtb3_capped(dtb3))
+        except TotalReturnError as error:
+            report["bil_vs_dtb3"] = {"passed": False, "error": str(error)}
+        passed = passed and bool(report["bil_vs_dtb3"]["passed"])
+    else:
+        report["bil_vs_dtb3"] = "not run (no --dtb3)"
+    report["passed"] = passed
+    return report
 
 
 def _json_default(value: object) -> object:
@@ -479,6 +843,26 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--universe", choices=UNIVERSES, required=True)
     run.add_argument("--variants", nargs="*", default=list(VARIANTS))
     run.add_argument("--output", type=Path)
+    # W-01a/W-01b: without --dividends the run is exactly the legacy one (plus the
+    # *_price_only labels); with it, total-return benchmarks and the corrected curve.
+    run.add_argument("--dividends", type=Path, help="fetch-dividends cache directory")
+    run.add_argument("--dividend-source", choices=("massive", "yahoo"))
+    run.add_argument("--cash-accrual", choices=CASH_ACCRUALS, default=CASH_ACCRUAL_OFF,
+                     help="research flag: DTB3 accrual on idle sleeve cash (default off; "
+                          "N-03/N-04 eligibility paths require dtb3)")
+    run.add_argument("--dtb3", type=Path, help="FRED DTB3 csv (fredgraph.csv?id=DTB3)")
+    fetch_div = sub.add_parser("fetch-dividends")
+    fetch_div.add_argument("--dividends", type=Path, required=True)
+    fetch_div.add_argument("--dividend-source", choices=("massive", "yahoo"), required=True)
+    fetch_div.add_argument("--start", type=date.fromisoformat, default=DEFAULT_START)
+    fetch_div.add_argument("--end", type=date.fromisoformat, default=DEFAULT_END)
+    validate = sub.add_parser("validate-tr")
+    validate.add_argument("--bars", type=Path, required=True)
+    validate.add_argument("--dividends", type=Path, required=True)
+    validate.add_argument("--dividend-source", choices=("massive", "yahoo"), required=True)
+    validate.add_argument("--dtb3", type=Path)
+    validate.add_argument("--yahoo-cache", type=Path)
+    validate.add_argument("--output", type=Path)
     a2_fetch = sub.add_parser("a2-fetch")
     a2_fetch.add_argument("--bars", type=Path, required=True)
     a2_fetch.add_argument("--cache", type=Path, required=True)
@@ -505,12 +889,35 @@ def main(argv: list[str] | None = None) -> int:
         if failed:
             log("failed symbols:", failed)
         return 0
+    if args.command == "fetch-dividends":
+        failed = fetch_dividend_cache(args.dividends, all_symbols(), args.dividend_source,
+                                      args.start, args.end)
+        if failed:
+            log("FAILED (nothing written for these):", failed)
+            return 1
+        return 0
+    if args.command == "validate-tr":
+        report = validate_tr(args.bars, args.dividends, args.dividend_source, args.dtb3,
+                             args.yahoo_cache)
+        text = json.dumps(report, indent=1, default=_json_default)
+        if args.output:
+            args.output.write_text(text)
+        sys.stdout.write(text + "\n")
+        return 0 if report["passed"] else 1
     loaded = load_universe(args.bars, args.universe)
     log(args.universe, "symbols", len(loaded.buckets), "dropped", loaded.dropped)
     unknown = [v for v in args.variants if v not in VARIANTS]
     if unknown:
         parser.error(f"unknown variants {unknown}; known: {list(VARIANTS)}")
-    result = run_universe(loaded, args.variants)
+    income = None
+    if args.dividends is not None:
+        if args.dividend_source is None:
+            parser.error("--dividends needs --dividend-source")
+        income = build_income(loaded, args.dividends, args.dividend_source,
+                              args.cash_accrual, args.dtb3)
+    elif args.cash_accrual != CASH_ACCRUAL_OFF:
+        parser.error("--cash-accrual dtb3 applies to the corrected curve: add --dividends")
+    result = run_universe(loaded, args.variants, income)
     text = json.dumps(result, indent=1, default=_json_default)
     if args.output:
         args.output.write_text(text)

@@ -26,11 +26,13 @@ def _offline_upgrade() -> str:
     return output.getvalue()
 
 
-def test_0044_follows_0043_and_is_the_readiness_head() -> None:
+def test_0044_follows_0043_and_precedes_the_readiness_head() -> None:
     script = ScriptDirectory.from_config(Config("alembic.ini"))
     assert script.get_revision(REVISION).down_revision == PREVIOUS
-    assert ALEMBIC_HEAD == REVISION
-    assert script.get_current_head() == REVISION
+    # W-01a's 0045_benchmark_dividends follows 0044 and is now the head.
+    chain = [revision.revision for revision in script.iterate_revisions(ALEMBIC_HEAD, PREVIOUS)]
+    assert REVISION in chain
+    assert script.get_current_head() == ALEMBIC_HEAD
     assert len(REVISION) <= 32  # alembic_version.version_num is varchar(32)
 
 
