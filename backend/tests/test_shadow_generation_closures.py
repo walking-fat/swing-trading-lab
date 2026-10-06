@@ -21,10 +21,24 @@ from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
 import pytest
+from test_shadow_generation_lifecycle import (
+    CALENDAR,
+    GENERATION_ID,
+    _GenerationRepository,
+    _inputs,
+    _Reached,
+    generation_program,
+)
+from test_shadow_generation_lifecycle import DAYS as LIFECYCLE_DAYS
 
+from swing_trading_assistant.strategy.shadow_challenger import FrozenShadowProgram, ShadowCohort
 from swing_trading_assistant.strategy.shadow_generation import (
+    CALENDAR_DRIFT,
     GenerationCalendar,
     GenerationSession,
+    actual_sessions_after,
+    admission_open,
+    planning_calendar_reasons,
     read_due_at,
 )
 from swing_trading_assistant.strategy.shadow_generation_closures import (
@@ -45,6 +59,10 @@ from swing_trading_assistant.strategy.shadow_generation_closures import (
     GenerationClosure,
     terminal_cutoff,
     validate_closure_evidence,
+)
+from swing_trading_assistant.strategy.shadow_runtime import (
+    ShadowClosePlanner,
+    ShadowClosePlanResult,
 )
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -341,6 +359,256 @@ def test_postgres_record_exchange_closure_is_append_only_bounded_and_point_in_ti
                     now=late.fetched_at + timedelta(hours=1),
                 )
             assert raised.value.reason_code == CLOSURE_GENERATION_CLOSED
+        finally:
+            transaction.rollback()
+    engine.dispose()
+
+
+# --- planning, admission and activation by ORIGINAL index (step 2) ------------
+
+
+def _closed(*indexes: int, calendar: GenerationCalendar = WEEKDAY) -> frozenset[date]:
+    return frozenset(calendar.session(index).session_date for index in indexes)
+
+
+def test_admission_stays_original_index_1_to_1008_and_a_closed_1008_is_not_made_up() -> None:
+    closed = _closed(1008)
+    assert admission_open(WEEKDAY, WEEKDAY.session(1007).session_date, closed)
+    # Session 1,008 is exempt (no plan expected); 1,009 never becomes a makeup.
+    assert not admission_open(WEEKDAY, WEEKDAY.session(1008).session_date, closed)
+    assert not admission_open(WEEKDAY, WEEKDAY.session(1009).session_date, closed)
+    # Without a closure the window is exactly W-05's.
+    assert admission_open(WEEKDAY, WEEKDAY.session(1008).session_date)
+    assert not admission_open(WEEKDAY, WEEKDAY.session(1009).session_date)
+
+
+@pytest.mark.parametrize(("signal", "closure"), [(499, 500), (499, 501), (1007, 1008)])
+def test_a_confirmed_closure_consumes_no_activation_session(signal: int, closure: int) -> None:
+    closed = _closed(closure)
+    actual = actual_sessions_after(WEEKDAY, signal, 2, closed)
+    assert closure not in {WEEKDAY.index_of(item.session_date) for item in actual}
+    assert len(actual) == 2
+    assert planning_calendar_reasons(
+        WEEKDAY, signal=WEEKDAY.session(signal), activation=actual, closed=closed
+    ) == ()
+    # The frozen (closed) date offered as an activation session is drift.
+    frozen = (WEEKDAY.session(signal + 1), WEEKDAY.session(signal + 2))
+    assert planning_calendar_reasons(
+        WEEKDAY, signal=WEEKDAY.session(signal), activation=frozen, closed=closed
+    ) == (CALENDAR_DRIFT,)
+    # Unknown status (no confirmed record): the skipped session stays drift.
+    assert planning_calendar_reasons(
+        WEEKDAY, signal=WEEKDAY.session(signal), activation=actual
+    ) == (CALENDAR_DRIFT,)
+
+
+def test_added_session_or_changed_open_close_remains_drift_with_closures() -> None:
+    closed = _closed(500)
+    actual = actual_sessions_after(WEEKDAY, 499, 2, closed)
+    moved = (replace(actual[0], close_at=actual[0].close_at - timedelta(hours=3)), actual[1])
+    assert planning_calendar_reasons(
+        WEEKDAY, signal=WEEKDAY.session(499), activation=moved, closed=closed
+    ) == (CALENDAR_DRIFT,)
+    saturday = next(
+        WEEKDAY.session(499).session_date + timedelta(days=step) for step in range(1, 8)
+        if (WEEKDAY.session(499).session_date + timedelta(days=step)).weekday() == 5
+    )
+    added = (_session(saturday), actual[0])
+    assert planning_calendar_reasons(
+        WEEKDAY, signal=WEEKDAY.session(499), activation=added, closed=closed
+    ) == (CALENDAR_DRIFT,)
+    # A closed date can never be a signal session.
+    assert planning_calendar_reasons(
+        WEEKDAY, signal=WEEKDAY.session(500), activation=actual, closed=closed
+    ) == (CALENDAR_DRIFT,)
+
+
+class _ClosureRepository(_GenerationRepository):
+    def __init__(self, programs: tuple[FrozenShadowProgram, ...],
+                 calendar: GenerationCalendar, closed: frozenset[date]) -> None:
+        super().__init__(programs, calendar)
+        self.closed = closed
+        self.asked: list[datetime] = []
+
+    def generation_closed_sessions(self, generation_id: uuid.UUID, *, as_of: datetime) -> (
+        frozenset[date]
+    ):
+        assert generation_id == GENERATION_ID
+        self.asked.append(as_of)
+        return self.closed
+
+
+def _closure_inputs(signal_index: int, closure_index: int, program: FrozenShadowProgram):
+    """Planner inputs whose provider activation sessions skip the closed date."""
+    inputs = _inputs(signal_index, program)
+    position = 250 + signal_index
+    following = [item for item in LIFECYCLE_DAYS[position + 1 : position + 4]
+                 if item.session_date != CALENDAR.session(closure_index).session_date]
+    return replace(inputs, activation_sessions=(following[0], following[1]))
+
+
+@pytest.mark.parametrize(("signal", "closure"), [(499, 500), (1007, 1008)])
+def test_planner_skips_a_confirmed_closure_and_plans_on_the_next_actual_sessions(
+    signal: int, closure: int,
+) -> None:
+    program = generation_program("V3")
+    closed = frozenset({CALENDAR.session(closure).session_date})
+    repository = _ClosureRepository((program,), CALENDAR, closed)
+    inputs = _closure_inputs(signal, closure, program)
+    with pytest.raises(_Reached):
+        ShadowClosePlanner(repository).run(inputs)
+    assert repository.ledgers == [(program.id, ShadowCohort.CHALLENGER)]
+    assert repository.asked == [inputs.now]
+    # Unknown status: the same provider calendar without a confirmed record
+    # fails closed (no ledger read), as does a repository without closures.
+    for unknown in (_ClosureRepository((program,), CALENDAR, frozenset()),
+                    _GenerationRepository((program,), CALENDAR)):
+        assert ShadowClosePlanner(unknown).run(inputs).status == "FAILED_CLOSED"
+        assert unknown.ledgers == []
+
+
+def test_planner_never_plans_a_confirmed_closed_date() -> None:
+    program = generation_program("V1")
+    closed = frozenset({CALENDAR.session(500).session_date})
+    repository = _ClosureRepository((program,), CALENDAR, closed)
+    result = ShadowClosePlanner(repository).run(_inputs(500, program))
+    assert result == ShadowClosePlanResult(status="IDLE")
+    assert repository.ledgers == []
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated PostgreSQL integration service",
+)
+def test_postgres_hold_and_close_clocks_count_actual_sessions_only() -> None:
+    """market_sessions is upsert-only, so a stale row stays for a closed date; a
+    confirmed closure recorded by the cutoff consumes no hold session and is no
+    expected close; before it is recorded the clocks are W-05's (point in time)."""
+    from decimal import Decimal
+
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from test_shadow_conditional_postgres import _bar, _insert
+    from test_shadow_generation_manifest import _far_calendar, registration
+
+    from swing_trading_assistant.strategy.champion_v1.identity import STRATEGY_ID
+    from swing_trading_assistant.strategy.shadow_generation_manifest import B0_PARAMETERS
+    from swing_trading_assistant.strategy.shadow_generation_store import record_exchange_closure
+    from swing_trading_assistant.strategy.shadow_repository import (
+        PostgresShadowChallengerRepository,
+        _conditional_close_evidence,
+        _holding_session,
+        _trailing_close_coverage,
+    )
+
+    calendar = _far_calendar()
+    now = calendar.sessions[0].open_at - timedelta(hours=10)
+    engine = create_engine(os.environ["DATABASE_URL"])
+    with engine.connect() as connection, connection.begin() as transaction:
+        try:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            version_id = uuid.uuid4()
+            connection.execute(text(
+                "INSERT INTO strategy_versions (id, strategy_id, version, parameter_hash, "
+                "code_hash, status, activated_at) VALUES (:id, :sid, :version, :hash, :code, "
+                "'ACTIVE', :at)"
+            ), {"id": version_id, "sid": STRATEGY_ID, "version": f"w05b-{version_id.hex[:12]}",
+                "hash": B0_PARAMETERS.parameter_hash, "code": "a" * 64, "at": now})
+            connection.execute(text(
+                "INSERT INTO paper_strategy_activation_events (id, strategy_version_id, "
+                "prior_strategy_version_id, trial_id, action, reason_codes, idempotency_key, "
+                "paper_authority, live_authority, occurred_at) VALUES (:id, :version_id, NULL, "
+                "NULL, 'BASELINE', '[\"W05B_TEST\"]'::jsonb, :key, true, false, :at)"
+            ), {"id": uuid.uuid4(), "version_id": version_id, "key": f"w05b:{version_id}",
+                "at": now - timedelta(minutes=1)})
+            for item in calendar.sessions[:20]:
+                connection.execute(text(
+                    "INSERT INTO market_sessions (session_date, open_at, close_at, source, "
+                    "calendar_version, ingested_at) VALUES (:day, :open, :close, 'alpaca', "
+                    "'alpaca-v2', :at) ON CONFLICT (session_date) DO NOTHING"
+                ), {"day": item.session_date, "open": item.open_at, "close": item.close_at,
+                    "at": now})
+            manifest = PostgresShadowChallengerRepository(factory).register_generation(
+                registration(calendar), now=now
+            )
+            program = next(item for item in manifest.programs if item.cohort_label == "V3")
+            instrument = uuid.uuid4()
+            evaluation_id, plan_id = uuid.uuid4(), uuid.uuid4()
+            digest = "a" * 64
+            # Minimal evaluation, plan and bar rows (constraint triggers off for
+            # this setup only): the clocks need the plan -> program link and bars.
+            connection.execute(text("SET LOCAL session_replication_role = replica"))
+            _insert(connection, "paper_shadow_challenger_evaluations", id=evaluation_id,
+                    program_id=program.id, cohort="CHALLENGER", instrument_id=instrument,
+                    symbol="XYZ", signal_session=calendar.session(3).session_date,
+                    parameter_hash=program.challenger_parameter_hash, input_hash=digest,
+                    decision_hash=digest, status="ACCEPTED", decision_snapshot={},
+                    source_bar_hashes=[], universe_release_hash=program.universe_release_hash,
+                    market_calendar_hash=program.market_calendar_hash,
+                    paper_authority=False, live_authority=False, created_at=now)
+            _insert(connection, "paper_shadow_challenger_plans", id=plan_id,
+                    program_id=program.id, cohort="CHALLENGER", symbol="XYZ",
+                    signal_session=calendar.session(3).session_date,
+                    strategy_version="shadow", parameter_hash=program.challenger_parameter_hash,
+                    plan_decision_hash=digest, source_evaluation_id=evaluation_id,
+                    source_evaluation_hash=digest,
+                    universe_release_hash=program.universe_release_hash,
+                    market_calendar_hash=program.market_calendar_hash,
+                    planning_policy_hash=program.planning_policy_hash,
+                    portfolio_policy_evidence={}, selection_rank=1, plan_snapshot={},
+                    valid_from=calendar.session(4).open_at,
+                    expires_at=calendar.session(5).close_at,
+                    paper_authority=False, live_authority=False, created_at=now)
+            for index in range(1, 16):
+                if index != 10:  # no bar exists for the closed date
+                    item = calendar.session(index)
+                    _bar(connection, instrument, item.session_date, item.close_at,
+                         Decimal(100 + index), item.close_at + timedelta(minutes=10))
+            connection.execute(text("SET LOCAL session_replication_role = origin"))
+            entry, current = calendar.session(5), calendar.session(15)
+            # Recorded late (after session 15's close): a cutoff before the record
+            # still sees W-05's clocks; one after it sees actual sessions only.
+            closure_evidence = evidence(calendar, 10, provider=calendar.dates, window=3)
+            recorded_at = current.close_at + timedelta(hours=1)
+            with factory.begin() as session:
+                record_exchange_closure(session, generation_id=manifest.generation_id,
+                                        evidence=closure_evidence, now=recorded_at)
+            known = current.close_at + timedelta(hours=2)
+            before = current.close_at + timedelta(minutes=30)
+            with factory() as session:
+                assert _holding_session(
+                    session, plan_id=plan_id, entry_session=entry.session_date,
+                    current_session=current.session_date, evidence_cutoff_at=known,
+                ) == 10
+                assert _holding_session(
+                    session, plan_id=plan_id, entry_session=entry.session_date,
+                    current_session=current.session_date, evidence_cutoff_at=before,
+                ) == 11
+                coverage = _trailing_close_coverage(
+                    session, plan_id=plan_id, entry_session=entry.session_date,
+                    current_session=current.session_date, evidence_cutoff_at=known,
+                )
+                assert coverage["complete_close_through_at"] == current.close_at
+                assert coverage["complete_close_expected_at"] == current.close_at
+                evidence_rows = _conditional_close_evidence(
+                    session, plan_id=plan_id, market_session=current.session_date,
+                    evidence_cutoff_at=known,
+                )
+                assert evidence_rows["completed_closes"] == tuple(
+                    Decimal(100 + index) for index in (8, 9, 11, 12, 13, 14)
+                )
+                # Unknown at the cutoff: the stale row is still an expected close
+                # without a bar, so coverage stops before it and no six closes.
+                stale = _trailing_close_coverage(
+                    session, plan_id=plan_id, entry_session=entry.session_date,
+                    current_session=current.session_date, evidence_cutoff_at=before,
+                )
+                assert stale["complete_close_through_at"] == calendar.session(9).close_at
+                assert stale["complete_close_expected_at"] == current.close_at
+                assert "completed_closes" not in _conditional_close_evidence(
+                    session, plan_id=plan_id, market_session=current.session_date,
+                    evidence_cutoff_at=before,
+                )
         finally:
             transaction.rollback()
     engine.dispose()

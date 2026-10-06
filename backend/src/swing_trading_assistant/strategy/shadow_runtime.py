@@ -332,6 +332,10 @@ class ShadowRepository(ShadowObservationRepository, Protocol):
 
     def generation_calendar(self, generation_id: uuid.UUID) -> GenerationCalendar: ...
 
+    def generation_closed_sessions(
+        self, generation_id: uuid.UUID, *, as_of: datetime
+    ) -> frozenset[date]: ...
+
     def append_plan(self, plan: ShadowPlan, *, created_at: datetime) -> bool: ...
 
     def completed_planning_pair(
@@ -853,12 +857,21 @@ class ShadowClosePlanner:
         except GenerationIdentityError:
             return ("SHADOW_GENERATION_IDENTITY_INVALID",)
         signal = inputs.history_sessions[-1]
-        if not admission_open(calendar, signal.session_date):
+        # N-09: frozen dates with a confirmed full-exchange closure known at
+        # this planning cut are skipped by the activation clock. A repository
+        # without closure support exempts nothing (any closure stays drift).
+        closed_sessions = getattr(self._repository, "generation_closed_sessions", None)
+        closed: frozenset[date] = (
+            frozenset() if closed_sessions is None
+            else closed_sessions(program.generation_id, as_of=_aware(inputs.now, "now"))
+        )
+        if not admission_open(calendar, signal.session_date, closed):
             return None
         return planning_calendar_reasons(
             calendar,
             signal=_generation_session(signal),
             activation=tuple(_generation_session(item) for item in inputs.activation_sessions),
+            closed=closed,
         )
 
     def _run_program(

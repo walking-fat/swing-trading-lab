@@ -63,6 +63,11 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_planning_run_id,
 )
 from swing_trading_assistant.strategy.shadow_generation import GenerationCalendar
+from swing_trading_assistant.strategy.shadow_generation_closures import (
+    ClosureEvidence,
+    GenerationClosure,
+    closed_dates,
+)
 from swing_trading_assistant.strategy.shadow_generation_manifest import (
     GenerationManifest,
     GenerationRegistration,
@@ -70,9 +75,11 @@ from swing_trading_assistant.strategy.shadow_generation_manifest import (
 from swing_trading_assistant.strategy.shadow_generation_store import (
     generation_registered,
     load_generation_calendar,
+    load_generation_closures,
     load_open_generation_programs,
     lock_strategy_generations,
     open_generation_ids,
+    record_exchange_closure,
     register_generation,
     stop_generation,
 )
@@ -83,6 +90,24 @@ if TYPE_CHECKING:
 # One historical point pairs each plan row with its latest effective lifecycle row.
 type _EquityPlanState = tuple[Mapping[str, Any], Mapping[str, Any] | None]
 type _EquityPointStates = dict[datetime, tuple[_EquityPlanState, ...]]
+
+
+# N-09 (W-05b): a frozen date with a confirmed full-exchange closure of the
+# plan's own generation, recorded by the observation's evidence cutoff, consumes
+# no hold session and is not an expected completed close. ``market_sessions``
+# is upsert-only, so a date that was a scheduled session when stored keeps its
+# row after an unscheduled closure; without this the lifecycle clocks would
+# count it. Legacy (v1) plans have no generation: their clocks are unchanged.
+def _not_confirmed_closed(column: str) -> str:
+    return f"""NOT EXISTS (
+      SELECT 1 FROM paper_shadow_generation_closures closure
+      JOIN paper_shadow_challenger_programs closed_program
+        ON closed_program.generation_id = closure.generation_id
+      JOIN paper_shadow_challenger_plans closed_plan
+        ON closed_plan.program_id = closed_program.id
+      WHERE closed_plan.id = :plan_id AND closure.session_date = {column}
+        AND closure.recorded_at <= :evidence_cutoff_at
+    )"""
 
 
 # Evidence-volume-only blockers (see shadow_challenger.shadow_nominable_reasons,
@@ -1021,6 +1046,27 @@ class PostgresShadowChallengerRepository:
     def generation_calendar(self, generation_id: uuid.UUID) -> GenerationCalendar:
         with self._factory() as session:
             return load_generation_calendar(session, generation_id=generation_id)
+
+    def generation_closed_sessions(
+        self, generation_id: uuid.UUID, *, as_of: datetime
+    ) -> frozenset[date]:
+        """Frozen dates confirmed closed (N-09) as known at ``as_of``."""
+        with self._factory() as session:
+            calendar = load_generation_calendar(session, generation_id=generation_id)
+            return closed_dates(
+                load_generation_closures(session, generation_id=generation_id),
+                calendar=calendar, as_of=as_of,
+            )
+
+    def record_exchange_closure(
+        self, generation_id: uuid.UUID, closure: ClosureEvidence, *, now: datetime
+    ) -> GenerationClosure:
+        """Append one evidence-backed full-exchange closure (N-09), or refuse it."""
+        with self._factory.begin() as session:
+            return record_exchange_closure(
+                session, generation_id=generation_id, evidence=closure,
+                now=now.astimezone(UTC),
+            )
 
     def generation_registered(self, registration: GenerationRegistration) -> bool:
         """A manifest from this registration document and frozen calendar exists."""
@@ -2340,21 +2386,10 @@ class PostgresShadowChallengerRepository:
             highest_complete_close_hash: str | None = None
             highest_complete_close_source_at: datetime | None = None
             if lifecycle.entry_at is not None:
-                holding_session = int(
-                    session.execute(
-                        text(
-                            """
-                            SELECT count(*)
-                            FROM market_sessions
-                            WHERE session_date >= :entry_session
-                              AND session_date <= :current_session
-                            """
-                        ),
-                        {
-                            "entry_session": lifecycle.entry_at.date(),
-                            "current_session": facts.market_session,
-                        },
-                    ).scalar_one()
+                holding_session = _holding_session(
+                    session, plan_id=plan_id, entry_session=lifecycle.entry_at.date(),
+                    current_session=facts.market_session,
+                    evidence_cutoff_at=facts.evidence_cutoff_at,
                 )
                 highest = (
                     session.execute(
@@ -3050,6 +3085,36 @@ def _load_plan(session: Session, plan_id: uuid.UUID) -> ShadowPlan:
     )
 
 
+def _holding_session(
+    session: Session, *, plan_id: uuid.UUID, entry_session: date, current_session: date,
+    evidence_cutoff_at: datetime,
+) -> int:
+    """Hold clock: stored sessions from entry through the current session.
+
+    N-09: a confirmed closure of the plan's generation, recorded by the cutoff,
+    is not a session and consumes no hold day (legacy plans are unchanged).
+    """
+    return int(
+        session.execute(
+            text(
+                f"""
+                SELECT count(*)
+                FROM market_sessions
+                WHERE session_date >= :entry_session
+                  AND session_date <= :current_session
+                  AND {_not_confirmed_closed("market_sessions.session_date")}
+                """
+            ),
+            {
+                "entry_session": entry_session,
+                "current_session": current_session,
+                "plan_id": plan_id,
+                "evidence_cutoff_at": evidence_cutoff_at,
+            },
+        ).scalar_one()
+    )
+
+
 def _trailing_close_coverage(
     session: Session, *, plan_id: uuid.UUID, entry_session: date, current_session: date,
     evidence_cutoff_at: datetime,
@@ -3063,11 +3128,12 @@ def _trailing_close_coverage(
     or late bar leaves them unequal, so the v2 chandelier does not raise.
     """
     rows = session.execute(
-        text("""
+        text(f"""
             WITH expected AS (
               SELECT session_date, close_at FROM market_sessions
               WHERE session_date >= :entry_session AND session_date <= :current_session
                 AND close_at <= :evidence_cutoff_at
+                AND {_not_confirmed_closed("market_sessions.session_date")}
             ), lineage AS (
               SELECT bar.session_date, bar.ingested_at
               FROM daily_bars bar
@@ -3126,10 +3192,11 @@ def _conditional_close_evidence(
     older session. Revisions ingested after the cutoff never enter the evidence.
     """
     rows = session.execute(
-        text("""
+        text(f"""
             WITH expected AS (
               SELECT session_date, close_at FROM market_sessions
               WHERE session_date < :market_session AND close_at < :evidence_cutoff_at
+                AND {_not_confirmed_closed("market_sessions.session_date")}
               ORDER BY session_date DESC LIMIT 6
             ), lineage AS (
               SELECT bar.session_date, bar.close, bar.ingested_at, bar.raw_content_hash

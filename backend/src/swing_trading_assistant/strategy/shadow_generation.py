@@ -15,13 +15,20 @@ manifest and admitted on one start session. Each program:
 
 Pending entries expire under their own plan contract; nothing here forces a
 fill or a liquidation, and nothing resets positions or outcomes between reads.
+
+N-09 (W-05b): a frozen date with a confirmed full-exchange closure
+(``shadow_generation_closures``) is exempt from planning and consumes no
+activation, hold or settlement session. Indexes stay ORIGINAL: admission is
+still sessions 1..1,008 of the signed calendar (no makeup admission), the reads
+stay at 126/252/504/756/1,070 with the same cutoffs, and the 62-session tail
+is never extended. An added session or a changed open/close is still drift.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -187,10 +194,30 @@ def verify_program_calendar(program: FrozenShadowProgram, calendar: GenerationCa
         )
 
 
-def admission_open(calendar: GenerationCalendar, signal_session: date) -> bool:
-    """Plans are admitted only from signal sessions 1..1,008 of the frozen calendar."""
+def admission_open(
+    calendar: GenerationCalendar, signal_session: date, closed: Collection[date] = ()
+) -> bool:
+    """Plans are admitted only from signal sessions 1..1,008 of the frozen calendar.
+
+    The bound is the ORIGINAL index: a confirmed closure inside the window is
+    simply not planned, and session 1,009 never becomes a makeup admission.
+    """
     index = calendar.index_of(signal_session)
-    return index is not None and index <= GENERATION_ADMISSION_SESSIONS
+    return (
+        index is not None
+        and index <= GENERATION_ADMISSION_SESSIONS
+        and signal_session not in closed
+    )
+
+
+def actual_sessions_after(
+    calendar: GenerationCalendar, index: int, count: int, closed: Collection[date] = ()
+) -> tuple[GenerationSession, ...]:
+    """The next ``count`` frozen sessions after ``index`` that are not confirmed closed."""
+    following = (
+        item for item in calendar.sessions[index:] if item.session_date not in closed
+    )
+    return tuple(item for _, item in zip(range(count), following, strict=False))
 
 
 def planning_calendar_reasons(
@@ -198,16 +225,20 @@ def planning_calendar_reasons(
     *,
     signal: GenerationSession,
     activation: Sequence[GenerationSession],
+    closed: Collection[date] = (),
 ) -> tuple[str, ...]:
     """A planning day must match the frozen calendar exactly (no drift).
 
     The signal session and both entry-activation sessions are compared on date,
     open and close. Drift fails closed; it never re-dates the frozen window.
+    The activation sessions are the next two ACTUAL sessions: a frozen date
+    with a confirmed closure (``closed``) is skipped and consumes none (N-09);
+    any other missing, added or moved session is drift.
     """
     index = calendar.index_of(signal.session_date)
-    if index is None or len(activation) != 2:
+    if index is None or len(activation) != 2 or signal.session_date in closed:
         return (CALENDAR_DRIFT,)
-    expected = calendar.sessions[index - 1 : index + 2]
+    expected = (calendar.sessions[index - 1], *actual_sessions_after(calendar, index, 2, closed))
     observed = (signal, *activation)
     if len(expected) != 3 or any(
         left.session_date != right.session_date
