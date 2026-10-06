@@ -121,6 +121,23 @@ class MassiveMinuteBarsResponse:
     transport_complete: bool = True
 
 
+@dataclass(frozen=True, slots=True)
+class MassiveReferencePages:
+    """Every page of one paginated ``/v3/reference`` read (dividends or splits).
+
+    ``complete`` is True only when the last page had no ``next_url``; a read that
+    would need more than the page bound raises instead of returning a prefix."""
+
+    symbol: str
+    endpoint: str
+    results: tuple[dict[str, Any], ...]
+    raw_pages: tuple[dict[str, Any], ...]
+    complete: bool = True
+
+
+MAX_REFERENCE_PAGES = 20
+
+
 class MassiveClient:
     _RETRYABLE_STATUS_CODES = frozenset({408, 425, 429, 500, 502, 503, 504})
 
@@ -410,6 +427,75 @@ class MassiveClient:
             result=dict(result),
             raw_payload=dict(payload),
         )
+
+    def reference_dividends(
+        self, symbol: str, *, ex_date_gte: date, ex_date_lte: date
+    ) -> MassiveReferencePages:
+        """Every cash distribution with an ex-date in [gte, lte] (W-01a).
+
+        ``cash_amount`` is the declared per-share amount (not split-adjusted)."""
+        if type(ex_date_gte) is not date or type(ex_date_lte) is not date or (
+            ex_date_gte > ex_date_lte
+        ):
+            raise ValueError("Dividend ex-date range is invalid.")
+        return self._reference_pages(
+            "/v3/reference/dividends", symbol, "dividends",
+            {"ex_dividend_date.gte": ex_date_gte.isoformat(),
+             "ex_dividend_date.lte": ex_date_lte.isoformat(),
+             "order": "asc", "sort": "ex_dividend_date", "limit": 1000},
+        )
+
+    def reference_splits(self, symbol: str) -> MassiveReferencePages:
+        """Every split on record for ``symbol`` (used to restate dividend amounts)."""
+        return self._reference_pages(
+            "/v3/reference/splits", symbol, "splits",
+            {"order": "asc", "sort": "execution_date", "limit": 1000},
+        )
+
+    def _reference_pages(
+        self, path: str, symbol: str, operation: str, params: Mapping[str, str | int],
+    ) -> MassiveReferencePages:
+        normalized = symbol.strip().upper()
+        if not _valid_reference_symbol(normalized):
+            raise ValueError("Reference symbol is invalid.")
+        query: dict[str, str | int] = {"ticker": normalized, **params}
+        results: list[dict[str, Any]] = []
+        pages: list[dict[str, Any]] = []
+        for _ in range(MAX_REFERENCE_PAGES):
+            response = self._get(path, params=query, operation=operation)
+            if response.is_error:
+                raise MassiveError(
+                    f"Massive {operation} request failed with HTTP {response.status_code}."
+                )
+            try:
+                payload = response.json()
+                page = payload.get("results", [])
+                if (
+                    payload["status"] != "OK"
+                    or not isinstance(page, list)
+                    or not all(isinstance(item, dict) for item in page)
+                    or any(str(item.get("ticker", "")).upper() != normalized for item in page)
+                ):
+                    raise ValueError
+            except (AttributeError, KeyError, TypeError, ValueError):
+                diagnostics.event("INVALID_RESPONSE", provider="massive")
+                raise MassiveError(f"Massive {operation} response is invalid.") from None
+            pages.append(dict(payload))
+            results.extend(page)
+            next_url = payload.get("next_url")
+            if not next_url:
+                return MassiveReferencePages(normalized, path, tuple(results), tuple(pages))
+            following = httpx.URL(str(next_url))
+            cursor = following.params.get("cursor")
+            if (
+                following.scheme != "https"
+                or following.host != "api.massive.com"
+                or following.path != path
+                or not cursor
+            ):
+                raise MassiveError(f"Massive {operation} pagination link is invalid.")
+            query = {"cursor": cursor}
+        raise MassiveError(f"Massive {operation} needs more than {MAX_REFERENCE_PAGES} pages.")
 
     def _get(
         self,
