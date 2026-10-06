@@ -45,6 +45,7 @@ docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper
 docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml logs --tail=20 notifier
 sudo journalctl -u swing-healthcheck.service -n 20 --no-pager
 sudo journalctl -u swing-backup.service -n 20 --no-pager
+sudo journalctl -u swing-dividends.service -n 20 --no-pager
 ```
 
 Read only the smallest useful tail while diagnosing. Routine successful output
@@ -104,6 +105,8 @@ consume the rest of the script).
   calls OpenAI at most once for the same session/model/prompt identity.
 - `swing-healthcheck.timer` checks the runtime every minute.
 - `swing-backup.timer` creates a validated database dump at 08:30 UTC daily.
+- `swing-dividends.timer` refreshes and validates benchmark dividends at 11:00
+  UTC on days 25-31 and 1-7 (reports in `backups/dividends/`).
 - Lightsail automatic snapshots are scheduled around 09:00 UTC.
 - The healthcheck timer pings the healthchecks.io dead-man URL hourly
   (`DEADMAN_PING_URL` in `.env.notification`; 1 h period, 2 h grace), so a host

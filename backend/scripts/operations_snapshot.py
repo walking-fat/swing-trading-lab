@@ -141,7 +141,7 @@ def snapshot(root: Path = ROOT) -> dict[str, Any]:
         name: capture(
             name, lambda name=name: run("systemctl", "is-active", name).strip() == "active"
         )
-        for name in ("swing-healthcheck.timer", "swing-backup.timer")
+        for name in ("swing-healthcheck.timer", "swing-backup.timer", "swing-dividends.timer")
     }
     result["collection_errors"] = sorted(set(errors))
     return result

@@ -56,6 +56,7 @@ The permanent regression list is the [safety scenario catalog](../backend/docs/1
   - The list check does not prove a restore works; see the drill below.
   - Release backups go to `/opt/swing-trading-assistant/backups/<release>/`. The 3 newest `/opt/swing-trading-assistant.rollback-*` dirs are kept.
   - Unused images and build cache older than 14 days are pruned after quiet releases.
+- **`swing-dividends.timer`** runs 11:00 UTC on days 25–31 and 1–7 (before the first-trading-day 08:00 PT scorecard slot; `backend/scripts/cloud_dividends.py`): benchmark dividends `refresh --through auto` then `validate` in the worker container, one JSON report per run in `/opt/swing-trading-assistant/backups/dividends/` (newest 90 kept); a failed run exits non-zero and a failed or >21-day-old newest run is the degraded `benchmark_dividends_stale` warning (digest only, no mail).
 - **Outer layer:** Lightsail snapshots and the AWS `StatusCheckFailed` alarm.
 - **Read-only diagnosis** on the host: `python3 -B backend/scripts/operations_snapshot.py` and `python3 -B backend/scripts/cloud_healthcheck.py`. Do not run `cloud_health_alert.py` for diagnosis, because it sends mail and changes state.
   - From the Mac: `python3 tools/release/capture_baseline.py --cache`.

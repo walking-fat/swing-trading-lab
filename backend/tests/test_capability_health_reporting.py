@@ -57,6 +57,7 @@ def collect(monkeypatch, reports, *, now=NOW):
     monkeypatch.setattr(health, "_run", lambda *args: "healthy")
     monkeypatch.setattr(health, "_api_ready", lambda: True)
     monkeypatch.setattr(health, "_recent_backup", lambda: True)
+    monkeypatch.setattr(health, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(health, "_container_environment", lambda name: {})
     monkeypatch.setattr(health, "_gates_match", lambda role, env: True)
     monkeypatch.setattr(health, "_latest_report", lambda name, **kwargs: {})

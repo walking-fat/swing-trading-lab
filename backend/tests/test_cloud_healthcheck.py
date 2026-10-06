@@ -90,6 +90,7 @@ def test_planner_degraded_completion_is_distinct_from_full_and_failure(monkeypat
     monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
     full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
@@ -142,6 +143,7 @@ def test_ps_073_post_publication_degradation_is_a_warning_not_a_failed_cycle(
     monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
     full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
@@ -183,6 +185,7 @@ def test_ps_074_governor_shadow_failure_is_degraded_and_heartbeat_stays_alive(mo
     monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
     full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
@@ -271,6 +274,7 @@ def _collect_worker_reports(monkeypatch, reports, *, failed_gate=False):
     monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: (
         not failed_gate or role != "worker"
@@ -516,6 +520,7 @@ def test_collect_health_separates_liveness_without_clearing_data_failure(
     monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
     monkeypatch.setattr(
@@ -572,6 +577,7 @@ def test_host_checks_do_not_skip_failed_cycles_between_healthy_samples(monkeypat
     monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
     original_check = _runtime_report_healthy
@@ -1393,6 +1399,7 @@ def _collect_with_windows(monkeypatch, *, short, long, at):
     monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
     monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
     monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
     monkeypatch.setattr(cloud_healthcheck, "_recent_reports", recent)

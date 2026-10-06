@@ -1,0 +1,14 @@
+[Unit]
+Description=Benchmark dividends refresh before the monthly scorecard (days 25-31 and 1-7)
+
+[Timer]
+# 11:00 UTC = 04:00 PDT / 03:00 PST: outside US market hours and 4-5 h before the
+# 08:00 PT scorecard slot on the first trading day (always within days 1-7).
+OnCalendar=*-*-25..31 11:00:00 UTC
+OnCalendar=*-*-01..07 11:00:00 UTC
+Persistent=true
+RandomizedDelaySec=300
+Unit=swing-dividends.service
+
+[Install]
+WantedBy=timers.target

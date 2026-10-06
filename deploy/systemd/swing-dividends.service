@@ -1,0 +1,13 @@
+[Unit]
+Description=Swing Trading Assistant benchmark dividends refresh and validate (W-01a)
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/swing-trading-assistant
+UMask=0077
+TimeoutStartSec=40min
+ExecStart=/usr/bin/python3 /opt/swing-trading-assistant/backend/scripts/cloud_dividends.py

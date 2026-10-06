@@ -10,11 +10,14 @@ cross-check failure exits non-zero, prints the report and stores nothing.
 
     # history, ex-dates <= 2026-09-25 (hard cap in the loader)
     python -m scripts.benchmark_dividends backfill --source massive --start 2021-09-29
-    # live scorecard window: 2026-08-31 .. --through (<= today), benchmarks only
-    python -m scripts.benchmark_dividends refresh --source massive --through 2026-10-31
+    # live scorecard window: 2026-08-31 .. --through (<= today), benchmarks only;
+    # ``--through auto`` = the last completed NYSE session (host timer)
+    python -m scripts.benchmark_dividends refresh --source massive --through auto
     # read-only: stored dividends + stored closes vs Yahoo adjclose
     python -m scripts.benchmark_dividends validate --source massive --start 2021-09-29
 
+``backfill`` and ``validate`` refuse an ``--end`` after the 2026-09-25 research
+cap (exit 2); only ``refresh`` reaches past it, for the live scorecard.
 ``--source`` is required (``massive`` uses ``MASSIVE_API_KEY``; ``yahoo`` needs no
 key). The database URL comes from ``--database-url`` or ``DATABASE_URL``. The
 validation always reads Yahoo (free, keyless); if Yahoo is unreachable the run
@@ -28,8 +31,9 @@ import json
 import os
 import sys
 from collections.abc import Sequence
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import Session, sessionmaker
@@ -51,12 +55,32 @@ from swing_trading_assistant.ingestion.dividends import (
     source_for,
     validate_total_return,
 )
+from swing_trading_assistant.owner_advice import is_trading_day
 from swing_trading_assistant.persistence.benchmark_dividends import (
     DividendConflictError,
     PostgresBenchmarkDividendRepository,
     store_fetch,
 )
 from swing_trading_assistant.total_return import TotalReturnError
+
+AUTO = "auto"
+NEW_YORK = ZoneInfo("America/New_York")
+SESSION_CLOSE = time(16, 0)
+
+
+def last_completed_session(now: datetime) -> date:
+    """The newest NYSE session whose regular close (16:00 New York) has passed."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    local = now.astimezone(NEW_YORK)
+    day = local.date() if local.time() >= SESSION_CLOSE else local.date() - timedelta(days=1)
+    while not is_trading_day(day):
+        day -= timedelta(days=1)
+    return day
+
+
+def _through(value: str) -> date | str:
+    return AUTO if value == AUTO else date.fromisoformat(value)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -69,11 +93,24 @@ def _parser() -> argparse.ArgumentParser:
         command.add_argument("--symbols", nargs="*", default=list(BENCHMARK_SYMBOLS),
                              choices=BENCHMARK_SYMBOLS)
         if name == "refresh":
-            command.add_argument("--through", type=date.fromisoformat, required=True)
+            command.add_argument("--through", type=_through, required=True,
+                                 help="ISO date, or 'auto' for the last completed session")
         else:
             command.add_argument("--start", type=date.fromisoformat, required=True)
             command.add_argument("--end", type=date.fromisoformat, default=DIVIDEND_HISTORY_CAP)
     return parser
+
+
+def _parse(argv: Sequence[str] | None, now: datetime) -> argparse.Namespace:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.command == "refresh":
+        if args.through == AUTO:
+            args.through = last_completed_session(now)
+    elif args.end > DIVIDEND_HISTORY_CAP:
+        parser.error(f"{args.command} --end {args.end} is after the research cap "
+                     f"{DIVIDEND_HISTORY_CAP}; only refresh (live scorecard) reaches past it")
+    return args
 
 
 def _window(args: argparse.Namespace) -> tuple[date, date, FetchPurpose]:
@@ -82,8 +119,9 @@ def _window(args: argparse.Namespace) -> tuple[date, date, FetchPurpose]:
     return args.start, args.end, FetchPurpose.BACKFILL
 
 
-def run(argv: Sequence[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+def run(argv: Sequence[str] | None = None, *, now: datetime | None = None) -> int:
+    at = (now or datetime.now(UTC)).astimezone(UTC)
+    args = _parse(argv, at)
     if not args.database_url:
         print("DATABASE_URL (or --database-url) is required", file=sys.stderr)
         return 2
@@ -109,7 +147,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         source = (source_for(args.source, massive_client=massive_client)
                   if args.command != "validate" else None)
         yahoo = YahooChartClient()
-        today = datetime.now(UTC).date()
+        today = at.date()
         for symbol in args.symbols:
             closes = repository.stored_closes(symbol, start, end)
             if len(closes) < 2:

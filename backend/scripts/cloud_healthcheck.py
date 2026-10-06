@@ -83,6 +83,11 @@ HEALTHY_WORKER_STATUS_REASONS = {
 }
 
 BACKUP_DIRECTORY = Path("/opt/swing-trading-assistant/backups")
+# swing-dividends.timer (W-01a) writes one report per run here (cloud_dividends.py).
+DIVIDEND_REPORT_DIRECTORY = BACKUP_DIRECTORY / "dividends"
+DIVIDEND_REPORT_PATTERN = re.compile(r"^dividends-\d{8}T\d{6}Z\.json$")
+# The timer runs on days 25-31 and 1-7, so passing runs are at most 18 days apart.
+DIVIDEND_REPORT_MAX_AGE = timedelta(days=21)
 
 # Planner reason codes on a COMPLETE task whose Champion output is durable but a
 # post-publication part is degraded (wire contract with plan_only_state). Each
@@ -723,6 +728,28 @@ def _recent_backup(*, maximum_age_seconds: float = 26 * 60 * 60) -> bool:
 
 
 
+def _benchmark_dividends_fresh(
+    *, directory: Path | None = None, now: float | None = None,
+    maximum_age: timedelta = DIVIDEND_REPORT_MAX_AGE,
+) -> bool:
+    """The newest dividend run passed and is recent; missing or unreadable is stale."""
+    directory = directory or DIVIDEND_REPORT_DIRECTORY
+    try:
+        reports = sorted(
+            path for path in directory.iterdir()
+            if path.is_file() and DIVIDEND_REPORT_PATTERN.fullmatch(path.name)
+        )
+        if not reports:
+            return False
+        newest = reports[-1]
+        if newest.stat().st_mtime < (now or time.time()) - maximum_age.total_seconds():
+            return False
+        body = json.loads(newest.read_text())
+    except (OSError, ValueError):
+        return False
+    return isinstance(body, dict) and body.get("passed") is True
+
+
 # Persist only known execution vocabulary; never arbitrary exception/provider text.
 FAILURE_SUMMARY_REASONS = frozenset({
     "CLOSED_SESSION_FACTS_INVALID", "CLOSED_SESSION_LOCAL_STATE_CHANGED",
@@ -1281,6 +1308,9 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
                                     detail="/health/ready failing"))
     if checks.get("backup_fresh") is False:
         conditions.append(condition("backup_stale", SEVERITY_DEGRADED, detail="backup > 26h"))
+    if checks.get("benchmark_dividends_fresh") is False:
+        conditions.append(condition("benchmark_dividends_stale", SEVERITY_DEGRADED,
+                                    detail="last dividend refresh failed or > 21d"))
     for role in EXPECTED_GATES:
         if checks.get(f"{role}_gates") is False:
             conditions.append(condition(f"gates:{role}", SEVERITY_DEGRADED))
@@ -1447,6 +1477,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     checks["postgres_healthy"] = postgres_health == "healthy"
     checks["api_ready"] = _api_ready()
     checks["backup_fresh"] = _recent_backup()
+    checks["benchmark_dividends_fresh"] = _benchmark_dividends_fresh()
 
     for role in ("advisor", "governor", "notifier", "planner", "worker"):
         environment = _container_environment(CONTAINERS[role])
