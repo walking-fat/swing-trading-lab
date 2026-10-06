@@ -45,6 +45,7 @@ from swing_trading_assistant.execution.paper_exit import (
     PriorProtection,
     initial_protection_recovery_transition,
     refused_replace_key_suffix,
+    refused_replaces_counted,
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaExitSnapshot
@@ -412,7 +413,12 @@ class PaperExitApplicationWorkflow:
             and result.broker_calls
             and len(transition.commands) == 1
             and transition.commands[0].kind is PaperExitCommandKind.RAISE_RUNNER_STOP
-            and len(transition.exit.refused_stop_replaces) >= MAX_REFUSED_STOP_REPLACES
+            and refused_replaces_counted(
+                transition.exit,
+                plan.exit_lifecycle.exit_policy,
+                transition.commands[0].stop_price,
+            )
+            >= MAX_REFUSED_STOP_REPLACES
         ):
             # The bound is spent: this raise used cancel-then-submit. Say so.
             return replace(
@@ -491,7 +497,13 @@ class PaperExitApplicationWorkflow:
             validate_current_command_capacity=True,
         )
         actions: tuple[ExitBrokerAction, ...] = ()
-        refusals = len(transition.exit.refused_stop_replaces)
+        # Legacy: every refusal of this exit counts (PS-088). v2: only this raise
+        # episode's refusals count, so a new higher target gets a fresh bound.
+        refusals = refused_replaces_counted(
+            transition.exit,
+            plan.exit_lifecycle.exit_policy,
+            transition.commands[0].stop_price if transition.commands else None,
+        )
         replace_stop = self._stop_replace_enabled and refusals < MAX_REFUSED_STOP_REPLACES
         if (
             not codes
@@ -1165,9 +1177,16 @@ class PaperExitApplicationWorkflow:
             and identity.stop_price == exit.previous_confirmed_stop
         ):
             return PaperExitApplicationResult(exit, ExitApplicationStatus.APPLIED, (), 0)
-        count = len(exit.refused_stop_replaces) + 1
+        v2 = plan.exit_lifecycle.exit_policy == TRAILING_V2_POLICY
+        count = (
+            refused_replaces_counted(
+                exit, plan.exit_lifecycle.exit_policy, exit.pending_runner_stop
+            )
+            + 1
+        )
         if (
             count > MAX_REFUSED_STOP_REPLACES
+            or (v2 and exit.pending_runner_stop is None)
             or exit.last_observed_at is None
             or snapshot.observed_at <= exit.last_observed_at
         ):
@@ -1178,6 +1197,12 @@ class PaperExitApplicationWorkflow:
             pending_runner_stop=None,
             pending_command_id=None,
             refused_stop_replaces=(*exit.refused_stop_replaces, dispatch.action.action_id),
+            # v2: remember the refused level, so the bound applies per raise episode.
+            refused_stop_targets=(
+                (*exit.refused_stop_targets, exit.pending_runner_stop)
+                if v2 and exit.pending_runner_stop is not None
+                else exit.refused_stop_targets
+            ),
             last_broker_position_quantity=snapshot.position_quantity,
             last_observed_at=snapshot.observed_at,
         )

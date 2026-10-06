@@ -21,6 +21,7 @@ from swing_trading_assistant.strategy.champion_v1.pricing import (
 )
 from swing_trading_assistant.strategy.exit_policy import (
     EXECUTABLE_EXIT_POLICIES,
+    TRAILING_V2_MAX_SESSIONS,
     TRAILING_V2_POLICY,
     chandelier_stop,
     plan_exit_contract,
@@ -33,7 +34,12 @@ _LAST_TRADE_MAX_AGE = timedelta(seconds=5)
 # A runner-stop raise whose atomic replace the broker refused is retried on a
 # later cycle with a fresh command identity (":rr<n>"). After this many
 # refusals for one exit, later raises use cancel-then-submit (PS-088).
+# trailing-dead-money-v2 counts the bound per raise episode instead (one target
+# level; see refused_replaces_counted) and never falls back to cancel-then-submit.
 MAX_REFUSED_STOP_REPLACES = 2
+# v2 only: an absolute cap on one exit's refusal history (two per held session),
+# so the per-episode bound can never grow the durable snapshot without limit.
+MAX_V2_REFUSED_STOP_REPLACES_TOTAL = MAX_REFUSED_STOP_REPLACES * TRAILING_V2_MAX_SESSIONS
 
 
 class EntryIntentStatus(StrEnum):
@@ -270,6 +276,35 @@ class PaperExit:
     hold_evaluation: HoldEvaluation | None = None
     # Command IDs of runner raises whose broker replace was refused (PS-088).
     refused_stop_replaces: tuple[str, ...] = ()
+    # trailing-dead-money-v2 only: the target stop of each refused raise, parallel
+    # to refused_stop_replaces (empty for every other policy).
+    refused_stop_targets: tuple[Decimal, ...] = ()
+
+
+def refused_replaces_counted(
+    exit: PaperExit, exit_policy: str, stop_price: Decimal | None
+) -> int:
+    """Refusals that count against MAX_REFUSED_STOP_REPLACES for a raise to stop_price.
+
+    Legacy policies count every refusal of the exit (PS-088, unchanged). A v2
+    raise counts only refusals in its raise episode: those whose target was this
+    stop or higher. The v2 target only rises, so a raise to a new higher level
+    starts a fresh bound, while a retry at the same level stays bounded. The
+    command identity (":rr<n>") still uses the whole history, so no identity is
+    ever reused. Anything inconsistent counts as spent (fail closed: the prior
+    stop keeps protecting).
+    """
+    history = exit.refused_stop_replaces
+    if not history or exit_policy != TRAILING_V2_POLICY:
+        return len(history)
+    targets = exit.refused_stop_targets
+    if (
+        stop_price is None
+        or len(targets) != len(history)
+        or len(history) >= MAX_V2_REFUSED_STOP_REPLACES_TOTAL
+    ):
+        return max(len(history), MAX_REFUSED_STOP_REPLACES)
+    return sum(1 for target in targets if target >= stop_price)
 
 
 def refused_replace_key_suffix(exit: PaperExit, kind: PaperExitCommandKind) -> str:

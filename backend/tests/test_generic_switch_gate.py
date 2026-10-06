@@ -113,6 +113,7 @@ def test_old_journal_anchor_with_fresh_protection_is_valid(proof):
         "exit_pending",
         "command",
         "unknown_policy",
+        "trailing_v2_not_champion_activatable",
         "not_active",
         "discrepancy",
     ],
@@ -147,6 +148,9 @@ def test_fail_closed_protection(proof, case):
         exit.pending_command_id = "queued"
     if case == "unknown_policy":
         plan.exit_lifecycle.exit_policy = "not-a-policy"
+    if case == "trailing_v2_not_champion_activatable":
+        # Executable (Shadow) but not CHAMPION_ACTIVATABLE_EXIT_POLICIES (W-04 follow-up).
+        plan.exit_lifecycle.exit_policy = "trailing-dead-money-v2"
     if case == "not_active":
         session.execute.side_effect = lambda q, *args: (
             _cp(cp) if "SELECT c.*" in str(q) else _row({"id": "p", "state": "CLOSED"})
