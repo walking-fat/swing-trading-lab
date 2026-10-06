@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Iterable
 from dataclasses import replace
 from datetime import UTC, date, datetime, time, timedelta
+from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -30,14 +31,35 @@ from test_shadow_generation_lifecycle import (
     generation_program,
 )
 from test_shadow_generation_lifecycle import DAYS as LIFECYCLE_DAYS
+from test_shadow_generation_reads import (
+    DATES,
+    PROGRAMS,
+    _complete_programs,
+    _evidence,
+    _Family,
+    _market,
+    _never,
+    _trade,
+)
 
-from swing_trading_assistant.strategy.shadow_challenger import FrozenShadowProgram, ShadowCohort
+from swing_trading_assistant.strategy import core_satellite
+from swing_trading_assistant.strategy import evidence_stats as es
+from swing_trading_assistant.strategy.paper_autopilot import V3_UNRESOLVED_OUTCOMES
+from swing_trading_assistant.strategy.shadow_challenger import (
+    GENERATION_INITIAL_EQUITY,
+    FrozenShadowProgram,
+    ShadowCohort,
+)
 from swing_trading_assistant.strategy.shadow_generation import (
     CALENDAR_DRIFT,
+    DESCRIPTIVE,
+    READ_EVIDENCE_DELAY,
+    TERMINAL,
     GenerationCalendar,
     GenerationSession,
     actual_sessions_after,
     admission_open,
+    canonical_hash,
     planning_calendar_reasons,
     read_due_at,
 )
@@ -57,8 +79,24 @@ from swing_trading_assistant.strategy.shadow_generation_closures import (
     ClosureEvidence,
     ClosureRefused,
     GenerationClosure,
+    effective_grid,
     terminal_cutoff,
     validate_closure_evidence,
+)
+from swing_trading_assistant.strategy.shadow_generation_evidence import (
+    FILL_OFF_CALENDAR,
+    PLANNING_SESSION_MISSING,
+    VALUATION_UNAVAILABLE,
+    GenerationReadReport,
+    MarketSeries,
+    ProgramEvidence,
+    build_generation_read,
+    cash_factors_from_rates,
+    plan_fills,
+    program_read,
+    session_of,
+    total_return_levels,
+    uncredited_distributions,
 )
 from swing_trading_assistant.strategy.shadow_runtime import (
     ShadowClosePlanner,
@@ -484,8 +522,6 @@ def test_postgres_hold_and_close_clocks_count_actual_sessions_only() -> None:
     """market_sessions is upsert-only, so a stale row stays for a closed date; a
     confirmed closure recorded by the cutoff consumes no hold session and is no
     expected close; before it is recorded the clocks are W-05's (point in time)."""
-    from decimal import Decimal
-
     from sqlalchemy import create_engine, text
     from sqlalchemy.orm import sessionmaker
     from test_shadow_conditional_postgres import _bar, _insert
@@ -609,6 +645,414 @@ def test_postgres_hold_and_close_clocks_count_actual_sessions_only() -> None:
                     session, plan_id=plan_id, market_session=current.session_date,
                     evidence_cutoff_at=before,
                 )
+        finally:
+            transaction.rollback()
+    engine.dispose()
+
+
+# --- the actual-session evidence grid (step 3) -------------------------------
+#
+# The read fixtures reuse W-05's synthetic full-horizon evidence
+# (test_shadow_generation_reads): 300 closed trades per program on the
+# consecutive-day CALENDAR, entries at frozen index 4 + 3n, exits at 6 + 3n, so
+# an index = 2 (mod 3) up to 903 is a session a position is held over (no fill).
+
+
+def closure(index: int, *, recorded_at: datetime | None = None,
+            calendar: GenerationCalendar = CALENDAR) -> GenerationClosure:
+    """A confirmed closure of frozen ``index`` recorded before its session opens."""
+    moment = recorded_at or calendar.session(index).open_at - timedelta(hours=6)
+    return GenerationClosure(
+        session_date=calendar.session(index).session_date,
+        original_index=index,
+        calendar_response_hash="c" * 64,
+        notice_hash="d" * 64,
+        fetched_at=moment - timedelta(hours=1),
+        calendar_source="alpaca:/v2/calendar",
+        notice_source="https://www.nyse.com/markets/hours-calendars#closure",
+        recorded_at=moment,
+    )
+
+
+def _without(market: MarketSeries, days: Iterable[date]) -> MarketSeries:
+    """No QQQ level and no cash factor on dates the exchange did not trade."""
+    gone = set(days)
+    return replace(
+        market,
+        qqq_levels={day: value for day, value in market.qqq_levels.items() if day not in gone},
+        cash_factors={day: value for day, value in market.cash_factors.items()
+                      if day not in gone},
+    )
+
+
+def _closed_programs(indexes: Iterable[int], **overrides: ProgramEvidence) -> (
+    dict[str, ProgramEvidence]
+):
+    """W-05's complete family with no planning run and no mark on closed dates."""
+    days = {CALENDAR.session(index).session_date for index in indexes}
+    programs = _complete_programs(**overrides)
+    return {
+        label: replace(
+            evidence_item,
+            planned_sessions=evidence_item.planned_sessions - days,
+            marks={key: value for key, value in evidence_item.marks.items()
+                   if key[1] not in days},
+        )
+        for label, evidence_item in programs.items()
+    }
+
+
+def _read(kind: str, index: int, programs: dict[str, ProgramEvidence], *,
+          closures: tuple[GenerationClosure, ...] = (), market: MarketSeries | None = None,
+          family: object = None) -> GenerationReadReport:
+    closed = [item.session_date for item in closures]
+    return build_generation_read(
+        kind=kind, session_index=index, calendar=CALENDAR, programs=programs,
+        market=market or _without(_market(), closed),
+        family_assessor=family or (_Family() if kind == TERMINAL else _never),
+        closures=closures,
+    )
+
+
+def _grid(*indexes: int, upto: int = 1070) -> tuple[date, ...]:
+    days = {CALENDAR.session(index).session_date for index in indexes}
+    return tuple(day for day in CALENDAR.prefix(upto) if day not in days)
+
+
+@pytest.mark.parametrize("index", [1, 500, 950])
+def test_one_closure_is_exempt_and_the_grid_is_shared_by_every_program_and_qqq(
+    index: int,
+) -> None:
+    family = _Family()
+    closures = (closure(index),)
+    read = _read(TERMINAL, 1070, _closed_programs((index,)), closures=closures, family=family)
+    grid = _grid(index)
+    assert read.status == "ELIGIBLE" and read.winner == "V1"
+    # One family call over the actual-session grid (21/63 ACTUAL-session blocks).
+    assert family.calls[0][0] == grid and len(grid) == 1069
+    assert set(family.calls[0][1]) == set(grid)
+    report = read.report
+    assert report["original_calendar_hash"] == CALENDAR.calendar_hash
+    assert report["calendar_hash"] == canonical_hash(list(CALENDAR.prefix(1070)))
+    assert report["effective_calendar_hash"] == canonical_hash(list(grid))
+    assert report["original_sessions"] == 1070
+    assert report["actual_sessions"] == 1069 and report["actual_returns"] == 1068
+    assert report["closures"] == [closures[0].as_json()]
+    assert report["valuation_session"] == grid[-1]
+    for label in ("B0", "V1", "V2", "V3"):
+        assert report["programs"][label]["data_complete"] is True
+        program = program_read(
+            _closed_programs((index,))[label], label=label, calendar=CALENDAR,
+            session_index=1070, market=_without(_market(), _grid_days(index)), terminal=True,
+            grid=effective_grid(CALENDAR, 1070, closures, cutoff=read_due_at(CALENDAR, 1070)),
+        )
+        assert program.inputs is not None and program.inputs.calendar == grid
+        # Every curve starts on the first retained session (W-06 initialisation).
+        assert next(iter(program.curve)) == grid[0]
+
+
+def _grid_days(*indexes: int) -> list[date]:
+    return [CALENDAR.session(index).session_date for index in indexes]
+
+
+def test_closure_on_the_first_session_initialises_every_curve_on_session_2() -> None:
+    read = _read(TERMINAL, 1070, _closed_programs((1,)), closures=(closure(1),))
+    assert read.status == "ELIGIBLE"
+    qqq = core_satellite.qqq_comparator_curve(
+        _grid(1), _market().qqq_levels, GENERATION_INITIAL_EQUITY
+    )
+    assert next(iter(qqq.curve)) == CALENDAR.session(2).session_date
+    assert read.report["qqq_comparator"]["curve_hash"] == canonical_hash(
+        sorted(qqq.curve.items())
+    )
+
+
+def test_unconfirmed_missing_day_is_not_exempted_planning_bars_or_qqq() -> None:
+    """Missing bars, a missing QQQ level or a missing planning run without a
+    confirmed closure record are unknown status: INCOMPLETE, never exempted."""
+    day = CALENDAR.session(500).session_date
+    read = _read(TERMINAL, 1070, _closed_programs((500,)), family=_never,
+                 market=_without(_market(), [day]))
+    assert read.status == "INCOMPLETE" and read.winner is None
+    reasons = read.report["programs"]["V1"]["reasons"]
+    assert PLANNING_SESSION_MISSING in reasons and VALUATION_UNAVAILABLE in reasons
+    assert read.report["closures"] == [] and read.report["actual_sessions"] == 1070
+    # A single-symbol halt (one program's mark missing on an open day) is not a
+    # closure either, even with another date confirmed closed.
+    halted = _closed_programs((500,))
+    v2 = halted["V2"]
+    instrument = next(iter(v2.marks))[0]
+    halted["V2"] = replace(v2, marks={
+        key: value for key, value in v2.marks.items()
+        if key != (instrument, CALENDAR.session(599).session_date)
+    })
+    read = _read(TERMINAL, 1070, halted, closures=(closure(500),), family=_never)
+    assert read.status == "INCOMPLETE"
+    assert VALUATION_UNAVAILABLE in read.report["programs"]["V2"]["reasons"]
+
+
+def test_closure_on_the_terminal_session_values_at_the_last_actual_session() -> None:
+    family = _Family()
+    read = _read(TERMINAL, 1070, _closed_programs((1070,)), closures=(closure(1070),),
+                 family=family)
+    last = CALENDAR.session(1069).session_date
+    assert read.status == "ELIGIBLE"
+    assert family.calls[0][0][-1] == last
+    assert read.report["valuation_session"] == last
+    assert read.report["session_index"] == 1070  # the read keeps its ORIGINAL index
+    terminal = read.report["programs"]["V1"]["terminal_wealth"]
+    assert terminal is not None
+    # No invented terminal-date mark or return: nothing is valued on 1,070.
+    assert all(CALENDAR.session(1070).session_date not in day_set
+               for day_set in (set(family.calls[0][0]), set(family.calls[0][1])))
+    # The cutoff is unchanged: the frozen 1,070 close + 12 h.
+    assert read_due_at(CALENDAR, 1070) == CALENDAR.session(1070).close_at + READ_EVIDENCE_DELAY
+
+
+def test_original_index_1008_closed_needs_no_planning_run_and_admits_nothing_later() -> None:
+    read = _read(TERMINAL, 1070, _closed_programs((1008,)), closures=(closure(1008),))
+    assert read.status == "ELIGIBLE"
+    assert all(read.report["programs"][label]["data_complete"]
+               for label in ("B0", "V1", "V2", "V3"))
+    assert not admission_open(CALENDAR, CALENDAR.session(1009).session_date,
+                              {CALENDAR.session(1008).session_date})
+
+
+def test_closure_in_the_last_62_indexes_never_extends_the_tail() -> None:
+    """A plan admitted on 1,008 and still open at 1,070 stays unresolved: a
+    closure at 1,040 consumes no hold day, but the fixed tail is not extended,
+    no fill is forced and the whole family is terminal INCOMPLETE."""
+    programs = _closed_programs((1040,), V2=_evidence("V2", open_last=True))
+    read = _read(TERMINAL, 1070, programs, closures=(closure(1040),), family=_never)
+    assert read.status == "INCOMPLETE" and read.winner is None
+    assert read.decision is not None
+    assert V3_UNRESOLVED_OUTCOMES in read.decision.reasons["V2"]
+    assert read.report["session_index"] == 1070
+    assert read.report["valuation_session"] == CALENDAR.session(1070).session_date
+    assert read.report["actual_sessions"] == 1069
+
+
+FIVE = (101, 302, 500, 701, 950)
+
+
+def test_five_closures_complete_a_sixth_makes_the_terminal_read_incomplete() -> None:
+    closures = tuple(closure(index) for index in FIVE)
+    read = _read(TERMINAL, 1070, _closed_programs(FIVE), closures=closures)
+    assert read.status == "ELIGIBLE" and read.report["actual_sessions"] == 1065
+    assert len(read.report["closures"]) == 5
+    # A sixth confirmed record (the store refuses it; checked here regardless).
+    six = (*closures, closure(980))
+    read = _read(TERMINAL, 1070, _closed_programs((*FIVE, 980)), closures=six, family=_never)
+    assert read.status == "INCOMPLETE" and read.winner is None
+    assert read.report["closure_limit_exceeded"] is True
+    for label in ("B0", "V1", "V2", "V3"):
+        assert CLOSURE_LIMIT_EXCEEDED in read.report["programs"][label]["reasons"]
+    # The usual case: the sixth was refused, so its date is unexempted (no
+    # planning run, no bars, no QQQ level) and the read is INCOMPLETE.
+    read = _read(TERMINAL, 1070, _closed_programs((*FIVE, 980)), closures=closures,
+                 market=_without(_market(), _grid_days(*FIVE, 980)), family=_never)
+    assert read.status == "INCOMPLETE" and read.winner is None
+
+
+def test_closure_evidence_after_a_read_cutoff_is_not_used_by_that_read() -> None:
+    cutoff_126 = read_due_at(CALENDAR, 126)
+    late = closure(101, recorded_at=cutoff_126 + timedelta(seconds=1))
+    on_time = closure(101, recorded_at=cutoff_126)
+    programs = _closed_programs((101,))
+    market = _without(_market(), _grid_days(101))
+    stale = _read(DESCRIPTIVE, 126, programs, closures=(late,), market=market)
+    assert stale.report["closures"] == []
+    assert PLANNING_SESSION_MISSING in stale.report["programs"]["V1"]["reasons"]
+    # Exactly at the cutoff it is known; a later read uses the late record.
+    exact = _read(DESCRIPTIVE, 126, programs, closures=(on_time,), market=market)
+    assert exact.report["programs"]["V1"]["data_complete"] is True
+    later = _read(DESCRIPTIVE, 252, programs, closures=(late,), market=market)
+    assert later.report["programs"]["V1"]["data_complete"] is True
+    assert later.report["closures"] == [late.as_json()]
+    # Evidence fetched after the cutoff (even if recorded "before") is unknown.
+    fetched_late = replace(on_time, fetched_at=cutoff_126 + timedelta(minutes=1))
+    assert not fetched_late.available_at(cutoff_126)
+    # A closure after the read session does not change that read's grid.
+    future = _read(DESCRIPTIVE, 126, _complete_programs(), closures=(closure(200),))
+    assert future.report["closures"] == [] and future.report["actual_sessions"] == 126
+
+
+def test_a_fill_inside_a_closed_session_is_off_calendar() -> None:
+    program = PROGRAMS["V1"]
+    plan = _trade(program, uuid.uuid4(), 1, entry_index=500, exit_index=502,
+                  exit_price=Decimal("101"))
+    closed = frozenset(_grid_days(500))
+    fills, reasons = plan_fills(plan, CALENDAR, closed)
+    assert FILL_OFF_CALENDAR in reasons and fills == ()
+    # After a closed session's frozen close it belongs to the last actual session.
+    after = CALENDAR.session(500).close_at + timedelta(hours=1)
+    assert session_of(CALENDAR, after, closed) == CALENDAR.session(499).session_date
+    assert session_of(CALENDAR, after) == CALENDAR.session(500).session_date
+
+
+# --- income across a closure: distributions and DTB3 accrual ------------------
+
+
+def test_distribution_on_a_closed_ex_date_is_credited_at_the_next_actual_close() -> None:
+    days = CALENDAR.prefix(3)
+    grid = (days[0], days[2])  # day 1 closed
+    closes = {days[0]: Decimal("100"), days[2]: Decimal("99")}
+    levels = total_return_levels(grid, closes, {days[1]: Decimal("1")})
+    assert levels[days[2]] == Decimal("100") * (Decimal("99") + 1) / Decimal("100")
+    assert days[1] not in levels  # no phantom level on the closed date
+    # Nothing falls outside the grid here; on a closed read session it would be
+    # reported (not dropped).
+    assert uncredited_distributions(days, grid, {days[1]: Decimal("1")}) == ()
+    terminal_closed = (days[0], days[1])
+    assert uncredited_distributions(days, terminal_closed, {days[2]: Decimal("1")}) == (
+        (days[2], Decimal("1")),
+    )
+
+
+def test_dtb3_factor_spans_the_whole_calendar_day_gap() -> None:
+    rate = Decimal("4.5")
+    friday = next(day for day in WEEKDAY.dates[10:] if day.weekday() == 4)
+    index = WEEKDAY.index_of(friday)
+    assert index is not None
+    monday = WEEKDAY.session(index + 1).session_date
+    tuesday = WEEKDAY.session(index + 2).session_date
+    grid = (friday, tuesday)  # Monday confirmed closed
+    factors = cash_factors_from_rates(grid, {friday - timedelta(days=1): rate})
+    assert factors[tuesday] == 1 + rate / 100 * Decimal(4) / 365
+    assert (tuesday - friday).days == 4 and monday not in factors
+    # Over a whole read, the grid accrues every calendar day of the window.
+    closed = {WEEKDAY.session(item).session_date for item in (101, 302, 500)}
+    window = WEEKDAY.prefix(600)
+    effective = tuple(day for day in window if day not in closed)
+    accrued = sum(
+        (later - earlier).days for earlier, later in zip(effective, effective[1:], strict=False)
+    )
+    assert accrued == (window[-1] - window[0]).days
+    full = cash_factors_from_rates(effective, {window[0] - timedelta(days=5): rate})
+    for earlier, later in zip(effective, effective[1:], strict=False):
+        assert full[later] == 1 + rate / 100 * Decimal((later - earlier).days) / 365
+
+
+def test_family_statistic_counts_actual_sessions_with_the_unchanged_n03_gates() -> None:
+    """The real family assessor (252/21/63, seed, resamples, Holm unchanged)
+    sees 1,067 returns between adjacent retained sessions, not 1,069."""
+    closures = (closure(500), closure(950))
+    read = _read(TERMINAL, 1070, _closed_programs((500, 950)), closures=closures,
+                 family=es.assess_family)
+    assert read.decision is not None and read.decision.family is not None
+    assert read.decision.family.observations == 1067
+    assert read.report["actual_returns"] == 1067
+    primary = read.decision.family.primary
+    assert primary is not None and primary.block_length == 21
+    assert read.decision.family.sensitivity is not None
+    assert read.decision.family.sensitivity.block_length == 63
+
+
+def test_without_closures_the_read_is_exactly_w05s() -> None:
+    family = _Family()
+    read = _read(TERMINAL, 1070, _complete_programs(), family=family)
+    assert family.calls[0][0] == DATES
+    assert read.report["effective_calendar_hash"] == read.report["calendar_hash"]
+    assert read.report["closures"] == [] and read.report["closure_limit_exceeded"] is False
+    assert read.report["schema_version"] == "shadow-generation-read-v2"
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires the migrated PostgreSQL integration service",
+)
+def test_postgres_reads_use_closures_known_at_each_fixed_cutoff() -> None:
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from test_shadow_generation_manifest import _far_calendar, registration
+
+    from swing_trading_assistant.strategy.champion_v1.identity import STRATEGY_ID
+    from swing_trading_assistant.strategy.shadow_generation_manifest import B0_PARAMETERS
+    from swing_trading_assistant.strategy.shadow_generation_reads import (
+        PostgresShadowGenerationReadRunner,
+    )
+    from swing_trading_assistant.strategy.shadow_repository import (
+        PostgresShadowChallengerRepository,
+    )
+
+    calendar = _far_calendar()
+    now = calendar.sessions[0].open_at - timedelta(hours=10)
+
+    class _Market:
+        def __init__(self) -> None:
+            self.seen: list[tuple[int, frozenset[date]]] = []
+
+        def series(self, session: object, *, dates: tuple[date, ...], cutoff: datetime,
+                   closed: frozenset[date] = frozenset()) -> MarketSeries:
+            self.seen.append((len(dates), closed))
+            return _market(dates=tuple(day for day in dates if day not in closed))
+
+    market = _Market()
+    engine = create_engine(os.environ["DATABASE_URL"])
+    with engine.connect() as connection, connection.begin() as transaction:
+        try:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            version_id = uuid.uuid4()
+            connection.execute(text(
+                "INSERT INTO strategy_versions (id, strategy_id, version, parameter_hash, "
+                "code_hash, status, activated_at) VALUES (:id, :sid, :version, :hash, :code, "
+                "'ACTIVE', :at)"
+            ), {"id": version_id, "sid": STRATEGY_ID, "version": f"w05b-{version_id.hex[:12]}",
+                "hash": B0_PARAMETERS.parameter_hash, "code": "a" * 64, "at": now})
+            connection.execute(text(
+                "INSERT INTO paper_strategy_activation_events (id, strategy_version_id, "
+                "prior_strategy_version_id, trial_id, action, reason_codes, idempotency_key, "
+                "paper_authority, live_authority, occurred_at) VALUES (:id, :version_id, NULL, "
+                "NULL, 'BASELINE', '[\"W05B_TEST\"]'::jsonb, :key, true, false, :at)"
+            ), {"id": uuid.uuid4(), "version_id": version_id, "key": f"w05b:{version_id}",
+                "at": now - timedelta(minutes=1)})
+            for item in calendar.sessions[:5]:
+                connection.execute(text(
+                    "INSERT INTO market_sessions (session_date, open_at, close_at, source, "
+                    "calendar_version, ingested_at) VALUES (:day, :open, :close, 'alpaca', "
+                    "'alpaca-v2', :at) ON CONFLICT (session_date) DO NOTHING"
+                ), {"day": item.session_date, "open": item.open_at, "close": item.close_at,
+                    "at": now})
+            repository = PostgresShadowChallengerRepository(factory)
+            manifest = repository.register_generation(registration(calendar), now=now)
+            early = evidence(calendar, 50, provider=calendar.dates, window=3)
+            first = repository.record_exchange_closure(
+                manifest.generation_id, early, now=early.fetched_at + timedelta(hours=1)
+            )
+            # Recorded after read 126's cutoff: read 126 does not use it, 252 does.
+            late = evidence(calendar, 100, provider=calendar.dates, window=3)
+            cutoff_126 = read_due_at(calendar, 126)
+            second = repository.record_exchange_closure(
+                manifest.generation_id, late, now=cutoff_126 + timedelta(hours=1)
+            )
+            assert repository.generation_closed_sessions(
+                manifest.generation_id, as_of=cutoff_126
+            ) == {first.session_date}
+            runner = PostgresShadowGenerationReadRunner(factory, market=market)
+            assert runner.run(now=read_due_at(calendar, 252)) == 2
+            reports = dict(connection.execute(text(
+                "SELECT session_index, report FROM paper_shadow_generation_reads "
+                "WHERE generation_id=:id ORDER BY session_index"),
+                {"id": manifest.generation_id}).all())
+            assert [item["session_date"] for item in reports[126]["closures"]] == [
+                first.session_date.isoformat()
+            ]
+            assert reports[126]["actual_sessions"] == 125
+            assert [item["session_date"] for item in reports[252]["closures"]] == [
+                first.session_date.isoformat(), second.session_date.isoformat()
+            ]
+            assert reports[252]["actual_sessions"] == 250
+            assert reports[252]["original_calendar_hash"] == calendar.calendar_hash
+            # The market source sees the ORIGINAL window plus the exempt dates.
+            assert market.seen == [
+                (126, frozenset({first.session_date})),
+                (252, frozenset({first.session_date, second.session_date})),
+            ]
+            cutoffs = [row[0] for row in connection.execute(text(
+                "SELECT evidence_cutoff FROM paper_shadow_generation_reads "
+                "WHERE generation_id=:id ORDER BY session_index"),
+                {"id": manifest.generation_id}).all()]
+            assert cutoffs == [read_due_at(calendar, 126), read_due_at(calendar, 252)]
         finally:
             transaction.rollback()
     engine.dispose()
