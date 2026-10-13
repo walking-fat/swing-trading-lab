@@ -15,6 +15,7 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperError,
     AlpacaPaperOrder,
+    AlpacaPaperOrderNotFound,
     AlpacaPaperPosition,
     AlpacaPositionSide,
     PaperOrderRequest,
@@ -115,6 +116,51 @@ class JournaledDispatch:
             self.intent_persisted and self.outbox_persisted and self.attempt_persisted
         ):
             raise ValueError("A lookup-only dispatch must be fully durable.")
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedProtectiveStop:
+    """PS-102: a refused entry-side stop whose intent never left SUBMITTING."""
+
+    order_intent_id: str
+    attempt_id: str
+    client_order_id: str
+
+
+class RejectedProtectiveStopOutcome(StrEnum):
+    RESOLVED = "RESOLVED"
+    ORDER_FOUND = "ORDER_FOUND"
+    LOOKUP_UNRESOLVED = "LOOKUP_UNRESOLVED"
+    NOT_ELIGIBLE = "NOT_ELIGIBLE"
+
+
+@dataclass(frozen=True, slots=True)
+class RejectedProtectiveStopResolution:
+    broker_calls: int = 0
+    resolved: tuple[str, ...] = ()
+    left_unresolved: tuple[str, ...] = ()
+
+
+class RejectedProtectiveStopJournal(Protocol):
+    def list_unresolved_rejected_protective_stops(
+        self, *, limit: int
+    ) -> tuple[RejectedProtectiveStop, ...]: ...
+
+    def resolve_rejected_protective_stop(
+        self, *, stop: RejectedProtectiveStop, looked_up_at: datetime, recorded_at: datetime
+    ) -> bool: ...
+
+    def record_rejected_protective_stop_unresolved(
+        self,
+        *,
+        stop: RejectedProtectiveStop,
+        outcome: RejectedProtectiveStopOutcome,
+        recorded_at: datetime,
+    ) -> None: ...
+
+
+class ClientOrderLookupBroker(Protocol):
+    def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -1636,3 +1682,73 @@ def _recovery_command_matches(
         and command.protective_stop_price == plan.initial_stop
         and command.lookup_client_order_id is None
     )
+
+
+# PS-102: at most this many legacy refused stops are looked up per cycle (one
+# read-only GET by client order ID each).
+REJECTED_PROTECTIVE_STOP_LOOKUP_LIMIT = 5
+
+
+class RejectedProtectiveStopResolver:
+    """PS-102: close a refused entry-side stop only on a broker absence proof.
+
+    Each candidate gets one read-only ``GET /v2/orders:by_client_order_id``.
+    Only a definitive HTTP 404 (``AlpacaPaperOrderNotFound``) lets the journal
+    append the terminal ``REJECTED`` fact (with the lookup). A found order, a
+    mismatched answer or any other error leaves the row as it is and records
+    an idempotent audit fact; it never sends, cancels or replaces anything.
+    """
+
+    def __init__(
+        self,
+        *,
+        journal: RejectedProtectiveStopJournal,
+        broker: ClientOrderLookupBroker,
+        clock: Callable[[], datetime] | None = None,
+        limit: int = REJECTED_PROTECTIVE_STOP_LOOKUP_LIMIT,
+    ) -> None:
+        if not 1 <= limit <= 50:
+            raise ValueError("Rejected-stop lookup limit must be between 1 and 50.")
+        self._journal = journal
+        self._broker = broker
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._limit = limit
+
+    def resolve_rejected_protective_stops(
+        self, *, now: datetime
+    ) -> RejectedProtectiveStopResolution:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("now must be timezone-aware.")
+        candidates = self._journal.list_unresolved_rejected_protective_stops(limit=self._limit)
+        calls = 0
+        resolved: list[str] = []
+        unresolved: list[str] = []
+        for stop in candidates:
+            calls += 1
+            try:
+                order = self._broker.get_order_by_client_order_id(stop.client_order_id)
+            except AlpacaPaperOrderNotFound:
+                if self._journal.resolve_rejected_protective_stop(
+                    stop=stop, looked_up_at=self._clock(), recorded_at=now,
+                ):
+                    resolved.append(stop.order_intent_id)
+                else:
+                    unresolved.append(stop.order_intent_id)
+                continue
+            except AlpacaPaperError:
+                outcome = RejectedProtectiveStopOutcome.LOOKUP_UNRESOLVED
+            else:
+                # The broker holds an order under this client ID (or answered
+                # for another one): never close the intent on that evidence.
+                outcome = (
+                    RejectedProtectiveStopOutcome.ORDER_FOUND
+                    if order.client_order_id == stop.client_order_id
+                    else RejectedProtectiveStopOutcome.LOOKUP_UNRESOLVED
+                )
+            self._journal.record_rejected_protective_stop_unresolved(
+                stop=stop, outcome=outcome, recorded_at=now,
+            )
+            unresolved.append(stop.order_intent_id)
+        return RejectedProtectiveStopResolution(
+            broker_calls=calls, resolved=tuple(resolved), left_unresolved=tuple(unresolved),
+        )

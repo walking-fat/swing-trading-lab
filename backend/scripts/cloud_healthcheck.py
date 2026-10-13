@@ -754,6 +754,11 @@ FAILURE_SUMMARY_REASONS = frozenset({
     # replace is unavailable the prior stop stays and the cycle is blocked.
     "EXIT_V2_RAISE_REPLACE_UNAVAILABLE_PRIOR_STOP_KEPT",
     "EXIT_V2_REPLACE_REFUSALS_EXHAUSTED_PRIOR_STOP_KEPT",
+    # PS-102: entry-preflight checkpoint codes are named in incident evidence
+    # (formerly "UNKNOWN"). Naming changes no classification: none of these is
+    # a benign/allowed BLOCKED code, so such a cycle stays a degraded failure.
+    "KNOWN_OPEN_ORDERS_INCOMPLETE", "KNOWN_TERMINAL_RECENT_ORDERS_INCOMPLETE",
+    "PORTFOLIO_COMMITMENT_INCOMPLETE", "PREFLIGHT_INPUT_INCOMPLETE",
 })
 
 

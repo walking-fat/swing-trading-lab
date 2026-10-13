@@ -192,6 +192,15 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
             database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
         )
         ps101_rollback.rollback()
+    from test_ps102_rejected_entry_stop_resolution import (
+        assert_postgres_ps102_rejected_entry_stop,
+    )
+
+    with connection.begin_nested() as ps102_rollback:
+        assert_postgres_ps102_rejected_entry_stop(
+            database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        ps102_rollback.rollback()
     from test_initial_protection_handoff import assert_postgres_handoff_chain
 
     assert_postgres_handoff_chain(

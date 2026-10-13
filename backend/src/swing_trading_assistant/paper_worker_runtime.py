@@ -169,6 +169,7 @@ from swing_trading_assistant.workflows.paper_execution import (
     ActivationQuoteSource,
     JournaledDispatch,
     PaperExecutionWorkflow,
+    RejectedProtectiveStopResolver,
     activation_observation_from_alpaca,
 )
 from swing_trading_assistant.workflows.paper_exit_application import (
@@ -2518,6 +2519,10 @@ class PostgresPaperRuntimeFactory:
                 safety=POSTGRES_SUPERVISOR_SAFETY,
                 diagnostic_reason_codes=pending.diagnostic_reason_codes,
                 protection_reporting_verifier=PostgresProtectionReportingVerifier(factory),
+                # PS-102: read-only client-ID lookup; closes only on HTTP 404.
+                rejected_stop_resolver=RejectedProtectiveStopResolver(
+                    journal=entry_journal, broker=alpaca,
+                ),
                 close_callback=lambda: _close_paper_resources(
                     factory, alpaca, market_data, massive, alpha_vantage
                 ),

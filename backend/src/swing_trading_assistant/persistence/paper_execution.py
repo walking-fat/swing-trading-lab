@@ -98,6 +98,13 @@ EXIT_ORDER_PURPOSES = frozenset(
     {"EXIT_SUBMIT_MARKET_SELL", "EXIT_SUBMIT_STOP_SELL", "EXIT_REPLACE_STOP_SELL"}
 )
 
+# PS-102: intent reasons that close a broker-refused entry-side protective stop.
+PS102_REJECTED_STOP_REASON = "BROKER_SUBMISSION_REJECTED"
+PS102_REJECTED_STOP_RECONCILED_REASON = "BROKER_SUBMISSION_REJECTED_RECONCILED"
+PS102_REJECTED_STOP_REASONS = frozenset(
+    {PS102_REJECTED_STOP_REASON, PS102_REJECTED_STOP_RECONCILED_REASON}
+)
+
 KNOWN_TERMINAL_RECENT_ORDERS_SQL = """
 SELECT portfolio.id AS portfolio_id, portfolio.environment, portfolio.broker,
        portfolio.execution_mode, intent.id AS order_intent_id,
@@ -3598,8 +3605,10 @@ def _known_terminal_recent_orders_from_rows(
         rows = rows[:limit]
     for row in rows:
         replace_not_applied = _verified_replace_not_applied(row)
-        if _verified_exit_without_broker_order(row) or (
-            replace_not_applied and row["broker_order_id"] is None
+        if (
+            _verified_exit_without_broker_order(row)
+            or _verified_entry_stop_without_broker_order(row)
+            or (replace_not_applied and row["broker_order_id"] is None)
         ):
             # Commit the absence proof without inventing a broker identity.
             evidence_commitments.append((str(row["client_order_id"]),
@@ -4192,6 +4201,67 @@ def _verified_exit_without_broker_order(row: RowMapping) -> bool:
     return bool(isinstance(request, dict) and _recent_order_request_semantics_match(
         row, request, row["client_order_id"],
     ))
+
+
+def _verified_entry_stop_without_broker_order(row: RowMapping) -> bool:
+    """PS-102: an entry-side protective stop the broker refused at submission.
+
+    Scope is exactly one shape: purpose ``ENSURE_PROTECTIVE_STOP``, intent
+    ``REJECTED`` by the PS-102 fact that names this attempt, the attempt's two
+    events ``SENT`` then ``REJECTED`` (no broker order id), no broker
+    observation, and an attempt request that is a GTC sell stop at the plan's
+    initial stop. A legacy row closed by reconciliation must also carry its
+    client-order-id lookup that returned not-found. Only the absence codes are
+    tolerated; every lineage and hash check still applies. The caller commits
+    the evidence hash only, never a broker identity.
+    """
+    data = row["latest_intent_data"]
+    attempt_data = row["latest_attempt_data"]
+    if (
+        row["purpose"] != "ENSURE_PROTECTIVE_STOP"
+        or row["latest_intent_state"] != "REJECTED"
+        or row["latest_intent_reason"] not in PS102_REJECTED_STOP_REASONS
+        or row["latest_attempt_event"] != "REJECTED"
+        or row["latest_attempt_sequence"] != 2
+        or row["attempt_event_count"] != 2
+        or row["broker_order_id"] is not None
+        or row["raw_snapshot"] is not None
+        or not isinstance(data, dict)
+        or not isinstance(attempt_data, dict)
+        or data.get("safety_rule") != "PS-102"
+        or data.get("attempt_id") != str(row["attempt_id"])
+        or attempt_data.get("outcome") != "REJECTED"
+        or "broker_order_id" in attempt_data
+    ):
+        return False
+    if row["latest_intent_reason"] == PS102_REJECTED_STOP_RECONCILED_REASON:
+        lookup = data.get("lookup")
+        if not (
+            isinstance(lookup, dict)
+            and lookup.get("result") == "NOT_FOUND"
+            and lookup.get("client_order_id") == row["client_order_id"]
+        ):
+            return False
+    expected_absences = {
+        "RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED", "RECENT_ORDER_BROKER_OBSERVATION_CORRUPT",
+        "RECENT_ORDER_REQUEST_SEMANTIC_MISMATCH", "RECENT_ORDER_ATTEMPT_OUTCOME_IDENTITY_MISMATCH",
+        "RECENT_ORDER_BROKER_STATUS_NOT_TERMINAL",
+    }
+    if set(_known_terminal_order_codes(row)) - expected_absences:
+        return False
+    attempt = row["attempt_request_snapshot"]
+    if not isinstance(attempt, dict):
+        return False
+    # The order the attempt asked for, checked against the plan's stop rules.
+    requested = {
+        "quantity": attempt.get("quantity"),
+        "side": "sell",
+        "order_type": "stop",
+        "time_in_force": "gtc",
+        "limit_price": None,
+        "stop_price": attempt.get("protective_stop_price"),
+    }
+    return _recent_order_request_semantics_match(row, requested, row["client_order_id"])
 
 
 def _verified_replace_not_applied(row: RowMapping) -> bool:

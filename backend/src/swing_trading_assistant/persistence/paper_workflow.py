@@ -39,6 +39,8 @@ from swing_trading_assistant.execution import (
     reconcile_execution,
 )
 from swing_trading_assistant.persistence.paper_execution import (
+    PS102_REJECTED_STOP_REASON,
+    PS102_REJECTED_STOP_RECONCILED_REASON,
     PersistenceConflict,
     _hydrate_execution_command,
     canonical_hash,
@@ -52,6 +54,8 @@ from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.workflows.paper_execution import (
     DispatchOutcome,
     JournaledDispatch,
+    RejectedProtectiveStop,
+    RejectedProtectiveStopOutcome,
     broker_observation_from_alpaca,
 )
 
@@ -119,6 +123,51 @@ WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
 
 
 _REJECTION_FIELDS = frozenset({"http_status", "broker_error_code", "broker_error_message"})
+
+# PS-102: an entry-side protective stop the broker refused whose intent never
+# left SUBMITTING (written before PS-102). Exactly one attempt with exactly
+# SENT then REJECTED, no broker order id in the rejection, no broker observation.
+UNRESOLVED_REJECTED_PROTECTIVE_STOPS_SQL = """
+SELECT intent.id AS order_intent_id, intent.client_order_id,
+       attempt.id AS attempt_id
+FROM order_intents intent
+JOIN trade_plans plan ON plan.id = intent.trade_plan_id
+JOIN paper_order_attempts attempt ON attempt.order_intent_id = intent.id
+JOIN LATERAL (
+  SELECT event.state
+  FROM order_intent_events event
+  WHERE event.order_intent_id = intent.id
+  ORDER BY event.event_version DESC
+  LIMIT 1
+) latest_intent ON true
+WHERE intent.purpose = 'ENSURE_PROTECTIVE_STOP'
+  AND plan.portfolio = 'CHAMPION_PAPER'
+  AND intent.client_order_id IS NOT NULL
+  AND attempt.client_order_id = intent.client_order_id
+  AND latest_intent.state = 'SUBMITTING'
+  AND (CAST(:intent_id AS uuid) IS NULL OR intent.id = CAST(:intent_id AS uuid))
+  AND (
+    SELECT count(*) FROM paper_order_attempts other
+    WHERE other.order_intent_id = intent.id
+  ) = 1
+  AND (
+    SELECT array_agg(CAST(event.event_type AS text) ORDER BY event.event_sequence)
+    FROM paper_order_attempt_events event
+    WHERE event.attempt_id = attempt.id
+  ) = ARRAY['SENT', 'REJECTED']::text[]
+  AND NOT EXISTS (
+    SELECT 1 FROM paper_order_attempt_events event
+    WHERE event.attempt_id = attempt.id
+      AND event.event_type = 'REJECTED'
+      AND (event.event_data ? 'broker_order_id' OR event.event_sequence <> 2)
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM paper_order_observations observation
+    WHERE observation.order_intent_id = intent.id
+  )
+ORDER BY intent.created_at, intent.id
+LIMIT :row_limit
+"""
 
 
 class PostgresPaperExecutionJournal:
@@ -388,6 +437,14 @@ class PostgresPaperExecutionJournal:
                 key=f"dispatch-outcome:{dispatch_id}:{outcome.value}",
                 observed_at=recorded_at,
             )
+            if outcome is DispatchOutcome.REJECTED:
+                _close_rejected_protective_stop(
+                    session,
+                    intent_id=row["order_intent_id"],
+                    attempt_id=row["attempt_id"],
+                    dispatch_id=parsed_dispatch_id,
+                    recorded_at=recorded_at,
+                )
             if outcome is DispatchOutcome.LOOKUP_ACKNOWLEDGED:
                 _resolve_entry_unknown(
                     session,
@@ -402,6 +459,121 @@ class PostgresPaperExecutionJournal:
                 entity_id=parsed_dispatch_id,
                 key=f"paper-dispatch-outcome:{dispatch_id}:{outcome.value}",
                 data=event_data,
+                occurred_at=recorded_at,
+            )
+
+    def list_unresolved_rejected_protective_stops(
+        self, *, limit: int
+    ) -> tuple[RejectedProtectiveStop, ...]:
+        """PS-102: refused entry-side stops still SUBMITTING (pre-PS-102 rows)."""
+        if not 1 <= limit <= 50:
+            raise ValueError("limit must be between 1 and 50.")
+        with self._factory() as session:
+            rows = (
+                session.execute(
+                    text(UNRESOLVED_REJECTED_PROTECTIVE_STOPS_SQL),
+                    {"intent_id": None, "row_limit": limit},
+                )
+                .mappings()
+                .all()
+            )
+        return tuple(
+            RejectedProtectiveStop(
+                order_intent_id=str(row["order_intent_id"]),
+                attempt_id=str(row["attempt_id"]),
+                client_order_id=str(row["client_order_id"]),
+            )
+            for row in rows
+        )
+
+    def resolve_rejected_protective_stop(
+        self, *, stop: RejectedProtectiveStop, looked_up_at: datetime, recorded_at: datetime
+    ) -> bool:
+        """PS-102: append intent REJECTED after the broker returned not-found.
+
+        Called only after ``GET /v2/orders:by_client_order_id`` raised HTTP 404
+        for this exact client order ID. The row is re-verified under a lock in
+        the same transaction; anything that changed leaves it untouched.
+        """
+        _aware(looked_up_at, "looked_up_at")
+        _aware(recorded_at, "recorded_at")
+        with self._factory.begin() as session:
+            intent_id = uuid.UUID(stop.order_intent_id)
+            _lock(session, f"execution:{intent_id}")
+            row = (
+                session.execute(
+                    text(UNRESOLVED_REJECTED_PROTECTIVE_STOPS_SQL),
+                    {"intent_id": str(intent_id), "row_limit": 1},
+                )
+                .mappings()
+                .one_or_none()
+            )
+            if (
+                row is None
+                or str(row["attempt_id"]) != stop.attempt_id
+                or str(row["client_order_id"]) != stop.client_order_id
+            ):
+                return False
+            current, version = _latest_intent_state(session, intent_id)
+            validate_intent_transition(current, "REJECTED")
+            data: dict[str, object] = {
+                "safety_rule": "PS-102",
+                "attempt_id": stop.attempt_id,
+                "lookup": {
+                    "method": "GET_ORDER_BY_CLIENT_ORDER_ID",
+                    "client_order_id": stop.client_order_id,
+                    "result": "NOT_FOUND",
+                    "http_status": 404,
+                    "looked_up_at": looked_up_at.astimezone(UTC).isoformat(),
+                },
+            }
+            _insert_intent_event(
+                session,
+                intent_id=intent_id,
+                version=version + 1,
+                state="REJECTED",
+                reason=PS102_REJECTED_STOP_RECONCILED_REASON,
+                data=data,
+                key=f"ps102-rejected-stop-reconciled:{intent_id}",
+                occurred_at=recorded_at,
+            )
+            _audit(
+                session,
+                action="PAPER_REJECTED_PROTECTIVE_STOP_RECONCILED",
+                entity_type="order_intent",
+                entity_id=intent_id,
+                key=f"paper-rejected-protective-stop-reconciled:{intent_id}",
+                data=data,
+                occurred_at=recorded_at,
+            )
+            return True
+
+    def record_rejected_protective_stop_unresolved(
+        self,
+        *,
+        stop: RejectedProtectiveStop,
+        outcome: RejectedProtectiveStopOutcome,
+        recorded_at: datetime,
+    ) -> None:
+        """PS-102: an idempotent fact that the absence proof was not obtained."""
+        _aware(recorded_at, "recorded_at")
+        data: dict[str, object] = {
+            "safety_rule": "PS-102",
+            "attempt_id": stop.attempt_id,
+            "client_order_id": stop.client_order_id,
+            "outcome": outcome.value,
+        }
+        with self._factory.begin() as session:
+            _audit(
+                session,
+                action="PAPER_REJECTED_PROTECTIVE_STOP_LEFT_UNRESOLVED",
+                entity_type="order_intent",
+                entity_id=uuid.UUID(stop.order_intent_id),
+                key=(
+                    "paper-rejected-protective-stop-unresolved:"
+                    f"{stop.order_intent_id}:{outcome.value}"
+                ),
+                data=data,
                 occurred_at=recorded_at,
             )
 
@@ -1193,6 +1365,54 @@ def _append_attempt_event(
             "key": key,
             "observed_at": observed_at.astimezone(UTC),
         },
+    )
+
+
+def _close_rejected_protective_stop(
+    session: Session,
+    *,
+    intent_id: uuid.UUID,
+    attempt_id: uuid.UUID,
+    dispatch_id: uuid.UUID,
+    recorded_at: datetime,
+) -> None:
+    """PS-102: a broker-refused entry-side stop leaves SUBMITTING for REJECTED.
+
+    ``REJECTED`` is recorded only for a definitive refusal (HTTP 4xx other than
+    the ambiguous codes, or submission disabled before any POST); an ambiguous
+    outcome is ``UNKNOWN`` and resolved by lookup. Same transaction as the
+    attempt event, append-only, scoped to ``ENSURE_PROTECTIVE_STOP``. Any other
+    purpose or intent state is left exactly as before.
+    """
+    purpose: object = session.execute(
+        text("SELECT purpose FROM order_intents WHERE id = :intent_id"),
+        {"intent_id": intent_id},
+    ).scalar_one()
+    if purpose != "ENSURE_PROTECTIVE_STOP":
+        return
+    current, version = _latest_intent_state(session, intent_id)
+    if current != "SUBMITTING":
+        return
+    observed = session.execute(
+        text("SELECT 1 FROM paper_order_observations WHERE order_intent_id = :intent_id LIMIT 1"),
+        {"intent_id": intent_id},
+    ).scalar_one_or_none()
+    if observed is not None:
+        return
+    validate_intent_transition(current, "REJECTED")
+    _insert_intent_event(
+        session,
+        intent_id=intent_id,
+        version=version + 1,
+        state="REJECTED",
+        reason=PS102_REJECTED_STOP_REASON,
+        data={
+            "safety_rule": "PS-102",
+            "attempt_id": str(attempt_id),
+            "dispatch_id": str(dispatch_id),
+        },
+        key=f"ps102-rejected-stop:{intent_id}",
+        occurred_at=recorded_at,
     )
 
 

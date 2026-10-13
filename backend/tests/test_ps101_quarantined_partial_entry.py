@@ -1013,17 +1013,17 @@ def assert_postgres_ps101_quarantined_partial_entry(factory, connection, plan, p
             opened = _known_open_orders_from_session(
                 session, portfolio_id=portfolio_id, observed_through=cycle_at, limit=500,
             )
-        # The recovery stop verifies as a journal-known open order. The snapshot
-        # stays incomplete only because of the pre-existing rejected 16:00:48
-        # stop: its intent never left SUBMITTING and has no broker order (a
-        # separate, pre-PS-101 gap; it keeps the checkpoint MISMATCH, which
-        # blocks new entries, not protection).
+        # The recovery stop verifies as a journal-known open order, and the
+        # snapshot is complete: PS-102 moved the rejected 16:00:48 stop's
+        # intent to REJECTED when its refusal was recorded.
         assert opened.client_order_ids == (client_order_id_for(key),)
-        assert set(opened.discrepancy_codes) <= {
-            "RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED", "RECENT_ORDER_BROKER_OBSERVATION_CORRUPT",
-            "RECENT_ORDER_REQUEST_SEMANTIC_MISMATCH",
-            "RECENT_ORDER_ATTEMPT_OUTCOME_IDENTITY_MISMATCH",
-        }
+        assert opened.complete and opened.discrepancy_codes == ()
+        rejected_stop = connection.execute(text(
+            "SELECT event.state FROM order_intent_events event "
+            "JOIN order_intents intent ON intent.id = event.order_intent_id "
+            "WHERE intent.client_order_id=:id ORDER BY event.event_version DESC LIMIT 1"
+        ), {"id": client_order_id_for(protect.command.idempotency_key)}).scalar_one()
+        assert rejected_stop == "REJECTED"
         # Restart: the confirmed stop is journaled; nothing is sent again.
         again = PaperExecutionWorkflow(
             journal=journal, quote_source=FakeQuoteSource([]), broker=broker,

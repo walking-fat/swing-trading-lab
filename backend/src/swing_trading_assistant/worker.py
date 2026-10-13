@@ -67,6 +67,7 @@ from swing_trading_assistant.strategy.exit_policy import (
 from swing_trading_assistant.workflows.paper_execution import (
     JournaledDispatch,
     PaperExecutionWorkflowResult,
+    RejectedProtectiveStopResolution,
 )
 from swing_trading_assistant.workflows.paper_exit_application import (
     ExitApplicationStatus,
@@ -762,6 +763,12 @@ class PaperExecutionRunner(Protocol):
     ) -> PaperExecutionWorkflowResult: ...
 
 
+class RejectedProtectiveStopResolverRunner(Protocol):
+    def resolve_rejected_protective_stops(
+        self, *, now: datetime
+    ) -> RejectedProtectiveStopResolution: ...
+
+
 class ProtectionReportingVerifier(Protocol):
     def reporting_context(self, *, now: datetime) -> ProtectionReportingContext | None: ...
 
@@ -791,6 +798,7 @@ class PaperWorkerRuntime:
     diagnostic_reason_codes: Callable[[], tuple[str, ...]] | None = None
     entry_recovery_preflight: PaperEntryRecoveryPreflightRunner | None = None
     protection_reporting_verifier: ProtectionReportingVerifier | None = None
+    rejected_stop_resolver: RejectedProtectiveStopResolverRunner | None = None
 
     def close(self) -> None:
         if self.close_callback is not None:
@@ -967,6 +975,11 @@ def _run_paper_cycle(
         now=now,
         clock=clock,
     )
+    if runtime.rejected_stop_resolver is not None:
+        # PS-102: before the preflight reads known-open orders. No new phase
+        # token (the diagnostic stage set is a host wire contract).
+        _resolve_rejected_protective_stops(runtime.rejected_stop_resolver, now)
+
     phase("cycle_entry_preflight")
     try:
         preflight = runtime.preflight.run_preflight(now=now)
@@ -1424,6 +1437,21 @@ def _exit_awaits_entry_protection(work: PaperExitRecoveryWork) -> bool:
         and not work.transition.commands
         and not _exit_owns_execution(work, exit.phase.value)
     )
+
+
+def _resolve_rejected_protective_stops(
+    resolver: RejectedProtectiveStopResolverRunner, now: datetime,
+) -> RejectedProtectiveStopResolution | None:
+    """PS-102: close legacy refused entry stops on a read-only absence proof.
+
+    Best effort: a failure changes nothing durable (each close is its own
+    transaction), and the preflight that follows still fails closed on any
+    stop that stays unresolved.
+    """
+    try:
+        return resolver.resolve_rejected_protective_stops(now=now)
+    except Exception:
+        return None
 
 
 def _protect_entries_before_exit_supervision(
