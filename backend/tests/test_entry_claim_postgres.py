@@ -201,6 +201,15 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
             database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
         )
         ps102_rollback.rollback()
+    from test_ps103_quarantined_entry_known_terminal import (
+        assert_postgres_ps103_quarantined_entry_known_terminal,
+    )
+
+    with connection.begin_nested() as ps103_rollback:
+        assert_postgres_ps103_quarantined_entry_known_terminal(
+            database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        ps103_rollback.rollback()
     from test_initial_protection_handoff import assert_postgres_handoff_chain
 
     assert_postgres_handoff_chain(

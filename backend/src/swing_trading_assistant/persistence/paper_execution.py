@@ -218,11 +218,39 @@ KNOWN_OPEN_ORDERS_SQL = KNOWN_TERMINAL_RECENT_ORDERS_SQL.replace(
     "  )\n",
 )
 
+# PS-103: a QUARANTINED entry is a candidate only so its PS-101 terminal broker
+# fact can be verified (``_verified_quarantined_entry_terminal``); without that
+# exact fact it stays excluded, as before. Other purposes stay excluded.
 KNOWN_TERMINAL_RECENT_ORDERS_SQL = KNOWN_TERMINAL_RECENT_ORDERS_SQL.replace(
+    "       observation.raw_snapshot\nFROM order_intents intent\n",
+    "       observation.raw_snapshot,\n"
+    "       quarantine_fact.fact_count AS quarantine_fact_count,\n"
+    "       quarantine_fact.fact_id AS quarantine_fact_id,\n"
+    "       quarantine_fact.fact_key AS quarantine_fact_key,\n"
+    "       quarantine_fact.fact_data AS quarantine_fact_data,\n"
+    "       quarantine_fact.fact_entity_type AS quarantine_fact_entity_type\n"
+    "FROM order_intents intent\n",
+).replace(
+    "WHERE intent.client_order_id IS NOT NULL\n",
+    "LEFT JOIN LATERAL (\n"
+    "  SELECT count(*) AS fact_count, min(fact.id::text) AS fact_id,\n"
+    "         min(fact.idempotency_key) AS fact_key,\n"
+    "         (array_agg(fact.event_data))[1] AS fact_data,\n"
+    "         min(fact.entity_type) AS fact_entity_type\n"
+    "  FROM audit_events fact\n"
+    "  WHERE fact.entity_id = intent.id\n"
+    "    AND fact.action = 'BROKER_TERMINAL_OBSERVED_WHILE_QUARANTINED'\n"
+    "    AND fact.occurred_at <= :observed_through\n"
+    ") quarantine_fact ON intent_event.state = 'QUARANTINED'\n"
+    "WHERE intent.client_order_id IS NOT NULL\n",
+).replace(
     "  AND intent.created_at <= :observed_through\n",
     "  AND intent.created_at <= :observed_through\n"
-    "  AND COALESCE(intent_event.state, intent.state) IN ("
-    "'CLOSED', 'FILLED', 'PROTECTED', 'REJECTED', 'EXPIRED', 'CANCELED')\n",
+    "  AND (\n"
+    "    COALESCE(intent_event.state, intent.state) IN ("
+    "'CLOSED', 'FILLED', 'PROTECTED', 'REJECTED', 'EXPIRED', 'CANCELED')\n"
+    "    OR (intent.purpose = 'ENTRY' AND intent_event.state = 'QUARANTINED')\n"
+    "  )\n",
 )
 
 PORTFOLIO_COMMITMENT_SQL = """
@@ -3604,8 +3632,19 @@ def _known_terminal_recent_orders_from_rows(
         codes.append("RECENT_ORDER_JOURNAL_SATURATED")
         rows = rows[:limit]
     for row in rows:
+        quarantine_evidence: dict[str, object] | None = None
+        if row["latest_intent_state"] == "QUARANTINED":
+            # PS-103: known only with its exact PS-101 terminal broker fact;
+            # otherwise excluded (fail closed), exactly as before PS-103.
+            if not _verified_quarantined_entry_terminal(row):
+                continue
+            quarantine_evidence = {
+                "fact_id": row["quarantine_fact_id"],
+                "fact_key": row["quarantine_fact_key"],
+                "fact_data": row["quarantine_fact_data"],
+            }
         replace_not_applied = _verified_replace_not_applied(row)
-        if (
+        if quarantine_evidence is None and (
             _verified_exit_without_broker_order(row)
             or _verified_entry_stop_without_broker_order(row)
             or (replace_not_applied and row["broker_order_id"] is None)
@@ -3614,7 +3653,11 @@ def _known_terminal_recent_orders_from_rows(
             evidence_commitments.append((str(row["client_order_id"]),
                                          _known_terminal_order_evidence_hash(row)))
             continue
-        row_codes = () if replace_not_applied else _known_terminal_order_codes(row)
+        row_codes = (
+            ()
+            if replace_not_applied or quarantine_evidence is not None
+            else _known_terminal_order_codes(row)
+        )
         codes.extend(row_codes)
         if not row_codes:
             # Alpaca's `after` filters submission time, not the time an old
@@ -3632,9 +3675,13 @@ def _known_terminal_recent_orders_from_rows(
                 codes.append("RECENT_ORDER_SUBMISSION_TIME_INVALID")
                 continue
             verified_client_id = str(row["client_order_id"])
-            evidence_commitments.append(
-                (verified_client_id, _known_terminal_order_evidence_hash(row))
-            )
+            evidence_hash = _known_terminal_order_evidence_hash(row)
+            if quarantine_evidence is not None:
+                # Bind the PS-101 fact too; other rows keep their exact hash.
+                evidence_hash = canonical_hash(
+                    {"order": evidence_hash, "quarantine_terminal_fact": quarantine_evidence}
+                )
+            evidence_commitments.append((verified_client_id, evidence_hash))
             if submitted_at <= observed_after:
                 continue
             verified_ids.append(verified_client_id)
@@ -4262,6 +4309,75 @@ def _verified_entry_stop_without_broker_order(row: RowMapping) -> bool:
         "stop_price": attempt.get("protective_stop_price"),
     }
     return _recent_order_request_semantics_match(row, requested, row["client_order_id"])
+
+
+def _verified_quarantined_entry_terminal(row: RowMapping) -> bool:
+    """PS-103: a QUARANTINED entry order whose terminal broker state is journaled.
+
+    The intent stays QUARANTINED; this only lets reconciliation know the order.
+    Required, all fail-closed: purpose ``ENTRY``; exactly one PS-101
+    ``BROKER_TERMINAL_OBSERVED_WHILE_QUARANTINED`` fact for the intent, naming
+    this broker order, the latest observation's terminal status and its target
+    state under the PS-101 idempotency key; and every known-terminal check on
+    the latest observation (lineage, hashes, request semantics, outcome
+    identity, terminal broker status) except the intent-state one. The
+    semantic identity is then built from that journaled observation, so any
+    difference from what the broker reports still mismatches at the checkpoint.
+    """
+    if row["purpose"] != "ENTRY" or row["latest_intent_state"] != "QUARANTINED":
+        return False
+    fact = row.get("quarantine_fact_data")
+    broker_order_id = row["broker_order_id"]
+    broker_status = row["broker_status"]
+    if (
+        row.get("quarantine_fact_count") != 1
+        or row.get("quarantine_fact_entity_type") != "order_intent"
+        or not isinstance(fact, dict)
+        or not isinstance(broker_order_id, str)
+        or not broker_order_id
+        or not isinstance(broker_status, str)
+    ):
+        return False
+    try:
+        status_class = classify_order_status(broker_status)
+    except ValueError:
+        return False
+    normalized = broker_status.strip().lower()
+    if status_class is AlpacaOrderStatusClass.FILLED:
+        target = "FILLED"
+    elif status_class in {
+        AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+        AlpacaOrderStatusClass.REPLACED,
+    }:
+        target = (
+            "REJECTED"
+            if normalized == "rejected"
+            else "EXPIRED"
+            if normalized == "expired"
+            else "CANCELED"
+        )
+    else:
+        return False
+    fact_status = fact.get("broker_status")
+    expected_key = (
+        f"broker-terminal-quarantined:{row['order_intent_id']}:{target}:{broker_order_id}"
+    )
+    if (
+        set(fact)
+        != {
+            "broker", "broker_order_id", "broker_status", "intent_state",
+            "unrecorded_target_state",
+        }
+        or fact.get("broker") != "ALPACA_PAPER"
+        or fact.get("broker_order_id") != broker_order_id
+        or not isinstance(fact_status, str)
+        or fact_status.strip().lower() != normalized
+        or fact.get("intent_state") != "QUARANTINED"
+        or fact.get("unrecorded_target_state") != target
+        or row.get("quarantine_fact_key") != expected_key
+    ):
+        return False
+    return set(_known_terminal_order_codes(row)) == {"RECENT_ORDER_INTENT_NOT_TERMINAL"}
 
 
 def _verified_replace_not_applied(row: RowMapping) -> bool:
