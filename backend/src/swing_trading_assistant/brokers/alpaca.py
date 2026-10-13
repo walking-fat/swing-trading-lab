@@ -23,7 +23,36 @@ from swing_trading_assistant.http_retry import read_with_retry
 
 
 class AlpacaPaperError(RuntimeError):
-    """A redacted Alpaca Paper request or response failure."""
+    """A redacted Alpaca Paper request or response failure.
+
+    PS-101: a definitive order rejection keeps the broker's HTTP status and
+    Alpaca's own error code and message (sanitized, bounded, never headers,
+    request bodies or credentials) so a rejected attempt is diagnosable.
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        http_status: int | None = None,
+        broker_error_code: str | None = None,
+        broker_error_message: str | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.http_status = http_status
+        self.broker_error_code = broker_error_code
+        self.broker_error_message = broker_error_message
+
+    def rejection_details(self) -> dict[str, object]:
+        """Stable, secret-free facts for an append-only REJECTED attempt event."""
+        details: dict[str, object] = {}
+        if self.http_status is not None:
+            details["http_status"] = self.http_status
+        if self.broker_error_code is not None:
+            details["broker_error_code"] = self.broker_error_code
+        if self.broker_error_message is not None:
+            details["broker_error_message"] = self.broker_error_message
+        return details
 
 
 class AlpacaPaperAmbiguousSubmission(AlpacaPaperError):
@@ -276,8 +305,12 @@ class AlpacaPaperClient:
                 "Alpaca Paper submission outcome is unknown; reconcile by client order ID."
             )
         if response.is_error:
+            code, message = _broker_error_details(response)
             raise AlpacaPaperError(
-                f"Alpaca Paper submit order failed with HTTP {response.status_code}."
+                f"Alpaca Paper submit order failed with HTTP {response.status_code}.",
+                http_status=response.status_code,
+                broker_error_code=code,
+                broker_error_message=message,
             )
         try:
             result = _response_json(response, "submit order")
@@ -755,6 +788,40 @@ def _parse_fill(payload: Any) -> AlpacaPaperFill:
         transaction_at=transaction_at,
         order_status=order_status,
     )
+
+
+_BROKER_ERROR_MESSAGE_MAX = 200
+_SECRET_LIKE = re.compile(r"(?i)(apca|secret|key|token|authorization|bearer)")
+
+
+def _broker_error_details(response: httpx.Response) -> tuple[str | None, str | None]:
+    """Alpaca's error ``code`` and ``message`` only; bounded printable ASCII.
+
+    The body is never stored whole. A message that mentions anything
+    credential-like is dropped rather than redacted piecemeal.
+    """
+    try:
+        payload = response.json()
+    except (ValueError, UnicodeError):
+        return None, None
+    if not isinstance(payload, dict):
+        return None, None
+    raw_code = payload.get("code")
+    code = (
+        str(raw_code)
+        if isinstance(raw_code, int | str) and not isinstance(raw_code, bool)
+        and str(raw_code).isascii() and str(raw_code).isalnum() and len(str(raw_code)) <= 32
+        else None
+    )
+    raw_message = payload.get("message")
+    message: str | None = None
+    if isinstance(raw_message, str):
+        cleaned = "".join(
+            character for character in raw_message if " " <= character <= "~"
+        ).strip()[:_BROKER_ERROR_MESSAGE_MAX]
+        if cleaned and not _SECRET_LIKE.search(cleaned):
+            message = cleaned
+    return code, message
 
 
 @diagnostics.parsed_response

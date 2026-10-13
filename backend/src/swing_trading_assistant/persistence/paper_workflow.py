@@ -8,6 +8,7 @@ it has no broker client and performs no network I/O.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -24,6 +25,7 @@ from swing_trading_assistant.brokers import (
     client_order_id_for,
 )
 from swing_trading_assistant.execution import (
+    MAX_PROTECTION_RECOVERY_ATTEMPTS,
     BrokerOrderObservation,
     BrokerOrderStatus,
     CommandKind,
@@ -33,13 +35,16 @@ from swing_trading_assistant.execution import (
     PaperExecutionState,
     ReconciliationReport,
     Transition,
+    protection_recovery_idempotency_key,
     reconcile_execution,
 )
 from swing_trading_assistant.persistence.paper_execution import (
     PersistenceConflict,
+    _hydrate_execution_command,
     canonical_hash,
     canonical_json,
     entry_intent_idempotency_key,
+    record_terminal_broker_fact_while_quarantined,
     stable_id,
     validate_intent_transition,
 )
@@ -64,6 +69,23 @@ SELECT dispatch.id, dispatch.trade_plan_id, dispatch.order_intent_id,
        dispatch.idempotency_key, dispatch.command_hash, dispatch.command_snapshot
 FROM paper_dispatches dispatch
 WHERE dispatch.id = :dispatch_id
+"""
+
+DISPATCH_BY_KEY_SQL = """
+SELECT dispatch.id AS dispatch_id, dispatch.command_kind, dispatch.idempotency_key,
+       dispatch.command_hash, dispatch.command_snapshot, dispatch.attempt_id,
+       attempt.attempt_number, attempt.client_order_id AS attempt_client_order_id,
+       latest_event.event_type AS latest_attempt_event
+FROM paper_dispatches dispatch
+JOIN paper_order_attempts attempt ON attempt.id = dispatch.attempt_id
+LEFT JOIN LATERAL (
+  SELECT event.event_type
+  FROM paper_order_attempt_events event
+  WHERE event.attempt_id = attempt.id
+  ORDER BY event.event_sequence DESC
+  LIMIT 1
+) latest_event ON true
+WHERE dispatch.idempotency_key = :key
 """
 
 LATEST_ENTRY_OBSERVATION_SQL = """
@@ -94,6 +116,9 @@ LEFT JOIN paper_position_snapshot_items item
   ON item.snapshot_id = snapshot.id AND item.instrument_id = instrument.id
 WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
 """
+
+
+_REJECTION_FIELDS = frozenset({"http_status", "broker_error_code", "broker_error_message"})
 
 
 class PostgresPaperExecutionJournal:
@@ -181,6 +206,122 @@ class PostgresPaperExecutionJournal:
                 )
             return dispatches
 
+    def prepare_protection_recovery(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        quantity: int,
+        prepared_at: datetime,
+    ) -> JournaledDispatch | None:
+        """PS-101: journal (or resume) one bounded recovery stop before any POST.
+
+        Attempts use deterministic keys ``protect:{entry}:{filled}:ps101-{n}``.
+        An unsent or unresolved attempt is returned as-is (its stored command,
+        never a rewritten one); a resolved attempt (acknowledged or rejected)
+        is never reused. Returns None once the episode's attempts are spent.
+        """
+        _aware(prepared_at, "prepared_at")
+        if execution.plan_decision_hash != plan.decision_hash:
+            raise PersistenceConflict("Execution belongs to a different Trade Plan.")
+        if (
+            execution.state is not PaperExecutionState.QUARANTINED
+            or execution.broker_order_id is None
+            or not 0 < quantity <= execution.filled_quantity - execution.protected_quantity
+        ):
+            raise PersistenceConflict("Protection recovery is outside its PS-101 boundary.")
+        with self._factory.begin() as session:
+            plan_id = _verified_plan_id(session, plan)
+            entry_intent_id = _entry_intent_id(session, plan_id)
+            current, _ = _latest_intent_state(session, entry_intent_id)
+            if current != "QUARANTINED":
+                raise PersistenceConflict("Protection recovery requires a QUARANTINED entry.")
+            _lock(session, f"protection-recovery:{entry_intent_id}")
+            for attempt in range(1, MAX_PROTECTION_RECOVERY_ATTEMPTS + 1):
+                key = protection_recovery_idempotency_key(
+                    execution.client_order_id, execution.filled_quantity, attempt
+                )
+                row = (
+                    session.execute(text(DISPATCH_BY_KEY_SQL), {"key": key})
+                    .mappings()
+                    .one_or_none()
+                )
+                if row is None:
+                    command = ExecutionCommand(
+                        CommandKind.ENSURE_PROTECTIVE_STOP,
+                        key,
+                        quantity,
+                        broker_order_id=execution.broker_order_id,
+                        order_type="STOP_MARKET",
+                        time_in_force="GTC",
+                        protective_stop_price=plan.initial_stop,
+                    )
+                    dispatch = _ensure_followup_dispatch(
+                        session, plan_id=plan_id, command=command, prepared_at=prepared_at
+                    )
+                    _audit(
+                        session,
+                        action="PAPER_PROTECTION_RECOVERY_PREPARED",
+                        entity_type="order_intent",
+                        entity_id=entry_intent_id,
+                        key=f"paper-protection-recovery-prepared:{key}",
+                        data={
+                            "safety_rule": "PS-101",
+                            "attempt": attempt,
+                            "quantity": quantity,
+                            "stop_price": plan.initial_stop,
+                            "filled_quantity": execution.filled_quantity,
+                            "protected_quantity": execution.protected_quantity,
+                        },
+                        occurred_at=prepared_at,
+                    )
+                    return dispatch
+                should_dispatch, requires_lookup = _dispatch_recovery_flags(
+                    row["latest_attempt_event"]
+                )
+                if should_dispatch or requires_lookup:
+                    return JournaledDispatch(
+                        str(row["dispatch_id"]),
+                        _hydrate_execution_command(row),
+                        should_dispatch,
+                        True,
+                        True,
+                        True,
+                        requires_lookup,
+                    )
+            return None
+
+    def record_protection_recovery_blocked(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        codes: tuple[str, ...],
+        recorded_at: datetime,
+    ) -> None:
+        """PS-101: an append-only, idempotent fact that recovery stayed quarantined."""
+        _aware(recorded_at, "recorded_at")
+        if execution.plan_decision_hash != plan.decision_hash:
+            raise PersistenceConflict("Execution belongs to a different Trade Plan.")
+        with self._factory.begin() as session:
+            plan_id = _verified_plan_id(session, plan)
+            entry_intent_id = _entry_intent_id(session, plan_id)
+            data = {
+                "safety_rule": "PS-101",
+                "codes": codes,
+                "filled_quantity": execution.filled_quantity,
+                "protected_quantity": execution.protected_quantity,
+            }
+            _audit(
+                session,
+                action="PAPER_PROTECTION_RECOVERY_BLOCKED",
+                entity_type="order_intent",
+                entity_id=entry_intent_id,
+                key=f"paper-protection-recovery-blocked:{entry_intent_id}:{canonical_hash(data)}",
+                data=data,
+                occurred_at=recorded_at,
+            )
+
     def record_dispatch_outcome(
         self,
         *,
@@ -188,6 +329,7 @@ class PostgresPaperExecutionJournal:
         outcome: DispatchOutcome,
         broker_order: AlpacaPaperOrder | None,
         recorded_at: datetime,
+        rejection: Mapping[str, object] | None = None,
     ) -> None:
         _aware(recorded_at, "recorded_at")
         try:
@@ -202,6 +344,13 @@ class PostgresPaperExecutionJournal:
             )
             event_type = _attempt_event_type(outcome)
             event_data: dict[str, object] = {"outcome": outcome.value}
+            if outcome is DispatchOutcome.REJECTED and rejection:
+                # PS-101 (d): broker HTTP status and Alpaca error code/message only.
+                event_data["broker_rejection"] = {
+                    str(key): value
+                    for key, value in rejection.items()
+                    if key in _REJECTION_FIELDS
+                }
             if broker_order is not None:
                 command_snapshot = row["command_snapshot"]
                 lookup_client_id = (
@@ -951,9 +1100,18 @@ def _append_terminal_broker_intent_fact(
     else:
         return
     current, version = _latest_intent_state(session, intent_id)
-    if current in {target, "CLOSED"} or (
-        current in {"PROTECTED", "QUARANTINED"} and target == "FILLED"
-    ):
+    if current == "QUARANTINED":
+        # PS-101: quarantine is terminal; record the broker fact, never rewind.
+        record_terminal_broker_fact_while_quarantined(
+            session,
+            intent_id=intent_id,
+            broker_order_id=order.broker_order_id,
+            broker_status=order.status,
+            target_state=target,
+            observed_at=observed_at,
+        )
+        return
+    if current in {target, "CLOSED"} or (current == "PROTECTED" and target == "FILLED"):
         return
     path = (
         ("ACKNOWLEDGED", target)

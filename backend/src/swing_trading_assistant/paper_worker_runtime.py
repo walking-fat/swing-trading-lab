@@ -1693,7 +1693,13 @@ class PostgresPaperRecoveryAdapter:
             for dispatch in item.outstanding_dispatches:
                 if dispatch.should_dispatch == dispatch.requires_lookup:
                     raise ValueError("Outstanding dispatch has no single safe recovery action.")
-                if dispatch.order_intent_id != item.order_intent_id:
+                # Follow-up stops and cancels own their own intent under the same
+                # Trade Plan (the hydration query is plan-scoped); only the entry
+                # dispatch must be the ENTRY intent itself.
+                if (
+                    dispatch.purpose == "ENTRY"
+                    and dispatch.order_intent_id != item.order_intent_id
+                ):
                     raise ValueError("Outstanding dispatch belongs to a different execution.")
                 if self._PURPOSE_KIND.get(dispatch.purpose) is not dispatch.command.kind:
                     blocked_count += 1

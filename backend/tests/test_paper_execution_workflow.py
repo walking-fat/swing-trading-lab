@@ -10,11 +10,13 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperError,
     AlpacaPaperOrder,
+    AlpacaPaperPosition,
     PaperOrderRequest,
     PaperOrderSide,
     client_order_id_for,
 )
 from swing_trading_assistant.execution import (
+    MAX_PROTECTION_RECOVERY_ATTEMPTS,
     ApprovalStatus,
     CommandKind,
     ExecutionApproval,
@@ -26,6 +28,7 @@ from swing_trading_assistant.execution import (
     Transition,
     check_plan_eligibility,
     new_paper_execution,
+    protection_recovery_idempotency_key,
     request_submission,
 )
 from swing_trading_assistant.ingestion import MarketSession
@@ -168,6 +171,9 @@ class FakeJournal:
         self.followup_requires_lookup = followup_requires_lookup
         self.sent_boundary_result = sent_boundary_result
         self.reviews: list[object] = []
+        self.recovery_attempts: list[ExecutionCommand] = []
+        self.blocked_codes: list[str] = []
+        self.outcomes: list[dict[str, object]] = []
         self._sequence = 0
 
     def _prepared(
@@ -212,11 +218,41 @@ class FakeJournal:
     def record_dispatch_outcome(self, **values: object) -> None:
         outcome = values["outcome"]
         assert isinstance(outcome, DispatchOutcome)
+        self.outcomes.append(dict(values))
         self.events.append(f"journal:outcome:{outcome.value}")
 
     def mark_dispatch_sent(self, **values: object) -> bool:
         self.events.append(f"journal:sent:{values['dispatch_id']}")
         return self.sent_boundary_result
+
+    def prepare_protection_recovery(self, **values: object) -> JournaledDispatch | None:
+        execution = values["execution"]
+        plan = values["plan"]
+        assert isinstance(execution, PaperExecution)
+        assert isinstance(plan, PaperTradePlan)
+        self.events.append(f"journal:protection-recovery:{values['quantity']}")
+        attempt = len(self.recovery_attempts) + 1
+        if attempt > MAX_PROTECTION_RECOVERY_ATTEMPTS:
+            return None
+        command = ExecutionCommand(
+            CommandKind.ENSURE_PROTECTIVE_STOP,
+            protection_recovery_idempotency_key(
+                execution.client_order_id, execution.filled_quantity, attempt
+            ),
+            values["quantity"],  # type: ignore[arg-type]
+            broker_order_id=execution.broker_order_id,
+            order_type="STOP_MARKET",
+            time_in_force="GTC",
+            protective_stop_price=plan.initial_stop,
+        )
+        self.recovery_attempts.append(command)
+        return self._prepared(command)
+
+    def record_protection_recovery_blocked(self, **values: object) -> None:
+        codes = values["codes"]
+        assert isinstance(codes, tuple)
+        self.blocked_codes.extend(codes)
+        self.events.append("journal:protection-recovery-blocked:" + ",".join(codes))
 
     def reconciliation_report(self, **values: object) -> ReconciliationReport:
         execution = values["execution"]
@@ -249,6 +285,10 @@ class FakeBroker:
         self.lookup_error = False
         self.submissions: list[PaperOrderRequest] = []
         self.client_orders: dict[str, AlpacaPaperOrder] = {}
+        self.positions: tuple[AlpacaPaperPosition, ...] = ()
+        self.open_orders: tuple[AlpacaPaperOrder, ...] = ()
+        self.rejection: AlpacaPaperError | None = None
+        self.after_cancel: AlpacaPaperOrder | None = None
 
     def submit_order(self, order: PaperOrderRequest) -> AlpacaPaperOrder:
         self.submissions.append(order)
@@ -260,7 +300,7 @@ class FakeBroker:
             assert self.entry_order is not None
             return self.entry_order
         if self.reject_protection:
-            raise AlpacaPaperError("rejected")
+            raise self.rejection or AlpacaPaperError("rejected")
         return AlpacaPaperOrder(
             broker_order_id=STOP_ID,
             client_order_id=client_order_id_for(order.idempotency_key),
@@ -282,11 +322,22 @@ class FakeBroker:
         self.events.append(f"broker:cancel:{broker_order_id}")
         if self.reject_cancel:
             raise AlpacaPaperError("cancel outcome unknown")
+        if self.after_cancel is not None:
+            self.lookup_order = self.after_cancel
 
     def get_order(self, broker_order_id: str) -> AlpacaPaperOrder:
         self.events.append(f"broker:get:{broker_order_id}")
         assert self.lookup_order is not None
         return self.lookup_order
+
+    def list_positions(self) -> tuple[AlpacaPaperPosition, ...]:
+        self.events.append("broker:positions")
+        return self.positions
+
+    def list_orders(self, **values: object) -> tuple[AlpacaPaperOrder, ...]:
+        assert values.get("status") == "open"
+        self.events.append("broker:open-orders")
+        return self.open_orders
 
     def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder:
         self.events.append(f"broker:lookup:{client_order_id}")
@@ -705,7 +756,7 @@ def test_ps_004_sent_protection_and_cancel_recover_by_lookup_without_replay() ->
     assert result.entry_submission_attempted is False
 
 
-def test_pending_protection_precedes_cancel_across_each_sent_boundary() -> None:
+def test_ps_101_cancel_precedes_pending_protection_across_each_sent_boundary() -> None:
     plan = _plan()
     execution = replace(
         new_paper_execution(plan),
@@ -747,6 +798,7 @@ def test_pending_protection_precedes_cancel_across_each_sent_boundary() -> None:
     )
     events: list[str] = []
     workflow, _, broker = _workflow(events)
+    broker.after_cancel = _alpaca_order(execution, status="canceled", filled="2")
 
     result = workflow.recover_entry_dispatches(
         plan=plan,
@@ -757,15 +809,20 @@ def test_pending_protection_precedes_cancel_across_each_sent_boundary() -> None:
         now=NOW,
     )
 
-    assert events.index("journal:sent:persisted-protection") < events.index(
-        "broker:submit:sell"
-    )
-    assert events.index("broker:submit:sell") < events.index(
-        "journal:sent:persisted-cancel"
-    )
+    # PS-101 (c): cancel the BUY remainder, see it terminal, then send the stop.
     assert events.index("journal:sent:persisted-cancel") < events.index(
         f"broker:cancel:{ORDER_ID}"
     )
+    assert events.index(f"broker:cancel:{ORDER_ID}") < events.index(
+        f"broker:get:{ORDER_ID}"
+    )
+    assert events.index(f"broker:get:{ORDER_ID}") < events.index(
+        "journal:sent:persisted-protection"
+    )
+    assert events.index("journal:sent:persisted-protection") < events.index(
+        "broker:submit:sell"
+    )
+    assert result.execution.state is PaperExecutionState.CANCELED
     assert result.execution.protected_quantity == 2
     assert result.entry_submission_attempted is False
 
@@ -812,7 +869,7 @@ def test_ambiguous_submit_is_looked_up_by_exact_client_id_without_resubmit() -> 
     assert result.broker_calls == 2
 
 
-def test_partial_fill_journals_then_protects_before_canceling_remainder() -> None:
+def test_ps_101_partial_fill_cancels_remainder_then_protects_once_terminal() -> None:
     plan = _plan()
     execution = new_paper_execution(plan)
     events: list[str] = []
@@ -829,6 +886,8 @@ def test_partial_fill_journals_then_protects_before_canceling_remainder() -> Non
     events.clear()
     broker.submissions.clear()
     broker.lookup_order = _alpaca_order(submitted, status="partially_filled", filled="2")
+    broker.after_cancel = _alpaca_order(submitted, status="canceled", filled="2")
+    workflow._clock = lambda: NOW + timedelta(seconds=2)
     result = workflow.reconcile(
         plan=plan,
         execution=submitted,
@@ -837,9 +896,11 @@ def test_partial_fill_journals_then_protects_before_canceling_remainder() -> Non
         now=NOW + timedelta(seconds=2),
     )
     transition_index = events.index("journal:transition:PARTIALLY_FILLED")
-    protect_index = events.index("broker:submit:sell")
     cancel_index = events.index(f"broker:cancel:{ORDER_ID}")
-    assert transition_index < protect_index < cancel_index
+    terminal_index = events.index("journal:transition:CANCELED")
+    protect_index = events.index("broker:submit:sell")
+    assert transition_index < cancel_index < terminal_index < protect_index
+    assert result.execution.state is PaperExecutionState.CANCELED
     assert result.execution.filled_quantity == 2
     assert result.execution.protected_quantity == 2
     assert not result.execution.risk_increase_frozen
@@ -976,6 +1037,8 @@ def test_protection_rejection_quarantines_but_still_cancels_entry_remainder() ->
     broker.submissions.clear()
     broker.reject_protection = True
     broker.lookup_order = _alpaca_order(submitted, status="partially_filled", filled="2")
+    broker.after_cancel = _alpaca_order(submitted, status="canceled", filled="2")
+    workflow._clock = lambda: NOW + timedelta(seconds=2)
     result = workflow.reconcile(
         plan=plan,
         execution=submitted,
@@ -983,7 +1046,7 @@ def test_protection_rejection_quarantines_but_still_cancels_entry_remainder() ->
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED),
         now=NOW + timedelta(seconds=2),
     )
-    assert events.index("broker:submit:sell") < events.index(f"broker:cancel:{ORDER_ID}")
+    assert events.index(f"broker:cancel:{ORDER_ID}") < events.index("broker:submit:sell")
     assert result.execution.state is PaperExecutionState.QUARANTINED
     assert result.execution.risk_increase_frozen
     assert "PROTECTIVE_SUBMISSION_REJECTED" in result.execution.discrepancy_codes

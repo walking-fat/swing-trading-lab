@@ -174,8 +174,9 @@ def test_ps_091_partial_fill_is_protected_for_the_filled_quantity_only() -> None
     execution = new_paper_execution(plan)
     working = _alpaca_order(execution, status="new")
     partial = _alpaca_order(execution, status="partially_filled", filled="7")
+    canceled = _alpaca_order(execution, status="canceled", filled="7")
     events: list[str] = []
-    workflow, broker, _, _ = _observing_workflow(events, [partial])
+    workflow, broker, _, _ = _observing_workflow(events, [partial, canceled])
     broker.entry_order = working
 
     result = _activate(workflow, execution)
@@ -185,14 +186,17 @@ def test_ps_091_partial_fill_is_protected_for_the_filled_quantity_only() -> None
     assert stops[0].stop_price == plan.initial_stop
     assert result.execution.filled_quantity == 7
     assert result.execution.protected_quantity == 7
-    # Existing partial-fill handling: protect first, then cancel the remainder.
+    assert result.execution.state is PaperExecutionState.CANCELED
+    # PS-101 (c): cancel the remainder first; the stop goes only after the BUY
+    # is terminal (Alpaca rejects a SELL stop while the BUY can still cross).
     assert (
         events.index("journal:transition:PARTIALLY_FILLED")
-        < events.index("broker:submit:sell")
         < events.index(f"broker:cancel:{ORDER_ID}")
+        < events.index("journal:transition:CANCELED")
+        < events.index("broker:submit:sell")
     )
-    # No more reads after the first change; the next cycle reconciles the cancel.
-    assert events.count(f"broker:get:{ORDER_ID}") == 1
+    # One fill read, one terminal read right after the cancel (no pause).
+    assert events.count(f"broker:get:{ORDER_ID}") == 2
 
 
 def test_ps_091_unfilled_entry_is_read_a_bounded_number_of_times_without_mutation() -> None:

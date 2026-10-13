@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -15,6 +15,8 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperError,
     AlpacaPaperOrder,
+    AlpacaPaperPosition,
+    AlpacaPositionSide,
     PaperOrderRequest,
     PaperOrderSide,
     PaperOrderType,
@@ -23,6 +25,7 @@ from swing_trading_assistant.brokers import (
     client_order_id_for,
 )
 from swing_trading_assistant.execution import (
+    MAX_PROTECTION_RECOVERY_ATTEMPTS,
     ActivationObservation,
     BrokerOrderObservation,
     BrokerOrderStatus,
@@ -38,12 +41,14 @@ from swing_trading_assistant.execution import (
     ReconciliationReport,
     Transition,
     apply_broker_observation,
+    broker_status_is_terminal,
     build_review_report,
     check_plan_eligibility,
     confirm_protection,
     mark_submission_rejected,
     mark_submission_uncertain,
     new_paper_execution,
+    protection_recovery_idempotency_key,
     quarantine_execution,
     request_submission,
 )
@@ -56,6 +61,18 @@ from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivatio
 # landed 0.5-3.3 s after submission, so 6 reads 0.75 s apart (4.5 s) cover them.
 ENTRY_FILL_OBSERVATION_READS = 6
 ENTRY_FILL_OBSERVATION_PAUSE_SECONDS = 0.75
+
+# PS-101: quarantine codes after which a terminal, still-unprotected entry may
+# get its bounded recovery stop. Identity, fill-regression or mapping codes are
+# not here: the entry binding itself is then untrusted and stays hands-off.
+PROTECTION_RECOVERABLE_QUARANTINE_CODES = frozenset({
+    "PROTECTIVE_SUBMISSION_REJECTED",
+    "PROTECTIVE_SUBMISSION_UNRESOLVED",
+    "TERMINAL_STATE_REGRESSION",
+    "FILL_INCREASED_WHILE_RISK_FROZEN",
+    "TERMINAL_FILL_INCREASE_REQUIRES_PROTECTION",
+})
+_OPEN_ORDER_READ_LIMIT = 500
 
 
 class BrokerOrderMappingError(ValueError):
@@ -108,6 +125,7 @@ class PaperExecutionWorkflowResult:
     review: ExecutionReviewReport
     broker_calls: int
     entry_submission_attempted: bool = False
+    protection_recovery_codes: tuple[str, ...] = ()
 
 
 class PaperExecutionJournal(Protocol):
@@ -143,6 +161,27 @@ class PaperExecutionJournal(Protocol):
         outcome: DispatchOutcome,
         broker_order: AlpacaPaperOrder | None,
         recorded_at: datetime,
+        rejection: Mapping[str, object] | None = None,
+    ) -> None: ...
+
+    def prepare_protection_recovery(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        quantity: int,
+        prepared_at: datetime,
+    ) -> JournaledDispatch | None:
+        """PS-101: journal or resume one bounded recovery stop; None when spent."""
+        ...
+
+    def record_protection_recovery_blocked(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        codes: tuple[str, ...],
+        recorded_at: datetime,
     ) -> None: ...
 
     def mark_dispatch_sent(self, *, dispatch_id: str, sent_at: datetime) -> bool:
@@ -170,6 +209,18 @@ class PaperBroker(Protocol):
     def get_order(self, broker_order_id: str) -> AlpacaPaperOrder: ...
 
     def get_order_by_client_order_id(self, client_order_id: str) -> AlpacaPaperOrder: ...
+
+    def list_positions(self) -> tuple[AlpacaPaperPosition, ...]: ...
+
+    def list_orders(
+        self,
+        *,
+        status: str = "open",
+        limit: int = 100,
+        direction: str = "desc",
+        after: datetime | None = None,
+        symbols: tuple[str, ...] | None = None,
+    ) -> tuple[AlpacaPaperOrder, ...]: ...
 
 
 def activation_observation_from_alpaca(
@@ -384,6 +435,7 @@ class PaperExecutionWorkflow:
         self._entry_fill_observation_reads = entry_fill_observation_reads
         self._entry_fill_observation_pause_seconds = entry_fill_observation_pause_seconds
         self._sleep = sleep or time.sleep
+        self._protection_codes: list[str] = []
 
     def activate(
         self,
@@ -399,6 +451,7 @@ class PaperExecutionWorkflow:
         context_observed_at: datetime | None = None,
         portfolio_entry_valid_until: datetime | None = None,
     ) -> PaperExecutionWorkflowResult:
+        self._protection_codes = []
         observation = activation_observation
         eligibility = check_plan_eligibility(
             plan=plan,
@@ -475,6 +528,7 @@ class PaperExecutionWorkflow:
         approval: ExecutionApproval,
         now: datetime,
     ) -> PaperExecutionWorkflowResult:
+        self._protection_codes = []
         eligibility = check_plan_eligibility(
             plan=plan,
             execution=execution,
@@ -509,6 +563,17 @@ class PaperExecutionWorkflow:
                 now=now,
             )
             broker_calls += followup_calls
+        if (
+            execution.state is PaperExecutionState.QUARANTINED
+            and execution.filled_quantity > execution.protected_quantity
+        ):
+            if _recovery_risk_reduction_allowed(gates):
+                execution, recovery_calls = self._recover_quarantined_protection(
+                    plan, execution, now
+                )
+                broker_calls += recovery_calls
+            else:
+                self._protection_codes.append("PS101_PROTECTION_RECOVERY_GATED")
         return self._result(plan, execution, eligibility, now, broker_calls)
 
     def recover_entry_dispatches(
@@ -526,6 +591,7 @@ class PaperExecutionWorkflow:
         portfolio_entry_valid_until: datetime | None = None,
     ) -> PaperExecutionWorkflowResult:
         """Resume durable entry-lifecycle work without replaying sent mutations."""
+        self._protection_codes = []
         eligibility = check_plan_eligibility(
             plan=plan,
             execution=execution,
@@ -720,12 +786,13 @@ class PaperExecutionWorkflow:
                 now=now,
             )
             return reconciled, 1 + calls, True, eligibility
-        except AlpacaPaperError:
+        except AlpacaPaperError as error:
             self._journal.record_dispatch_outcome(
                 dispatch_id=prepared.dispatch_id,
                 outcome=DispatchOutcome.REJECTED,
                 broker_order=None,
                 recorded_at=now,
+                rejection=error.rejection_details(),
             )
             transition = mark_submission_rejected(execution)
             self._journal.journal_transition(
@@ -914,22 +981,41 @@ class PaperExecutionWorkflow:
         dispatches: tuple[JournaledDispatch, ...],
         now: datetime,
     ) -> tuple[PaperExecution, int]:
+        """Dispatch journaled follow-ups; a new stop waits for a terminal entry.
+
+        PS-101 (c): the remainder cancel goes first. A new protective SELL is
+        never sent while the entry BUY can still fill (Alpaca rejects the
+        opposite-side order as a potential wash trade): the entry is re-read,
+        a bounded number of times, until the broker reports it terminal. If it
+        is still working, the stop stays journaled and unsent for the next
+        cycle. A SENT stop is only ever resolved by lookup.
+        """
         calls = 0
         priority = {
-            CommandKind.ENSURE_PROTECTIVE_STOP: 0,
             CommandKind.CANCEL_ENTRY_REMAINDER: 1,
-            CommandKind.RECONCILE: 2,
-            CommandKind.SUBMIT_ENTRY: 3,
+            CommandKind.ENSURE_PROTECTIVE_STOP: 2,
+            CommandKind.RECONCILE: 3,
+            CommandKind.SUBMIT_ENTRY: 4,
         }
-        ordered = sorted(
+
+        def order(item: JournaledDispatch) -> int:
+            # A SENT stop is resolved by a read-only lookup first; new mutations
+            # follow: the remainder cancel, then any new stop.
+            if item.command.kind is CommandKind.ENSURE_PROTECTIVE_STOP and item.requires_lookup:
+                return 0
+            return priority[item.command.kind]
+
+        queue = sorted(
             (
                 item
                 for item in dispatches
                 if item.should_dispatch or item.requires_lookup
             ),
-            key=lambda item: priority[item.command.kind],
+            key=order,
         )
-        for dispatch in ordered:
+        seen = {item.command.idempotency_key for item in queue}
+        while queue:
+            dispatch = queue.pop(0)
             command = dispatch.command
             if command.kind is CommandKind.CANCEL_ENTRY_REMAINDER:
                 if dispatch.requires_lookup:
@@ -946,6 +1032,27 @@ class PaperExecutionWorkflow:
                     execution, protection_calls = self._lookup_protection_after_sent(
                         plan, execution, dispatch, now
                     )
+                    calls += protection_calls
+                    continue
+                execution, terminal, read_calls, observed = self._await_terminal_entry(
+                    plan, execution
+                )
+                calls += read_calls
+                fresh = [
+                    item
+                    for item in observed
+                    if (item.should_dispatch or item.requires_lookup)
+                    and item.command.idempotency_key not in seen
+                ]
+                seen.update(item.command.idempotency_key for item in fresh)
+                queue = sorted((*queue, *fresh), key=order)
+                if not terminal:
+                    self._protection_codes.append("PROTECTION_DEFERRED_ENTRY_NOT_TERMINAL")
+                    continue
+                if execution.state is PaperExecutionState.QUARANTINED:
+                    execution, protection_calls = self._guarded_quarantine_protection(
+                        plan, execution, dispatch, now
+                    )
                 else:
                     execution, protection_calls = self._dispatch_protection(
                         plan, execution, dispatch, now
@@ -957,6 +1064,177 @@ class PaperExecutionWorkflow:
                 )
                 calls += lookup_calls
         return execution, calls
+
+    def _await_terminal_entry(
+        self, plan: PaperTradePlan, execution: PaperExecution,
+    ) -> tuple[PaperExecution, bool, int, tuple[JournaledDispatch, ...]]:
+        """Read the entry until the broker can no longer fill it (bounded).
+
+        Each changed read goes through the ordinary journal-first transition;
+        its follow-ups (e.g. a stop for a late fill) are returned to the caller.
+        """
+        if broker_status_is_terminal(execution.last_broker_status):
+            return execution, True, 0, ()
+        if execution.broker_order_id is None:
+            return execution, False, 0, ()
+        calls = 0
+        followups: list[JournaledDispatch] = []
+        for index in range(max(1, self._entry_fill_observation_reads)):
+            if index:
+                self._sleep(self._entry_fill_observation_pause_seconds)
+            try:
+                order = self._broker.get_order(execution.broker_order_id)
+            except AlpacaPaperError:
+                return execution, False, calls + 1, tuple(followups)
+            calls += 1
+            observed_at = self._clock()
+            transition = self._transition_for_order(plan, execution, order, observed_at)
+            if (
+                transition.execution != execution
+                or transition.commands
+                or transition.discrepancy_codes
+            ):
+                followups.extend(
+                    self._journal.journal_transition(
+                        plan=plan,
+                        transition=transition,
+                        broker_order=order,
+                        recorded_at=observed_at,
+                    )
+                )
+                execution = transition.execution
+            if broker_status_is_terminal(execution.last_broker_status):
+                return execution, True, calls, tuple(followups)
+            if transition.discrepancy_codes:
+                break
+        return execution, False, calls, tuple(followups)
+
+    def _recover_quarantined_protection(
+        self, plan: PaperTradePlan, execution: PaperExecution, now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        """PS-101 (b): one bounded recovery stop for a quarantined, terminal entry.
+
+        Preconditions, all fail-closed: the entry is QUARANTINED only for a
+        protection-related reason, its order is terminal at the broker, and the
+        journal shows filled > protected. The broker is then read (positions and
+        open orders for the symbol): there must be no open BUY, no unknown or
+        external open SELL, and a long position equal to the entry fill; live
+        system stops at the plan's initial stop count as coverage. Only the
+        uncovered quantity is protected, at the plan's initial stop, GTC,
+        journaled before the POST under a new deterministic key, resolved by
+        lookup if ambiguous, and at most MAX_PROTECTION_RECOVERY_ATTEMPTS times
+        per episode. The entry stays QUARANTINED; a confirmed stop raises its
+        protected quantity so exit supervision can adopt the position.
+        """
+        codes = _local_recovery_codes(execution)
+        if codes:
+            return self._recovery_blocked(plan, execution, codes, now), 0
+        broker_codes, uncovered, calls = self._protection_broker_codes(plan, execution)
+        if broker_codes:
+            return self._recovery_blocked(plan, execution, broker_codes, now), calls
+        assert uncovered is not None
+        if uncovered > execution.filled_quantity - execution.protected_quantity:
+            return self._recovery_blocked(
+                plan, execution, ("PS101_LIVE_COVERAGE_BELOW_JOURNAL",), now,
+            ), calls
+        dispatch = self._journal.prepare_protection_recovery(
+            plan=plan, execution=execution, quantity=uncovered, prepared_at=now,
+        )
+        if dispatch is None:
+            return self._recovery_blocked(
+                plan, execution, ("PS101_RECOVERY_ATTEMPTS_EXHAUSTED",), now,
+            ), calls
+        if dispatch.requires_lookup:
+            recovered, lookup_calls = self._lookup_protection_after_sent(
+                plan, execution, dispatch, now
+            )
+            calls += lookup_calls
+        elif not _recovery_command_matches(plan, execution, dispatch.command, uncovered):
+            return self._recovery_blocked(
+                plan, execution, ("PS101_PENDING_RECOVERY_COMMAND_MISMATCH",), now,
+            ), calls
+        else:
+            recovered, submit_calls = self._dispatch_protection(
+                plan, execution, dispatch, now
+            )
+            calls += submit_calls
+        if recovered.protected_quantity > execution.protected_quantity:
+            self._protection_codes.append("PS101_RECOVERY_STOP_CONFIRMED")
+        else:
+            self._protection_codes.append("PS101_RECOVERY_STOP_NOT_CONFIRMED")
+        return recovered, calls
+
+    def _guarded_quarantine_protection(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        """An unsent stop of a quarantined entry passes the PS-101 broker checks."""
+        broker_codes, uncovered, calls = self._protection_broker_codes(plan, execution)
+        if broker_codes or uncovered is None or dispatch.command.quantity > uncovered:
+            codes = broker_codes or ("PS101_PENDING_RECOVERY_COMMAND_MISMATCH",)
+            return self._recovery_blocked(plan, execution, codes, now), calls
+        execution, submit_calls = self._dispatch_protection(plan, execution, dispatch, now)
+        return execution, calls + submit_calls
+
+    def _recovery_blocked(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        codes: tuple[str, ...],
+        now: datetime,
+    ) -> PaperExecution:
+        self._protection_codes.extend(codes)
+        self._journal.record_protection_recovery_blocked(
+            plan=plan, execution=execution, codes=codes, recorded_at=now,
+        )
+        return execution
+
+    def _protection_broker_codes(
+        self, plan: PaperTradePlan, execution: PaperExecution,
+    ) -> tuple[tuple[str, ...], int | None, int]:
+        """Read-only broker truth for the symbol: (blocking codes, uncovered, calls)."""
+        try:
+            positions = self._broker.list_positions()
+            open_orders = self._broker.list_orders(
+                status="open", limit=_OPEN_ORDER_READ_LIMIT, symbols=(plan.symbol,),
+            )
+        except (AlpacaPaperError, ValueError):
+            return ("PS101_BROKER_READ_FAILED",), None, 2
+        codes: list[str] = []
+        if len(open_orders) >= _OPEN_ORDER_READ_LIMIT:
+            codes.append("PS101_OPEN_ORDERS_INCOMPLETE")
+        quantity = _long_position_quantity(positions, plan.symbol)
+        if quantity is None:
+            codes.append("PS101_BROKER_POSITION_INVALID")
+        elif quantity == 0:
+            codes.append("PS101_NO_BROKER_POSITION")
+        elif quantity != execution.filled_quantity:
+            codes.append("PS101_POSITION_FILL_MISMATCH")
+        system_stop_ids = _system_stop_client_order_ids(plan, execution)
+        covered = 0
+        for order in open_orders:
+            if order.symbol != plan.symbol:
+                codes.append("PS101_OPEN_ORDER_SYMBOL_MISMATCH")
+            elif order.side is PaperOrderSide.BUY:
+                codes.append("PS101_OPEN_BUY_PRESENT")
+            elif (
+                order.client_order_id in system_stop_ids
+                and order.order_type == PaperOrderType.STOP.value
+                and order.time_in_force == PaperTimeInForce.GTC.value
+                and order.stop_price == plan.initial_stop
+                and order.quantity == order.quantity.to_integral_value()
+                and order.filled_quantity == order.filled_quantity.to_integral_value()
+            ):
+                covered += int(order.quantity - order.filled_quantity)
+            else:
+                codes.append("PS101_UNKNOWN_OPEN_SELL_PRESENT")
+        uncovered = None if quantity is None else quantity - covered
+        if not codes and uncovered is not None and uncovered <= 0:
+            codes.append("PS101_SYSTEM_PROTECTION_ALREADY_LIVE")
+        return tuple(dict.fromkeys(codes)), uncovered, 2
 
     def _dispatch_cancel(
         self,
@@ -1159,12 +1437,13 @@ class PaperExecutionWorkflow:
                 recorded_at=now,
             )
             calls += 1
-        except AlpacaPaperError:
+        except AlpacaPaperError as error:
             self._journal.record_dispatch_outcome(
                 dispatch_id=dispatch.dispatch_id,
                 outcome=DispatchOutcome.REJECTED,
                 broker_order=None,
                 recorded_at=now,
+                rejection=error.rejection_details(),
             )
             transition = quarantine_execution(execution, "PROTECTIVE_SUBMISSION_REJECTED")
             self._journal.journal_transition(
@@ -1267,6 +1546,7 @@ class PaperExecutionWorkflow:
             review=review,
             broker_calls=broker_calls,
             entry_submission_attempted=entry_submission_attempted,
+            protection_recovery_codes=tuple(dict.fromkeys(self._protection_codes)),
         )
 
 
@@ -1283,4 +1563,76 @@ def _protection_matches(
         and order.time_in_force == PaperTimeInForce.GTC.value
         and order.quantity == Decimal(command.quantity)
         and order.stop_price == plan.initial_stop
+    )
+
+
+def _local_recovery_codes(execution: PaperExecution) -> tuple[str, ...]:
+    codes: list[str] = []
+    if execution.state is not PaperExecutionState.QUARANTINED:
+        codes.append("PS101_ENTRY_NOT_QUARANTINED")
+    if execution.broker_order_id is None or not execution.submission_requested:
+        codes.append("PS101_ENTRY_ORDER_UNBOUND")
+    if not broker_status_is_terminal(execution.last_broker_status):
+        codes.append("PS101_ENTRY_ORDER_NOT_TERMINAL")
+    if not set(execution.discrepancy_codes) <= PROTECTION_RECOVERABLE_QUARANTINE_CODES:
+        codes.append("PS101_QUARANTINE_REASON_NOT_RECOVERABLE")
+    if execution.filled_quantity <= execution.protected_quantity:
+        codes.append("PS101_NOTHING_UNPROTECTED")
+    return tuple(codes)
+
+
+def _long_position_quantity(
+    positions: tuple[AlpacaPaperPosition, ...], symbol: str,
+) -> int | None:
+    rows = [position for position in positions if position.symbol == symbol]
+    if not rows:
+        return 0
+    if len(rows) > 1:
+        return None
+    position = rows[0]
+    quantity = position.quantity
+    if (
+        position.side is not AlpacaPositionSide.LONG
+        or not quantity.is_finite()
+        or quantity != quantity.to_integral_value()
+        or quantity <= 0
+    ):
+        return None
+    return int(quantity)
+
+
+def _system_stop_client_order_ids(
+    plan: PaperTradePlan, execution: PaperExecution,
+) -> frozenset[str]:
+    """Client IDs of every entry-owned initial stop this plan can have sent."""
+    entry_id = execution.client_order_id
+    identities = {
+        client_order_id_for(f"protect:{entry_id}:{filled}")
+        for filled in range(1, plan.quantity + 1)
+    }
+    identities.update(
+        client_order_id_for(protection_recovery_idempotency_key(entry_id, filled, attempt))
+        for filled in range(1, plan.quantity + 1)
+        for attempt in range(1, MAX_PROTECTION_RECOVERY_ATTEMPTS + 1)
+    )
+    return frozenset(identities)
+
+
+def _recovery_command_matches(
+    plan: PaperTradePlan,
+    execution: PaperExecution,
+    command: ExecutionCommand,
+    uncovered: int,
+) -> bool:
+    return bool(
+        command.kind is CommandKind.ENSURE_PROTECTIVE_STOP
+        and command.idempotency_key.startswith(f"protect:{execution.client_order_id}:")
+        and command.quantity == uncovered
+        and command.broker_order_id == execution.broker_order_id
+        and command.order_type == "STOP_MARKET"
+        and command.time_in_force == "GTC"
+        and command.order_class is None
+        and command.maximum_limit_price is None
+        and command.protective_stop_price == plan.initial_stop
+        and command.lookup_client_order_id is None
     )

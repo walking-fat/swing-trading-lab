@@ -59,6 +59,7 @@ from swing_trading_assistant.persistence.paper_execution import (
     _validate_hydrated_plan_columns,
     canonical_hash,
     canonical_json,
+    record_terminal_broker_fact_while_quarantined,
     stable_id,
     validate_intent_transition,
 )
@@ -3060,6 +3061,17 @@ def _append_terminal_exit_intent_fact(
     )
     current = str(current_row["state"])
     version = int(current_row["event_version"])
+    if current == "QUARANTINED":
+        # PS-101: a quarantined intent stays terminal; journal the broker fact.
+        record_terminal_broker_fact_while_quarantined(
+            session,
+            intent_id=intent_id,
+            broker_order_id=order.broker_order_id,
+            broker_status=order.status,
+            target_state=target,
+            observed_at=observed_at,
+        )
+        return
     if current in {target, "CLOSED"}:
         return
     path: tuple[str, ...]

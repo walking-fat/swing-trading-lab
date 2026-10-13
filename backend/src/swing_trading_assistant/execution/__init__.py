@@ -1,6 +1,7 @@
 """Pure Paper execution state machine; no broker or network side effects."""
 
 from swing_trading_assistant.execution.paper import (
+    MAX_PROTECTION_RECOVERY_ATTEMPTS,
     ActivationObservation,
     ApprovalStatus,
     BrokerOrderObservation,
@@ -17,6 +18,7 @@ from swing_trading_assistant.execution.paper import (
     ReconciliationReport,
     Transition,
     apply_broker_observation,
+    broker_status_is_terminal,
     build_review_report,
     check_plan_eligibility,
     confirm_protection,
@@ -24,6 +26,7 @@ from swing_trading_assistant.execution.paper import (
     mark_submission_rejected,
     mark_submission_uncertain,
     new_paper_execution,
+    protection_recovery_idempotency_key,
     quarantine_execution,
     reconcile_execution,
     request_cancel,
@@ -66,7 +69,9 @@ __all__ = [
     "PaperExitTransition",
     "ReconciliationReport",
     "Transition",
+    "MAX_PROTECTION_RECOVERY_ATTEMPTS",
     "apply_broker_observation",
+    "broker_status_is_terminal",
     "apply_exit_observation",
     "build_review_report",
     "check_plan_eligibility",
@@ -75,6 +80,7 @@ __all__ = [
     "mark_submission_uncertain",
     "mark_submission_rejected",
     "new_paper_execution",
+    "protection_recovery_idempotency_key",
     "new_paper_exit",
     "quarantine_execution",
     "reconcile_execution",

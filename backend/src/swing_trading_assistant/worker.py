@@ -1133,6 +1133,11 @@ def _run_paper_cycle(
                                     ),
                                     *exit_result.reason_codes,
                                     *recovery_preflight_codes,
+                                    *(
+                                        code
+                                        for result in recovery_results
+                                        for code in result.protection_recovery_codes
+                                    ),
                                 )
                             )
                         )

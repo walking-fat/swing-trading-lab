@@ -210,6 +210,40 @@ _TERMINAL_STATES = {
 }
 
 
+_TERMINAL_BROKER_STATUSES = frozenset({
+    BrokerOrderStatus.FILLED,
+    BrokerOrderStatus.CANCELED,
+    BrokerOrderStatus.EXPIRED,
+    BrokerOrderStatus.REJECTED,
+})
+
+
+def broker_status_is_terminal(status: BrokerOrderStatus | None) -> bool:
+    """True once the broker can no longer fill the entry order."""
+    return status in _TERMINAL_BROKER_STATUSES
+
+
+# PS-101: a quarantined entry whose broker position lost (or never got) its
+# initial stop gets at most this many recovery stop attempts per episode. An
+# episode is the entry's filled quantity; a different fill is a new episode.
+MAX_PROTECTION_RECOVERY_ATTEMPTS = 2
+
+
+def protection_recovery_idempotency_key(
+    client_order_id: str, filled_quantity: int, attempt: int
+) -> str:
+    """Deterministic, never-reused identity of one PS-101 recovery stop attempt.
+
+    It keeps the ``protect:{entry client id}:`` prefix of every entry-owned stop
+    so journal, recovery and exit recognizers treat it as initial protection.
+    """
+    if not client_order_id or filled_quantity <= 0:
+        raise ValueError("A recovery stop needs an entry identity and a positive fill.")
+    if not 1 <= attempt <= MAX_PROTECTION_RECOVERY_ATTEMPTS:
+        raise ValueError("Recovery stop attempt is outside its bound.")
+    return f"protect:{client_order_id}:{filled_quantity}:ps101-{attempt}"
+
+
 def _require_aware(value: datetime, name: str) -> None:
     if value.tzinfo is None or value.utcoffset() is None:
         raise ValueError(f"{name} must be timezone-aware.")
@@ -676,6 +710,23 @@ def apply_broker_observation(
         )
         if is_duplicate:
             return Transition(execution)
+        if (
+            execution.state is PaperExecutionState.QUARANTINED
+            and observation.status in _TERMINAL_BROKER_STATUSES
+            and filled == execution.filled_quantity
+            and execution.broker_order_id in {None, observation.broker_order_id}
+        ):
+            # PS-101: the order of a quarantined entry reached a terminal broker
+            # status without a fill change (e.g. its remainder cancel landed).
+            # Record the broker fact; the entry stays QUARANTINED and frozen.
+            return Transition(
+                replace(
+                    execution,
+                    broker_order_id=observation.broker_order_id,
+                    last_broker_observed_at=observation.observed_at,
+                    last_broker_status=observation.status,
+                )
+            )
         codes = tuple(dict.fromkeys((*execution.discrepancy_codes, "TERMINAL_STATE_REGRESSION")))
         return Transition(
             replace(execution, state=PaperExecutionState.QUARANTINED, discrepancy_codes=codes),

@@ -183,6 +183,15 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
             database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
         )
         protection_rollback.rollback()
+    from test_ps101_quarantined_partial_entry import (
+        assert_postgres_ps101_quarantined_partial_entry,
+    )
+
+    with connection.begin_nested() as ps101_rollback:
+        assert_postgres_ps101_quarantined_partial_entry(
+            database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        ps101_rollback.rollback()
     from test_initial_protection_handoff import assert_postgres_handoff_chain
 
     assert_postgres_handoff_chain(

@@ -2220,6 +2220,42 @@ def validate_intent_transition(previous: str, requested: str) -> None:
         raise ValueError(f"Invalid order-intent transition: {previous} -> {requested}")
 
 
+def record_terminal_broker_fact_while_quarantined(
+    session: Session,
+    *,
+    intent_id: uuid.UUID,
+    broker_order_id: str,
+    broker_status: str,
+    target_state: str,
+    observed_at: datetime,
+) -> None:
+    """PS-101: keep a QUARANTINED intent terminal and still journal the broker fact.
+
+    Quarantine is terminal (no outgoing intent transition). A later terminal
+    broker status for its order (canceled, expired, rejected, filled) is not a
+    regression to replay: the caller has already appended the order
+    observation, and this appends one idempotent audit fact naming the status.
+    Nothing is rewound or edited.
+    """
+    _append_audit(
+        session,
+        entity_type="order_intent",
+        entity_id=intent_id,
+        action="BROKER_TERMINAL_OBSERVED_WHILE_QUARANTINED",
+        idempotency_key=(
+            f"broker-terminal-quarantined:{intent_id}:{target_state}:{broker_order_id}"
+        ),
+        data={
+            "broker": "ALPACA_PAPER",
+            "broker_order_id": broker_order_id,
+            "broker_status": broker_status,
+            "intent_state": "QUARANTINED",
+            "unrecorded_target_state": target_state,
+        },
+        occurred_at=observed_at.astimezone(UTC),
+    )
+
+
 def validate_circuit_transition(previous: str | None, requested: str) -> None:
     if requested not in CIRCUIT_STATES:
         raise ValueError("Unknown circuit-breaker state.")
