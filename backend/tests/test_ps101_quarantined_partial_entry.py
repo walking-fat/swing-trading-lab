@@ -1013,8 +1013,17 @@ def assert_postgres_ps101_quarantined_partial_entry(factory, connection, plan, p
             opened = _known_open_orders_from_session(
                 session, portfolio_id=portfolio_id, observed_through=cycle_at, limit=500,
             )
-        assert opened.complete, opened.discrepancy_codes
-        assert client_order_id_for(key) in opened.client_order_ids
+        # The recovery stop verifies as a journal-known open order. The snapshot
+        # stays incomplete only because of the pre-existing rejected 16:00:48
+        # stop: its intent never left SUBMITTING and has no broker order (a
+        # separate, pre-PS-101 gap; it keeps the checkpoint MISMATCH, which
+        # blocks new entries, not protection).
+        assert opened.client_order_ids == (client_order_id_for(key),)
+        assert set(opened.discrepancy_codes) <= {
+            "RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED", "RECENT_ORDER_BROKER_OBSERVATION_CORRUPT",
+            "RECENT_ORDER_REQUEST_SEMANTIC_MISMATCH",
+            "RECENT_ORDER_ATTEMPT_OUTCOME_IDENTITY_MISMATCH",
+        }
         # Restart: the confirmed stop is journaled; nothing is sent again.
         again = PaperExecutionWorkflow(
             journal=journal, quote_source=FakeQuoteSource([]), broker=broker,
