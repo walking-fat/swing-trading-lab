@@ -991,6 +991,46 @@ class PostgresPaperExitJournal:
             return False
         return True
 
+    def full_exit_command_chain(
+        self, *, plan: PaperTradePlan, command_id: str
+    ) -> tuple[PaperExitCommand, tuple[JournaledExitDispatch, ...]] | None:
+        """PS-104: one journaled command of this plan and its whole action chain.
+
+        Read-only. Returns None unless exactly one command row has this ID and
+        every dispatch hydrates and verifies against it; the chain must pass the
+        same action-shape validation as when it was journaled.
+        """
+        if not isinstance(command_id, str) or not command_id:
+            return None
+        with self._factory.begin() as session:
+            plan_id = _verified_exit_plan(session, plan, require_active=True)
+            rows = (
+                session.execute(
+                    text(
+                        ALL_EVENT_EXIT_DISPATCHES_SQL.replace(
+                            "WHERE command.trade_plan_id = :trade_plan_id",
+                            "WHERE command.trade_plan_id = :trade_plan_id\n"
+                            "  AND command.command_id = :command_id",
+                        )
+                    ),
+                    {"trade_plan_id": plan_id, "command_id": command_id},
+                )
+                .mappings()
+                .all()
+            )
+            if not rows or len({row["exit_command_id"] for row in rows}) != 1:
+                return None
+            command = _hydrate_exit_command(
+                rows[0]["command_snapshot"], str(rows[0]["command_hash"])
+            )
+            dispatches = tuple(
+                _hydrate_exit_dispatch(row, plan, allow_terminal=True) for row in rows
+            )
+            if command.command_id != command_id:
+                return None
+            _validate_transition_actions((command,), tuple(item.action for item in dispatches))
+            return command, dispatches
+
     def list_recoverable_exits(self, *, limit: int = 100) -> tuple[RecoverablePaperExit, ...]:
         """Return complete nonterminal state or fail closed on any corrupt fact."""
         return self._recover(decision_hash=None, include_terminal=False, limit=limit)

@@ -43,6 +43,8 @@ from swing_trading_assistant.execution.paper_exit import (
     _entry_metrics,
     _observation_codes,
     _time_exit_due,
+    full_exit_protection_restore_required,
+    full_exit_sell_covers_position,
     initial_protection_pending,
     initial_protection_quarantine,
     last_full_trade_observation,
@@ -70,6 +72,7 @@ from swing_trading_assistant.workflows.paper_execution import (
     RejectedProtectiveStopResolution,
 )
 from swing_trading_assistant.workflows.paper_exit_application import (
+    EXIT_IN_PROGRESS,
     ExitApplicationStatus,
     JournaledExitDispatch,
     PaperExitApplicationGates,
@@ -682,6 +685,14 @@ class PaperExitApplicationRunner(Protocol):
         broker_snapshot: PaperExitBrokerSnapshot,
         gates: PaperExitApplicationGates,
         now: datetime,
+    ) -> PaperExitApplicationResult: ...
+
+    def restore_after_terminal_full_exit(
+        self,
+        *,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        gates: PaperExitApplicationGates,
     ) -> PaperExitApplicationResult: ...
 
 
@@ -1788,6 +1799,26 @@ def _run_exit_supervision(
                 codes.append("EXISTING_EXIT_ACTION_CHAIN_ADVANCED")
                 continue
 
+        if full_exit_protection_restore_required(work.exit, work.plan, facts.observation):
+            # PS-104: the full-exit sell ended with shares left and no stop.
+            # Restore the released stop for the remaining shares (journal-first,
+            # once per command); if that fails nothing is sent and the position
+            # is reported unprotected, which pages.
+            restored = application.restore_after_terminal_full_exit(
+                plan=work.plan, exit=work.exit, gates=gates,
+            )
+            broker_calls += restored.broker_calls
+            all_stable = False
+            states[-1] = restored.exit.phase.value
+            statuses.append(restored.status.value)
+            codes.extend(restored.discrepancy_codes)
+            if (
+                restored.status is not ExitApplicationStatus.APPLIED
+                or restored.exit.phase is not PaperExitPhase.PROTECTION_RESTORE_PENDING
+            ):
+                codes.append("UNPROTECTED_POSITION")
+            continue
+
         transition = apply_exit_observation(work.exit, work.plan, facts.observation)
         if (
             initial_protection_quarantine(work.exit, work.plan)
@@ -1863,7 +1894,16 @@ def _run_exit_supervision(
         else:
             all_stable = False
             codes.extend(applied.discrepancy_codes)
-            if not applied.discrepancy_codes:
+            if (
+                not applied.discrepancy_codes
+                and applied.status is ExitApplicationStatus.APPLIED
+                and applied.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+                and full_exit_sell_covers_position(applied.exit, facts.observation)
+            ):
+                # PS-104: the journaled full-exit sell is working inside its
+                # window; the position is exiting, not unprotected.
+                codes.append(EXIT_IN_PROGRESS)
+            elif not applied.discrepancy_codes:
                 codes.append("EXISTING_EXIT_REQUIRES_ATTENTION")
 
     assessment = None

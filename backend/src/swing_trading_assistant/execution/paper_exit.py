@@ -40,6 +40,18 @@ MAX_REFUSED_STOP_REPLACES = 2
 # v2 only: an absolute cap on one exit's refusal history (two per held session),
 # so the per-episode bound can never grow the durable snapshot without limit.
 MAX_V2_REFUSED_STOP_REPLACES_TOTAL = MAX_REFUSED_STOP_REPLACES * TRAILING_V2_MAX_SESSIONS
+# PS-104: a full exit cancels the GTC stop and then sends one market sell for
+# the whole position (Alpaca cannot hold a stop and a sell against the same
+# shares). While that journaled sell is working and covers exactly the held
+# quantity the position is EXIT_IN_PROGRESS, not unprotected, for at most this
+# long after the sell was submitted. Regular-session market sells normally
+# fill in seconds; the slowest observed (SNOW 2026-10-15, three partial fills)
+# took ~5 min and CRWD 2026-10-13 ~3 min, so 10 min is twice the worst case and
+# matches the health check's 10-minute sustain windows. After it the position
+# is UNPROTECTED_POSITION again (critical), whatever the sell is doing.
+PLANNED_EXIT_SELL_WINDOW = timedelta(minutes=10)
+# Broker submitted_at versus the worker clock: tolerate the same skew as fact age.
+_PLANNED_EXIT_SELL_CLOCK_SKEW = timedelta(seconds=5)
 
 
 class EntryIntentStatus(StrEnum):
@@ -121,6 +133,10 @@ class ExitObservation:
     runner_stop_order_terminal: bool = False
     full_exit_client_order_id: str | None = None
     full_exit_order_terminal: bool = False
+    # PS-104: unfilled quantity of the journaled full-exit sell while it works
+    # (0 when absent or terminal) and its broker submission time.
+    full_exit_open_quantity: int = 0
+    full_exit_submitted_at: datetime | None = None
     action_evidence: ExitActionEvidence | None = None
     completed_closes: tuple[Decimal, ...] = ()
     completed_closes_at: datetime | None = None
@@ -702,6 +718,90 @@ def initial_protection_pending(
         and exit.pending_command_id is None
         and not exit.discrepancy_codes
         and _observation_codes(exit, plan, observation) == ["UNPROTECTED_POSITION"]
+    )
+
+
+def full_exit_sell_covers_position(exit: PaperExit, observation: ExitObservation) -> bool:
+    """PS-104: EXIT_IN_PROGRESS, the planned cancel-then-sell window of a full exit.
+
+    True only while this exit's own journaled full-exit market sell (client ID
+    = the pending command, so its stop cancel was part of the same chain) is
+    working, unfilled for exactly the held quantity, is the only open sell, and
+    was submitted at most PLANNED_EXIT_SELL_WINDOW ago. Anything else (no sell,
+    a terminal sell, a quantity gap, another open order, a missing or future
+    submission time, the window spent) is not covered.
+    """
+    open_quantity = observation.full_exit_open_quantity
+    position = observation.broker_position_quantity
+    submitted_at = observation.full_exit_submitted_at
+    observed_at = observation.observed_at
+    if (
+        exit.phase is not PaperExitPhase.FULL_EXIT_PENDING
+        or exit.pending_command_id is None
+        or exit.pending_full_exit_kind is None
+        or exit.pending_full_exit_quantity is None
+        or observation.full_exit_client_order_id != exit.pending_command_id
+        or observation.full_exit_order_terminal is not False
+        or any(
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in (
+                open_quantity,
+                position,
+                observation.aggregate_open_sell_quantity,
+                observation.broker_available_long_quantity,
+                observation.confirmed_protective_quantity,
+            )
+        )
+        or not 0 < position <= exit.pending_full_exit_quantity
+        or open_quantity != position
+        or observation.aggregate_open_sell_quantity != position
+        or observation.broker_available_long_quantity != 0
+        or observation.confirmed_protective_quantity != 0
+        or not isinstance(submitted_at, datetime)
+        or submitted_at.tzinfo is None
+        or submitted_at.utcoffset() is None
+        or not isinstance(observed_at, datetime)
+        or observed_at.tzinfo is None
+        or observed_at.utcoffset() is None
+    ):
+        return False
+    age = observed_at - submitted_at
+    return -_PLANNED_EXIT_SELL_CLOCK_SKEW <= age <= PLANNED_EXIT_SELL_WINDOW
+
+
+def full_exit_protection_restore_required(
+    exit: PaperExit, plan: PaperTradePlan, observation: ExitObservation
+) -> bool:
+    """PS-104: this exit's full-exit sell ended with shares left and no stop.
+
+    The sell was rejected, canceled or expired (possibly after partial fills),
+    no sell of any kind is working and no stop protects the remaining shares.
+    Only then may the application restore the exit's last protective stop for
+    the remaining quantity. Every other observation fact must be valid; the
+    application re-reads and re-verifies the broker before anything is sent.
+    """
+    if (
+        exit.phase is not PaperExitPhase.FULL_EXIT_PENDING
+        or exit.pending_command_id is None
+        or exit.pending_full_exit_quantity is None
+        or exit.discrepancy_codes
+        or observation.full_exit_client_order_id != exit.pending_command_id
+        or observation.full_exit_order_terminal is not True
+        or observation.protective_triggered_or_filled is not False
+        or observation.confirmed_stop is not None
+    ):
+        return False
+    if [
+        code for code in _observation_codes(exit, plan, observation)
+        if code != "UNPROTECTED_POSITION"
+    ]:
+        return False
+    return bool(
+        0 < observation.broker_position_quantity <= exit.pending_full_exit_quantity
+        and observation.aggregate_open_sell_quantity == 0
+        and observation.confirmed_protective_quantity == 0
+        and observation.full_exit_open_quantity == 0
+        and observation.broker_available_long_quantity == observation.broker_position_quantity
     )
 
 
@@ -1316,6 +1416,7 @@ def _observation_codes(
             observation.confirmed_stop is None
             or observation.confirmed_protective_quantity < observation.broker_position_quantity
         )
+        and not full_exit_sell_covers_position(exit, observation)
     ):
         codes.append("UNPROTECTED_POSITION")
     if observation.confirmed_stop is not None and (

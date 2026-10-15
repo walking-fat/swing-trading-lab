@@ -70,6 +70,19 @@ EXIT_REPLACE_FALLBACK = "EXIT_REPLACE_FALLBACK_CANCEL_THEN_SUBMIT"
 # W-04: a trailing-dead-money-v2 raise never falls back to cancel-then-submit.
 EXIT_V2_RAISE_REPLACE_UNAVAILABLE = "EXIT_V2_RAISE_REPLACE_UNAVAILABLE_PRIOR_STOP_KEPT"
 EXIT_V2_REPLACE_REFUSALS_EXHAUSTED = "EXIT_V2_REPLACE_REFUSALS_EXHAUSTED_PRIOR_STOP_KEPT"
+# PS-104: a working full-exit sell inside its window covers the position.
+EXIT_IN_PROGRESS = "EXIT_IN_PROGRESS"
+# PS-104: the full-exit sell ended with shares left; the last stop was restored.
+FULL_EXIT_TERMINAL_PROTECTION_RESTORED = "FULL_EXIT_TERMINAL_PROTECTION_RESTORED"
+# PS-104: ... and it could not be restored (journal chain unusable): fail closed.
+FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE = "FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE"
+_FULL_EXIT_KINDS = frozenset(
+    {
+        PaperExitCommandKind.TIME_EXIT,
+        PaperExitCommandKind.EVENT_EXIT,
+        PaperExitCommandKind.EMERGENCY_EXIT,
+    }
+)
 
 
 def refused_replace_code(count: int) -> str:
@@ -272,6 +285,18 @@ class PaperExitJournal(Protocol):
         observed_at: datetime | None,
         detected_at: datetime,
     ) -> bool: ...
+
+
+@runtime_checkable
+class PaperExitCommandChainReader(Protocol):
+    """Read one journaled command and its complete dispatch chain (PS-104)."""
+
+    def full_exit_command_chain(
+        self,
+        *,
+        plan: PaperTradePlan,
+        command_id: str,
+    ) -> tuple[PaperExitCommand, tuple[JournaledExitDispatch, ...]] | None: ...
 
 
 class PaperExitBroker(Protocol):
@@ -905,6 +930,78 @@ class PaperExitApplicationWorkflow:
             prior_calls=calls,
         )
 
+    def restore_after_terminal_full_exit(
+        self,
+        *,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        gates: PaperExitApplicationGates,
+    ) -> PaperExitApplicationResult:
+        """PS-104: give shares left by a terminal full-exit sell their stop back.
+
+        The caller has seen this exit's acknowledged full-exit market sell end
+        (rejected, canceled or expired, possibly after partial fills) with
+        shares left, no stop and no working sell. The journaled command and its
+        complete, settled action chain (stop cancel then market sell) supply the
+        exact stop it released. The shared compensation path then re-reads the
+        broker, re-verifies that the released stop is canceled, that nothing
+        else works and the remaining quantity, journals RESTORE_PRIOR_PROTECTION
+        (deterministic key per original command, so at most once) and sends one
+        GTC stop at the prior stop price for the remaining shares. Anything
+        unusable fails closed with nothing sent. A later cycle confirms the
+        stop; a whole position then retries the exit through the existing
+        bounded ``:retry1`` authority, a partial one stays under review.
+        """
+        if not gates.open:
+            return self._blocked(exit, "PAPER_EXIT_APPLICATION_DISABLED", 0)
+        reader = self._journal
+        try:
+            chain = (
+                reader.full_exit_command_chain(plan=plan, command_id=exit.pending_command_id)
+                if isinstance(reader, PaperExitCommandChainReader)
+                and exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+                and exit.pending_command_id is not None
+                else None
+            )
+        except (RuntimeError, ValueError):
+            chain = None
+        if chain is None:
+            return self._blocked(exit, FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE, 0)
+        command, dispatches = chain
+        actions = tuple(item.action for item in dispatches)
+        if (
+            command.kind not in _FULL_EXIT_KINDS
+            or command.command_id != exit.pending_command_id
+            or command.kind is not exit.pending_full_exit_kind
+            or command.quantity != exit.pending_full_exit_quantity
+            or command.compensation is None
+            or command.compensation.original_command_id != command.command_id
+            or command.action_evidence is None
+            or not dispatches
+            or any(item.should_dispatch or item.requires_lookup for item in dispatches)
+            or any(action.command_id != command.command_id for action in actions)
+            or actions[-1].kind is not ExitBrokerActionKind.SUBMIT_MARKET_SELL
+            or actions[-1].action_id != command.command_id
+            or not any(action.kind is ExitBrokerActionKind.CANCEL_ORDER for action in actions)
+        ):
+            return self._blocked(exit, FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE, 0)
+        result = self._refresh_and_restore(
+            plan, PaperExitTransition(exit, (command,)), dispatches, gates, 0
+        )
+        if (
+            result.status is ExitApplicationStatus.APPLIED
+            and result.exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
+        ):
+            return replace(
+                result,
+                discrepancy_codes=tuple(
+                    dict.fromkeys(
+                        (*result.discrepancy_codes, FULL_EXIT_TERMINAL_PROTECTION_RESTORED)
+                    )
+                ),
+            )
+        return result
+
     def _restore_prior_protection(
         self,
         plan: PaperTradePlan,
@@ -949,6 +1046,10 @@ class PaperExitApplicationWorkflow:
                     and order in snapshot.protective_orders
                     for order in snapshot.recent_orders
                 ):
+                    continue
+                if _acknowledged_market_sell_ended(item, snapshot):
+                    # PS-104: the broker already ended this acknowledged sell;
+                    # nothing can still be sent or retired for it.
                     continue
                 if not self._journal.abandon_unsent_dispatch(
                     dispatch_id=item.dispatch_id,
@@ -2768,6 +2869,40 @@ def _prior_stop_confirmed_absent(
         return False
     return snapshot.position_quantity == (
         prior.total_quantity - sum((o.filled_quantity for o in matches), Decimal(0)) - market_filled
+    )
+
+
+def _acknowledged_market_sell_ended(
+    dispatch: JournaledExitDispatch,
+    snapshot: PaperExitBrokerSnapshot,
+) -> bool:
+    """PS-104: a settled market-sell dispatch whose broker order ended unfilled.
+
+    The dispatch needs no send, lookup or compensation, and exactly one broker
+    order with its deterministic identity is rejected, canceled or expired with
+    part of its quantity unfilled.
+    """
+    action = dispatch.action
+    request = action.request
+    if (
+        action.kind is not ExitBrokerActionKind.SUBMIT_MARKET_SELL
+        or request is None
+        or dispatch.should_dispatch
+        or dispatch.requires_lookup
+        or dispatch.compensation_required
+    ):
+        return False
+    found = [
+        order
+        for order in snapshot.recent_orders
+        if order.client_order_id == client_order_id_for(request.idempotency_key)
+    ]
+    return bool(
+        len(found) == 1
+        and _submission_identity_matches(action, found[0])
+        and found[0].status in {"canceled", "expired", "rejected"}
+        and 0 <= found[0].filled_quantity < found[0].quantity
+        and found[0] not in snapshot.protective_orders
     )
 
 

@@ -396,6 +396,7 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
 ENTRY_DEFERRAL_REASON = "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"
 EXIT_PROGRESS_REASONS = frozenset({
     "EXISTING_EXIT_ACTION_CHAIN_ADVANCED", "EXISTING_EXIT_REQUIRES_ATTENTION",
+    "EXIT_IN_PROGRESS",  # PS-104
 })
 _PROGRESS_EXIT_STATES = frozenset({
     "AWAITING_ENTRY_TERMINAL", "ENTRY_CANCEL_PENDING", "INITIAL_PROTECTION",
@@ -759,6 +760,12 @@ FAILURE_SUMMARY_REASONS = frozenset({
     # a benign/allowed BLOCKED code, so such a cycle stays a degraded failure.
     "KNOWN_OPEN_ORDERS_INCOMPLETE", "KNOWN_TERMINAL_RECENT_ORDERS_INCOMPLETE",
     "PORTFOLIO_COMMITMENT_INCOMPLETE", "PREFLIGHT_INPUT_INCOMPLETE",
+    # PS-104: a full exit's own market sell is working inside its 10-minute
+    # window (exit progress, never critical); its terminal-with-shares outcome
+    # restored the stop (degraded warning) or could not (reported together with
+    # UNPROTECTED_POSITION, which stays critical).
+    "EXIT_IN_PROGRESS", "FULL_EXIT_TERMINAL_PROTECTION_RESTORED",
+    "FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE",
 })
 
 

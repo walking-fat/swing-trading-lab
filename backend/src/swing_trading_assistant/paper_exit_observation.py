@@ -642,6 +642,8 @@ class PostgresPaperExitObservationSource:
             runner_stop_order_terminal=broker_facts.runner_stop_terminal,
             full_exit_client_order_id=broker_facts.full_exit_client_id,
             full_exit_order_terminal=broker_facts.full_exit_terminal,
+            full_exit_open_quantity=broker_facts.full_exit_open_quantity,
+            full_exit_submitted_at=broker_facts.full_exit_submitted_at,
             action_evidence=action_evidence,
         )
         snapshot = PaperExitBrokerSnapshot(
@@ -859,6 +861,8 @@ class _BrokerFacts:
         self.runner_stop_terminal = False
         self.full_exit_client_id: str | None = None
         self.full_exit_terminal = False
+        self.full_exit_open_quantity = 0
+        self.full_exit_submitted_at: datetime | None = None
         self.open_protective_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_fills: tuple[AlpacaPaperFill, ...] = ()
@@ -1221,6 +1225,7 @@ def _broker_facts(
             elif order.client_order_id == full_id:
                 facts.full_exit_client_id = full_id
                 facts.full_exit_terminal = terminal
+                facts.full_exit_submitted_at = _order_submitted_at(order)
             elif historical_kind == PaperExitCommandKind.FIRST_REDUCTION.value:
                 facts.first_reduction_filled += filled
             if classify_order_status(order.status) in {
@@ -1230,6 +1235,8 @@ def _broker_facts(
                 quantity = _whole(order.quantity)
                 assert quantity is not None
                 facts.open_sell_quantity += quantity - filled
+                if order.client_order_id == full_id:
+                    facts.full_exit_open_quantity = quantity - filled
             classified.add(order.client_order_id)
         else:
             return None
