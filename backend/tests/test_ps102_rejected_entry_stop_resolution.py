@@ -214,8 +214,12 @@ def test_ps_102_worker_resolves_before_the_preflight_and_contains_failures() -> 
     assert (failed.status, failed.reason_codes) == (baseline.status, baseline.reason_codes)
 
 
-def test_ps_102_health_summary_names_the_checkpoint_code_without_reclassifying() -> None:
+def test_ps_102_health_summary_names_the_checkpoint_code_and_ps_100_classifies_it() -> None:
+    """PS-102 names the checkpoint codes; PS-100 (coordinator decision 2026-10-16)
+    maps the two KNOWN_* codes to reconciliation_mismatch, critical only after the
+    unchanged 600 s sustain. The other two named codes stay a degraded failure."""
     from scripts import cloud_healthcheck
+    from scripts.cloud_health_alert import HealthAlertState, step
 
     live = {
         "mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
@@ -223,7 +227,6 @@ def test_ps_102_health_summary_names_the_checkpoint_code_without_reclassifying()
         "exit_application_statuses": ["APPLIED", "APPLIED", "APPLIED"],
     }
     # Still a failed worker cycle: the allowed BLOCKED sole codes are unchanged.
-    assert not cloud_healthcheck._runtime_report_healthy("worker", live)
     for code in (
         "KNOWN_OPEN_ORDERS_INCOMPLETE", "KNOWN_TERMINAL_RECENT_ORDERS_INCOMPLETE",
         "PORTFOLIO_COMMITMENT_INCOMPLETE", "PREFLIGHT_INPUT_INCOMPLETE",
@@ -231,15 +234,55 @@ def test_ps_102_health_summary_names_the_checkpoint_code_without_reclassifying()
         assert not cloud_healthcheck._runtime_report_healthy(
             "worker", {**live, "reason_codes": [code]},
         )
-    summary = cloud_healthcheck._worker_failure_summary(live)
-    assert summary["reason_codes"] == ["KNOWN_OPEN_ORDERS_INCOMPLETE"]
-    named = cloud_healthcheck._worker_signals([summary], [])
-    unknown = cloud_healthcheck._worker_signals([{**summary, "reason_codes": ["UNKNOWN"]}], [])
-    # Same classification as before (degraded other failure), only named now.
-    assert named["other_failure"] is unknown["other_failure"] is True
-    for key in ("unprotected", "reconciliation", "required_exit", "quarantine",
-                "exit_discrepancy", "stale_only_cycles"):
-        assert named[key] == unknown[key]
+
+    def health(code: str | None) -> dict[str, object]:
+        failures = [] if code is None else [{**live, "reason_codes": [code]}]
+        report: dict[str, object] = {
+            "checks": {}, "failed": [], "session_open": True,
+            "worker_failure_reports": [
+                cloud_healthcheck._worker_failure_summary(item) for item in failures
+            ],
+        }
+        report["conditions"] = cloud_healthcheck.classify(report, now=NOW)
+        return report
+
+    for code in ("KNOWN_OPEN_ORDERS_INCOMPLETE", "KNOWN_TERMINAL_RECENT_ORDERS_INCOMPLETE"):
+        summary = cloud_healthcheck._worker_failure_summary({**live, "reason_codes": [code]})
+        assert summary["reason_codes"] == [code]  # named, not UNKNOWN
+        signals = cloud_healthcheck._worker_signals([summary], [])
+        assert signals["reconciliation"] == [code]
+        assert signals["other_failure"] is False
+        conditions = {item["key"]: item for item in health(code)["conditions"]}
+        assert set(conditions) == {"reconciliation_mismatch"}
+        assert conditions["reconciliation_mismatch"]["severity"] == "critical"
+        assert conditions["reconciliation_mismatch"]["sustain_seconds"] == 600
+
+        def pages(samples: list[dict[str, object]]) -> list[tuple[str, ...]]:
+            state = HealthAlertState()
+            out = []
+            for index, report in enumerate(samples):
+                state, _, page = step(report, state, now=NOW + timedelta(minutes=index))
+                out.append(page)
+            return out
+
+        # One cycle (within the 2-minute window, then clear) never pages.
+        assert all(page == () for page in pages([health(code)] * 3 + [health(None)] * 15))
+        # Sustained: no page through 9 minutes, a page at 10 (RECONCILIATION_SUSTAIN).
+        sustained = pages([health(code)] * 11)
+        assert all(page == () for page in sustained[:-1])
+        assert sustained[-1] == ("reconciliation_mismatch",)
+        assert pages([health(code)] * 10)[-1] == ()
+
+    for code in ("PORTFOLIO_COMMITMENT_INCOMPLETE", "PREFLIGHT_INPUT_INCOMPLETE"):
+        summary = cloud_healthcheck._worker_failure_summary({**live, "reason_codes": [code]})
+        named = cloud_healthcheck._worker_signals([summary], [])
+        unknown = cloud_healthcheck._worker_signals(
+            [{**summary, "reason_codes": ["UNKNOWN"]}], [],
+        )
+        assert named["other_failure"] is unknown["other_failure"] is True
+        for key in ("unprotected", "reconciliation", "required_exit", "quarantine",
+                    "exit_discrepancy", "stale_only_cycles"):
+            assert named[key] == unknown[key]
 
 
 # Real PostgreSQL journal (called from the rolled-back claimed-plan fixture in

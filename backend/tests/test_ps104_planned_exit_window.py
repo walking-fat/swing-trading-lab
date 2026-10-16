@@ -13,6 +13,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from hashlib import sha256
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -703,11 +704,10 @@ def test_health_names_the_restore_outcome_as_a_warning(monkeypatch):
 # --- Postgres: the real journal reads the command chain and journals the restore ----------
 
 
-@pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
-@pytest.mark.parametrize("filled", [0, 2])
-def test_real_journal_restores_after_an_acknowledged_full_exit_ended(filled):
-    from sqlalchemy import create_engine, text
-    from sqlalchemy.orm import sessionmaker
+def _real_journal_full_exit_sold(factory):
+    """Seed an ACTIVE AAPL plan with its stop, then run the real TIME_EXIT chain:
+    the stop is canceled and one market sell of 5 is journaled and submitted."""
+    from sqlalchemy import text
     from test_paper_exit import _frozen_exit
     from test_paper_research_activation import _seed_baseline, _seed_unsubmitted_plan
 
@@ -716,8 +716,129 @@ def test_real_journal_restores_after_an_acknowledged_full_exit_ended(filled):
         canonical_hash,
         canonical_json,
     )
+    from swing_trading_assistant.persistence.paper_exit import PostgresPaperExitJournal
+
+    PostgresPaperExecutionRepository(factory).ensure_champion_portfolio(created_at=NOW)
+    _, _, _, broker, _, _ = setup()
+    from test_paper_exit_application_workflow import _plan as _app_plan
+
+    plan = _app_plan()
+    inputs = {k: v for k, v in asdict(plan).items() if k not in {
+        "decision_hash", "state", "pullback_low", "planned_risk", "maximum_notional",
+    }}
+    plan = replace(plan, decision_hash=canonical_hash(inputs))
+    with factory.begin() as session:
+        plan_id = _seed_unsubmitted_plan(session, _seed_baseline(session))
+        session.execute(
+            text("UPDATE instruments SET symbol='AAPL' WHERE symbol='RESEARCHTEST'")
+        )
+        session.execute(
+            text(
+                "UPDATE trade_plans SET state='ACTIVE',"
+                "decision_snapshot=CAST(:snapshot AS jsonb),"
+                "decision_hash=:hash,entry_trigger=:entry,maximum_entry=:maximum,"
+                "initial_stop=:stop,quantity=:quantity,valid_from=:start,"
+                "expires_at=:end,published_at=:start WHERE id=:id"
+            ),
+            {
+                "id": plan_id, "snapshot": canonical_json(asdict(plan)),
+                "hash": plan.decision_hash, "entry": plan.entry_trigger,
+                "maximum": plan.maximum_entry, "stop": plan.initial_stop,
+                "quantity": plan.quantity, "start": plan.valid_from,
+                "end": plan.expires_at,
+            },
+        )
+        owner = uuid4()
+        session.execute(
+            text(
+                "INSERT INTO order_intents (id,trade_plan_id,purpose,state,"
+                "idempotency_key,request_snapshot,created_at,updated_at,request_hash,"
+                "client_order_id) VALUES (:id,:plan,'ENSURE_PROTECTIVE_STOP',"
+                "'ACKNOWLEDGED',:key,'{}',:now,:now,:hash,:client)"
+            ),
+            {"id": owner, "plan": plan_id, "key": str(owner), "now": NOW,
+             "hash": canonical_hash({}), "client": _protective().client_order_id},
+        )
+        session.execute(
+            text(
+                "INSERT INTO order_intent_events (id,order_intent_id,event_version,"
+                "state,reason_code,event_hash,event_data,idempotency_key,occurred_at) "
+                "VALUES (:id,:owner,1,'ACKNOWLEDGED','TEST',:hash,'{}',:key,:now)"
+            ),
+            {"id": uuid4(), "owner": owner, "key": str(owner), "now": NOW,
+             "hash": canonical_hash({"intent_id": owner, "state": "ACKNOWLEDGED",
+                                     "data": {}})},
+        )
+    journal = PostgresPaperExitJournal(factory)
+    initial = replace(_frozen_exit(plan), last_observed_at=NOW - timedelta(seconds=1))
+    journal.journal_transition(
+        plan=plan, transition=PaperExitTransition(initial), actions=(),
+        recorded_at=NOW - timedelta(seconds=1),
+    )
+    template = _transition(
+        plan, kind=PaperExitCommandKind.TIME_EXIT, quantity=5, release=5,
+        maximum_aggregate=5,
+    )
+    evidence = ExitActionEvidence(
+        ExitEvidenceAction.MANDATORY_EXIT, plan.decision_hash, plan.symbol, NOW, NOW,
+        NOW, Decimal("110"), Decimal("110.01"), None, None,
+        NOW + timedelta(minutes=5), NOW + timedelta(hours=2),
+    )
+    transition = PaperExitTransition(
+        replace(
+            initial,
+            phase=PaperExitPhase.FULL_EXIT_PENDING,
+            pending_command_id=template.exit.pending_command_id,
+            pending_full_exit_kind=PaperExitCommandKind.TIME_EXIT,
+            pending_full_exit_quantity=5,
+            last_observed_at=NOW,
+        ),
+        (replace(template.commands[0], action_evidence=evidence),),
+    )
+
+    class Live:
+        """Stop new until canceled; after the market sell, `then`."""
+
+        then = None
+
+        def refresh_action_facts(self, **kwargs):
+            if self.then is not None:
+                return self.then.refresh_action_facts(**kwargs)
+            canceled = bool(broker.cancel_calls)
+            stop = _protective(status="canceled" if canceled else "new")
+            snapshot = _snapshot(
+                protective_orders=() if canceled else (stop,), recent_orders=(stop,),
+                open_sells=0 if canceled else 5, available=5 if canceled else 0,
+            )
+            quote = AlpacaExitSnapshot(
+                "AAPL", "sip", Decimal("110"), Decimal("110.01"), None, NOW, None,
+                (), (),
+            )
+            return snapshot, quote
+
+    live = Live()
+    clock = [NOW]
+    workflow = PaperExitApplicationWorkflow(
+        journal=journal, broker=broker, clock=lambda: clock[0], action_refresher=live
+    )
+    sold = workflow.apply(
+        plan=plan, previous_exit=initial, transition=transition,
+        broker_snapshot=_snapshot(recent_orders=(_protective(),)), gates=GATES, now=NOW,
+    )
+    assert sold.status is ExitApplicationStatus.APPLIED, sold.discrepancy_codes
+    return SimpleNamespace(
+        plan=plan, plan_id=plan_id, broker=broker, journal=journal, workflow=workflow,
+        live=live, clock=clock, transition=transition, sold=sold,
+    )
+
+
+@pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
+@pytest.mark.parametrize("filled", [0, 2])
+def test_real_journal_restores_after_an_acknowledged_full_exit_ended(filled):
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
     from swing_trading_assistant.persistence.paper_exit import (
-        PostgresPaperExitJournal,
         _latest_exit_event,
         _verify_exit_event_chain,
     )
@@ -727,114 +848,12 @@ def test_real_journal_restores_after_an_acknowledged_full_exit_ended(filled):
     try:
         with engine.connect() as connection, connection.begin() as outer:
             factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
-            PostgresPaperExecutionRepository(factory).ensure_champion_portfolio(created_at=NOW)
-            _, _, _, broker, _, _ = setup()
-            from test_paper_exit_application_workflow import _plan as _app_plan
-
-            plan = _app_plan()
-            inputs = {k: v for k, v in asdict(plan).items() if k not in {
-                "decision_hash", "state", "pullback_low", "planned_risk", "maximum_notional",
-            }}
-            plan = replace(plan, decision_hash=canonical_hash(inputs))
-            with factory.begin() as session:
-                plan_id = _seed_unsubmitted_plan(session, _seed_baseline(session))
-                session.execute(
-                    text("UPDATE instruments SET symbol='AAPL' WHERE symbol='RESEARCHTEST'")
-                )
-                session.execute(
-                    text(
-                        "UPDATE trade_plans SET state='ACTIVE',"
-                        "decision_snapshot=CAST(:snapshot AS jsonb),"
-                        "decision_hash=:hash,entry_trigger=:entry,maximum_entry=:maximum,"
-                        "initial_stop=:stop,quantity=:quantity,valid_from=:start,"
-                        "expires_at=:end,published_at=:start WHERE id=:id"
-                    ),
-                    {
-                        "id": plan_id, "snapshot": canonical_json(asdict(plan)),
-                        "hash": plan.decision_hash, "entry": plan.entry_trigger,
-                        "maximum": plan.maximum_entry, "stop": plan.initial_stop,
-                        "quantity": plan.quantity, "start": plan.valid_from,
-                        "end": plan.expires_at,
-                    },
-                )
-                owner = uuid4()
-                session.execute(
-                    text(
-                        "INSERT INTO order_intents (id,trade_plan_id,purpose,state,"
-                        "idempotency_key,request_snapshot,created_at,updated_at,request_hash,"
-                        "client_order_id) VALUES (:id,:plan,'ENSURE_PROTECTIVE_STOP',"
-                        "'ACKNOWLEDGED',:key,'{}',:now,:now,:hash,:client)"
-                    ),
-                    {"id": owner, "plan": plan_id, "key": str(owner), "now": NOW,
-                     "hash": canonical_hash({}), "client": _protective().client_order_id},
-                )
-                session.execute(
-                    text(
-                        "INSERT INTO order_intent_events (id,order_intent_id,event_version,"
-                        "state,reason_code,event_hash,event_data,idempotency_key,occurred_at) "
-                        "VALUES (:id,:owner,1,'ACKNOWLEDGED','TEST',:hash,'{}',:key,:now)"
-                    ),
-                    {"id": uuid4(), "owner": owner, "key": str(owner), "now": NOW,
-                     "hash": canonical_hash({"intent_id": owner, "state": "ACKNOWLEDGED",
-                                             "data": {}})},
-                )
-            journal = PostgresPaperExitJournal(factory)
-            initial = replace(_frozen_exit(plan), last_observed_at=NOW - timedelta(seconds=1))
-            journal.journal_transition(
-                plan=plan, transition=PaperExitTransition(initial), actions=(),
-                recorded_at=NOW - timedelta(seconds=1),
+            s = _real_journal_full_exit_sold(factory)
+            plan, plan_id, broker, journal, workflow, live, clock, transition, sold = (
+                s.plan, s.plan_id, s.broker, s.journal, s.workflow, s.live, s.clock,
+                s.transition, s.sold,
             )
-            template = _transition(
-                plan, kind=PaperExitCommandKind.TIME_EXIT, quantity=5, release=5,
-                maximum_aggregate=5,
-            )
-            evidence = ExitActionEvidence(
-                ExitEvidenceAction.MANDATORY_EXIT, plan.decision_hash, plan.symbol, NOW, NOW,
-                NOW, Decimal("110"), Decimal("110.01"), None, None,
-                NOW + timedelta(minutes=5), NOW + timedelta(hours=2),
-            )
-            transition = PaperExitTransition(
-                replace(
-                    initial,
-                    phase=PaperExitPhase.FULL_EXIT_PENDING,
-                    pending_command_id=template.exit.pending_command_id,
-                    pending_full_exit_kind=PaperExitCommandKind.TIME_EXIT,
-                    pending_full_exit_quantity=5,
-                    last_observed_at=NOW,
-                ),
-                (replace(template.commands[0], action_evidence=evidence),),
-            )
-
-            class Live:
-                """Stop new until canceled; after the market sell, `then`."""
-
-                then = None
-
-                def refresh_action_facts(self, **kwargs):
-                    if self.then is not None:
-                        return self.then.refresh_action_facts(**kwargs)
-                    canceled = bool(broker.cancel_calls)
-                    stop = _protective(status="canceled" if canceled else "new")
-                    snapshot = _snapshot(
-                        protective_orders=() if canceled else (stop,), recent_orders=(stop,),
-                        open_sells=0 if canceled else 5, available=5 if canceled else 0,
-                    )
-                    quote = AlpacaExitSnapshot(
-                        "AAPL", "sip", Decimal("110"), Decimal("110.01"), None, NOW, None,
-                        (), (),
-                    )
-                    return snapshot, quote
-
-            live = Live()
-            clock = [NOW]
-            workflow = PaperExitApplicationWorkflow(
-                journal=journal, broker=broker, clock=lambda: clock[0], action_refresher=live
-            )
-            sold = workflow.apply(
-                plan=plan, previous_exit=initial, transition=transition,
-                broker_snapshot=_snapshot(recent_orders=(_protective(),)), gates=GATES, now=NOW,
-            )
-            assert sold.status is ExitApplicationStatus.APPLIED, sold.discrepancy_codes
+            assert sold.status is ExitApplicationStatus.APPLIED
             command = transition.commands[0]
             market_request = broker.submissions[-1]
             assert market_request.idempotency_key == command.idempotency_key
@@ -869,6 +888,146 @@ def test_real_journal_restores_after_an_acknowledged_full_exit_ended(filled):
                 _verify_exit_event_chain(session, plan_id, plan)
                 latest = _latest_exit_event(session, plan_id)
                 assert latest["phase"] == "PROTECTION_RESTORE_PENDING"
+            outer.rollback()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
+def test_real_journal_exit_in_progress_checkpoint_is_clear_so_ps_100_adds_nothing(monkeypatch):
+    """PS-100 x PS-104: while the full exit's own market sell works (stop canceled,
+    sell journaled and acknowledged), the real journal knows both orders, so a broker
+    checkpoint that sees exactly that is CLEAR and PS-100 appends no NOT_CLEAR code.
+
+    Two fixture stand-ins are substituted, nothing PS-104 journals: the protective
+    stop is a bare intent (``'{}'`` request, no attempt history), so it can never be
+    a verified known-terminal order and is dropped from the terminal read and the
+    broker's recent orders; the re-hashed fixture plan does not join its signal and
+    evaluation, so the portfolio commitment carries the exit's broker position (5).
+    The orders the full exit itself journaled are read and verified by production
+    SQL, and the checkpoint is evaluated by ``record_pre_entry_checkpoint``."""
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from swing_trading_assistant.brokers import PaperOrderSemanticIdentity
+    from swing_trading_assistant.persistence import paper_execution as persistence
+    from swing_trading_assistant.persistence.paper_execution import (
+        PositionLine,
+        PostgresPaperExecutionRepository,
+        PreEntryBrokerCheckpointDraft,
+        canonical_hash,
+    )
+    from swing_trading_assistant.worker import PaperCyclePreflight, _preflight_reason_codes
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    assert engine.url.database.startswith("swing_ui_positions_")
+    try:
+        with engine.connect() as connection, connection.begin() as outer:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            s = _real_journal_full_exit_sold(factory)
+            assert s.sold.status is ExitApplicationStatus.APPLIED, s.sold.discrepancy_codes
+            assert s.sold.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+            # All production SQL runs inside the caller's rollback snapshot; nested
+            # sessions must not reset its isolation level (test_unsent_entry_reservation).
+            class RollbackSession(Session):
+                def execute(self, statement, *args, **kwargs):
+                    if str(statement).startswith("SET TRANSACTION ISOLATION LEVEL"):
+                        return None
+                    return super().execute(statement, *args, **kwargs)
+
+            repository = PostgresPaperExecutionRepository(sessionmaker(
+                bind=connection, class_=RollbackSession, expire_on_commit=False,
+                join_transaction_mode="create_savepoint",
+            ))
+            portfolio_id = repository.ensure_champion_portfolio(created_at=NOW)
+            at = NOW + timedelta(seconds=5)
+            # The broker during the window: the canceled stop and the own working sell.
+            stop = _protective(status="canceled")
+            sell = _submitted(s.broker.submissions[-1])
+            assert sell.status not in {"filled", "canceled", "expired", "rejected"}
+            assert sell.quantity == 5 and sell.filled_quantity == 0
+
+            real_rows = persistence._known_terminal_recent_orders_from_rows
+
+            def without_stand_in(**kwargs):
+                rows = [row for row in kwargs.pop("rows")
+                        if row["client_order_id"] != stop.client_order_id]
+                return real_rows(rows=rows, **kwargs)
+
+            monkeypatch.setattr(
+                persistence, "_known_terminal_recent_orders_from_rows", without_stand_in,
+            )
+            instrument_id = connection.execute(
+                text("SELECT id FROM instruments WHERE symbol='AAPL'")
+            ).scalar_one()
+            assert s.sold.exit.last_broker_position_quantity == 5
+            real_commitment = persistence._portfolio_commitment_from_session
+
+            def with_exit_position(*args, **kwargs):
+                return replace(
+                    real_commitment(*args, **kwargs), positions={instrument_id: Decimal(5)},
+                )
+
+            monkeypatch.setattr(
+                persistence, "_portfolio_commitment_from_session", with_exit_position,
+            )
+            known_open = repository.list_known_open_orders(
+                portfolio_id=portfolio_id, observed_through=at,
+            )
+            known_terminal = repository.list_known_terminal_recent_orders(
+                portfolio_id=portfolio_id, observed_after=at - timedelta(days=7),
+                observed_through=at,
+            )
+            commitment = repository.portfolio_commitment(portfolio_id=portfolio_id)
+            assert known_open.complete, known_open.discrepancy_codes
+            assert known_terminal.complete, known_terminal.discrepancy_codes
+            assert commitment.complete
+            # The own working sell is journal-known open, never an unknown order.
+            assert known_open.client_order_ids == (sell.client_order_id,)
+            assert sell.client_order_id not in known_terminal.client_order_ids
+            # The journal's identity equals what the broker reports for the sell.
+            assert known_open.identities == (PaperOrderSemanticIdentity.from_order(sell),)
+            recent = tuple(sorted(known_terminal.identities, key=lambda i: i.client_order_id))
+            semantic_hash = canonical_hash({
+                "broker": "ALPACA_PAPER", "broker_observed_at": at,
+                "orders": tuple(identity.as_snapshot() for identity in recent),
+            })
+            checkpoint = repository.record_pre_entry_checkpoint(PreEntryBrokerCheckpointDraft(
+                portfolio_id=portfolio_id, broker="ALPACA_PAPER", account_status="ACTIVE",
+                currency="USD", cash=Decimal(10000), equity=Decimal(10550),
+                non_marginable_buying_power=Decimal(10000), trading_blocked=False,
+                account_blocked=False, trade_suspended_by_user=False,
+                account_is_complete=True, positions_are_complete=True,
+                open_orders_are_complete=True, recent_orders_are_complete=True,
+                positions=(PositionLine(instrument_id, Decimal(5), Decimal(100), Decimal(0)),),
+                expected_positions=commitment.positions,
+                open_order_client_ids=(sell.client_order_id,),
+                recent_order_client_ids=tuple(i.client_order_id for i in recent),
+                required_notional=Decimal(0), broker_observed_at=at, recorded_at=at,
+                idempotency_key=uuid4().hex,
+                known_terminal_recent_order_client_ids=known_terminal.client_order_ids,
+                known_terminal_recent_orders_are_complete=True,
+                known_terminal_recent_orders_snapshot_hash=known_terminal.snapshot_hash,
+                known_terminal_recent_orders_observed_after=at - timedelta(days=7),
+                known_terminal_recent_orders_observed_through=at,
+                recent_order_semantic_identities=recent,
+                recent_order_semantic_snapshot_hash=semantic_hash,
+                known_open_order_semantic_identities=known_open.identities,
+                known_open_orders_are_complete=True,
+                known_open_orders_snapshot_hash=known_open.snapshot_hash,
+                portfolio_commitment_snapshot_hash=commitment.snapshot_hash,
+            ))
+            assert checkpoint.discrepancy_codes == (), checkpoint.discrepancy_codes
+            assert checkpoint.status == "CLEAR"
+            # A CLEAR checkpoint never sets PS-100's flag; the explicit reason stands alone.
+            preflight = PaperCyclePreflight(
+                reason_codes=("NO_PENDING_PLAN",), reconciliation_complete=True,
+                reconciliation_clear=True, bootstrap_clear=True, checkpoint_mismatch=False,
+                checkpoint_id=checkpoint.checkpoint_id, checkpoint_hash=checkpoint.checkpoint_hash,
+            )
+            codes = _preflight_reason_codes(preflight, at)
+            assert codes == ("NO_PENDING_PLAN",)
+            assert not {"RECONCILIATION_NOT_CLEAR", "BOOTSTRAP_NOT_CLEAR"} & set(codes)
             outer.rollback()
     finally:
         engine.dispose()
