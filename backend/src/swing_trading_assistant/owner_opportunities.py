@@ -427,20 +427,6 @@ def withdrawal_status(row: Any, *, now: datetime) -> str:
     return "EXPIRED_EXECUTION_UNKNOWN" if now >= expiry else "EVIDENCE_OR_BUDGET_CHANGED"
 
 
-def render_withdrawal(row: Any, reason: str, *, now: datetime) -> str:
-    status = withdrawal_status(row, now=now)
-    return (
-        f"Manual opportunity {row['symbol']} — reference {row['id']}: {status}. "
-        "The prior entry instruction is withdrawn; do not enter from the old email. "
-        + (
-            "Reference allocation released after user confirmation. "
-            if row["state"] == "RELEASED"
-            else "Funds remain conservatively reserved; confirm actual fills/unfilled status. "
-        )
-        + f"Current check: {reason}. No account connected; no actual sale implied."
-    )
-
-
 def ledger_status(session: Session, *, now: datetime) -> str:
     rows = session.execute(
         text(

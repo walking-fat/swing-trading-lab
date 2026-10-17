@@ -286,15 +286,6 @@ class ProcessLocalPlanOnlyCadence:
             self._not_before = now + self._failure_retry_interval
             self._degraded_reasons = ()
 
-    def record_progress(self, now: datetime, *, release: StrategyRelease) -> None:
-        """Schedule the next bounded batch without marking the session complete."""
-        with self._lock:
-            if self._release != release:
-                return
-            if self._last_outcome != "FAILURE":
-                self._last_outcome = "PROGRESS"
-            self._not_before = now + _PROGRESS_INTERVAL
-
 
 class ClosableDailyBarsSource(Protocol):
     def daily_bars_response(

@@ -1988,12 +1988,6 @@ def _format_items(value: object, *, limit: int = 3) -> list[str]:
     return [f"- {_bounded_text(item, 500)}" for item in value[:limit]]
 
 
-def _format_numbered(value: object, *, limit: int = 3) -> list[str]:
-    if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
-        return []
-    return [f"{index}. {_bounded_text(item, 500)}" for index, item in enumerate(value[:limit], 1)]
-
-
 def _format_material_data_issues(value: object, *, limit: int) -> list[str]:
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes)):
         return []

@@ -36,7 +36,6 @@ from scripts.cloud_healthcheck import (
     health_status,
 )
 
-LEGACY_ROLES = ("planner", "advisor", "governor", "notifier")
 # Pre-T2 heartbeat look-back per role (docker logs --since); T2 windows are longer.
 LEGACY_HEARTBEAT_WINDOWS = {
     "worker": timedelta(minutes=2), "planner": timedelta(minutes=2),
