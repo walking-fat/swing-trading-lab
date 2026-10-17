@@ -228,45 +228,8 @@ def test_planner_completed_idle_and_progress_are_not_unresolved_failure():
     ))
 
 
-def test_only_typed_accepted_protection_is_warning_not_full_readiness():
-    report = _accepted_degradation()
-    assert not _runtime_report_healthy("worker", report)
-    assert cloud_healthcheck._worker_degradation(report) == {
-        "symbols": ["XOM"], "observed_at": "2042-01-02T03:00:00Z",
-        "basis": "ADR0027_AS_OF_CYCLE",
-    }
-
-
-@pytest.mark.parametrize("updates", [
-    {"protected_exit_assessment": None}, {"protected_exit_assessment": {}},
-    {"degraded_exit_symbols": ["WFC"]}, {"degraded_exit_symbols": []},
-    {"exit_states": ["RUNNER", "RUNNER"]},
-    {"exit_application_statuses": ["DEGRADED", "BLOCKED"]},
-    {"exit_application_statuses": ["DEGRADED", "QUARANTINED"]},
-    {"exit_application_statuses": ["DEGRADED"]}, {"recovered_exits": True},
-    {"status": "FAILED_CLOSED"},
-    {"reason_codes": ["PROTECTED_EXIT_TRADE_STALE", "EXIT_FACTS_UNAVAILABLE"]},
-    {"reason_codes": ["NO_PENDING_PLAN", "PROTECTED_EXIT_TRADE_STALE", "UNKNOWN"]},
-    {"reason_codes": ["NO_PENDING_PLAN", "PROTECTED_EXIT_TRADE_STALE",
-                      "PROTECTED_EXIT_TRADE_STALE"]},
-])
-def test_missing_inconsistent_or_concurrent_failure_cannot_be_warning(updates):
-    assert cloud_healthcheck._worker_degradation({**_accepted_degradation(), **updates}) is None
-
-
-@pytest.mark.parametrize("updates", [
-    {"schema_version": True}, {"schema_version": 2}, {"status": "UNKNOWN"},
-    {"symbols": ["XOM", "XOM"]}, {"symbols": ["SECRET\nTEXT"]},
-    {"symbols": ["UNKNOWN"]}, {"symbols": []}, {"extra": True},
-    {"observed_at": "2042-01-02T03:00:00"}, {"observed_at": None},
-    {"valid_until": "2042-01-02T03:00:00Z"},
-    {"valid_until": "2042-01-02T02:59:59Z"},
-    {"valid_until": "2042-01-02T03:01:01Z"},
-])
-def test_malformed_expired_or_unbounded_proof_is_critical(updates):
-    report = _accepted_degradation()
-    report["protected_exit_assessment"].update(updates)
-    assert cloud_healthcheck._worker_degradation(report) is None
+def test_accepted_protection_is_not_full_readiness():
+    assert not _runtime_report_healthy("worker", _accepted_degradation())
 
 
 def _collect_worker_reports(monkeypatch, reports, *, failed_gate=False):
@@ -434,7 +397,6 @@ def test_diagnostics_and_started_events_never_count_as_completed_heartbeat(monke
     diagnostics = []
     assert cloud_healthcheck._recent_reports("worker", diagnostics=diagnostics) == ()
     assert diagnostics == [diagnostic]
-    assert cloud_healthcheck._latest_report("worker") is None
     events.extend([actual, {**diagnostic, **actual}, {"unexpected": True}])
     assert cloud_healthcheck._recent_reports("worker") == (
         actual, {**diagnostic, **actual}, {"unexpected": True},

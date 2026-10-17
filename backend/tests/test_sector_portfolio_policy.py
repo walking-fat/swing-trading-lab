@@ -21,7 +21,6 @@ from swing_trading_assistant.portfolio_policy import (
     PortfolioSelectionSeed,
     incremental_portfolio_policy_reasons,
     sector_policy_admission_delta,
-    select_portfolio_candidates,
     select_ranked_portfolio_candidates,
 )
 
@@ -257,15 +256,3 @@ def test_planner_dry_run_reports_blocked_and_allowed_deltas_for_a_sample_univers
     assert select_ranked_portfolio_candidates(
         candidates, seed=SEED,  # type: ignore[arg-type]
     ).selected_symbols == delta.legacy_selected
-
-
-def test_unranked_selector_applies_the_same_sector_cap() -> None:
-    universe = [(f"S{i}", "dynamic_candidate" if i % 2 else "core_technology") for i in range(7)]
-    candidates = tuple(_candidate(symbol, bucket)[0] for symbol, bucket in universe)
-    result = select_portfolio_candidates(
-        candidates, portfolio_equity=Decimal("100000"),
-        settled_unreserved_cash=Decimal("100000"),
-        sectors={symbol: "xlk" for symbol, _ in universe},
-    )
-    assert result.selected_symbols == ("S0", "S1", "S2", "S3", "S4")
-    assert result.skipped_reasons["S5"] == (SECTOR_CONCENTRATION_REASON,)

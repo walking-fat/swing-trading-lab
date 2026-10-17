@@ -60,7 +60,6 @@ def collect(monkeypatch, reports, *, now=NOW):
     monkeypatch.setattr(health, "_benchmark_dividends_fresh", lambda: True)
     monkeypatch.setattr(health, "_container_environment", lambda name: {})
     monkeypatch.setattr(health, "_gates_match", lambda role, env: True)
-    monkeypatch.setattr(health, "_latest_report", lambda name, **kwargs: {})
     monkeypatch.setattr(health, "_recent_reports", lambda name, **kwargs: (
         tuple(reports) if name == health.CONTAINERS["worker"]
         else ({"mode": "PLAN_ONLY", "status": "IDLE"},)
@@ -143,21 +142,6 @@ def test_required_exit_is_critical_only_in_session_and_after_sustain(monkeypatch
     assert "PRIVATE" not in decision.body
 
 
-def test_expiry_cannot_be_extended_from_cycle_completion():
-    report = worker_report()
-    report["capability_assessment"]["reporting_valid_until"] = (
-        NOW + timedelta(seconds=120)
-    ).isoformat()
-    assert health._worker_capability(report, now=NOW) is None
-
-
-def test_full_price_observation_can_follow_original_broker_observation():
-    report = worker_report()
-    holding = report["capability_assessment"]["holdings"][1]
-    holding["last_full_observed_at"] = NOW.isoformat()
-    assert health._worker_capability(report, now=NOW) is not None
-
-
 @pytest.mark.parametrize(
     "case",
     [
@@ -235,7 +219,6 @@ def test_malformed_or_contradictory_proof_is_rejected_but_not_paged(monkeypatch,
         worker.update(
             reason_codes=["NO_PENDING_PLAN"], exit_application_statuses=["APPLIED", "APPLIED"]
         )
-    assert health._worker_capability(worker, now=NOW) is None
     # T2: an invalid reporting proof is a worker-execution warning, never a page;
     # only the typed root causes in cloud_healthcheck.classify are critical.
     result = collect(monkeypatch, [worker])

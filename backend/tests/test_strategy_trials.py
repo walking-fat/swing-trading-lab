@@ -27,7 +27,6 @@ from swing_trading_assistant.strategy.trials import (
     _resolve_replay_bar_versions,
     run_trial_batch,
     run_trial_cycle,
-    run_trial_loop,
 )
 
 NOW = datetime(2026, 9, 4, 8, tzinfo=UTC)
@@ -488,21 +487,6 @@ def test_trial_cycle_is_independently_disabled_and_sanitizes_failures() -> None:
     )
     assert failed.status == "FAILED_CLOSED"
     assert failed.reason_codes == ("STRATEGY_TRIAL_RUNTIMEERROR",)
-
-
-def test_trial_loop_emits_bounded_heartbeat() -> None:
-    emitted: list[str] = []
-    run_trial_loop(
-        settings=_settings(),
-        repository=_Repository(None),
-        clock=lambda: NOW,
-        emit=emitted.append,
-        max_cycles=1,
-    )
-
-    assert len(emitted) == 1
-    assert "NO_PENDING_STRATEGY_HYPOTHESIS" in emitted[0]
-    assert "secret" not in emitted[0]
 
 
 def test_trial_batch_drains_multiple_pending_hypotheses_without_polling_delay() -> None:

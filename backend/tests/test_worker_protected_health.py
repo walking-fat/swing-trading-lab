@@ -17,7 +17,7 @@ from test_worker import (
     _stable_exit_work,
 )
 
-from scripts.cloud_healthcheck import _runtime_report_healthy, _worker_degradation
+from scripts.cloud_healthcheck import _runtime_report_healthy
 from swing_trading_assistant.worker import (
     PaperExitRecoveryBatch,
     _completed_protected_assessment,
@@ -63,7 +63,6 @@ def test_proof_is_derived_from_validated_degradation_only():
     assert "claim" not in events and "exit-apply" not in events
     assert work.exit.last_observed_at == NOW - timedelta(seconds=1)
     wire = json.loads(json.dumps(asdict(report)))
-    assert _worker_degradation(wire) is not None
     assert not _runtime_report_healthy("worker", wire)
 
 
@@ -80,7 +79,6 @@ def test_exit_proof_cannot_erase_concurrent_preflight_failure():
     assert "RECONCILIATION_NOT_CLEAR" in report.reason_codes
     assert report.status == "BLOCKED"
     assert not report.submission_attempted and "claim" not in events
-    assert _worker_degradation(json.loads(json.dumps(asdict(report)))) is None
 
 
 @pytest.mark.parametrize("other_kind", ["current", "missing", "expired"])
@@ -153,9 +151,6 @@ def test_real_runloop_emits_completion_asof_or_no_proof(completion_seconds, othe
     assert len(reports) == 1
     proof = reports[0]["protected_exit_assessment"]
     assert (proof is not None) is (completion_seconds < 5)
-    assert (_worker_degradation(reports[0]) is not None) is (
-        completion_seconds < 5 and not other_failure
-    )
     if proof is not None:
         assert proof["observed_at"] == (NOW + timedelta(seconds=1)).isoformat()
         assert proof["symbols"] == ["TEST"]

@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import time
 import uuid
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import asdict, dataclass, replace
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from typing import Any, Literal, Protocol, cast
@@ -867,28 +866,6 @@ def run_trial_batch(
         trials_created=len(created),
         batch_limit_reached=True,
     )
-
-
-def run_trial_loop(
-    *,
-    settings: Settings,
-    repository: TrialRepository,
-    clock: Callable[[], datetime] = lambda: datetime.now(UTC),
-    sleep: Callable[[float], None] = time.sleep,
-    emit: Callable[[str], None] = print,
-    max_cycles: int | None = None,
-) -> None:
-    completed = 0
-    while max_cycles is None or completed < max_cycles:
-        result = run_trial_cycle(
-            settings=settings,
-            repository=repository,
-            now=clock(),
-        )
-        emit(json.dumps(asdict(result), sort_keys=True))
-        completed += 1
-        if max_cycles is None or completed < max_cycles:
-            sleep(float(settings.strategy_trial_poll_seconds))
 
 
 def build_trial_runtime(settings: Settings) -> PostgresTrialRepository:
