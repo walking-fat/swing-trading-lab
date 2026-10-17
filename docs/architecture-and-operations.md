@@ -63,19 +63,7 @@ The permanent regression list is the [safety scenario catalog](../backend/docs/1
   - Compare the last due eligible session with durable completion. Weekends, holidays, no signal and insufficient samples are not a dead scheduler.
 
 ## Release flow
-Use `.claude/skills/swing-release` and [authority](../tools/release/authority.md):
-1. classify (T0 docs / T1 non-trading / T2 trading path)
-2. test
-3. baseline
-4. freeze
-5. `review_brief.py --manifest`
-6. fresh reviewers (T1: 1, T2: 2 sequential)
-7. `check_release_gate.py`
-8. `stage_release.py` (offline image build, `:stage-<rev12>` tags)
-9. back up, then deploy affected roles only, outside US market hours
-10. update the per-role `/opt/swing-trading-assistant/.<role>-revision` markers
-11. `accept_window.py --minutes 5`
-12. tag `deployed/<date>-<task>` on the deployed commit, record a one-line entry in HISTORY.md, then `git push origin main deployed/<date>-<task>`
+The steps (classify T0/T1/T2, test, baseline, freeze, review, gate, stage, deploy affected roles outside US market hours, 5-minute acceptance, tag and push) are in [.claude/skills/swing-release/SKILL.md](../.claude/skills/swing-release/SKILL.md); the rules are in [authority](../tools/release/authority.md).
 
 Host release guard and baseline collector: `deploy/contract-o/recovery-tools/`.
 
@@ -86,7 +74,7 @@ Host release guard and baseline collector: `deploy/contract-o/recovery-tools/`.
 - Hooks in `tools/git-hooks/`: `pre-push` (secret guard, below) and `commit-msg` (co-author trailer required, see owner-decisions "Working style").
 - Never pushed: `.env*` (except `.env.example` with empty values), `backups/`, DB dumps, `.release/`, `*.pem`/keys, `.claude/settings.local.json`, account data or receipts that contain it. No force-push or history rewrite without the owner. History is kept as committed (no squashing): `deployed/*` tags and host revision markers point at these SHAs.
 - Guard: `tools/git-hooks/pre-push` refuses forbidden paths and high-confidence key/token patterns in any commit not yet on the remote. Enable it in every clone: `git config core.hooksPath tools/git-hooks`.
-- Keep in sync: push `main` after every merge; after a deploy, push the new `deployed/*` tag (release flow step 12). Check: `git rev-parse "$(git tag -l 'deployed/*' --sort=-creatordate | head -1)^{commit}"` equals the `release` marker from `capture_baseline.py --cache`, and `git ls-remote origin 'refs/tags/deployed/*'` lists that tag.
+- Keep in sync: push `main` after every merge; after a deploy, push the new `deployed/*` tag (swing-release skill, "Sync the remote"). Check: `git rev-parse "$(git tag -l 'deployed/*' --sort=-creatordate | head -1)^{commit}"` equals the `release` marker from `capture_baseline.py --cache`, and `git ls-remote origin 'refs/tags/deployed/*'` lists that tag.
 - Unmerged old work (the 9 former `archive/*` tags, 28 commits: Codex branches, UI dashboard, notifier-prefix docs) was removed from GitHub and the local repo on 2026-09-29. It is kept only in `backups/archive-tags-2026-09-29.bundle` in the main checkout (gitignored, never pushed). Restore: `git fetch backups/archive-tags-2026-09-29.bundle 'refs/tags/*:refs/tags/*'`.
 - The server IP, SSH key filename and the Mac-local author email are in history; accepted by the owner for a private repo (2026-09-29).
 

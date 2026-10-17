@@ -84,19 +84,10 @@ old dump over newer trading records as an automatic rollback.
 
 ## Releases
 
-Releases follow `.claude/skills/swing-release/SKILL.md` and
-[tools/release/authority.md](../../../tools/release/authority.md):
-`stage_release.py` builds the tree tarball and the offline `:stage-<rev12>` image
-(no `.env*`, `.git`, dumps, backups or caches), then affected roles are recreated with
-`docker compose -p swing-trading-assistant -f compose.yaml -f compose.cloud-paper.yaml up -d --no-deps <role>`,
-each role's `/opt/swing-trading-assistant/.<role>-revision` marker is updated and
-`tools/release/accept_window.py --minutes 5` must pass. Preserve the mode-600 cloud
-`.env` and `.env.notification`; never put them in a release archive or build context.
-When syncing the tree, exclude `/.env.example` (it changes the baseline env hash).
-
-If a one-shot Compose command runs from a streamed script, detach its stdin:
-`docker compose ... run --rm -T migrate </dev/null` (`-T` alone lets the container
-consume the rest of the script).
+Release steps, including the deploy command, env-file and stdin notes: the
+[swing-release skill](../../../.claude/skills/swing-release/SKILL.md). Rules:
+[tools/release/authority.md](../../../tools/release/authority.md). How the system
+runs: [architecture and operations](../../../docs/architecture-and-operations.md).
 
 ## Scheduling and recovery
 
