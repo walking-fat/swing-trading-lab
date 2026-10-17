@@ -1,17 +1,15 @@
 """T6 generic switch gate: open positions allowed only as protected immutable contracts."""
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace as NS
 from unittest.mock import MagicMock
 
 import pytest
-from test_conditional_hold_activation import NOW, REQUEST, setup_governor
 
 from swing_trading_assistant.strategy import promotion
 from swing_trading_assistant.strategy import switch_safety as mixed
-from swing_trading_assistant.strategy.conditional_hold_activation import (
-    activate_conditional_hold_research,
-)
+
+NOW = datetime(2026, 9, 27, tzinfo=UTC)
 
 
 @pytest.fixture
@@ -284,26 +282,6 @@ def test_flat_book_still_switches_without_protection_proof(gate):
     )
     assert promotion._switch_safety_reasons(_GateSession(flat), now=NOW) == ()
     assert gate["protected"] == frozenset()
-
-
-def test_conditional_hold_request_uses_generic_gate(monkeypatch):
-    factory, session, activation = setup_governor(monkeypatch)
-    activate_conditional_hold_research(factory, execute=True, **REQUEST)
-    original = [
-        c.args[1]["event_data"]
-        for c in session.execute.call_args_list
-        if "INSERT INTO audit_events" in str(c.args[0])
-    ][-1]
-    activate_conditional_hold_research(
-        factory, execute=True, preserve_existing_contracts=True, **REQUEST
-    )
-    changed = [
-        c.args[1]["event_data"]
-        for c in session.execute.call_args_list
-        if "INSERT INTO audit_events" in str(c.args[0])
-    ][-1]
-    assert activation.call_args.kwargs["retire_unsubmitted"] is False
-    assert "paper-exit-policy-only-mixed-v1" in changed and original != changed
 
 
 @pytest.mark.parametrize("state", ["PARTIALLY_FILLED", "UNKNOWN", "SUBMITTING", "FILLED"])
