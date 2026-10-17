@@ -61,6 +61,9 @@ release-classify:
 release-test:
 	@if python3 -c 'import pytest' 2>/dev/null; then python3 -m pytest tools/release/tests -q -p no:cacheprovider; \
 	else python3 -m unittest discover -s tools/release/tests; fi
+	python3 -m unittest discover -s deploy/contract-o/recovery-tools -p 'test_*.py'
+	# recovery_exposure_check.py imports the backend package, so its test runs in the test image.
+	docker compose run --rm --build test python -m unittest discover -s /app/deploy/contract-o -p 'test_*.py'
 
 sync-check:
 	python3 tools/release/sync_check.py
