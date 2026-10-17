@@ -13,7 +13,6 @@ MIN_HISTORY_SYMBOLS = 50
 # Weekly research cycle (docs/18 T5): up to 3 hypothesis attempts per
 # America/New_York ISO week, independent of the Paper closed-trade count.
 RESEARCH_WEEKLY_ATTEMPTS = 3
-RESEARCH_CYCLE_TIMEZONE = "America/New_York"
 
 
 COHORT_COMPLETENESS_SQL = """

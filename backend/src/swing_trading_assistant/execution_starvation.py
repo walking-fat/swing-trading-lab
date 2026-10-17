@@ -20,7 +20,6 @@ from sqlalchemy.orm import Session, sessionmaker
 from swing_trading_assistant.entry_window import entry_session_window
 
 BUCKET_DURATION = timedelta(minutes=5)
-POLL_INTERVAL_SECONDS = 30
 MAX_BUCKET_RECEIVE_GAP_SECONDS = 90
 ASSESSMENT_SETTLEMENT_DELAY = timedelta(minutes=15)
 EXECUTION_STARVATION_NAMESPACE = uuid.UUID("ee8faf06-fbf7-4db0-a8e4-684c377d13d8")

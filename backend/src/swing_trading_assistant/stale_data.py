@@ -20,7 +20,6 @@ from decimal import Decimal
 from zoneinfo import ZoneInfo
 
 QUOTE_MAX_AGE = timedelta(seconds=5)
-TRADE_MAX_AGE = timedelta(seconds=5)
 # Entry and exit share one bound: a quote-derived reference price needs a
 # spread <= 0.25% of the midpoint.
 QUOTE_REFERENCE_MAX_SPREAD = Decimal("0.0025")
@@ -51,14 +50,6 @@ def quote_is_fresh(
         and _aware(quote_at) and _aware(now)
         and isinstance(quote_at, datetime)
         and timedelta(0) <= now - quote_at <= QUOTE_MAX_AGE
-    )
-
-
-def trade_is_fresh(*, last_trade: object, trade_at: object, now: datetime) -> bool:
-    return bool(
-        isinstance(last_trade, Decimal) and last_trade.is_finite() and last_trade > 0
-        and _aware(trade_at) and _aware(now) and isinstance(trade_at, datetime)
-        and timedelta(0) <= now - trade_at <= TRADE_MAX_AGE
     )
 
 

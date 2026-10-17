@@ -12,23 +12,12 @@ improving through evidence.
 
 ## Current status
 
-Version 1.x is deployed on Lightsail as a cloud-autonomous loop:
+Version 1.x runs on Lightsail as an autonomous Alpaca Paper lab; there is no Live
+order path. Paper submission is off by default in local development.
 
-`discovery -> validation -> Paper planning/execution -> outcomes -> OpenAI hypothesis -> deterministic replay/walk-forward/holdout -> Paper-only promotion/freeze/rollback -> owner recommendations and alerts`
-
-The daily immutable research universe contains 54 reviewed anchors and up to 46
-qualified dynamic equities. The portfolio permits at most 15 concurrent Paper
-positions (sizing policy `champion-paper-research-15-v2`), with per-position, aggregate-risk, gross-notional, bucket, ETF, and
-correlation limits. Entry, partial-fill protection, cancellation, exits,
-reconciliation, recovery, circuit breakers, and append-only audit evidence are
-implemented. OpenAI produces bounded analysis and structured hypotheses; an
-independent deterministic Governor decides whether a Challenger may receive
-Paper authority. No local Codex task is required for normal operation.
-
-Paper submission remains disabled by default in local development. Production
-requires `APP_ENV=paper`, explicit provider and submission gates, fresh complete
-broker reconciliation, and the separate in-process broker arm. Live execution
-is rejected and has no 1.x adapter.
+- How it runs now (roles, limits, health, remote): [architecture and operations](../docs/architecture-and-operations.md)
+- Decisions (purpose, accounts, strategy outcome): [owner decisions](../docs/owner-decisions.md)
+- Releases: [swing-release skill](../.claude/skills/swing-release/SKILL.md)
 
 Every execution defect and credible failure mode receives a permanent scenario
 ID in the Paper Safety Scenario Catalog. Applicable scenario tests are release

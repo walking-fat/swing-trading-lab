@@ -197,16 +197,6 @@ _CHAMPION_POLICY_VERSION = CHAMPION_PORTFOLIO_POLICY_VERSION
 # signed by Champion planning. Strategy calculations use the latest 210 bars,
 # but Core admission and the evaluation envelope bind all 252 sessions.
 _CHAMPION_BAR_COUNT = 252
-_ACTIVE_PLAN_STATES = frozenset(
-    {
-        "ACTIVE",
-        "SUBMITTING",
-        "ACKNOWLEDGED",
-        "PARTIALLY_FILLED",
-        "FILLED",
-        "PROTECTED",
-    }
-)
 
 
 @runtime_checkable
@@ -216,7 +206,6 @@ class BatchActivationQuoteSource(Protocol):
     ) -> dict[str, AlpacaActivationSnapshot]: ...
 
 
-_TERMINAL_INTENT_STATES = frozenset({"CLOSED", "REJECTED", "EXPIRED", "CANCELED", "QUARANTINED"})
 _PLAN_SNAPSHOT_FIELDS = frozenset(
     {
         "strategy_id",

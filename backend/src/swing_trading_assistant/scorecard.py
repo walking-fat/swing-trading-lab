@@ -311,7 +311,6 @@ class SeriesMetrics:
 
 
 EMPTY_METRICS = SeriesMetrics(None, None, None)
-SERIES_KEYS = ("Paper", "SPY", "QQQ", "60/40", "T-bill", "ExpMatch")
 PRICE_ONLY_SUFFIX = "_price_only"
 PRICE_ONLY_KEYS = tuple(f"{key}{PRICE_ONLY_SUFFIX}"
                         for key in ("SPY", "QQQ", "60/40", "T-bill", "ExpMatch"))

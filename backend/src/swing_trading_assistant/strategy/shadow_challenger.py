@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Protocol
 
 from swing_trading_assistant.execution.paper import (
     ActivationObservation,
@@ -2302,17 +2302,3 @@ def shadow_promotion_link_hash(
             "live_authority": False,
         }
     )
-
-
-def assessment_json(assessment: ShadowPromotionAssessment) -> dict[str, Any]:
-    return {
-        "status": assessment.status,
-        "reason_codes": list(assessment.reason_codes),
-        "promotable": assessment.promotable,
-        "complete": assessment.complete,
-        "evidence_cutoff": assessment.evidence_cutoff.isoformat(),
-        "evidence_hash": assessment.evidence_hash,
-        "metrics": dict(assessment.metrics),
-        "paper_authority": False,
-        "live_authority": False,
-    }

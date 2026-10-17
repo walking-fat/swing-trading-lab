@@ -1456,38 +1456,6 @@ class PostgresShadowChallengerRepository:
         with self._factory.begin() as session:
             return _append_plan_row(session, plan, created_at=created_at)
 
-    def append_planning_run(self, run: ShadowPlanningRun, *, created_at: datetime) -> bool:
-        with self._factory.begin() as session:
-            return _append_planning_run_row(session, run, created_at=created_at)
-
-    def persist_planning_batch(
-        self,
-        *,
-        run: ShadowPlanningRun,
-        evaluations: tuple[ShadowEvaluation, ...],
-        plans: tuple[ShadowPlan, ...],
-        created_at: datetime,
-    ) -> bool:
-        """Atomically persist a complete cohort/session, including zero-plan days."""
-        if any(
-            item.program_id != run.program_id
-            or item.cohort is not run.cohort
-            or item.signal_session != run.signal_session
-            for item in evaluations
-        ) or any(
-            item.program.id != run.program_id
-            or item.cohort is not run.cohort
-            or item.signal_session != run.signal_session
-            for item in plans
-        ):
-            raise ValueError("Shadow planning batch identity mismatch.")
-        with self._factory.begin() as session:
-            for evaluation in evaluations:
-                _append_evaluation_row(session, evaluation, created_at=created_at)
-            for plan in plans:
-                _append_plan_row(session, plan, created_at=created_at)
-            return _append_planning_run_row(session, run, created_at=created_at)
-
     def completed_planning_pair(
         self,
         *,

@@ -10,7 +10,6 @@ from swing_trading_assistant.portfolio_policy import (
     incremental_portfolio_policy_reasons,
     portfolio_capacity_reasons,
     return_correlation,
-    select_portfolio_candidates,
     select_ranked_portfolio_candidates,
 )
 
@@ -100,85 +99,11 @@ def _candidate(
     )
 
 
-def test_fifteen_slot_policy_enforces_risk_notional_cash_and_concentration(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    # Alternating return shapes keep candidates below the
-    # pairwise correlation ceiling while exercising the aggregate limits.
-    paths = (
-        tuple(Decimal("100") + Decimal(index) + Decimal(index % 2) for index in range(61)),
-        tuple(Decimal("100") + Decimal(index) + Decimal(index % 3) for index in range(61)),
-        tuple(Decimal("100") + Decimal(index) + Decimal(index % 5) for index in range(61)),
-        tuple(Decimal("100") + Decimal(index) + Decimal(index % 7) for index in range(61)),
-    )
-    candidates = tuple(
-        _candidate(
-            f"T{index}",
-            bucket=("core_technology", "supply_chain", "adjacent_infrastructure")[
-                index % 3
-            ],
-            risk="400",
-            notional="6600",
-            closes=paths[index % len(paths)],
-        )
-        for index in range(16)
-    )
-    monkeypatch.setattr(
-        "swing_trading_assistant.portfolio_policy.MAX_PAIRWISE_CORRELATION",
-        Decimal("1.01"),
-    )
-    result = select_portfolio_candidates(
-        candidates,
-        portfolio_equity=Decimal("100000"),
-        settled_unreserved_cash=Decimal("100000"),
-    )
-
-    assert len(result.selected_symbols) == 15
-    assert set(result.skipped_reasons["T15"]) == {
-        "PORTFOLIO_SLOT_LIMIT",
-        "PORTFOLIO_PLANNED_RISK_LIMIT",
-        "PORTFOLIO_GROSS_NOTIONAL_LIMIT",
-        "PORTFOLIO_SETTLED_CASH_LIMIT",
-        "PORTFOLIO_BUCKET_CONCENTRATION_LIMIT",
-    }
-
-
-def test_policy_allows_two_etfs_then_blocks_a_third(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    path = tuple(Decimal("100") + Decimal(index * index) / 100 for index in range(61))
-    monkeypatch.setattr(
-        "swing_trading_assistant.portfolio_policy.MAX_PAIRWISE_CORRELATION",
-        Decimal("1.01"),
-    )
-    result = select_portfolio_candidates(
-        (
-            _candidate("QQQ", bucket="technology_etf", closes=path),
-            _candidate("XLK", bucket="technology_etf", closes=path),
-            _candidate("VGT", bucket="technology_etf", closes=path),
-        ),
-        portfolio_equity=Decimal("20000"),
-        settled_unreserved_cash=Decimal("20000"),
-    )
-
-    assert result.selected_symbols == ("QQQ", "XLK")
-    assert result.skipped_reasons["VGT"] == ("PORTFOLIO_ETF_OVERLAP_LIMIT",)
-
-
 def test_correlation_requires_nonconstant_complete_history() -> None:
     correlation = return_correlation(_closes(), _closes())
     assert correlation is not None and correlation > Decimal("0.999999")
     constant = tuple(Decimal("100") for _ in range(61))
     assert return_correlation(constant, _closes()) is None
-
-
-def test_policy_rejects_duplicate_symbols() -> None:
-    with pytest.raises(ValueError, match="unique symbols"):
-        select_portfolio_candidates(
-            (_candidate("AAPL"), _candidate("AAPL")),
-            portfolio_equity=Decimal("20000"),
-            settled_unreserved_cash=Decimal("20000"),
-        )
 
 
 def test_incremental_policy_enforces_cross_session_bucket_and_etf_limits() -> None:

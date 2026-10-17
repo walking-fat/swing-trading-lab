@@ -268,32 +268,6 @@ def build_decision(
     )
 
 
-def _diagnostic_summary(report: Mapping[str, Any], *, now: datetime) -> str:
-    records = report.get("execution_diagnostics", [])
-    if not isinstance(records, list):
-        return ""
-    causes: list[str] = []
-    for raw in reversed(records):
-        record = sanitize_execution_diagnostic(raw)
-        if record is None or record["reason"] in {
-            "COLLECTION_COMPLETE", "CYCLE_COMPLETE", "DEGRADATION_ACCEPTED", "PHASE_COMPLETE",
-        }:
-            continue
-        at = _optional_timestamp(record["observed_at"])
-        if at is None or not timedelta(0) <= now.astimezone(UTC) - at <= timedelta(minutes=2):
-            continue
-        cause = f"{record['symbol']} {record['stage']}/{record['reason']}"
-        if "provider" in record:
-            cause += f", provider={record['provider']}"
-        if "http_status" in record:
-            cause += f", http_status={record['http_status']:g}"
-        if cause not in causes:
-            causes.append(cause)
-        if len(causes) == 3:
-            break
-    return ("Recent diagnostic observations: " + "; ".join(causes) + ".\n\n") if causes else ""
-
-
 def stale_data_rollover(
     report: Mapping[str, Any], previous: HealthAlertState, *, now: datetime,
 ) -> tuple[HealthAlertState, list[dict[str, Any]]]:
