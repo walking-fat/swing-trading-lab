@@ -9,7 +9,7 @@ import subprocess
 import sys
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
@@ -790,6 +790,11 @@ QUARANTINE_REASONS = frozenset({
     "CLOSED_SESSION_EXIT_REQUIRES_ATTENTION",
 })
 QUARANTINE_STATUSES = frozenset({"QUARANTINED"})
+# PS-105: worker statuses a reconciliation-only cycle may report (the
+# checkpoint mismatch blocks the cycle; it never fails it closed).
+RECONCILIATION_ONLY_STATUSES = frozenset({
+    "IDLE", "BLOCKED", "PAPER_CYCLE_COMPLETE", "RECOVERY_COMPLETE",
+})
 # A cycle whose only abnormal codes are these is a stale-data skip: counted, not health.
 STALE_CONSEQUENCE_REASONS = frozenset({
     "SKIPPED_STALE_DATA", "EXIT_FACTS_UNAVAILABLE", "EXIT_FACTS_INCOMPLETE_OR_STALE",
@@ -837,11 +842,17 @@ def regular_session_clock_open(now: datetime) -> bool:
 
 def condition(
     key: str, severity: str, *, sustain: timedelta = timedelta(0), detail: str = "",
+    until_sustained: bool = False,
 ) -> dict[str, Any]:
-    return {
+    result: dict[str, Any] = {
         "key": key, "severity": severity,
         "sustain_seconds": int(sustain.total_seconds()), "detail": detail[:200],
     }
+    if until_sustained:
+        # PS-105: critical for the incident debounce (unchanged), but the sample
+        # counts it as a degraded warning until its incident has opened.
+        result["until_sustained"] = True
+    return result
 
 
 def _heartbeat(role: str, report: Mapping[str, Any]) -> bool:
@@ -932,6 +943,10 @@ def _worker_signals(
     required: list[str] = []
     quarantine: set[str] = set()
     other_failure = False
+    # PS-105: a reconciliation code in a cycle with any other failure reason
+    # (another abnormal code, a fail-closed status, a required exit action or a
+    # quarantined exit) keeps the immediate unhealthy sample.
+    reconciliation_mixed = False
     stale_only_cycles = 0
     cleared = _cleared_transient_reasons(latest_protection)
     for failure in failures:
@@ -952,6 +967,13 @@ def _worker_signals(
             # PS-092: this cycle failed only on protection that the newest
             # covering cycle shows resolved (the stop went in): no failure now.
             continue
+        if abnormal & RECONCILIATION_REASONS and (
+            not abnormal <= RECONCILIATION_REASONS
+            or failure.get("status") not in RECONCILIATION_ONLY_STATUSES
+            or failure.get("required_exit_actions")
+            or set(_string_codes(failure.get("exit_application_statuses"))) & QUARANTINE_STATUSES
+        ):
+            reconciliation_mixed = True
         if failure.get("status") == "FAILED_CLOSED" or "UNKNOWN" in abnormal:
             other_failure = True
         elif abnormal and abnormal <= STALE_CONSEQUENCE_REASONS and (
@@ -973,6 +995,7 @@ def _worker_signals(
     return {
         "unprotected": sorted(unprotected),
         "reconciliation": sorted(codes & RECONCILIATION_REASONS),
+        "reconciliation_only": bool(codes & RECONCILIATION_REASONS) and not reconciliation_mixed,
         "required_exit": sorted(set(required)) or sorted(codes & REQUIRED_EXIT_REASONS),
         "auth_providers": auth,
         "quarantine": sorted(quarantine),
@@ -1205,9 +1228,12 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
         conditions.append(condition("unprotected_position", SEVERITY_CRITICAL,
                                     detail=",".join(signals["unprotected"])))
     if signals["reconciliation"]:
+        # PS-105: the incident debounce is unchanged (critical, 600 s, 3 checks);
+        # reconciliation-only cycles make the sample degraded until it is met.
         conditions.append(condition("reconciliation_mismatch", SEVERITY_CRITICAL,
                                     sustain=RECONCILIATION_SUSTAIN,
-                                    detail=",".join(signals["reconciliation"])))
+                                    detail=",".join(signals["reconciliation"]),
+                                    until_sustained=signals["reconciliation_only"]))
     if signals["required_exit"]:
         conditions.append(condition(
             "required_exit_blocked" if session_open else "required_exit_blocked_closed",
@@ -1290,10 +1316,27 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
     return list(unique.values())
 
 
-def health_status(conditions: Sequence[Mapping[str, Any]]) -> str:
-    if any(item["severity"] == SEVERITY_CRITICAL for item in conditions):
+def _sample_critical(item: Mapping[str, Any], sustained: Collection[str]) -> bool:
+    """Critical for the sample: an ``until_sustained`` condition only once its
+    incident is open (``sustained`` = root causes with an open incident)."""
+    return item["severity"] == SEVERITY_CRITICAL and (
+        item.get("until_sustained") is not True or item["key"] in sustained
+    )
+
+
+def health_status(
+    conditions: Sequence[Mapping[str, Any]], *, sustained: Collection[str] = (),
+) -> str:
+    if any(_sample_critical(item, sustained) for item in conditions):
         return "unhealthy"
     return "degraded" if conditions else "healthy"
+
+
+def health_warnings(
+    conditions: Sequence[Mapping[str, Any]], *, sustained: Collection[str] = (),
+) -> list[str]:
+    """Degraded root causes, plus PS-105 critical ones not yet sustained."""
+    return sorted(item["key"] for item in conditions if not _sample_critical(item, sustained))
 
 
 def _sanitized_stale_data(report: Mapping[str, Any] | None) -> dict[str, Any] | None:
@@ -1447,9 +1490,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     }
     conditions = classify(report, now=at)
     report["conditions"] = conditions
-    report["warnings"] = sorted(
-        item["key"] for item in conditions if item["severity"] == SEVERITY_DEGRADED
-    )
+    report["warnings"] = health_warnings(conditions)
     report["status"] = health_status(conditions)
     return report
 

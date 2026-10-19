@@ -51,6 +51,7 @@ from scripts.cloud_healthcheck import (
     classify,
     collect_health,
     health_status,
+    health_warnings,
     sanitize_execution_diagnostic,
 )
 
@@ -237,6 +238,24 @@ def step(
         and state.absent == 0
     ))
     return replace(previous, version=STATE_VERSION, updated_at=at, conditions=states), events, page
+
+
+def sample_status(report: Mapping[str, Any], state: HealthAlertState) -> dict[str, Any]:
+    """PS-105: the sample's status and warnings once the debounce has run.
+
+    A critical condition marked ``until_sustained`` (a reconciliation-only
+    mismatch) is a degraded warning until its incident opens under the unchanged
+    sustain rule (``DEBOUNCE_CHECKS`` checks and its sustain window); from then on
+    the sample is unhealthy exactly as before. Every other condition is unchanged.
+    """
+    conditions = report.get("conditions")
+    if not isinstance(conditions, list):
+        return dict(report)
+    opened = {key for key, value in state.conditions.items() if value.incident_id}
+    result = {**report, "status": health_status(conditions, sustained=opened)}
+    if "warnings" in report:
+        result["warnings"] = health_warnings(conditions, sustained=opened)
+    return result
 
 
 def build_decision(
@@ -649,6 +668,7 @@ def run(
     try:
         previous = load_state(state_file)
         current, events, page = step(report, previous, now=observed_at)
+        report = sample_status(report, current)
         current, stale_events = stale_data_rollover(report, current, now=observed_at)
         events.extend(stale_events)
         append_jsonl(incident_log, events)

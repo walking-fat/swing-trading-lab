@@ -28,7 +28,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from scripts.cloud_health_alert import HealthAlertState, step
+from scripts.cloud_health_alert import HealthAlertState, sample_status, step
 from scripts.cloud_healthcheck import (
     ROLE_HEARTBEAT_WINDOWS,
     SEVERITY_CRITICAL,
@@ -189,8 +189,8 @@ def replay(
         old_status[str(health.get("status"))] += 1
         old_actions[str(output.get("notification_action"))] += 1
         report = adapt_report(health, now=at, liveness=liveness)
-        new_status[str(report["status"])] += 1
         state, events, _page = step(report, state, now=at)
+        new_status[str(sample_status(report, state)["status"])] += 1
         for event in events:
             if event["event"] == "INCIDENT_OPENED":
                 incidents[event["incident_id"]] = {

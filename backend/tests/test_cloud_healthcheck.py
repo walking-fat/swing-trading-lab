@@ -283,7 +283,9 @@ def test_safety_root_causes_are_critical(monkeypatch, reason, key):
     cycle = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
              "reason_codes": [reason]}
     report = _collect_worker_reports(monkeypatch, [cycle])
-    assert report["status"] == "unhealthy"
+    # PS-105: a reconciliation-only cycle is a degraded sample until its
+    # incident opens (cloud_health_alert.sample_status); still critical to page.
+    assert report["status"] == ("degraded" if key == "reconciliation_mismatch" else "unhealthy")
     assert key in {c["key"] for c in report["conditions"] if c["severity"] == "critical"}
 
 
