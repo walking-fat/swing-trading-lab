@@ -63,6 +63,18 @@ class ClassifyTests(unittest.TestCase):
                 self.assertEqual(r["tier"], "T2")
                 self.assertEqual(r["required_reviewers"], 2)
 
+    def test_dependency_files_are_t2(self):
+        for path in ("backend/pyproject.toml", "backend/Dockerfile", "backend/requirements.lock",
+                     "backend/requirements-dev.lock", "backend/requirements-build.lock"):
+            with self.subTest(path=path):
+                r = self.tier(path)
+                self.assertEqual(r["tier"], "T2")
+                self.assertEqual(r["required_reviewers"], 2)
+        for path in ("backend/requirements.txt", "backend/sub/requirements.lock",
+                     "backend/.running-freeze.txt"):
+            with self.subTest(path=path):
+                self.assertEqual(self.tier(path)["tier"], "T1")
+
     def test_near_misses_stay_t1(self):
         for path in ("backend/src/swing_trading_assistant/worker_helpers.py",
                      "backend/tests/test_worker.py", "tools/skills/x/scripts/a.py",

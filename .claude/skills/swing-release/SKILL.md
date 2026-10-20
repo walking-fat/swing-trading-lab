@@ -15,7 +15,7 @@ Read-only. `python3 tools/release/capture_baseline.py --cache` (markers, images,
 1. **Classify**: `python3 tools/release/classify_change.py <deployed-base> HEAD` (`make release-classify BASE=<rev>`).
    - T0: only docs/**, *.md, .claude/**, tools/release/** -> no review, no deploy.
    - T1: non-trading code -> 1 fresh reviewer.
-   - T2: worker/execution/strategy/governor/planning/brokers/persistence/policy modules, migrations, compose*.yaml, deploy/** -> 2 sequential fresh reviewers.
+   - T2: worker/execution/strategy/governor/planning/brokers/persistence/policy modules, migrations, compose*.yaml, deploy/**, dependency files (backend/pyproject.toml, backend/Dockerfile, backend/requirements*.lock) -> 2 sequential fresh reviewers.
    - Base = the deployed marker revision of each affected role (from the baseline), not main.
 2. **Test**: run the affected suites (`make test-host` or `make test`; `make release-test` for tools/release), tee the summary to `.release/tests.txt`.
 3. **Baseline**: `capture_baseline.py --cache` once; reuse while markers are unchanged. Do not re-measure.
