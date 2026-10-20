@@ -345,6 +345,11 @@ def test_daily_brief_after_strategy_change_is_sent(
     assert repository.enqueue_advisor_reports(
         recipient_hash=RECIPIENT, not_before=NOW - timedelta(days=3), now=NOW) == 1
     assert inserted[0]["subject"].endswith("after") and inserted[0]["priority"] == "P2"
+    # W-17: the daily brief carries the signal-loss block (UNKNOWN: nothing stored).
+    assert inserted[0]["body"] == (
+        "b\n\nSIGNAL LOSS (Paper telemetry; measures only, changes no gate)\n"
+        "UNKNOWN: no signal-loss rollup is stored yet."
+    )
 
 
 def test_digest_failure_does_not_block_immediate_mail() -> None:

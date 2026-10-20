@@ -73,6 +73,7 @@ from swing_trading_assistant.scorecard import (
     due_scorecard_slot,
     render_scorecard_email,
 )
+from swing_trading_assistant.signal_loss import append_daily_mail_block
 from swing_trading_assistant.strategy.paper_autopilot import (
     AUTOPILOT_POLICY_VERSION,
     CORE_SYMBOL,
@@ -315,6 +316,7 @@ class PostgresNotificationRepository:
                 ):
                     continue
                 subject, body = render_advisor_email(row)
+                body = append_daily_mail_block(session, body, signal_session=row["signal_session"])
                 dedupe_key = f"advisor:{row['report_hash']}:email:{recipient_hash}"
                 created += self._insert_notification(
                     session, dedupe_key=dedupe_key, source_type="ADVISOR_REPORT",

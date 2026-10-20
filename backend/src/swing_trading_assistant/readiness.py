@@ -9,7 +9,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0046_generation_closures"
+ALEMBIC_HEAD = "0047_signal_loss_sessions"
 
 
 @dataclass(frozen=True, slots=True)

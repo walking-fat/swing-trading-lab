@@ -490,6 +490,37 @@ def test_default_factory_runs_one_sanitized_disarmed_plan_cycle() -> None:
     assert workflow.values["universe_version"] == "environment-legacy"
 
 
+def test_w17_signal_loss_rollup_runs_after_planner_success_and_never_fails_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    factory, _, _, _, workflow = _factory()
+    calls: list[tuple[date, datetime]] = []
+
+    class FailingRollup:
+        def run(self, *, signal_session: date, now: datetime) -> int:
+            calls.append((signal_session, now))
+            raise RuntimeError("telemetry database unavailable")
+
+    create = factory.create_plan_only
+
+    def with_rollup(settings: Settings) -> Any:
+        runner = create(settings)
+        runner._signal_loss_rollup = FailingRollup()  # type: ignore[attr-defined]
+        return runner
+
+    monkeypatch.setattr(factory, "create_plan_only", with_rollup)
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.plan_only_published == 1
+    assert [now for _, now in calls] == [NOW]
+    probe = NOW + timedelta(hours=5)
+    off = replace(_settings(), signal_loss_rollup_enabled=False)
+    assert run_worker_cycle(settings=off, factory=factory, now=probe).status in {
+        WorkerCycleStatus.IDLE, WorkerCycleStatus.PLAN_ONLY_COMPLETE}
+    assert len(calls) == 1  # flag off: the post-cut step does not run
+    assert workflow.run_count == 1
+
+
 def test_enabled_discovery_is_read_only_bounded_and_reported_separately() -> None:
     factory, massive, alpaca, arms, workflow = _factory()
     settings = replace(_settings(), universe_discovery_enabled=True)
