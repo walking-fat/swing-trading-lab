@@ -32,6 +32,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     generation_program_id,
 )
 from swing_trading_assistant.strategy.shadow_generation import (
+    AUTHORITY_IDENTITY_CHANGED,
     CALENDAR_DRIFT,
     DESCRIPTIVE,
     EARLY_STOP,
@@ -351,6 +352,28 @@ def test_mid_run_authority_identity_change_fails_closed() -> None:
         ),
     )
     assert ShadowClosePlanner(repository).run(changed).status == "FAILED_CLOSED"
+    assert repository.ledgers == []
+
+
+@pytest.mark.parametrize("change", ["strategy_id", "version", "parameter_hash"])
+def test_identity_change_emits_its_reason_code_and_still_fails_closed(change: str) -> None:
+    # W-05c: SHADOW_GENERATION_AUTHORITY_IDENTITY_CHANGED is emitted, not just defined.
+    program = generation_program("V3")
+    repository = _GenerationRepository((program,), CALENDAR)
+    inputs = _inputs(10, program)
+    changed = replace(
+        inputs, base_release=replace(inputs.base_release, **{change: "changed-" + change})
+    )
+    result = ShadowClosePlanner(repository).run(changed)
+    assert result == ShadowClosePlanResult(
+        status="FAILED_CLOSED", reason_codes=(AUTHORITY_IDENTITY_CHANGED,)
+    )
+    assert repository.ledgers == []
+    # A source population mismatch still fails closed, without that code.
+    population = replace(inputs, source_evaluations={})
+    assert ShadowClosePlanner(repository).run(population) == ShadowClosePlanResult(
+        status="FAILED_CLOSED"
+    )
     assert repository.ledgers == []
 
 
