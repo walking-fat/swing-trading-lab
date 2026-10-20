@@ -681,6 +681,118 @@ class StageReleaseTests(unittest.TestCase):
         self.assertTrue(any("tags" in item for item in problems))
 
 
+LOCK_A = ("alembic==1.20.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
+          "tzdata==2026.5 ; sys_platform == 'win32' \\\n    --hash=sha256:" + "b" * 64 + "\n")
+FREEZE_A = ["alembic==1.20.0", "pip==25.0.1", "swing-trading-assistant @ file:///app/backend"]
+
+
+class StageFullBuildTests(unittest.TestCase):
+    rev = "d" * 40
+
+    def manifest(self, *files):
+        return {"revision": self.rev, "base": "e" * 40, "files": {f: "x" for f in files}}
+
+    def test_default_mode_refuses_every_dependency_file(self):
+        for path in stage_release.DEPENDENCY_FILES:
+            with self.assertRaisesRegex(ValueError, "--full-build"):
+                stage_release.plan(self.manifest(path))
+
+    def test_full_build_refuses_without_dependency_change(self):
+        with self.assertRaisesRegex(ValueError, "without a dependency change"):
+            stage_release.plan(self.manifest("backend/src/x.py"), full_build=True)
+
+    def test_full_build_refuses_dependency_change_without_lock(self):
+        for files in (["backend/pyproject.toml"], ["backend/Dockerfile"],
+                      ["backend/pyproject.toml", "backend/Dockerfile"]):
+            with self.assertRaisesRegex(ValueError, "without a reviewed lock change"):
+                stage_release.plan(self.manifest(*files), full_build=True)
+
+    def test_full_build_allowed_with_lock_change(self):
+        p = stage_release.plan(self.manifest("backend/pyproject.toml",
+                                             "backend/requirements.lock"), full_build=True)
+        self.assertTrue(p["full_build"])
+        self.assertEqual(p["dependency_files"],
+                         ["backend/pyproject.toml", "backend/requirements.lock"])
+        self.assertTrue(p["base_tag"].startswith("swing-stage-full-base:"))
+
+    def test_full_build_commands_touch_nothing_running(self):
+        p = stage_release.plan(self.manifest("backend/requirements.lock"), full_build=True)
+        commands = stage_release.build_commands(p)
+        self.assertIn("docker build -q --pull=false --target runtime -f tree/backend/Dockerfile",
+                      commands)
+        self.assertIn("docker build -q --network none -f Dockerfile", commands)
+        self.assertNotIn(":latest", commands)
+        self.assertNotIn("compose", commands.replace("compose.yaml", ""))
+        self.assertNotIn("docker tag \"$base\"", commands)  # running image is only read
+        for step in commands.split(" && "):
+            if "docker run" in step:
+                self.assertIn("--rm --network none", step)
+        self.assertIn("FREEZE", commands)
+        self.assertIn("RUNNING", commands)
+        self.assertIn("swing-trading-assistant-api:stage-" + "d" * 12, commands)
+
+    def test_dockerfile_must_install_only_from_hash_lock(self):
+        repo_dockerfile = (Path(stage_release.REPO) / "backend/Dockerfile").read_text()
+        self.assertEqual(stage_release.dockerfile_problems(repo_dockerfile), [])
+        for bad in ("RUN pip install .\n",
+                    "RUN pip install --no-deps -r requirements.lock\n",
+                    "RUN pip install --require-hashes --no-deps -r requirements.lock"
+                    " && pip install anthropic\n",
+                    "RUN pip install --require-hashes --no-deps -r other.txt\n"):
+            self.assertTrue(stage_release.dockerfile_problems(bad), bad)
+
+    def test_repo_locks_are_exact_and_hashed(self):
+        for lock in stage_release.LOCK_FILES:
+            pins = stage_release.lock_pins((Path(stage_release.REPO) / lock).read_text())
+            self.assertTrue(pins, lock)
+        with self.assertRaisesRegex(ValueError, "without sha256"):
+            stage_release.lock_pins("alembic==1.20.0\n")
+        with self.assertRaisesRegex(ValueError, "exact pin"):
+            stage_release.lock_pins("alembic>=1.20 \\\n    --hash=sha256:" + "a" * 64 + "\n")
+
+    def verify(self, freeze, running, base_lock=None):
+        result = {"freeze": freeze, "running_freeze": running, "base_image_digest": "py@sha"}
+        base = stage_release.lock_pins(base_lock) if base_lock else {}
+        return stage_release.verify_full_build(result, stage_release.lock_pins(LOCK_A), base)
+
+    def test_full_build_accepts_freeze_equal_to_lock(self):
+        problems, diff = self.verify(FREEZE_A, ["alembic==1.19.1"])
+        self.assertEqual(problems, [])
+        self.assertEqual(diff["changed"], {"alembic": ["1.19.1", "1.20.0"]})
+
+    def test_full_build_flags_freeze_drift(self):
+        problems, _ = self.verify(["alembic==1.21.0", "evil==1.0"], ["alembic==1.21.0"])
+        self.assertTrue(any("!= lock" in item for item in problems))
+        self.assertTrue(any("not in the lock: evil" in item for item in problems))
+        problems, _ = self.verify(["pip==25.0.1"], ["alembic==1.20.0"])
+        self.assertTrue(any("locked but not installed: alembic" in item for item in problems))
+        self.assertFalse(any("tzdata" in item for item in problems))  # marker-gated
+
+    def test_full_build_flags_moves_outside_the_reviewed_lock_diff(self):
+        # Base lock already pins alembic 1.20.0, so the lock diff is empty, yet the
+        # running image has 1.19.1 and an extra package: both are unreviewed moves.
+        problems, _ = self.verify(FREEZE_A, ["alembic==1.19.1", "structlog==25.5.0"],
+                                  base_lock=LOCK_A)
+        self.assertTrue(any(item.startswith("alembic differs") for item in problems))
+        self.assertTrue(any(item.startswith("structlog differs") for item in problems))
+        problems, _ = self.verify(FREEZE_A, ["alembic==1.20.0"], base_lock=LOCK_A)
+        self.assertEqual(problems, [])
+
+    def test_full_build_requires_recorded_evidence(self):
+        result = {"freeze": [], "running_freeze": []}
+        problems, _ = stage_release.verify_full_build(result, stage_release.lock_pins(LOCK_A), {})
+        self.assertTrue(any("no pip freeze" in item for item in problems))
+        self.assertTrue(any("digest" in item for item in problems))
+        self.assertTrue(any("running worker image" in item for item in problems))
+
+    def test_parse_output_collects_freezes(self):
+        out = stage_release.parse_output("FREEZE alembic==1.20.0\nRUNNING alembic==1.19.1\n"
+                                         "BASE_IMAGE_DIGEST=python@sha256:1\n")
+        self.assertEqual(out["freeze"], ["alembic==1.20.0"])
+        self.assertEqual(out["running_freeze"], ["alembic==1.19.1"])
+        self.assertEqual(out["base_image_digest"], "python@sha256:1")
+
+
 if __name__ == "__main__":
     unittest.main()
 
