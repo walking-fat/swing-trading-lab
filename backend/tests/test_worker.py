@@ -1155,7 +1155,14 @@ def test_module_entrypoint_uses_canonical_closed_fact_identity(
     runtime, _ = _runtime(events, exit_batch=PaperExitRecoveryBatch((work,)), exit_facts=facts)
     emitted: list[str] = []
 
-    def one_cycle(*, settings: Settings, factory: FakeFactory) -> None:
+    recorders: list[object] = []
+
+    def one_cycle(
+        *, settings: Settings, factory: FakeFactory, quote_skip_recorder: object = None,
+    ) -> None:
+        # W-17: the entrypoint wires the durable skip recorder (flag default on); the
+        # harness keeps the cycle hermetic and does not pass it on to the database.
+        recorders.append(quote_skip_recorder)
         run_worker_loop(
             settings=settings, factory=factory, clock=lambda: NOW,
             emit=emitted.append, max_cycles=1,
@@ -1183,6 +1190,7 @@ def test_module_entrypoint_uses_canonical_closed_fact_identity(
     assert not report["submission_attempted"]
     assert "exit-journal-observations" in events
     assert "exit-apply" not in events and "exit-recover" not in events
+    assert [type(item).__name__ for item in recorders] == ["PostgresQuoteSkipRecorder"]
 
 
 @pytest.mark.parametrize("failure", [

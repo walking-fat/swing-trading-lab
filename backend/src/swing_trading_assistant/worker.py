@@ -615,6 +615,15 @@ class PlanOnlyRunner(Protocol):
     def run_cycle(self, *, now: datetime) -> PlanOnlyCycleResult: ...
 
 
+class QuoteSkipRecorder(Protocol):
+    """Durable W-17 copy of a finished cycle's stale-data skips (signal_loss.py)."""
+
+    def record(
+        self, *, cycle_id: str, cycle_started_at: datetime, report_status: str,
+        skips: tuple[dict[str, str], ...], required_exit_symbols: tuple[str, ...],
+    ) -> object: ...
+
+
 class PaperPreflightRunner(Protocol):
     """Reads account, market-session, and reconciliation truth in that order."""
 
@@ -2589,6 +2598,7 @@ def run_worker_loop(
     emit: Callable[[str], None] = print,
     poll_seconds: float = DEFAULT_POLL_SECONDS,
     max_cycles: int | None = None,
+    quote_skip_recorder: QuoteSkipRecorder | None = None,
 ) -> None:
     """Run sanitized cycles; a failed cycle never widens authorization."""
     if poll_seconds <= 0:
@@ -2608,6 +2618,7 @@ def run_worker_loop(
                 )
                 if report.mode == WorkerMode.PAPER:
                     report = _with_stale_data(report, cycle_now)
+                    _record_quote_skips(quote_skip_recorder, report, cycle_now, context.cycle_id)
                 if report.mode == WorkerMode.PAPER and report.protected_exit_assessment is not None:
                     report = _completed_protected_assessment(report, clock())
                 if report.mode == WorkerMode.PAPER and report.capability_assessment is not None:
@@ -2642,6 +2653,36 @@ def _with_stale_data(report: WorkerCycleReport, completed_at: datetime) -> Worke
         reason_codes=tuple(dict.fromkeys((*report.reason_codes, stale_data.SKIPPED_STALE_DATA))),
         stale_data=counters,
     )
+
+
+def _record_quote_skips(
+    recorder: QuoteSkipRecorder | None, report: WorkerCycleReport, started_at: datetime,
+    cycle_id: str,
+) -> None:
+    """Persist the finished cycle's skips (W-17); never changes the cycle or its report."""
+    if recorder is None:
+        return
+    try:
+        stale = report.stale_data or {}
+        skips = stale.get("cycle_skips")
+        recorder.record(
+            cycle_id=cycle_id, cycle_started_at=started_at, report_status=report.status,
+            skips=tuple(item for item in skips if isinstance(item, dict))
+            if isinstance(skips, list | tuple) else (),
+            required_exit_symbols=tuple(item.symbol for item in report.required_exit_actions),
+        )
+    except Exception:
+        # Telemetry must never change an execution decision or fail a cycle.
+        return
+
+
+def _quote_skip_recorder(settings: Settings) -> QuoteSkipRecorder | None:
+    if not settings.signal_loss_rollup_enabled:
+        return None
+    from swing_trading_assistant.database import build_session_factory
+    from swing_trading_assistant.signal_loss import PostgresQuoteSkipRecorder
+
+    return PostgresQuoteSkipRecorder(build_session_factory(settings))
 
 
 def _completed_protected_assessment(
@@ -2708,7 +2749,11 @@ def _completed_capability_assessment(
 def main() -> None:
     from swing_trading_assistant.plan_only_runtime import DefaultWorkerRuntimeFactory
 
-    run_worker_loop(settings=Settings.from_env(), factory=DefaultWorkerRuntimeFactory())
+    settings = Settings.from_env()
+    run_worker_loop(
+        settings=settings, factory=DefaultWorkerRuntimeFactory(),
+        quote_skip_recorder=_quote_skip_recorder(settings),
+    )
 
 
 if __name__ == "__main__":
