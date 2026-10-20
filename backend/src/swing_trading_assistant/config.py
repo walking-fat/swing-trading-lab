@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from urllib.parse import urlsplit
 
 from swing_trading_assistant.model_usage import (
     ModelPrice,
@@ -23,6 +24,35 @@ from swing_trading_assistant.notification_policy import (
 
 class ConfigurationError(ValueError):
     """Raised when configuration could permit an unsafe or invalid runtime."""
+
+
+# W-05c / docs/24 P12. Production is declared, never inferred: the host sets
+# SWING_ENVIRONMENT=production in its .env (no compose file or local checkout
+# does), and the database URL must be the one every production role uses, the
+# Compose ``postgres`` service. The integration database (host
+# ``integration-postgres``), a localhost tunnel or a restore container never match.
+PRODUCTION_ENVIRONMENT = "production"
+PRODUCTION_DATABASE_DRIVER = "postgresql+psycopg"
+PRODUCTION_DATABASE_HOST = "postgres"
+PRODUCTION_DATABASE_PORT = 5432
+PRODUCTION_DATABASE_NAME = "swing"
+
+
+def is_production_database_url(url: str) -> bool:
+    """True only for the production roles' URL: ``postgresql+psycopg://…@postgres:5432/swing``."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == PRODUCTION_DATABASE_DRIVER
+        and parts.hostname == PRODUCTION_DATABASE_HOST
+        and port in (None, PRODUCTION_DATABASE_PORT)
+        and parts.path == f"/{PRODUCTION_DATABASE_NAME}"
+        and not parts.query
+        and not parts.fragment
+    )
 
 
 def _as_bool(value: str | None, *, default: bool = False) -> bool:
@@ -136,6 +166,9 @@ class Settings:
     # (massive | yahoo). Unset means total-return benchmarks are UNKNOWN (flagged),
     # never a silent price-only fallback.
     benchmark_dividend_source: str | None = None
+    # W-05c: SWING_ENVIRONMENT=production is set only in the host's .env; tools
+    # that write production evidence (record_exchange_closure) require it.
+    swing_environment: str | None = None
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -244,6 +277,7 @@ class Settings:
             benchmark_dividend_source=(
                 source.get("BENCHMARK_DIVIDEND_SOURCE") or ""
             ).strip().lower() or None,
+            swing_environment=(source.get("SWING_ENVIRONMENT") or "").strip().lower() or None,
         )
         settings.validate()
         return settings
@@ -259,6 +293,14 @@ class Settings:
             return parse_model_price_table(self.model_price_table_json)
         except ModelPriceTableError as error:
             raise ConfigurationError(str(error)) from error
+
+    @property
+    def is_production(self) -> bool:
+        """Declared production host and the production roles' database URL (W-05c)."""
+        return (
+            self.swing_environment == PRODUCTION_ENVIRONMENT
+            and is_production_database_url(self.database_url)
+        )
 
     @property
     def effective_advisor_reasoning_effort(self) -> str:
