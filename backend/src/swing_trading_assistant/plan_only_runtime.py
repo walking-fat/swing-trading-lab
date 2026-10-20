@@ -64,6 +64,7 @@ from swing_trading_assistant.sector_classification import (
     SpdrHoldingsClient,
     holdings_url,
 )
+from swing_trading_assistant.signal_loss import SignalLossRollup
 from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
 from swing_trading_assistant.strategy.cancellation_study_runtime import CancellationStudyPlanner
 from swing_trading_assistant.strategy.release import StrategyRelease
@@ -458,6 +459,12 @@ class ShadowCloseCoordinator(Protocol):
     ) -> object: ...
 
 
+class SignalLossRollupRunner(Protocol):
+    """W-17 post-cut rollup (signal_loss.SignalLossRollup)."""
+
+    def run(self, *, signal_session: date, now: datetime) -> int: ...
+
+
 class ShadowCloseCoordinatorBuilder(Protocol):
     def __call__(self, settings: Settings) -> ShadowCloseCoordinator: ...
 
@@ -544,8 +551,10 @@ class ChampionPlanOnlyRunner:
         event_context: EventContextPlanner | None = None,
         history_backfill: HistoryBackfillRunner | None = None,
         sector_holdings_builder: SectorHoldingsSourceBuilder | None = None,
+        signal_loss_rollup: SignalLossRollupRunner | None = None,
     ) -> None:
         self._history_backfill = history_backfill
+        self._signal_loss_rollup = signal_loss_rollup
         self._sector_holdings_builder = sector_holdings_builder
         self._settings = settings
         self._inputs = inputs
@@ -657,6 +666,7 @@ class ChampionPlanOnlyRunner:
                 )
                 self._collect_event_context(signal_session, release)
                 self._run_history_backfill(alpaca, None, now)
+                self._run_signal_loss_rollup(signal_session, now)
                 return PlanOnlyCycleResult(
                     already_processed=True, nomination_coverage_complete=coverage_complete,
                     degraded_reason_codes=degraded,
@@ -679,6 +689,7 @@ class ChampionPlanOnlyRunner:
                     )
                     self._collect_event_context(signal_session, release)
                     self._run_history_backfill(alpaca, None, now)
+                    self._run_signal_loss_rollup(signal_session, now)
                     return PlanOnlyCycleResult(
                         already_processed=True, degraded_reason_codes=degraded,
                     )
@@ -943,6 +954,7 @@ class ChampionPlanOnlyRunner:
                 retry_post_publication=post_step_failed or shadow_pending,
             )
             self._run_history_backfill(alpaca, massive, now)
+            self._run_signal_loss_rollup(signal_session, now)
             return PlanOnlyCycleResult(
                 nomination_coverage_complete=coverage_complete,
                 evaluated=evaluated,
@@ -1139,6 +1151,17 @@ class ChampionPlanOnlyRunner:
             except Exception as error:
                 _LOGGER.error("History backfill failed after planner success; error=%s",
                               type(error).__name__)
+
+    def _run_signal_loss_rollup(self, signal_session: date, now: datetime) -> None:
+        # W-17 telemetry after durable planner SUCCESS: it measures, and its failure
+        # never turns the recorded success into a failure or a recompute.
+        if self._signal_loss_rollup is None or not self._settings.signal_loss_rollup_enabled:
+            return
+        try:
+            self._signal_loss_rollup.run(signal_session=signal_session, now=now)
+        except Exception as error:
+            _LOGGER.error("Signal-loss rollup failed after planner success; error=%s",
+                          type(error).__name__)
 
     def _collect_event_context(self, signal_session: date, release: StrategyRelease) -> None:
         if self._event_context is not None and self._settings.event_context_enabled:
@@ -1372,6 +1395,12 @@ class DefaultWorkerRuntimeFactory:
             # Free issuer holdings files for the N-05 sector classification.
             sector_holdings_builder=(
                 SpdrHoldingsClient if self._default_repository else None
+            ),
+            # W-17: the engine is built per run and disposed afterwards.
+            signal_loss_rollup=(
+                SignalLossRollup(lambda: build_session_factory(settings))
+                if self._default_repository and settings.signal_loss_rollup_enabled
+                else None
             ),
         )
 
