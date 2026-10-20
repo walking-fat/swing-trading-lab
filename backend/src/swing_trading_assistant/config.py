@@ -8,6 +8,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
+from typing import Literal
 
 from swing_trading_assistant.model_usage import (
     ModelPrice,
@@ -71,6 +72,33 @@ def _as_iso_date(value: str | None, *, name: str) -> date | None:
         raise ConfigurationError(f"{name} must be an ISO date (YYYY-MM-DD).") from error
 
 
+LLM_PROVIDERS = ("openai", "anthropic")
+OPENAI_EFFORTS = frozenset({"low", "medium", "high"})
+ANTHROPIC_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+# Provider defaults (W-16): (advisor model, advisor effort, critique effort). The
+# critique model defaults to the advisor model. For LLM_PROVIDER=openai the
+# legacy OPENAI_ADVISOR_* settings supply the advisor values (aliases).
+LLM_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str]] = {
+    "openai": ("gpt-5.6-terra", "medium", "medium"),
+    "anthropic": ("claude-opus-5-5", "medium", "high"),
+}
+
+
+def _optional_text(value: str | None, *, lower: bool = False) -> str | None:
+    if value is None or not value.strip():
+        return None
+    return value.strip().lower() if lower else value.strip()
+
+
+@dataclass(frozen=True, slots=True)
+class LLMRoute:
+    """Which provider, model and effort serve one LLM path (advisor/critique)."""
+
+    provider: str
+    model: str
+    effort: str
+
+
 @dataclass(frozen=True, slots=True)
 class Settings:
     worker_poll_seconds: float = 30.0
@@ -97,7 +125,20 @@ class Settings:
     openai_strategy_reasoning_effort: str | None = None
     openai_strategy_max_input_tokens: int = 16000
     openai_max_output_tokens: int = 24000
-    openai_advisor_max_output_tokens: int = 8000
+    openai_advisor_max_output_tokens: int = 8000  # ADVISOR_MAX_OUTPUT_TOKENS (alias)
+    # W-16 provider abstraction for the advisor and weekly-critique paths.
+    # Unset models/efforts mean the provider default (LLM_PROVIDER_DEFAULTS).
+    llm_provider: str = "openai"
+    llm_canary_provider: str | None = None
+    anthropic_api_key: str | None = None
+    advisor_model: str | None = None
+    critique_model: str | None = None
+    advisor_effort: str | None = None
+    critique_effort: str | None = None
+    llm_canary_advisor_model: str | None = None
+    llm_canary_critique_model: str | None = None
+    llm_canary_advisor_effort: str | None = None
+    llm_canary_critique_effort: str | None = None
     advisor_analysis_enabled: bool = False
     strategy_hypothesis_enabled: bool = False
     strategy_trial_enabled: bool = False
@@ -188,9 +229,29 @@ class Settings:
                 name="OPENAI_MAX_OUTPUT_TOKENS",
             ),
             openai_advisor_max_output_tokens=_as_positive_int(
-                source.get("OPENAI_ADVISOR_MAX_OUTPUT_TOKENS"),
+                source.get("ADVISOR_MAX_OUTPUT_TOKENS")
+                or source.get("OPENAI_ADVISOR_MAX_OUTPUT_TOKENS"),
                 default=8000,
-                name="OPENAI_ADVISOR_MAX_OUTPUT_TOKENS",
+                name=(
+                    "ADVISOR_MAX_OUTPUT_TOKENS"
+                    if source.get("ADVISOR_MAX_OUTPUT_TOKENS")
+                    else "OPENAI_ADVISOR_MAX_OUTPUT_TOKENS"
+                ),
+            ),
+            llm_provider=_optional_text(source.get("LLM_PROVIDER"), lower=True) or "openai",
+            llm_canary_provider=_optional_text(source.get("LLM_CANARY_PROVIDER"), lower=True),
+            anthropic_api_key=source.get("ANTHROPIC_API_KEY") or None,
+            advisor_model=_optional_text(source.get("ADVISOR_MODEL")),
+            critique_model=_optional_text(source.get("CRITIQUE_MODEL")),
+            advisor_effort=_optional_text(source.get("ADVISOR_EFFORT"), lower=True),
+            critique_effort=_optional_text(source.get("CRITIQUE_EFFORT"), lower=True),
+            llm_canary_advisor_model=_optional_text(source.get("LLM_CANARY_ADVISOR_MODEL")),
+            llm_canary_critique_model=_optional_text(source.get("LLM_CANARY_CRITIQUE_MODEL")),
+            llm_canary_advisor_effort=_optional_text(
+                source.get("LLM_CANARY_ADVISOR_EFFORT"), lower=True
+            ),
+            llm_canary_critique_effort=_optional_text(
+                source.get("LLM_CANARY_CRITIQUE_EFFORT"), lower=True
             ),
             advisor_analysis_enabled=_as_bool(source.get("ADVISOR_ANALYSIS_ENABLED")),
             strategy_hypothesis_enabled=_as_bool(source.get("STRATEGY_HYPOTHESIS_ENABLED")),
@@ -268,6 +329,94 @@ class Settings:
     def effective_strategy_reasoning_effort(self) -> str:
         return self.openai_strategy_reasoning_effort or self.openai_reasoning_effort
 
+    @property
+    def advisor_max_output_tokens(self) -> int:
+        return self.openai_advisor_max_output_tokens
+
+    def llm_route(
+        self, path: Literal["advisor", "critique"], *, canary: bool = False
+    ) -> LLMRoute | None:
+        """Provider, model and effort for ``path``; None for an unset canary.
+
+        Primary: ADVISOR_MODEL / ADVISOR_EFFORT / CRITIQUE_MODEL / CRITIQUE_EFFORT,
+        else (LLM_PROVIDER=openai only) the legacy OPENAI_ADVISOR_MODEL and
+        OPENAI_ADVISOR_REASONING_EFFORT / OPENAI_REASONING_EFFORT aliases, else
+        the provider default. The critique model defaults to the advisor model;
+        on OpenAI the critique effort defaults to the advisor effort (the weekly
+        critique has always ridden the advisor call). Canary: the
+        LLM_CANARY_* values, else the canary provider's defaults.
+        """
+        provider = self.llm_canary_provider if canary else self.llm_provider
+        if provider is None:
+            return None
+        default_model, default_effort, default_critique_effort = LLM_PROVIDER_DEFAULTS.get(
+            provider, ("", "", "")
+        )
+        if canary:
+            advisor_model = self.llm_canary_advisor_model or default_model
+            advisor_effort = self.llm_canary_advisor_effort or default_effort
+            critique_model = self.llm_canary_critique_model or advisor_model
+            critique_effort = self.llm_canary_critique_effort or (
+                advisor_effort if provider == "openai" else default_critique_effort
+            )
+        else:
+            legacy = provider == "openai"
+            advisor_model = self.advisor_model or (
+                self.openai_advisor_model if legacy else default_model
+            )
+            advisor_effort = self.advisor_effort or (
+                self.effective_advisor_reasoning_effort if legacy else default_effort
+            )
+            critique_model = self.critique_model or advisor_model
+            critique_effort = self.critique_effort or (
+                advisor_effort if legacy else default_critique_effort
+            )
+        if path == "advisor":
+            return LLMRoute(provider, advisor_model, advisor_effort)
+        return LLMRoute(provider, critique_model, critique_effort)
+
+    def _validate_llm(self) -> None:
+        if self.llm_provider not in LLM_PROVIDERS:
+            raise ConfigurationError("LLM_PROVIDER must be one of: openai, anthropic.")
+        if self.llm_canary_provider is not None:
+            if self.llm_canary_provider not in LLM_PROVIDERS:
+                raise ConfigurationError(
+                    "LLM_CANARY_PROVIDER must be empty or one of: openai, anthropic."
+                )
+            if self.llm_canary_provider == self.llm_provider:
+                raise ConfigurationError("LLM_CANARY_PROVIDER must differ from LLM_PROVIDER.")
+        paths: tuple[Literal["advisor", "critique"], ...] = ("advisor", "critique")
+        for canary, label in ((False, ""), (True, "LLM_CANARY_")):
+            for path in paths:
+                route = self.llm_route(path, canary=canary)
+                if route is None:
+                    continue
+                name = f"{label}{path.upper()}"
+                if not route.model:
+                    raise ConfigurationError(f"{name}_MODEL must not be empty.")
+                if (route.provider == "anthropic") != route.model.startswith("claude-"):
+                    raise ConfigurationError(
+                        f"{name}_MODEL {route.model!r} does not belong to provider "
+                        f"{route.provider}."
+                    )
+                allowed = ANTHROPIC_EFFORTS if route.provider == "anthropic" else OPENAI_EFFORTS
+                if route.effort not in allowed:
+                    raise ConfigurationError(
+                        f"{name}_EFFORT must be one of: {', '.join(sorted(allowed))}."
+                    )
+        providers = {self.llm_provider, self.llm_canary_provider}
+        if self.openai_research_enabled:
+            if (
+                "openai" in providers or self.strategy_hypothesis_enabled
+            ) and not self.openai_api_key:
+                raise ConfigurationError(
+                    "OpenAI calls are enabled but OPENAI_API_KEY is missing."
+                )
+            if "anthropic" in providers and not self.anthropic_api_key:
+                raise ConfigurationError(
+                    "Anthropic calls are enabled but ANTHROPIC_API_KEY is missing."
+                )
+
     def validate(self) -> None:
         try:
             self.notification_policy.validate()
@@ -301,8 +450,7 @@ class Settings:
             raise ConfigurationError("OPENAI_STRATEGY_MAX_INPUT_TOKENS must be 1 through 16000.")
         if self.openai_base_url.rstrip("/") != "https://api.openai.com/v1":
             raise ConfigurationError("V1 OpenAI requests must use the official API endpoint.")
-        if self.openai_research_enabled and not self.openai_api_key:
-            raise ConfigurationError("OpenAI calls are enabled but OPENAI_API_KEY is missing.")
+        self._validate_llm()
         if self.advisor_analysis_enabled and not self.openai_research_enabled:
             raise ConfigurationError("Advisor analysis requires OpenAI call gate enablement.")
         if self.strategy_hypothesis_enabled and not self.advisor_analysis_enabled:
@@ -429,6 +577,7 @@ class Settings:
             "alpaca_paper_api_key",
             "alpaca_paper_api_secret",
             "openai_api_key",
+            "anthropic_api_key",
             "smtp_password",
         ):
             values[key] = "configured" if values[key] else "missing"
