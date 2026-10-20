@@ -3,12 +3,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, TypeVar
 from uuid import NAMESPACE_URL, uuid5
 
 import httpx
@@ -21,6 +21,9 @@ COST_KNOWN = "KNOWN"
 COST_PARTIAL = "PARTIAL"  # priced known tokens only; token totals are lower bounds
 COST_UNKNOWN = "UNKNOWN"
 _PRICE_FIELDS = ("input_usd_per_million", "output_usd_per_million", "as_of")
+# Optional per-model prompt-cache prices (W-16). Absent means cached input tokens
+# are priced at the plain input rate: a documented approximation, never a guess.
+_OPTIONAL_PRICE_FIELDS = ("cache_read_usd_per_million", "cache_write_usd_per_million")
 _TOKENS_PER_MILLION = Decimal(1_000_000)
 
 
@@ -39,6 +42,8 @@ class ModelPrice:
     input_usd_per_million: Decimal
     output_usd_per_million: Decimal
     as_of: date
+    cache_read_usd_per_million: Decimal | None = None
+    cache_write_usd_per_million: Decimal | None = None
 
 
 def _price(model: str, field: str, value: object) -> Decimal:
@@ -60,6 +65,9 @@ def _price(model: str, field: str, value: object) -> Decimal:
 def parse_model_price_table(raw: str | None) -> dict[str, ModelPrice] | None:
     """``{"<model>": {"input_usd_per_million", "output_usd_per_million", "as_of"}}``.
 
+    An entry may also carry ``cache_read_usd_per_million`` and
+    ``cache_write_usd_per_million`` (prompt-cache rates, W-16).
+
     Empty or absent means no price table (cost stays UNKNOWN). Anything else that
     is not exactly this shape is rejected with the offending model and field.
     """
@@ -76,10 +84,12 @@ def parse_model_price_table(raw: str | None) -> dict[str, ModelPrice] | None:
     for model, entry in loaded.items():
         if not model.strip():
             raise ModelPriceTableError("MODEL_PRICE_TABLE_JSON has an empty model name.")
-        if not isinstance(entry, dict) or set(entry) != set(_PRICE_FIELDS):
+        if (not isinstance(entry, dict) or not set(_PRICE_FIELDS) <= set(entry)
+                or not set(entry) <= {*_PRICE_FIELDS, *_OPTIONAL_PRICE_FIELDS}):
             raise ModelPriceTableError(
                 f"MODEL_PRICE_TABLE_JSON {model!r} must have exactly: "
-                + ", ".join(_PRICE_FIELDS) + ".")
+                + ", ".join(_PRICE_FIELDS) + " (optional: "
+                + ", ".join(_OPTIONAL_PRICE_FIELDS) + ").")
         try:
             as_of = date.fromisoformat(entry["as_of"]) if isinstance(entry["as_of"], str) else None
         except ValueError:
@@ -91,6 +101,12 @@ def parse_model_price_table(raw: str | None) -> dict[str, ModelPrice] | None:
             _price(model, "input_usd_per_million", entry["input_usd_per_million"]),
             _price(model, "output_usd_per_million", entry["output_usd_per_million"]),
             as_of,
+            cache_read_usd_per_million=(
+                _price(model, "cache_read_usd_per_million", entry["cache_read_usd_per_million"])
+                if "cache_read_usd_per_million" in entry else None),
+            cache_write_usd_per_million=(
+                _price(model, "cache_write_usd_per_million", entry["cache_write_usd_per_million"])
+                if "cache_write_usd_per_million" in entry else None),
         )
     return table
 
@@ -114,6 +130,19 @@ def usage_fields(body: object) -> dict[str, Any]:
         return value if type(value) is int and value >= 0 else None
     return {"input_tokens": token("input_tokens"), "output_tokens": token("output_tokens"),
             "cost_usd": None, "cost_status": "UNKNOWN"}
+
+
+_T = TypeVar("_T")
+_USAGE_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_read_input_tokens",
+                       "cache_creation_input_tokens")
+
+
+def known_usage(reported: Mapping[str, Any]) -> dict[str, int | None]:
+    """Non-negative integer token counts only; anything else stays unknown (None)."""
+    def token(name: str) -> int | None:
+        value = reported.get(name)
+        return value if type(value) is int and value >= 0 else None
+    return {name: token(name) for name in _USAGE_TOKEN_FIELDS}
 
 
 class DurableModelUsage:
@@ -150,14 +179,52 @@ class DurableModelUsage:
             raise
         finally:
             data = {"attempt_key": key, "purpose": purpose, "model": model,
-                    "status": status, "error_type": error_type, **usage_fields(body)}
+                    "provider": "openai", "status": status, "error_type": error_type,
+                    **usage_fields(body)}
+            with self._factory.begin() as session:
+                _append(session, key=f"model-generation:finished:{key}", action=FINISHED,
+                        data=data, now=datetime.now(UTC))
+
+    def call(self, *, logical_key: str, purpose: str, model: str, provider: str,
+             attempt: Callable[[], tuple[_T, str, Mapping[str, Any]]],
+             output_token_upper_bound: int | None = None,
+             input_token_upper_bound: int | None = None, daily_limit: int = 1) -> _T:
+        """Provider-neutral form of ``request`` (W-16): reserve once, run one
+        SDK-level attempt, record its status and usage even when it fails.
+
+        ``attempt`` returns ``(value, status, usage)``: status is COMPLETED or
+        INCOMPLETE; usage carries ``input_tokens`` (total prompt tokens, cached
+        included), ``output_tokens`` and optionally ``cache_read_input_tokens`` /
+        ``cache_creation_input_tokens``. An exception records FAILED with unknown
+        usage and is re-raised.
+        """
+        key = self.reserve(logical_key=logical_key, purpose=purpose, model=model,
+                           daily_limit=daily_limit, provider=provider,
+                           input_token_upper_bound=input_token_upper_bound,
+                           output_token_upper_bound=output_token_upper_bound)
+        status = "FAILED"
+        error_type: str | None = None
+        usage: dict[str, Any] = usage_fields(None)
+        try:
+            value, status, reported = attempt()
+            usage = {**usage, **known_usage(reported)}
+            return value
+        except Exception as error:
+            status = "FAILED"
+            error_type = type(error).__name__
+            raise
+        finally:
+            data = {"attempt_key": key, "purpose": purpose, "model": model,
+                    "provider": provider, "status": status, "error_type": error_type,
+                    **usage}
             with self._factory.begin() as session:
                 _append(session, key=f"model-generation:finished:{key}", action=FINISHED,
                         data=data, now=datetime.now(UTC))
 
     def reserve(self, *, logical_key: str, purpose: str, model: str,
                 daily_limit: int = 1, input_token_upper_bound: int | None = None,
-                output_token_upper_bound: int | None = None) -> str:
+                output_token_upper_bound: int | None = None,
+                provider: str = "openai") -> str:
         if not logical_key or not purpose or not model or daily_limit != 1:
             raise ModelUsageError("MODEL_RESERVATION_INVALID")
         for bound in (input_token_upper_bound, output_token_upper_bound):
@@ -189,6 +256,7 @@ class DurableModelUsage:
                 raise ModelUsageError("MODEL_GLOBAL_DAILY_ATTEMPT_LIMIT")
             _append(session, key=f"model-generation:reserved:{key}", action=RESERVED,
                     data={"attempt_key": key, "purpose": purpose, "model": model,
+                          "provider": provider,
                           "status": "RESERVED", "daily_limit": daily_limit,
                           "global_daily_limit": 2,
                           "input_token_upper_bound": input_token_upper_bound,
@@ -201,6 +269,7 @@ class DurableModelUsage:
 # read-only QueryRunner (``:name`` binds).
 MODEL_USAGE_BY_MODEL_SQL = """
     SELECT r.event_data->>'model' AS model,
+      coalesce(r.event_data->>'provider', 'openai') AS provider,
       count(*) AS attempts,
       count(*) FILTER (WHERE f.event_data->>'status'='COMPLETED') AS completed,
       count(*) FILTER (WHERE f.event_data->>'status'='FAILED') AS failed,
@@ -209,16 +278,39 @@ MODEL_USAGE_BY_MODEL_SQL = """
       count(*) FILTER (WHERE f.event_data->>'input_tokens' IS NULL
                            OR f.event_data->>'output_tokens' IS NULL) AS unknown_usage_attempts,
       coalesce(sum((f.event_data->>'input_tokens')::bigint),0) AS known_input_tokens,
-      coalesce(sum((f.event_data->>'output_tokens')::bigint),0) AS known_output_tokens
+      coalesce(sum((f.event_data->>'output_tokens')::bigint),0) AS known_output_tokens,
+      coalesce(sum((f.event_data->>'cache_read_input_tokens')::bigint),0)
+        AS known_cache_read_input_tokens,
+      coalesce(sum((f.event_data->>'cache_creation_input_tokens')::bigint),0)
+        AS known_cache_creation_input_tokens
     FROM audit_events r LEFT JOIN audit_events f
       ON f.idempotency_key='model-generation:finished:' || (r.event_data->>'attempt_key')
       AND f.occurred_at<=:as_of
     WHERE r.action=:action AND r.occurred_at>=:since AND r.occurred_at<=:as_of
-    GROUP BY r.event_data->>'model'
-    ORDER BY r.event_data->>'model'
+    GROUP BY r.event_data->>'model', coalesce(r.event_data->>'provider', 'openai')
+    ORDER BY r.event_data->>'model', coalesce(r.event_data->>'provider', 'openai')
 """
 _COUNT_KEYS = ("attempts", "completed", "failed", "incomplete", "pending_or_unknown",
                "unknown_usage_attempts", "known_input_tokens", "known_output_tokens")
+
+
+def token_cost(price: ModelPrice, *, input_tokens: int, output_tokens: int,
+               cache_read_input_tokens: int = 0,
+               cache_creation_input_tokens: int = 0) -> Decimal:
+    """Exact USD for one usage record. ``input_tokens`` is the total prompt count
+    with cached tokens included (OpenAI semantics; the Anthropic client
+    normalises to it). Cache reads/writes use their own rate when the table has
+    one, else the plain input rate (documented approximation)."""
+    cached = cache_read_input_tokens + cache_creation_input_tokens
+    uncached = max(input_tokens - cached, 0)
+    read_rate = price.cache_read_usd_per_million
+    write_rate = price.cache_write_usd_per_million
+    return (Decimal(uncached) * price.input_usd_per_million
+            + Decimal(cache_read_input_tokens)
+            * (price.input_usd_per_million if read_rate is None else read_rate)
+            + Decimal(cache_creation_input_tokens)
+            * (price.input_usd_per_million if write_rate is None else write_rate)
+            + Decimal(output_tokens) * price.output_usd_per_million) / _TOKENS_PER_MILLION
 
 
 def price_model_usage(by_model: Sequence[Mapping[str, Any]],
@@ -242,10 +334,13 @@ def price_model_usage(by_model: Sequence[Mapping[str, Any]],
                 "unpriced_models": unpriced, "price_table": "present"}
     cost = Decimal(0)
     for row in used:
-        price = price_table[row["model"]]
-        cost += (Decimal(int(row["known_input_tokens"])) * price.input_usd_per_million
-                 + Decimal(int(row["known_output_tokens"])) * price.output_usd_per_million
-                 ) / _TOKENS_PER_MILLION
+        cost += token_cost(
+            price_table[row["model"]],
+            input_tokens=int(row["known_input_tokens"]),
+            output_tokens=int(row["known_output_tokens"]),
+            cache_read_input_tokens=int(row.get("known_cache_read_input_tokens") or 0),
+            cache_creation_input_tokens=int(row.get("known_cache_creation_input_tokens") or 0),
+        )
     unknown = sum(int(row["unknown_usage_attempts"]) for row in used)
     return {"cost_usd": str(cost), "cost_status": COST_PARTIAL if unknown else COST_KNOWN,
             "price_as_of": price_as_of, "unpriced_models": [], "price_table": "present"}

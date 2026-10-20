@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import httpx
@@ -41,15 +41,33 @@ def count_request(payload: Mapping[str, Any]) -> dict[str, Any]:
         raise InputBudgetError("COUNT_UNAVAILABLE") from error
 
 
+def frozen_count_request(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Provider-counted form (W-16): the caller passes exactly the fields its
+    provider's count endpoint prices, frozen by a JSON roundtrip."""
+    if not isinstance(payload.get("model"), str):
+        raise InputBudgetError("COUNT_UNAVAILABLE")
+    try:
+        result: dict[str, Any] = json.loads(json.dumps(
+            dict(payload), sort_keys=True, separators=(",", ":"), allow_nan=False,
+        ))
+        return result
+    except (TypeError, ValueError) as error:
+        raise InputBudgetError("COUNT_UNAVAILABLE") from error
+
+
 class DurableInputBudget:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
 
     def require(self, *, logical_key: str, payload: Mapping[str, Any], limit: int,
-                client: httpx.Client) -> int:
-        if not logical_key or not 0 < limit <= 16000:
+                client: httpx.Client | None = None,
+                counter: Callable[[dict[str, Any]], int] | None = None) -> int:
+        """Count once per logical key, durably. ``client`` counts through the
+        OpenAI endpoint (unchanged); ``counter`` is a provider SDK's own count
+        call (W-16) and any failure it raises is recorded as COUNT_UNAVAILABLE."""
+        if not logical_key or not 0 < limit <= 16000 or (client is None) == (counter is None):
             raise InputBudgetError("COUNT_UNAVAILABLE")
-        request = count_request(payload)
+        request = count_request(payload) if counter is None else frozen_count_request(payload)
         encoded = json.dumps(request, sort_keys=True, separators=(",", ":"))
         key = hashlib.sha256(logical_key.encode()).hexdigest()
         request_hash = hashlib.sha256(encoded.encode()).hexdigest()
@@ -59,19 +77,30 @@ class DurableInputBudget:
                 if attempt is None:
                     raise InputBudgetError("COUNT_UNAVAILABLE")
                 count: int | None = None
-                try:
-                    # Absolute official endpoint prevents a supplied client's base URL
-                    # from redirecting credentials or evidence to another origin.
-                    response = client.post("https://api.openai.com/v1/responses/input_tokens",
-                                           json=request, follow_redirects=False)
-                    response.raise_for_status()
-                    body = response.json()
-                    if (isinstance(body, dict) and body.get("object") == "response.input_tokens"
-                            and type(body.get("input_tokens")) is int
-                            and 0 <= body["input_tokens"] <= 2_147_483_647):
-                        count = body["input_tokens"]
-                except (httpx.HTTPError, ValueError):
-                    pass
+                if counter is not None:
+                    try:
+                        counted = counter(request)
+                        if type(counted) is int and 0 <= counted <= 2_147_483_647:
+                            count = counted
+                    except Exception:  # recorded below as COUNT_UNAVAILABLE, never retried
+                        count = None
+                else:
+                    assert client is not None
+                    try:
+                        # Absolute official endpoint prevents a supplied client's base URL
+                        # from redirecting credentials or evidence to another origin.
+                        response = client.post(
+                            "https://api.openai.com/v1/responses/input_tokens",
+                            json=request, follow_redirects=False)
+                        response.raise_for_status()
+                        body = response.json()
+                        if (isinstance(body, dict)
+                                and body.get("object") == "response.input_tokens"
+                                and type(body.get("input_tokens")) is int
+                                and 0 <= body["input_tokens"] <= 2_147_483_647):
+                            count = body["input_tokens"]
+                    except (httpx.HTTPError, ValueError):
+                        pass
                 with self._factory.begin() as session:
                     session.execute(text("""
                         INSERT INTO input_token_results
