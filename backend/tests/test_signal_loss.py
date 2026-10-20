@@ -643,7 +643,7 @@ def test_rollup_and_skip_record_round_trip_in_postgres() -> None:
                         ensure_sessions=(session_date,))
                     assert later[0].cycle_skips == sl.CycleSkips(1, 0, 1, 0, 0, ())
                     assert sl.persist_sessions(session, later, computed_at=computed) == 1
-                    session.flush()
+                    session.commit()  # releases the savepoint; the outer test txn rolls back
                 for statement in (
                     "UPDATE signal_loss_sessions SET plans_published = 1",
                     "DELETE FROM paper_quote_skip_cycles",
