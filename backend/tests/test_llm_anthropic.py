@@ -10,8 +10,8 @@ import httpx2
 import pytest
 
 from swing_trading_assistant.llm.anthropic_client import (
-    FALLBACK_BETA,
     DEFAULT_REQUEST_TIMEOUT_SECONDS,
+    FALLBACK_BETA,
     SDK_MAX_RETRIES,
     AnthropicClient,
     request_timeout_seconds,
