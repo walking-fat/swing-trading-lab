@@ -62,6 +62,21 @@ The permanent regression list is the [safety scenario catalog](../backend/docs/1
   - From the Mac: `python3 tools/release/capture_baseline.py --cache`.
   - Compare the last due eligible session with durable completion. Weekends, holidays, no signal and insufficient samples are not a dead scheduler.
 
+## Exchange closures (Shadow generation, docs/24 P12)
+An unscheduled full-exchange closure inside a frozen Shadow generation is exempted only when it is recorded with `backend/scripts/record_exchange_closure.py` (W-05c; rules and refusal codes in [the W-05b note](reviews/2026-10-w05b-closure-amendment.md)).
+- **Who and when:** the coordinator, as soon as the exchange announces the closure and before the planning cut of the session before it. A later record leaves that session's planning failed closed (drift) and its read INCOMPLETE. Nothing is accepted after the terminal read cutoff, and at most five closures per generation.
+- **How:** on the host, from `/opt/swing-trading-assistant`, in a one-off worker container (the worker's Alpaca credentials, the production DB). Pass only the date and the notice: an HTTPS URL, or a saved file plus `--notice-source <url>`. The notice text must contain the date as `YYYY-MM-DD`, `Month D, YYYY` or `D Month YYYY`. The tool reads the Alpaca calendar itself and takes every time from the DB clock. Rehearse with `--dry-run`, which fetches, checks and inserts, then rolls back and prints the would-be ordinal. Then run it again without the flag. `status --generation latest` lists the recorded closures and how many remain.
+  ```sh
+  docker compose -f compose.yaml -f compose.cloud-paper.yaml run --rm --no-deps \
+    -v /opt/swing-trading-assistant/backups/closures:/app/backups/closures worker \
+    python -m scripts.record_exchange_closure record --generation latest \
+    --date YYYY-MM-DD --notice https://... --dry-run
+  ```
+- **Guard:** without `--dry-run` the tool refuses to run from a `.claude/worktrees/` checkout. It also refuses unless `SWING_ENVIRONMENT=production` is set (in the host `.env` only, never committed) and `DATABASE_URL` is the production Compose `postgres` URL.
+- **Archive:** each record writes `backups/closures/<generation_id>/<date>/` with `calendar.json`, `notice.<ext>` and `evidence.json` (the row as stored). A dry run writes the same files under `<date>/dry-run/`. The host directory must be writable by the container's `app` user. Both bodies are also stored byte for byte in `paper_shadow_generation_closures`.
+- **A refusal** prints a JSON report with its reason code, exits 1, stores nothing and writes no archive. Fix the cause and run again: find a notice that names the date, or wait until the provider calendar drops the session. Never record a different notice for an already recorded date (`CONFLICT`). A date that is never recorded stays unexempted, and the reads that include it are INCOMPLETE.
+- A dry run on a fixture generation is part of the launch release.
+
 ## Release flow
 The steps (classify T0/T1/T2, test, baseline, freeze, review, gate, stage, deploy affected roles outside US market hours, 5-minute acceptance, tag and push) are in [.claude/skills/swing-release/SKILL.md](../.claude/skills/swing-release/SKILL.md); the rules are in [authority](../tools/release/authority.md).
 
