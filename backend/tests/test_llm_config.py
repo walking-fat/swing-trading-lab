@@ -1,6 +1,7 @@
 """W-16 provider-neutral LLM config, OPENAI_* aliases, validation and the factory."""
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
@@ -82,13 +83,9 @@ def test_canary_routes_default_to_the_canary_provider_and_can_be_overridden() ->
 
 @pytest.mark.parametrize(("env", "message"), [
     ({"LLM_PROVIDER": "gemini"}, "LLM_PROVIDER must be one of"),
-    ({"LLM_CANARY_PROVIDER": "gemini"}, "LLM_CANARY_PROVIDER must be empty or one of"),
-    ({"LLM_CANARY_PROVIDER": "openai"}, "must differ"),
     ({"ADVISOR_MODEL": "claude-opus-5-5"}, "does not belong to provider openai"),
     ({"LLM_PROVIDER": "anthropic", "ADVISOR_MODEL": "gpt-5.6-terra"},
      "does not belong to provider anthropic"),
-    ({"LLM_CANARY_PROVIDER": "anthropic", "LLM_CANARY_CRITIQUE_MODEL": "gpt-x"},
-     "LLM_CANARY_CRITIQUE_MODEL"),
     ({"ADVISOR_EFFORT": "xhigh"}, "ADVISOR_EFFORT must be one of: high, low, medium"),
     ({"LLM_PROVIDER": "anthropic", "CRITIQUE_EFFORT": "extreme"}, "CRITIQUE_EFFORT"),
 ])
@@ -100,8 +97,10 @@ def test_invalid_llm_config_fails_at_startup(env: dict[str, str], message: str) 
 def test_keys_required_only_for_the_providers_in_use() -> None:
     with pytest.raises(ConfigurationError, match="OPENAI_API_KEY is missing"):
         Settings.from_env(GATE)
-    with pytest.raises(ConfigurationError, match="ANTHROPIC_API_KEY is missing"):
-        Settings.from_env({**GATE, "OPENAI_API_KEY": "k", "LLM_CANARY_PROVIDER": "anthropic"})
+    # A canary without its key is disabled, never fatal (see the canary tests).
+    no_key = Settings.from_env({**GATE, "OPENAI_API_KEY": "k",
+                                "LLM_CANARY_PROVIDER": "anthropic"})
+    assert no_key.llm_route("advisor", canary=True) is None
     with pytest.raises(ConfigurationError, match="ANTHROPIC_API_KEY is missing"):
         Settings.from_env({**GATE, "LLM_PROVIDER": "anthropic"})
     switched = Settings.from_env({**GATE, "LLM_PROVIDER": "anthropic",
@@ -203,3 +202,65 @@ def test_openai_output_ceiling_alias_is_openai_only() -> None:
     canary = _settings(LLM_CANARY_PROVIDER="anthropic", OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000")
     assert canary.advisor_max_output_tokens == 9000
     assert canary.advisor_max_output_tokens_for("anthropic") == 8000
+
+
+CANARY_CASES = [
+    ({"LLM_CANARY_PROVIDER": "gemini"}, "LLM_CANARY_PROVIDER must be empty or one of"),
+    ({"LLM_CANARY_PROVIDER": "openai"}, "must differ"),
+    ({"LLM_CANARY_PROVIDER": "anthropic", "LLM_CANARY_ADVISOR_MODEL": "gpt-x"},
+     "LLM_CANARY_ADVISOR_MODEL 'gpt-x' does not belong to provider anthropic"),
+    ({"LLM_CANARY_PROVIDER": "anthropic", "LLM_CANARY_CRITIQUE_MODEL": "gpt-x"},
+     "LLM_CANARY_CRITIQUE_MODEL"),
+    ({"LLM_CANARY_PROVIDER": "anthropic", "LLM_CANARY_CRITIQUE_EFFORT": "extreme"},
+     "LLM_CANARY_CRITIQUE_EFFORT must be one of"),
+    ({"LLM_CANARY_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": ""},
+     "ANTHROPIC_API_KEY is missing for the canary"),
+]
+
+
+@pytest.mark.parametrize(("canary_env", "reason"), CANARY_CASES)
+def test_invalid_canary_is_disabled_with_a_warning_and_the_primary_loads(
+        canary_env: dict[str, str], reason: str, caplog: pytest.LogCaptureFixture) -> None:
+    base = {**GATE, "OPENAI_API_KEY": "sk-openai-secret"}
+    primary = Settings.from_env(base)
+    with caplog.at_level("WARNING", logger="swing_trading_assistant.config"):
+        settings = Settings.from_env({**base, **canary_env})
+    assert settings.llm_route("advisor") == primary.llm_route("advisor")
+    assert settings.llm_route("critique") == primary.llm_route("critique")
+    assert settings.llm_route("advisor", canary=True) is None
+    assert settings.llm_route("critique", canary=True) is None
+    assert settings.llm_canary_disabled_reason is not None
+    assert reason in settings.llm_canary_disabled_reason
+    warnings = [record.getMessage() for record in caplog.records]
+    assert any(m.startswith("CANARY_DISABLED: ") and reason in m for m in warnings)
+    assert not any("secret" in m for m in warnings)
+    from swing_trading_assistant.readiness import provider_configuration
+
+    assert provider_configuration(settings)["llm_canary_provider"] == "disabled"
+
+
+def test_valid_canary_logs_nothing_and_primary_stays_strict(
+        caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level("WARNING", logger="swing_trading_assistant.config"):
+        settings = Settings.from_env({"LLM_CANARY_PROVIDER": "anthropic"})
+    assert settings.llm_canary_disabled_reason is None
+    assert settings.llm_route("advisor", canary=True) is not None
+    assert caplog.records == []
+    with pytest.raises(ConfigurationError, match="ADVISOR_MODEL"):
+        Settings.from_env({"LLM_CANARY_PROVIDER": "anthropic",
+                           "ADVISOR_MODEL": "claude-opus-5-5"})
+
+
+def test_advisor_reports_a_disabled_canary_and_runs_without_it(
+        capsys: pytest.CaptureFixture[str]) -> None:
+    from swing_trading_assistant.advisor import _build_canary_client
+
+    settings = Settings.from_env({**GATE, "OPENAI_API_KEY": "sk-openai-secret",
+                                  "LLM_CANARY_PROVIDER": "anthropic",
+                                  "ANTHROPIC_API_KEY": "sk-ant-secret",
+                                  "LLM_CANARY_ADVISOR_EFFORT": "extreme"})
+    assert _build_canary_client(settings) is None
+    line = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert line["status"] == "CANARY_DISABLED"
+    assert line["reason_codes"] == ["CANARY_CONFIG_INVALID"]
+    assert "LLM_CANARY_ADVISOR_EFFORT" in line["reason"] and "secret" not in line["reason"]

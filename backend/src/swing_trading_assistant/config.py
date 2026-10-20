@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass
@@ -98,6 +99,9 @@ def _optional_text(value: str | None, *, lower: bool = False) -> str | None:
     return value.strip().lower() if lower else value.strip()
 
 
+_LLM_PATHS: tuple[Literal["advisor", "critique"], ...] = ("advisor", "critique")
+
+
 @dataclass(frozen=True, slots=True)
 class LLMRoute:
     """Which provider, model and effort serve one LLM path (advisor/critique)."""
@@ -108,6 +112,26 @@ class LLMRoute:
     # Preflight input-token cap for this path; None means the pre-W-16 OpenAI
     # caps (16k daily, 10k weekly).
     max_input_tokens: int | None = None
+
+
+def _route_problem(
+    route: LLMRoute | None, path: Literal["advisor", "critique"], *, label: str
+) -> str | None:
+    """The first invalid value on one route, as a message naming the setting."""
+    if route is None:
+        return None
+    name = f"{label}{path.upper()}"
+    if not route.model:
+        return f"{name}_MODEL must not be empty."
+    if (route.provider == "anthropic") != route.model.startswith("claude-"):
+        return f"{name}_MODEL {route.model!r} does not belong to provider {route.provider}."
+    cap = route.max_input_tokens
+    if cap is not None and not 0 < cap <= MAX_INPUT_LIMIT:
+        return f"{path.upper()}_MAX_INPUT_TOKENS must be 1 through {MAX_INPUT_LIMIT}."
+    allowed = ANTHROPIC_EFFORTS if route.provider == "anthropic" else OPENAI_EFFORTS
+    if route.effort not in allowed:
+        return f"{name}_EFFORT must be one of: {', '.join(sorted(allowed))}."
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -339,6 +363,10 @@ class Settings:
             ).strip().lower() or None,
         )
         settings.validate()
+        canary_problem = settings.llm_canary_disabled_reason
+        if canary_problem is not None:
+            # Values only (provider/model/effort names), never a key.
+            logging.getLogger(__name__).warning("CANARY_DISABLED: %s", canary_problem)
         return settings
 
     @property
@@ -374,6 +402,15 @@ class Settings:
         return self.openai_advisor_max_output_tokens if provider == "openai" else 8000
 
     def llm_route(
+        self, path: Literal["advisor", "critique"], *, canary: bool = False
+    ) -> LLMRoute | None:
+        """Provider, model and effort for ``path``; None for an unset or
+        disabled (invalid) canary. See ``_raw_route``."""
+        if canary and self.llm_canary_disabled_reason is not None:
+            return None
+        return self._raw_route(path, canary=canary)
+
+    def _raw_route(
         self, path: Literal["advisor", "critique"], *, canary: bool = False
     ) -> LLMRoute | None:
         """Provider, model and effort for ``path``; None for an unset canary.
@@ -428,51 +465,48 @@ class Settings:
             return LLMRoute(provider, advisor_model, advisor_effort, advisor_cap)
         return LLMRoute(provider, critique_model, critique_effort, critique_cap)
 
+    @property
+    def llm_canary_disabled_reason(self) -> str | None:
+        """Why a configured canary is switched off; None when it is off by choice
+        (LLM_CANARY_PROVIDER empty) or valid. A bad canary value never stops the
+        primary: it only disables the canary (W-16 review)."""
+        provider = self.llm_canary_provider
+        if provider is None:
+            return None
+        if provider not in LLM_PROVIDERS:
+            return "LLM_CANARY_PROVIDER must be empty or one of: openai, anthropic."
+        if provider == self.llm_provider:
+            return "LLM_CANARY_PROVIDER must differ from LLM_PROVIDER."
+        for path in _LLM_PATHS:
+            problem = _route_problem(self._raw_route(path, canary=True), path,
+                                     label="LLM_CANARY_")
+            if problem is not None:
+                return problem
+        if self.openai_research_enabled:
+            if provider == "openai" and not self.openai_api_key:
+                return "OPENAI_API_KEY is missing for the canary."
+            if provider == "anthropic" and not self.anthropic_api_key:
+                return "ANTHROPIC_API_KEY is missing for the canary."
+        return None
+
     def _validate_llm(self) -> None:
+        """Primary route: strict. Canary: see ``llm_canary_disabled_reason``."""
         if not 0 < self.llm_request_timeout_seconds <= 600:
             raise ConfigurationError("LLM_REQUEST_TIMEOUT_SECONDS must be 1 through 600.")
         if self.llm_provider not in LLM_PROVIDERS:
             raise ConfigurationError("LLM_PROVIDER must be one of: openai, anthropic.")
-        if self.llm_canary_provider is not None:
-            if self.llm_canary_provider not in LLM_PROVIDERS:
-                raise ConfigurationError(
-                    "LLM_CANARY_PROVIDER must be empty or one of: openai, anthropic."
-                )
-            if self.llm_canary_provider == self.llm_provider:
-                raise ConfigurationError("LLM_CANARY_PROVIDER must differ from LLM_PROVIDER.")
-        paths: tuple[Literal["advisor", "critique"], ...] = ("advisor", "critique")
-        for canary, label in ((False, ""), (True, "LLM_CANARY_")):
-            for path in paths:
-                route = self.llm_route(path, canary=canary)
-                if route is None:
-                    continue
-                name = f"{label}{path.upper()}"
-                if not route.model:
-                    raise ConfigurationError(f"{name}_MODEL must not be empty.")
-                if (route.provider == "anthropic") != route.model.startswith("claude-"):
-                    raise ConfigurationError(
-                        f"{name}_MODEL {route.model!r} does not belong to provider "
-                        f"{route.provider}."
-                    )
-                cap = route.max_input_tokens
-                if cap is not None and not 0 < cap <= MAX_INPUT_LIMIT:
-                    raise ConfigurationError(
-                        f"{path.upper()}_MAX_INPUT_TOKENS must be 1 through {MAX_INPUT_LIMIT}."
-                    )
-                allowed = ANTHROPIC_EFFORTS if route.provider == "anthropic" else OPENAI_EFFORTS
-                if route.effort not in allowed:
-                    raise ConfigurationError(
-                        f"{name}_EFFORT must be one of: {', '.join(sorted(allowed))}."
-                    )
-        providers = {self.llm_provider, self.llm_canary_provider}
+        for path in _LLM_PATHS:
+            problem = _route_problem(self._raw_route(path), path, label="")
+            if problem is not None:
+                raise ConfigurationError(problem)
         if self.openai_research_enabled:
             if (
-                "openai" in providers or self.strategy_hypothesis_enabled
+                self.llm_provider == "openai" or self.strategy_hypothesis_enabled
             ) and not self.openai_api_key:
                 raise ConfigurationError(
                     "OpenAI calls are enabled but OPENAI_API_KEY is missing."
                 )
-            if "anthropic" in providers and not self.anthropic_api_key:
+            if self.llm_provider == "anthropic" and not self.anthropic_api_key:
                 raise ConfigurationError(
                     "Anthropic calls are enabled but ANTHROPIC_API_KEY is missing."
                 )

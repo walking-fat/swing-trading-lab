@@ -1653,6 +1653,11 @@ def _build_canary_client(settings: Settings) -> LLMAdvisorClient | None:
     logged and skipped."""
     if settings.llm_canary_provider is None:
         return None
+    reason = settings.llm_canary_disabled_reason
+    if reason is not None:
+        print(json.dumps({"status": "CANARY_DISABLED", "reason_codes": ["CANARY_CONFIG_INVALID"],
+                          "reason": reason}, sort_keys=True))
+        return None
     try:
         return LLMAdvisorClient.from_settings(settings, canary=True)
     except Exception as error:

@@ -55,7 +55,11 @@ def llm_configuration(settings: Settings) -> dict[str, str]:
         "llm_provider": settings.llm_provider,
         "llm_advisor": route("advisor"),
         "llm_critique": route("critique"),
-        "llm_canary_provider": settings.llm_canary_provider or "disabled",
+        "llm_canary_provider": (
+            settings.llm_canary_provider
+            if settings.llm_canary_provider and settings.llm_canary_disabled_reason is None
+            else "disabled"
+        ),
         "llm_canary_advisor": route("advisor", canary=True),
         "llm_canary_critique": route("critique", canary=True),
     }
