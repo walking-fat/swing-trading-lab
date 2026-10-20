@@ -86,6 +86,7 @@ from swing_trading_assistant.strategy.shadow_challenger import (
     shadow_planning_run_id,
 )
 from swing_trading_assistant.strategy.shadow_generation import (
+    AUTHORITY_IDENTITY_CHANGED,
     GenerationCalendar,
     GenerationIdentityError,
     GenerationSession,
@@ -155,6 +156,9 @@ class ShadowClosePlanResult:
     status: str
     base_plans: int = 0
     challenger_plans: int = 0
+    # Stable codes explaining a FAILED_CLOSED result, when one is known
+    # (W-05c: SHADOW_GENERATION_AUTHORITY_IDENTITY_CHANGED). Empty otherwise.
+    reason_codes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -844,6 +848,9 @@ class ShadowClosePlanner:
             status=status,
             base_plans=sum(result.base_plans for result in results),
             challenger_plans=sum(result.challenger_plans for result in results),
+            reason_codes=tuple(sorted({
+                code for result in results for code in result.reason_codes
+            })),
         )
 
     def _generation_reasons(
@@ -879,13 +886,18 @@ class ShadowClosePlanner:
     ) -> ShadowClosePlanResult:
         # For a generation program the base release is the frozen active
         # authority recorded at registration (the source population); any
-        # mid-run change of that identity fails closed (N-02).
+        # mid-run change of that identity fails closed (N-02) and says so
+        # (W-05c). A legacy pair keeps its bare FAILED_CLOSED.
         if (
             inputs.base_release.strategy_id != program.strategy_id
             or inputs.base_release.version != program.base_strategy_version
             or inputs.base_release.parameter_hash != program.base_parameter_hash
-            or set(inputs.source_evaluations) != set(inputs.symbols)
         ):
+            return ShadowClosePlanResult(
+                status="FAILED_CLOSED",
+                reason_codes=(AUTHORITY_IDENTITY_CHANGED,) if program.is_generation else (),
+            )
+        if set(inputs.source_evaluations) != set(inputs.symbols):
             return ShadowClosePlanResult(status="FAILED_CLOSED")
         signal_session = inputs.history_sessions[-1].session_date
         # A program frozen after this session's close (but before the planner's
