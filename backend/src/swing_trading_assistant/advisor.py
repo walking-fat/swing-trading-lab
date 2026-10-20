@@ -1306,8 +1306,9 @@ class PostgresAdvisorRepository:
         """W-16 canary: append the canary report to audit_events, never to
         advisor_reports, so no reader (notifier, digest, learning, trials) can
         mail it or use it. One row per session, strategy, provider and prompt."""
+        # owner_recommendations is deterministic; kept so a comparison can prove
+        # both providers saw the same facts.
         value = _report_value(report, notification_facts=None, strategy_trial_evidence=None)
-        value.pop("owner_recommendations", None)  # deterministic, identical to primary
         provider = report.provider or "unknown"
         data = {
             "canary": True,
