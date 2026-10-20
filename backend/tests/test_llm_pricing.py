@@ -91,3 +91,20 @@ def test_priced_usage_is_unknown_without_table_model_or_counts() -> None:
     assert status == "KNOWN"
     assert Decimal(cost or "") == (Decimal(120) * 4 + Decimal(3000) * Decimal("0.2")
                                    + Decimal(60) * 20) / Decimal(1_000_000)
+
+
+def test_ledger_sql_keys_rows_by_the_served_model() -> None:
+    from swing_trading_assistant.model_usage import MODEL_USAGE_BY_MODEL_SQL
+
+    head = MODEL_USAGE_BY_MODEL_SQL.split("AS model", 1)[0]
+    assert "coalesce(f.event_data->>'served_model', r.event_data->>'model')" in head
+    # A fallback-served row (as the SQL returns it) is priced at the served
+    # model's own rate, never at the requested model's.
+    row = {"model": "claude-opus-4-8", "provider": "anthropic", "attempts": 1,
+           "completed": 1, "failed": 0, "incomplete": 0, "pending_or_unknown": 0,
+           "unknown_usage_attempts": 0, "known_input_tokens": 1_000_000,
+           "known_output_tokens": 100_000}
+    opus_48 = ModelPrice(Decimal("5"), Decimal("25"), date(2026, 10, 19))
+    priced = price_model_usage([row], {"claude-opus-5-5": CLAUDE, "claude-opus-4-8": opus_48})
+    assert Decimal(priced["cost_usd"]) == Decimal("7.5")
+    assert price_model_usage([row], {"claude-opus-5-5": CLAUDE})["cost_status"] == "UNKNOWN"

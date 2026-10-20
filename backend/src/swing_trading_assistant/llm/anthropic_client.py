@@ -175,8 +175,12 @@ class AnthropicClient:
         def attempt() -> tuple[Any, str, Mapping[str, Any]]:
             message = self._sdk.beta.messages.create(**params)
             completed = getattr(message, "stop_reason", None) == "end_turn"
-            return message, "COMPLETED" if completed else "INCOMPLETE", _usage(
-                getattr(message, "usage", None))
+            # The served model differs from ``model`` after a server-side
+            # refusal fallback; the ledger prices by the served model.
+            return message, "COMPLETED" if completed else "INCOMPLETE", {
+                **_usage(getattr(message, "usage", None)),
+                "served_model": getattr(message, "model", None),
+            }
 
         try:
             return self._model_usage.call(

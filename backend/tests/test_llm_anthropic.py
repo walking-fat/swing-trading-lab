@@ -243,7 +243,19 @@ def test_usage_ledger_records_provider_status_and_cache_tokens() -> None:
     status, recorded = usage.recorded[0]
     assert status == "COMPLETED"
     assert recorded == {"input_tokens": 3120, "output_tokens": 60,
-                        "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 0}
+                        "cache_read_input_tokens": 3000, "cache_creation_input_tokens": 0,
+                        "served_model": "claude-opus-5-5"}
+
+
+def test_usage_ledger_reports_the_fallback_served_model() -> None:
+    usage = _Usage()
+    content = [SimpleNamespace(type="fallback"),
+               SimpleNamespace(type="text", text=json.dumps(OUTPUT))]
+    client, _ = _client(_message(content=content, model="claude-opus-4-8"), model_usage=usage)
+    result = client.complete_json(_usage_request(), model="claude-opus-5-5", effort="medium")
+    assert usage.calls[0]["model"] == "claude-opus-5-5"  # reserved as requested
+    assert usage.recorded[0][1]["served_model"] == "claude-opus-4-8"
+    assert result.model == "claude-opus-4-8" and result.request_model == "claude-opus-5-5"
 
 
 def test_usage_ledger_marks_refusal_incomplete_then_raises() -> None:

@@ -190,3 +190,39 @@ def test_durable_input_budget_accepts_the_anthropic_cap() -> None:
         outer.rollback()
         connection.close()
         engine.dispose()
+
+
+def test_fallback_served_attempt_is_priced_by_the_served_model(usage_factory):  # type: ignore[no-untyped-def]
+    from datetime import date
+    from decimal import Decimal
+
+    from swing_trading_assistant.model_usage import ModelPrice, price_model_usage
+
+    since = datetime.now(UTC)
+    usage = DurableModelUsage(usage_factory)
+    tokens = {"input_tokens": 1_000_000, "output_tokens": 100_000,
+              "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
+    usage.call(logical_key="served", purpose="advisor", model="claude-opus-5-5",
+               provider="anthropic",
+               attempt=lambda: (None, "COMPLETED", {**tokens, "served_model": "claude-opus-4-8"}))
+    usage.call(logical_key="direct", purpose="advisor-canary", model="claude-opus-5-5",
+               provider="anthropic",
+               attempt=lambda: (None, "COMPLETED", {**tokens, "served_model": "claude-opus-5-5"}))
+    with usage_factory() as session:
+        finished = session.execute(text(
+            "SELECT event_data FROM audit_events WHERE action=:a ORDER BY occurred_at"),
+            {"a": FINISHED}).scalars().all()
+        rows = [dict(row) for row in session.execute(text(MODEL_USAGE_BY_MODEL_SQL), {
+            "action": RESERVED, "since": since, "as_of": datetime.now(UTC)}).mappings()]
+    assert [item["served_model"] for item in finished] == ["claude-opus-4-8", None]
+    assert [(row["model"], row["attempts"]) for row in rows] == [
+        ("claude-opus-4-8", 1), ("claude-opus-5-5", 1)]
+    table = {
+        "claude-opus-5-5": ModelPrice(Decimal("4"), Decimal("20"), date(2026, 10, 19)),
+        "claude-opus-4-8": ModelPrice(Decimal("5"), Decimal("25"), date(2026, 10, 19)),
+    }
+    priced = price_model_usage(rows, table)
+    # 4.8: 1M x 5 + 0.1M x 25 = 7.5; 5.5: 1M x 4 + 0.1M x 20 = 6
+    assert Decimal(priced["cost_usd"]) == Decimal("13.5")
+    assert price_model_usage(rows, {"claude-opus-5-5": table["claude-opus-5-5"]})[
+        "unpriced_models"] == ["claude-opus-4-8"]

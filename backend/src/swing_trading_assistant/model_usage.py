@@ -195,8 +195,9 @@ class DurableModelUsage:
         ``attempt`` returns ``(value, status, usage)``: status is COMPLETED or
         INCOMPLETE; usage carries ``input_tokens`` (total prompt tokens, cached
         included), ``output_tokens`` and optionally ``cache_read_input_tokens`` /
-        ``cache_creation_input_tokens``. An exception records FAILED with unknown
-        usage and is re-raised.
+        ``cache_creation_input_tokens``, and ``served_model`` (the model that
+        actually answered). An exception records FAILED with unknown usage and
+        is re-raised.
         """
         key = self.reserve(logical_key=logical_key, purpose=purpose, model=model,
                            daily_limit=daily_limit, provider=provider,
@@ -208,6 +209,11 @@ class DurableModelUsage:
         try:
             value, status, reported = attempt()
             usage = {**usage, **known_usage(reported)}
+            served = reported.get("served_model")
+            # Recorded only when another model served the request (server-side
+            # refusal fallback); MODEL_USAGE_BY_MODEL_SQL then prices by it.
+            usage["served_model"] = (
+                served if isinstance(served, str) and served and served != model else None)
             return value
         except Exception as error:
             status = "FAILED"
@@ -266,9 +272,11 @@ class DurableModelUsage:
 
 
 # One row per model; the same SQL serves a SQLAlchemy session and the scorecard's
-# read-only QueryRunner (``:name`` binds).
+# read-only QueryRunner (``:name`` binds). ``model`` is the model that served the
+# attempt: the finished row's ``served_model`` after a server-side fallback (W-16),
+# else the reserved model, so ``price_model_usage`` prices by the served model.
 MODEL_USAGE_BY_MODEL_SQL = """
-    SELECT r.event_data->>'model' AS model,
+    SELECT coalesce(f.event_data->>'served_model', r.event_data->>'model') AS model,
       coalesce(r.event_data->>'provider', 'openai') AS provider,
       count(*) AS attempts,
       count(*) FILTER (WHERE f.event_data->>'status'='COMPLETED') AS completed,
@@ -287,8 +295,10 @@ MODEL_USAGE_BY_MODEL_SQL = """
       ON f.idempotency_key='model-generation:finished:' || (r.event_data->>'attempt_key')
       AND f.occurred_at<=:as_of
     WHERE r.action=:action AND r.occurred_at>=:since AND r.occurred_at<=:as_of
-    GROUP BY r.event_data->>'model', coalesce(r.event_data->>'provider', 'openai')
-    ORDER BY r.event_data->>'model', coalesce(r.event_data->>'provider', 'openai')
+    GROUP BY coalesce(f.event_data->>'served_model', r.event_data->>'model'),
+             coalesce(r.event_data->>'provider', 'openai')
+    ORDER BY coalesce(f.event_data->>'served_model', r.event_data->>'model'),
+             coalesce(r.event_data->>'provider', 'openai')
 """
 _COUNT_KEYS = ("attempts", "completed", "failed", "incomplete", "pending_or_unknown",
                "unknown_usage_attempts", "known_input_tokens", "known_output_tokens")
