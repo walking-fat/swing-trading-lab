@@ -391,7 +391,7 @@ class LLMAdvisorClient:
             purpose, suffix = "advisor", "" if provider == "openai" else f":{provider}"
         return cls(
             advisor=client, advisor_route=advisor_route, critique_route=critique_route,
-            max_output_tokens=settings.advisor_max_output_tokens,
+            max_output_tokens=settings.advisor_max_output_tokens_for(provider),
             purpose=purpose, key_suffix=suffix,
         )
 

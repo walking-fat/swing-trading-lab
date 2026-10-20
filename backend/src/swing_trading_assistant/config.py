@@ -136,7 +136,9 @@ class Settings:
     openai_strategy_reasoning_effort: str | None = None
     openai_strategy_max_input_tokens: int = 16000
     openai_max_output_tokens: int = 24000
-    openai_advisor_max_output_tokens: int = 8000  # ADVISOR_MAX_OUTPUT_TOKENS (alias)
+    # OPENAI_ADVISOR_MAX_OUTPUT_TOKENS: alias for ADVISOR_MAX_OUTPUT_TOKENS on
+    # LLM_PROVIDER=openai only (W-16), like the other OPENAI_ADVISOR_* aliases.
+    openai_advisor_max_output_tokens: int = 8000
     # W-16 provider abstraction for the advisor and weekly-critique paths.
     # Unset models/efforts mean the provider default (LLM_PROVIDER_DEFAULTS).
     llm_provider: str = "openai"
@@ -152,6 +154,7 @@ class Settings:
     llm_canary_critique_effort: str | None = None
     # Per-call Anthropic timeout (s); the SDK makes no retries (W-16 review).
     llm_request_timeout_seconds: int = 180
+    advisor_max_output_tokens_setting: int | None = None  # ADVISOR_MAX_OUTPUT_TOKENS
     advisor_max_input_tokens: int | None = None  # ADVISOR_MAX_INPUT_TOKENS
     critique_max_input_tokens: int | None = None  # CRITIQUE_MAX_INPUT_TOKENS
     advisor_analysis_enabled: bool = False
@@ -244,14 +247,14 @@ class Settings:
                 name="OPENAI_MAX_OUTPUT_TOKENS",
             ),
             openai_advisor_max_output_tokens=_as_positive_int(
-                source.get("ADVISOR_MAX_OUTPUT_TOKENS")
-                or source.get("OPENAI_ADVISOR_MAX_OUTPUT_TOKENS"),
+                source.get("OPENAI_ADVISOR_MAX_OUTPUT_TOKENS"),
                 default=8000,
-                name=(
-                    "ADVISOR_MAX_OUTPUT_TOKENS"
-                    if source.get("ADVISOR_MAX_OUTPUT_TOKENS")
-                    else "OPENAI_ADVISOR_MAX_OUTPUT_TOKENS"
-                ),
+                name="OPENAI_ADVISOR_MAX_OUTPUT_TOKENS",
+            ),
+            advisor_max_output_tokens_setting=(
+                _as_positive_int(source.get("ADVISOR_MAX_OUTPUT_TOKENS"), default=1,
+                                 name="ADVISOR_MAX_OUTPUT_TOKENS")
+                if _optional_text(source.get("ADVISOR_MAX_OUTPUT_TOKENS")) else None
             ),
             llm_provider=_optional_text(source.get("LLM_PROVIDER"), lower=True) or "openai",
             llm_canary_provider=_optional_text(source.get("LLM_CANARY_PROVIDER"), lower=True),
@@ -360,7 +363,15 @@ class Settings:
 
     @property
     def advisor_max_output_tokens(self) -> int:
-        return self.openai_advisor_max_output_tokens
+        """Output ceiling for the primary provider's advisor and critique calls."""
+        return self.advisor_max_output_tokens_for(self.llm_provider)
+
+    def advisor_max_output_tokens_for(self, provider: str) -> int:
+        """ADVISOR_MAX_OUTPUT_TOKENS, else (openai only) the
+        OPENAI_ADVISOR_MAX_OUTPUT_TOKENS alias, else 8000."""
+        if self.advisor_max_output_tokens_setting is not None:
+            return self.advisor_max_output_tokens_setting
+        return self.openai_advisor_max_output_tokens if provider == "openai" else 8000
 
     def llm_route(
         self, path: Literal["advisor", "critique"], *, canary: bool = False

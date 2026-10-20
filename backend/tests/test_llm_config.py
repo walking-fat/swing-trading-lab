@@ -189,3 +189,17 @@ def test_request_timeout_setting() -> None:
     assert isinstance(client, AnthropicClient)
     assert client._sdk.timeout == 240.0 and client._sdk.max_retries == 0
     client.close()
+
+
+def test_openai_output_ceiling_alias_is_openai_only() -> None:
+    openai = _settings(OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000")
+    assert openai.advisor_max_output_tokens == 9000
+    anthropic = _settings(LLM_PROVIDER="anthropic", OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000")
+    assert anthropic.advisor_max_output_tokens == 8000
+    neutral = _settings(LLM_PROVIDER="anthropic", OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000",
+                        ADVISOR_MAX_OUTPUT_TOKENS="12000")
+    assert neutral.advisor_max_output_tokens == 12000
+    # The canary follows its own provider's rule.
+    canary = _settings(LLM_CANARY_PROVIDER="anthropic", OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000")
+    assert canary.advisor_max_output_tokens == 9000
+    assert canary.advisor_max_output_tokens_for("anthropic") == 8000
