@@ -20,7 +20,9 @@ T2_GLOBS = [PKG + p for p in (
     "worker.py", "paper_worker_runtime.py", "execution/**", "strategy/**", "governor.py",
     "planning/**", "brokers/**", "persistence/**", "portfolio_policy.py",
     "paper_account_policy.py",
-)] + ["backend/migrations/**", "compose*.yaml", "deploy/**"]
+)] + ["backend/migrations/**", "compose*.yaml", "deploy/**",
+       # Dependencies run inside every role, including the worker.
+       "backend/pyproject.toml", "backend/Dockerfile", "backend/requirements*.lock"]
 T0_GLOBS = ["docs/**", "**/*.md", ".claude/**", "tools/release/**"]
 REVIEWERS = {"T0": 0, "T1": 1, "T2": 2}
 ORDER = ["T0", "T1", "T2"]

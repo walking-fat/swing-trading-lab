@@ -25,3 +25,4 @@ node_modules
 **/.env
 **/.env.*
 **/*.egg-info
+**/.running-freeze.txt

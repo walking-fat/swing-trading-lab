@@ -1,6 +1,6 @@
 .PHONY: check-env config docker-up docker-down env health migrate test test-host test-integration
 .PHONY: lint lint-host smoke plan verify-host
-.PHONY: release-classify release-test sync-check
+.PHONY: release-classify release-test sync-check lock
 
 export PYTHONDONTWRITEBYTECODE := 1
 
@@ -67,3 +67,18 @@ release-test:
 
 sync-check:
 	python3 tools/release/sync_check.py
+
+# Hash-locked backend dependencies (backend/requirements*.lock), resolved in a throwaway
+# py3.12 container. Existing pins are kept; only what pyproject.toml changes is re-resolved.
+# LOCK_CONSTRAINTS=path/inside/backend pins to e.g. a running image's `pip freeze`.
+# The lock diff is reviewed per .claude/skills/swing-release/SKILL.md ("Dependency changes").
+UV_VERSION := 0.13.3
+LOCK_FLAGS := --universal --python-version 3.12 --generate-hashes --quiet --custom-compile-command "make lock"
+lock:
+	docker run --rm -v "$(CURDIR)/backend:/w" -w /w python:3.12-slim-bookworm sh -ec '\
+	  pip install -q --disable-pip-version-check --root-user-action=ignore uv==$(UV_VERSION); \
+	  $(if $(LOCK_CONSTRAINTS),grep -v -e "^pip==" -e " @ " $(LOCK_CONSTRAINTS) > /tmp/constraints.txt;) \
+	  uv pip compile $(LOCK_FLAGS) $(if $(LOCK_CONSTRAINTS),-c /tmp/constraints.txt) pyproject.toml -o requirements.lock; \
+	  uv pip compile $(LOCK_FLAGS) -c requirements.lock --extra dev pyproject.toml -o requirements-dev.lock; \
+	  python -c "import tomllib; print(*tomllib.load(open(\"pyproject.toml\", \"rb\"))[\"build-system\"][\"requires\"], sep=chr(10))" \
+	    | uv pip compile $(LOCK_FLAGS) - -o requirements-build.lock'

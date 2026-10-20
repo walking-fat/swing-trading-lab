@@ -2,18 +2,29 @@
 """Stage a frozen release on the host: tree tarball, offline image build, checks.
 
 Usage: stage_release.py [.release/manifest.json] [--out .release/stage.json] [--dry-run]
+                        [--full-build]
 
 Replaces the hand-written T7a/T7b staging. For the manifest revision it:
 1. builds `git archive` of the revision locally, uploads it to
    /opt/swing-release-staging/<rev>/ and extracts it to tree/ (tarball sha256 checked);
 2. builds the candidate image with `--network none`: the revision's source over the
    dependency layer of the running worker image (production pins, no pip install);
-   a release that changes backend/pyproject.toml or the Dockerfile is refused;
+   a release that changes a dependency file (pyproject.toml, Dockerfile, *.lock) is
+   refused unless --full-build;
 3. checks the image: label = revision, every role module imports, alembic head =
    the revision's head, and the staged host scripts hash to the revision's blobs;
 4. tags `swing-trading-assistant-<role>:stage-<rev12>` for every image role.
 Nothing running is touched: no `compose up`, no `:latest` retag, no markers.
 The result (tarball sha, image id, check results) is written to --out.
+
+--full-build (reviewed dependency change; see the swing-release skill, "Dependency changes"):
+allowed only when the manifest's dependency change includes a backend/requirements*.lock
+change, and the revision's Dockerfile installs only from the hash-locked files. Step 2 becomes a networked `docker build --pull=false --target runtime` of the
+revision's own Dockerfile (pip --require-hashes --no-deps), then the same offline label
+layer. Steps 3-4 are unchanged; additionally the image's `pip freeze` must equal the lock,
+and every package that differs from the running worker image must be in the reviewed lock
+diff (manifest base -> revision). stage.json records the freeze, the base image digest and
+the diff against the running image.
 """
 from __future__ import annotations
 
@@ -34,7 +45,12 @@ ROLES = ("worker", "planner", "governor", "advisor", "notifier", "api", "migrate
 ROLE_MODULES = ("worker", "governor", "notifier", "api", "config")
 HOST_SCRIPTS = ("backend/scripts/cloud_healthcheck.py", "backend/scripts/cloud_health_alert.py",
                 "backend/scripts/cloud_backup.py")
-DEPENDENCY_FILES = ("backend/pyproject.toml", "backend/Dockerfile")
+RUNTIME_LOCK = "backend/requirements.lock"
+LOCK_FILES = (RUNTIME_LOCK, "backend/requirements-build.lock", "backend/requirements-dev.lock")
+IMAGE_LOCKS = LOCK_FILES[:2]  # the dev lock never reaches a deployed image
+DEPENDENCY_FILES = ("backend/pyproject.toml", "backend/Dockerfile") + LOCK_FILES
+# Installed by the base image / pip itself, or the project; never in the lock.
+FREEZE_IGNORED = {"pip", "setuptools", "wheel", "swing-trading-assistant"}
 DOCKERFILE = """\
 # Candidate {rev}: source over the running worker image's dependency layer; no network.
 FROM {base}
@@ -51,6 +67,12 @@ WORKDIR /app/backend
 ENV EXECUTION_DIAGNOSTICS_REVISION={rev}
 LABEL org.opencontainers.image.revision={rev}
 CMD ["uvicorn", "swing_trading_assistant.api:app", "--host", "0.0.0.0", "--port", "8000"]
+"""
+FULL_DOCKERFILE = """\
+# Candidate {rev}: label layer over the reviewed full build {base}; no network.
+FROM {base}
+ENV EXECUTION_DIAGNOSTICS_REVISION={rev}
+LABEL org.opencontainers.image.revision={rev}
 """
 
 
@@ -83,33 +105,156 @@ def local_alembic_head(revision: str) -> str:
     return heads[0]
 
 
-def plan(manifest: dict, worker_container: str = "swing-trading-assistant-worker-1") -> dict:
+def normalize(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def lock_pins(text: str) -> dict[str, dict]:
+    """{name: {version, marker, hashes}} from a `--generate-hashes` lock.
+
+    ValueError on any requirement that is not an exact `name==version` pin with hashes."""
+    pins: dict[str, dict] = {}
+    entry: dict | None = None
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].rstrip()
+        if not line.strip():
+            continue
+        if not raw[:1].isspace():
+            req, _, marker = line.rstrip("\\ ").partition(";")
+            match = re.fullmatch(r"([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)", req.strip())
+            if not match:
+                raise ValueError(f"lock line is not an exact pin: {raw.strip()!r}")
+            entry = {"version": match.group(2), "marker": marker.strip(), "hashes": 0}
+            pins[normalize(match.group(1))] = entry
+        elif entry is not None:
+            entry["hashes"] += line.count("--hash=sha256:")
+    unhashed = sorted(name for name, pin in pins.items() if not pin["hashes"])
+    if unhashed:
+        raise ValueError("lock entries without sha256 hashes: " + ", ".join(unhashed))
+    return pins
+
+
+def freeze_pins(lines: list[str]) -> dict[str, str]:
+    out = {}
+    for line in lines:
+        name, sep, version = line.strip().partition("==")
+        if sep:
+            out[normalize(name)] = version.strip()
+        elif " @ " in line:
+            left, _, right = line.partition(" @ ")
+            out[normalize(left.strip())] = right.strip()
+    return out
+
+
+def dockerfile_problems(text: str) -> list[str]:
+    """Every pip install must be hash-locked (-r *.lock) or the --no-deps project install."""
+    joined = text.replace("\\\n", " ")
+    problems = []
+    for command in re.split(r"&&|;|\n", joined):
+        if "pip install" not in command:
+            continue
+        words = command.split()
+        req = words[words.index("-r") + 1] if "-r" in words[:-1] else ""
+        locked = "--require-hashes" in words and "--no-deps" in words and req.endswith(".lock")
+        project = "--no-deps" in words and "--no-build-isolation" in words and words[-1] == "."
+        if not (locked or project):
+            problems.append("Dockerfile pip install is not hash-locked: " + command.strip())
+    if "-r requirements.lock" not in joined:
+        problems.append("Dockerfile does not install requirements.lock")
+    return problems
+
+
+def full_build_check(touched: list[str]) -> None:
+    """Raise unless a --full-build of these changed dependency files is permitted."""
+    if not touched:
+        raise ValueError("--full-build without a dependency change; use the default offline "
+                         "stage")
+    if not set(touched) & set(LOCK_FILES):
+        raise ValueError("dependency change without a reviewed lock change (backend/"
+                         "requirements*.lock; `make lock`): " + ", ".join(touched))
+
+
+def plan(manifest: dict, worker_container: str = "swing-trading-assistant-worker-1",
+         full_build: bool = False) -> dict:
     revision = manifest["revision"]
     short = revision[:12]
     stage = f"{STAGING_ROOT}/{revision}"
     changed = set(manifest.get("files", {})) | set(manifest.get("unreleased_t0_files", []))
     touched = sorted(changed & set(DEPENDENCY_FILES))
-    if touched:
-        raise ValueError("dependency files changed; needs a reviewed full build: "
+    if full_build:
+        full_build_check(touched)
+    elif touched:
+        raise ValueError("dependency files changed; needs a reviewed full build "
+                         "(--full-build, with the lock diff in the reviewed manifest): "
                          + ", ".join(touched))
-    base_tag = f"swing-stage-deps-base:{short}"
+    base_tag = (f"swing-stage-full-base:{short}" if full_build
+                else f"swing-stage-deps-base:{short}")
     image = f"swing-trading-assistant-stage:{short}"
     return {"revision": revision, "short": short, "stage": stage, "base_tag": base_tag,
             "image": image, "worker_container": worker_container,
+            "full_build": full_build, "base": manifest.get("base"),
+            "dependency_files": touched,
             "tarball": f"{stage}/release-{revision}.tgz",
             "tags": [f"swing-trading-assistant-{role}:stage-{short}" for role in ROLES]}
+
+
+def revision_file(revision: str | None, path: str) -> str | None:
+    if not revision:
+        return None
+    blob = subprocess.run(["git", "show", f"{revision}:{path}"], cwd=REPO,
+                          capture_output=True, text=True, check=False)
+    return blob.stdout if blob.returncode == 0 else None
+
+
+def full_build_preflight(revision: str) -> dict[str, dict]:
+    """Revision-side checks before anything is built: locks are exact and hashed, and the
+    Dockerfile installs only from them. Returns the revision's runtime lock pins."""
+    dockerfile = revision_file(revision, "backend/Dockerfile")
+    if dockerfile is None:
+        raise ValueError("revision has no backend/Dockerfile")
+    problems = dockerfile_problems(dockerfile)
+    if problems:
+        raise ValueError("; ".join(problems))
+    pins: dict[str, dict] = {}
+    for lock in IMAGE_LOCKS:
+        text = revision_file(revision, lock)
+        if text is None:
+            raise ValueError(f"revision has no {lock}")
+        parsed = lock_pins(text)
+        if lock == RUNTIME_LOCK:
+            pins = parsed
+    return pins
 
 
 def build_commands(p: dict) -> str:
     q = shlex.quote
     imports = "; ".join(f"import swing_trading_assistant.{m}" for m in ROLE_MODULES)
+    running = f"sudo docker inspect -f '{{{{.Image}}}}' {q(p['worker_container'])}"
+    if p.get("full_build"):
+        freeze = "sudo docker run --rm --network none --entrypoint python {} -m pip freeze --all"
+        base_steps = [
+            # Reviewed full build: the revision's own Dockerfile, pip --require-hashes from
+            # the lock. Network only for this build; the base image is pulled only if missing.
+            f"sudo docker build -q --pull=false --target runtime -f tree/backend/Dockerfile "
+            f"-t {q(p['base_tag'])} tree >/dev/null",
+            "echo BASE_IMAGE_DIGEST=$(sudo docker image inspect -f "
+            "'{{index .RepoDigests 0}}' python:3.12-slim-bookworm)",
+            freeze.format(q(p["base_tag"])) + " | sed 's/^/FREEZE /'",
+            # Read-only: a throwaway container of the running worker image's freeze.
+            f"running=$({running})",
+            freeze.format('"$running"') + " | sed 's/^/RUNNING /'",
+        ]
+    else:
+        base_steps = [
+            # Dependency layer = exactly what production runs now.
+            f"base=$({running})",
+            f"sudo docker tag \"$base\" {q(p['base_tag'])}",
+        ]
     return " && ".join([
         "set -e",
         f"cd {q(p['stage'])}",
         f"rm -rf tree && mkdir tree && tar -xzf {q(p['tarball'])} -C tree",
-        # Dependency layer = exactly what production runs now.
-        f"base=$(sudo docker inspect -f '{{{{.Image}}}}' {q(p['worker_container'])})",
-        f"sudo docker tag \"$base\" {q(p['base_tag'])}",
+        *base_steps,
         f"sudo docker build -q --network none -f Dockerfile -t {q(p['image'])} tree >/dev/null",
         f"echo IMAGE=$(sudo docker image inspect -f '{{{{.Id}}}}' {q(p['image'])})",
         "echo LABEL=$(sudo docker image inspect -f "
@@ -125,11 +270,15 @@ def build_commands(p: dict) -> str:
 
 
 def parse_output(raw: str) -> dict:
-    out: dict = {"hashes": {}}
+    out: dict = {"hashes": {}, "freeze": [], "running_freeze": []}
     for line in raw.splitlines():
         if line.startswith("HASH "):
             _, name, digest = (line.split() + ["", ""])[:3]
             out["hashes"][name] = digest
+        elif line.startswith("FREEZE "):
+            out["freeze"].append(line[len("FREEZE "):].strip())
+        elif line.startswith("RUNNING "):
+            out["running_freeze"].append(line[len("RUNNING "):].strip())
         elif "=" in line:
             key, _, value = line.partition("=")
             out[key.strip().lower()] = value.strip()
@@ -155,19 +304,71 @@ def verify(p: dict, result: dict, expected_head: str) -> list[str]:
     return problems
 
 
+def dependency_diff(before: dict[str, str], after: dict[str, str]) -> dict:
+    names = sorted((set(before) | set(after)) - FREEZE_IGNORED)
+    return {"added": {n: after[n] for n in names if n not in before},
+            "removed": {n: before[n] for n in names if n not in after},
+            "changed": {n: [before[n], after[n]] for n in names
+                        if n in before and n in after and before[n] != after[n]}}
+
+
+def verify_full_build(result: dict, pins: dict[str, dict],
+                      base_pins: dict[str, dict]) -> tuple[list[str], dict]:
+    """Freeze == lock, and every move against the running image is in the reviewed lock
+    diff (base lock -> revision lock; no base lock means every line was reviewed)."""
+    problems = []
+    freeze = freeze_pins(result.get("freeze", []))
+    if not freeze:
+        problems.append("no pip freeze recorded for the full build")
+    for name, version in sorted(freeze.items()):
+        if name in FREEZE_IGNORED:
+            continue
+        if name not in pins:
+            problems.append(f"installed but not in the lock: {name}=={version}")
+        elif pins[name]["version"] != version:
+            problems.append(f"{name}=={version} != lock {pins[name]['version']}")
+    for name, pin in sorted(pins.items()):
+        if freeze and not pin["marker"] and name not in freeze:
+            problems.append(f"locked but not installed: {name}=={pin['version']}")
+    if not result.get("base_image_digest"):
+        problems.append("base image digest not recorded")
+    running = freeze_pins(result.get("running_freeze", []))
+    diff = dependency_diff(running, freeze)
+    if not running:
+        problems.append("running worker image freeze not recorded")
+    else:
+        reviewed = {n for n in set(pins) | set(base_pins)
+                    if (pins.get(n) or {}).get("version")
+                    != (base_pins.get(n) or {}).get("version")}
+        moved = set(diff["added"]) | set(diff["removed"]) | set(diff["changed"])
+        for name in sorted(moved - reviewed):
+            problems.append(f"{name} differs from the running image but is not in the "
+                            "reviewed lock diff")
+    return problems, diff
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("manifest", type=Path, nargs="?", default=REPO / ".release/manifest.json")
     parser.add_argument("--out", type=Path, default=REPO / ".release/stage.json")
     parser.add_argument("--dry-run", action="store_true", help="print the host commands only")
+    parser.add_argument("--full-build", action="store_true",
+                        help="reviewed dependency change: networked build from the hash lock")
     args = parser.parse_args(argv)
+    pins: dict[str, dict] = {}
+    base_pins: dict[str, dict] = {}
     try:
-        p = plan(json.loads(args.manifest.read_text()))
+        p = plan(json.loads(args.manifest.read_text()), full_build=args.full_build)
         head = local_alembic_head(p["revision"])
+        if p["full_build"]:
+            pins = full_build_preflight(p["revision"])
+            base_lock = revision_file(p["base"], RUNTIME_LOCK)
+            base_pins = lock_pins(base_lock) if base_lock else {}
     except (OSError, ValueError, KeyError) as error:
         raise SystemExit("NO-STAGE: " + str(error)) from None
-    dockerfile = DOCKERFILE.format(rev=p["revision"], base=p["base_tag"])
+    template = FULL_DOCKERFILE if p["full_build"] else DOCKERFILE
+    dockerfile = template.format(rev=p["revision"], base=p["base_tag"])
     if args.dry_run:
         print(dockerfile)
         print(build_commands(p).replace(" && ", " &&\n"))
@@ -188,9 +389,17 @@ def main(argv: list[str] | None = None) -> int:
     result = parse_output(_common.ssh(build_commands(p), timeout=1800))
     problems = verify(p, result, head)
     summary = {"revision": p["revision"], "stage": p["stage"], "tarball_sha256": digest,
+               "mode": "full-build" if p["full_build"] else "offline",
                "image_id": result.get("image"), "tags": p["tags"], "alembic_head": head,
-               "host_script_sha256": result["hashes"], "problems": problems,
-               "verdict": "STAGED" if not problems else "NO-STAGE"}
+               "host_script_sha256": result["hashes"]}
+    if p["full_build"]:
+        extra, diff = verify_full_build(result, pins, base_pins)
+        problems += extra
+        summary.update({"dependency_files": p["dependency_files"],
+                        "base_image_digest": result.get("base_image_digest"),
+                        "pip_freeze": result["freeze"],
+                        "dependency_diff_vs_running": diff})
+    summary.update({"problems": problems, "verdict": "STAGED" if not problems else "NO-STAGE"})
     write_json(args.out, summary)
     print(json.dumps(summary, indent=2))
     return 0 if not problems else 1

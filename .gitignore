@@ -43,3 +43,6 @@ postgres-data/
 
 # Release tooling scratch (tools/release)
 .release/
+
+# Running-image freeze used as lock constraints (make lock LOCK_CONSTRAINTS=...)
+backend/.running-freeze.txt
