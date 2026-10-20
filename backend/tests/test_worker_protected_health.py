@@ -156,3 +156,78 @@ def test_real_runloop_emits_completion_asof_or_no_proof(completion_seconds, othe
         assert proof["symbols"] == ["TEST"]
     assert not reports[0]["submission_attempted"]
     assert "claim" not in events and "exit-apply" not in events
+
+
+def _skip_recorder_loop(recorder=None):
+    """One real Paper loop cycle; a slow recorder moves the clock 60 s forward."""
+    work = _stable_exit_work(_plan())
+    runtime, _ = _runtime(
+        [], exit_batch=PaperExitRecoveryBatch((work,)), exit_facts=_degraded(work),
+        preflight=_preflight(
+            candidate_plan=None, data_eligible=False, reason_codes=("NO_PENDING_PLAN",),
+        ),
+    )
+    state = {"calls": 0, "delay": timedelta(seconds=1)}
+
+    def clock():
+        state["calls"] += 1
+        return NOW if state["calls"] == 1 else NOW + state["delay"]
+
+    output = []
+    run_worker_loop(
+        settings=_settings(provider=True, paper=True), factory=FakeFactory(paper=runtime),
+        clock=clock, emit=output.append, max_cycles=1,
+        quote_skip_recorder=recorder(state, output) if recorder else None,
+    )
+    reports = [json.loads(line) for line in output if "event_type" not in json.loads(line)]
+    assert len(reports) == 1
+    reports[0].pop("cycle_id")
+    return reports[0], output
+
+
+@pytest.mark.parametrize("behaviour", ["slow", "raises"])
+def test_skip_recorder_cannot_change_the_report_or_assessments(behaviour):
+    baseline, _ = _skip_recorder_loop()
+    assert baseline["protected_exit_assessment"] is not None
+
+    class Recorder:
+        def __init__(self, state, output):
+            self.state, self.output, self.calls = state, output, 0
+
+        def record(self, **_values):
+            self.calls += 1
+            self.state["delay"] = timedelta(seconds=60)  # a hung write, seen by the clock
+            if behaviour == "raises":
+                raise TimeoutError("connect timeout")
+            return True
+
+    made = []
+
+    def build(state, output):
+        made.append(Recorder(state, output))
+        return made[0]
+
+    report, _ = _skip_recorder_loop(build)  # never raises
+    assert made[0].calls == 1
+    assert report == baseline
+
+
+def test_skip_recorder_runs_only_after_the_report_and_diagnostics_are_emitted():
+    seen = []
+
+    class Recorder:
+        def __init__(self, state, output):
+            self.output = output
+
+        def record(self, **values):
+            seen.append([json.loads(line) for line in self.output])
+            return True
+
+    _skip_recorder_loop(Recorder)
+    assert len(seen) == 1
+    emitted = seen[0]
+    reports = [item for item in emitted if "event_type" not in item]
+    assert len(reports) == 1 and reports[0]["protected_exit_assessment"] is not None
+    assert emitted[0]["event_type"] == "worker_cycle_started"
+    # The cycle's diagnostics (incl. CYCLE_COMPLETE) were flushed before telemetry ran.
+    assert any(item.get("reason") == "CYCLE_COMPLETE" for item in emitted)

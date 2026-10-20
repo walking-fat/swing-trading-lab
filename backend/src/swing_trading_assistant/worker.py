@@ -2618,7 +2618,6 @@ def run_worker_loop(
                 )
                 if report.mode == WorkerMode.PAPER:
                     report = _with_stale_data(report, cycle_now)
-                    _record_quote_skips(quote_skip_recorder, report, cycle_now, context.cycle_id)
                 if report.mode == WorkerMode.PAPER and report.protected_exit_assessment is not None:
                     report = _completed_protected_assessment(report, clock())
                 if report.mode == WorkerMode.PAPER and report.capability_assessment is not None:
@@ -2629,6 +2628,10 @@ def run_worker_loop(
                     "revision": context.revision,
                 }
                 emit(json.dumps(payload, sort_keys=True))
+            if report.mode == WorkerMode.PAPER:
+                # After the report, its assessments and the cycle diagnostics are emitted:
+                # a slow or failed telemetry write can never consume their validity windows.
+                _record_quote_skips(quote_skip_recorder, report, cycle_now, context.cycle_id)
             completed += 1
             if max_cycles is None or completed < max_cycles:
                 sleep(poll_seconds)
@@ -2676,13 +2679,18 @@ def _record_quote_skips(
         return
 
 
+# Bounds connecting for the telemetry-only engine; the statement timeout bounds the write.
+QUOTE_SKIP_CONNECT_TIMEOUT_SECONDS = 2
+
+
 def _quote_skip_recorder(settings: Settings) -> QuoteSkipRecorder | None:
     if not settings.signal_loss_rollup_enabled:
         return None
     from swing_trading_assistant.database import build_session_factory
     from swing_trading_assistant.signal_loss import PostgresQuoteSkipRecorder
 
-    return PostgresQuoteSkipRecorder(build_session_factory(settings))
+    return PostgresQuoteSkipRecorder(build_session_factory(
+        settings, connect_args={"connect_timeout": QUOTE_SKIP_CONNECT_TIMEOUT_SECONDS}))
 
 
 def _completed_protected_assessment(

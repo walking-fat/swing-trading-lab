@@ -664,3 +664,26 @@ def test_rollup_and_skip_record_round_trip_in_postgres() -> None:
                 transaction.rollback()
     finally:
         engine.dispose()
+
+
+def test_skip_recorder_engine_bounds_connecting_but_main_factory_is_unchanged(
+    monkeypatch,
+) -> None:
+    from swing_trading_assistant import database
+    from swing_trading_assistant.config import Settings
+    from swing_trading_assistant.worker import (
+        QUOTE_SKIP_CONNECT_TIMEOUT_SECONDS,
+        _quote_skip_recorder,
+    )
+
+    engines: list[dict[str, Any]] = []
+    monkeypatch.setattr(database, "create_engine",
+                        lambda url, **kwargs: engines.append(kwargs) or object())
+    settings = Settings.from_env({})
+    assert isinstance(_quote_skip_recorder(settings), sl.PostgresQuoteSkipRecorder)
+    database.build_session_factory(settings)
+    assert QUOTE_SKIP_CONNECT_TIMEOUT_SECONDS == 2
+    assert engines == [
+        {"pool_pre_ping": True, "connect_args": {"connect_timeout": 2}},
+        {"pool_pre_ping": True},
+    ]
