@@ -28,7 +28,9 @@ kept separately (``EffectiveGrid.original``).
 from __future__ import annotations
 
 import hashlib
+import html
 import json
+import re
 from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
@@ -53,6 +55,9 @@ CLOSURE_CALENDAR_RESPONSE_INCOMPLETE = "SHADOW_GENERATION_CLOSURE_CALENDAR_RESPO
 CLOSURE_DATE_IS_SESSION = "SHADOW_GENERATION_CLOSURE_DATE_IS_SESSION"
 CLOSURE_CALENDAR_DRIFT = "SHADOW_GENERATION_CLOSURE_CALENDAR_DRIFT"
 CLOSURE_NOTICE_MISSING = "SHADOW_GENERATION_CLOSURE_NOTICE_MISSING"
+# W-05c / docs/24 P12: the recording tool refuses a notice whose text does not
+# name the closure date (see ``require_notice_date``).
+CLOSURE_NOTICE_DATE_MISSING = "SHADOW_GENERATION_CLOSURE_NOTICE_DATE_MISSING"
 CLOSURE_EVIDENCE_HASH_MISMATCH = "SHADOW_GENERATION_CLOSURE_EVIDENCE_HASH_MISMATCH"
 CLOSURE_EVIDENCE_AFTER_CUTOFF = "SHADOW_GENERATION_CLOSURE_EVIDENCE_AFTER_CUTOFF"
 CLOSURE_LIMIT_EXCEEDED = "SHADOW_GENERATION_CLOSURE_LIMIT_EXCEEDED"
@@ -66,6 +71,7 @@ CLOSURE_REFUSAL_CODES = frozenset((
     CLOSURE_DATE_IS_SESSION,
     CLOSURE_CALENDAR_DRIFT,
     CLOSURE_NOTICE_MISSING,
+    CLOSURE_NOTICE_DATE_MISSING,
     CLOSURE_EVIDENCE_HASH_MISMATCH,
     CLOSURE_EVIDENCE_AFTER_CUTOFF,
     CLOSURE_LIMIT_EXCEEDED,
@@ -186,6 +192,49 @@ def _response_sessions(evidence: ClosureEvidence) -> dict[date, tuple[datetime, 
             )
         sessions[day] = (opened.astimezone(UTC), closed.astimezone(UTC))
     return sessions
+
+
+_MONTHS = (
+    "January", "February", "March", "April", "May", "June", "July", "August",
+    "September", "October", "November", "December",
+)
+_TAG = re.compile(r"<[^>]*>")
+_SPACE = re.compile(r"\s+")
+
+
+def notice_text(content: bytes) -> str:
+    """The notice as searchable text: UTF-8 (lenient), HTML tags and entities removed,
+    every run of whitespace (including no-break spaces) folded to one space."""
+    decoded = content.decode("utf-8", errors="replace")
+    return _SPACE.sub(" ", html.unescape(_TAG.sub(" ", decoded))).strip()
+
+
+def notice_mentions_date(content: bytes, day: date) -> bool:
+    """True when the notice text names ``day`` in one of three explicit forms.
+
+    ISO ``YYYY-MM-DD``, ``Month D, YYYY`` or ``D Month YYYY`` (full English
+    month name, any case, day with or without a leading zero). A date without
+    its year, an abbreviated month or a numeric ``MM/DD/YYYY`` does not count:
+    the check fails closed rather than guessing.
+    """
+    text = notice_text(content)
+    month = _MONTHS[day.month - 1]
+    patterns = (
+        rf"(?<!\d){day.isoformat()}(?!\d)",
+        rf"\b{month} 0?{day.day}, ?{day.year}(?!\d)",
+        rf"(?<!\d)0?{day.day} {month},? {day.year}(?!\d)",
+    )
+    return any(re.search(pattern, text, flags=re.IGNORECASE) for pattern in patterns)
+
+
+def require_notice_date(content: bytes, day: date) -> None:
+    """Refuse a notice whose text does not name the closure date (P12)."""
+    if not notice_mentions_date(content, day):
+        raise ClosureRefused(
+            CLOSURE_NOTICE_DATE_MISSING,
+            f"The exchange notice does not name {day.isoformat()} "
+            "(as YYYY-MM-DD, 'Month D, YYYY' or 'D Month YYYY').",
+        )
 
 
 def terminal_cutoff(calendar: GenerationCalendar) -> datetime:

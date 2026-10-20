@@ -289,6 +289,30 @@ class AlpacaPaperClient:
             raise AlpacaPaperError("Alpaca Paper calendar response is invalid.")
         return [dict(item) for item in payload]
 
+    def calendar_response(self, start: date, end: date) -> tuple[int, bytes]:
+        """The raw ``/v2/calendar`` body exactly as received (closure evidence, W-05c).
+
+        Read-only, with the same bounded retry as :meth:`calendar`. The body is
+        returned byte for byte so it can be archived and hashed; parsing and
+        validation are the caller's (``validate_closure_evidence``).
+        """
+        params: QueryParams = {"start": start.isoformat(), "end": end.isoformat()}
+        try:
+            def send() -> httpx.Response:
+                with diagnostics.request("alpaca_paper"):
+                    return self._client.request("GET", "/v2/calendar", params=params)
+
+            response = read_with_retry("GET", send)
+        except httpx.HTTPError:
+            raise AlpacaPaperError("Alpaca Paper read calendar request failed.") from None
+        if response.is_error:
+            diagnostics.event(
+                "HTTP_ERROR", http_status=response.status_code, provider="alpaca_paper")
+            raise AlpacaPaperError(
+                f"Alpaca Paper read calendar failed with HTTP {response.status_code}."
+            )
+        return response.status_code, response.content
+
     def submit_order(self, order: PaperOrderRequest) -> AlpacaPaperOrder:
         """Submit once; reconcile ambiguous failures with the derived client ID."""
         if not self._order_submission_enabled:
