@@ -77,7 +77,8 @@ LOCK_FLAGS := --universal --python-version 3.12 --generate-hashes --quiet --cust
 lock:
 	docker run --rm -v "$(CURDIR)/backend:/w" -w /w python:3.12-slim-bookworm sh -ec '\
 	  pip install -q --disable-pip-version-check --root-user-action=ignore uv==$(UV_VERSION); \
-	  uv pip compile $(LOCK_FLAGS) $(if $(LOCK_CONSTRAINTS),-c $(LOCK_CONSTRAINTS)) pyproject.toml -o requirements.lock; \
+	  $(if $(LOCK_CONSTRAINTS),grep -v -e "^pip==" -e " @ " $(LOCK_CONSTRAINTS) > /tmp/constraints.txt;) \
+	  uv pip compile $(LOCK_FLAGS) $(if $(LOCK_CONSTRAINTS),-c /tmp/constraints.txt) pyproject.toml -o requirements.lock; \
 	  uv pip compile $(LOCK_FLAGS) -c requirements.lock --extra dev pyproject.toml -o requirements-dev.lock; \
 	  python -c "import tomllib; print(*tomllib.load(open(\"pyproject.toml\", \"rb\"))[\"build-system\"][\"requires\"], sep=chr(10))" \
 	    | uv pip compile $(LOCK_FLAGS) - -o requirements-build.lock'
