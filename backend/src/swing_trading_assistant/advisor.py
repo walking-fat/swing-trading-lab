@@ -1,7 +1,10 @@
-"""Daily, portfolio-level OpenAI analysis over immutable Paper evidence.
+"""Daily, portfolio-level LLM analysis over immutable Paper evidence.
 
 The analyst has no provider or broker client. It reads durable facts, produces a
-strict explanatory report, and stores the report in an append-only table.
+strict explanatory report, and stores the report in an append-only table. The
+model call goes through ``llm.LLMClient`` (W-16): OpenAI by default, Anthropic
+when ``LLM_PROVIDER=anthropic``; an optional canary provider runs on the same
+facts and is stored apart (audit_events), never mailed or used downstream.
 """
 
 from __future__ import annotations
@@ -12,7 +15,8 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from contextlib import suppress
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal, Protocol, cast
@@ -28,7 +32,7 @@ from swing_trading_assistant.ai_critique import (
     fallback_critique,
     validate_critique,
 )
-from swing_trading_assistant.config import Settings
+from swing_trading_assistant.config import LLMRoute, Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.learning_activity import collect_learning_activity
 from swing_trading_assistant.learning_health import (
@@ -36,9 +40,16 @@ from swing_trading_assistant.learning_health import (
     collect_learning_stages,
     collect_research_budget,
 )
+from swing_trading_assistant.llm.base import (
+    ACCOUNTING_KINDS,
+    RESPONSE_KINDS,
+    LLMClient,
+    LLMError,
+    LLMRequest,
+)
+from swing_trading_assistant.llm.openai_client import OpenAIClient
 from swing_trading_assistant.model_usage import (
     DurableModelUsage,
-    ModelUsageError,
     summarize_model_usage,
 )
 from swing_trading_assistant.paper_performance import (
@@ -78,6 +89,10 @@ MAX_REJECTED_FOCUS_CANDIDATES = 6
 MAX_CAPACITY_FOCUS_CANDIDATES = 6
 MAX_RECENT_PERFORMANCE_DETAILS = 5
 MAX_REPORT_OBSERVATIONS = 3
+REPORT_SCHEMA_NAME = "daily_paper_evidence_report"
+CANARY_REPORT_ACTION = "ADVISOR_CANARY_REPORT"
+CANARY_FAILED_ACTION = "ADVISOR_CANARY_FAILED"
+_PROVIDER_LABELS = {"openai": "OpenAI", "anthropic": "Anthropic"}
 
 STRATEGY_SHADOW_OUTCOME_SUMMARY_SQL = """
 SELECT outcome.horizon_sessions, evaluation.status,
@@ -131,6 +146,11 @@ class AdvisorReport:
     weekly_critique: Mapping[str, Any] | None = None
     input_budget: Mapping[str, Any] | None = None
     event_analysis: Mapping[str, Any] | None = None
+    # W-16: which provider produced the report and what the call cost. None on
+    # reports built outside an LLM client (tests); "deterministic" on fallbacks.
+    provider: str | None = None
+    reasoning_effort: str | None = None
+    llm_usage: Mapping[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +171,9 @@ class AdvisorCycleResult:
     report_created: bool = False
     input_tokens: int = 0
     output_tokens: int = 0
+    # W-16 canary outcome: None (no canary), CANARY_STORED, CANARY_ALREADY_STORED
+    # or CANARY_FAILED:<reason>. Never changes the primary status.
+    canary_status: str | None = None
 
 
 REPORT_SCHEMA: dict[str, Any] = {
@@ -275,6 +298,18 @@ class AdvisorClient(Protocol):
     def close(self) -> None: ...
 
 
+class AdvisorCanaryRepository(Protocol):
+    def persist_canary(
+        self, *, source: AdvisorInput, report: AdvisorReport, prompt_version: str,
+        created_at: datetime,
+    ) -> bool: ...
+
+    def record_canary_failure(
+        self, *, source: AdvisorInput, provider: str, model: str, reason: str,
+        prompt_version: str, created_at: datetime,
+    ) -> bool: ...
+
+
 class AdvisorRepository(Protocol):
     def next_input(self, *, model: str, prompt_version: str) -> AdvisorInput | None: ...
 
@@ -289,60 +324,75 @@ class AdvisorRepository(Protocol):
     ) -> bool: ...
 
 
-class OpenAIAdvisorClient:
-    """Strict Responses API client with no tools and no execution capabilities."""
+class LLMAdvisorClient:
+    """Advisor and weekly-critique domain over a provider-neutral ``LLMClient``.
+
+    Builds the same prompt and schema as before W-16, routes daily sessions to
+    the advisor route and weekly (critique-bearing) sessions to the critique
+    route, and validates the output exactly as before (``_validated_report``,
+    ``validate_critique``). No tools and no execution capabilities.
+    """
 
     def __init__(
         self,
-        api_key: str,
         *,
-        model: str,
-        reasoning_effort: str,
+        advisor: LLMClient,
+        advisor_route: LLMRoute,
+        critique_route: LLMRoute | None = None,
+        critique: LLMClient | None = None,
         max_output_tokens: int,
-        base_url: str,
-        transport: httpx.BaseTransport | None = None,
-        input_budget: Any = None,
-        model_usage: DurableModelUsage | None = None,
+        purpose: str = "advisor",
+        key_suffix: str = "",
     ) -> None:
-        if base_url.rstrip("/") != "https://api.openai.com/v1":
-            raise ValueError("OpenAIAdvisorClient only permits the official API endpoint.")
-        self._model = model
-        self._reasoning_effort = reasoning_effort
+        self._advisor = advisor
+        self._critique = critique
+        self._advisor_route = advisor_route
+        self._critique_route = critique_route or advisor_route
         self._max_output_tokens = max_output_tokens
-        self._input_budget = input_budget
-        self._model_usage = model_usage
-        self._client = httpx.Client(
-            base_url="https://api.openai.com/v1",
-            headers={"Authorization": f"Bearer {api_key}"},
-            # A complete 100-symbol evidence report can legitimately take longer
-            # than the original small-universe budget. Keep the call bounded while
-            # avoiding repeated retries of the same expensive request.
-            timeout=httpx.Timeout(300.0, connect=10.0),
-            transport=transport,
-        )
+        self._purpose = purpose
+        self._key_suffix = key_suffix
+
+    @property
+    def advisor_route(self) -> LLMRoute:
+        return self._advisor_route
 
     @classmethod
     def from_settings(
         cls,
         settings: Settings,
         *,
+        canary: bool = False,
         transport: httpx.BaseTransport | None = None,
-    ) -> OpenAIAdvisorClient:
-        from swing_trading_assistant.token_budget import DurableInputBudget
+        sdk_client: Any = None,
+        session_factory: sessionmaker[Session] | None = None,
+    ) -> LLMAdvisorClient:
+        from swing_trading_assistant.llm.factory import build_client
 
         if not settings.advisor_analysis_enabled:
             raise AdvisorError("Advisor analysis is disabled by configuration.")
-        if not settings.openai_research_enabled or not settings.openai_api_key:
-            raise AdvisorError("OpenAI analysis is not configured.")
+        if not settings.openai_research_enabled:
+            raise AdvisorError("LLM analysis is not configured.")
+        advisor_route = settings.llm_route("advisor", canary=canary)
+        critique_route = settings.llm_route("critique", canary=canary)
+        if advisor_route is None or critique_route is None:
+            raise AdvisorError("LLM canary provider is not configured.")
+        # One client serves both paths: they share the provider and differ only
+        # in model and effort, which are passed per call.
+        client = build_client(
+            settings, "advisor", canary=canary, session_factory=session_factory,
+            transport=transport, sdk_client=sdk_client,
+        )
+        provider = advisor_route.provider
+        if canary:
+            purpose, suffix = "advisor-canary", f":canary:{provider}"
+        else:
+            # OpenAI keeps its pre-W-16 durable keys; another provider never
+            # collides with an OpenAI count or reservation for the same session.
+            purpose, suffix = "advisor", "" if provider == "openai" else f":{provider}"
         return cls(
-            settings.openai_api_key,
-            model=settings.openai_advisor_model,
-            reasoning_effort=settings.effective_advisor_reasoning_effort,
-            max_output_tokens=settings.openai_advisor_max_output_tokens,
-            base_url=settings.openai_base_url,
-            transport=transport,
-            input_budget=DurableInputBudget(build_session_factory(settings)),
-            model_usage=DurableModelUsage(build_session_factory(settings)),
+            advisor=client, advisor_route=advisor_route, critique_route=critique_route,
+            max_output_tokens=settings.advisor_max_output_tokens,
+            purpose=purpose, key_suffix=suffix,
         )
 
     def analyze(self, source: AdvisorInput) -> AdvisorReport:
@@ -375,89 +425,75 @@ class OpenAIAdvisorClient:
                 "properties": {**schema["properties"], "event_analysis": EVENT_ANALYSIS_SCHEMA},
                 "required": [*schema["required"], "event_analysis"],
             }
-        payload = {
-            "model": self._model,
-            "reasoning": {"effort": self._reasoning_effort},
-            "instructions": (
+        identity = f"{source.signal_session}:{source.strategy_id}:{source.strategy_version}"
+        request = LLMRequest(
+            system=(
                 BOUNDARY_INSTRUCTIONS
                 + (WEEKLY_INSTRUCTIONS if weekly else "")
                 + (EVENT_INSTRUCTIONS if events else "")
             ),
-            "input": json.dumps(prompt_facts, sort_keys=True, separators=(",", ":")),
-            "text": {
-                "format": {
-                    "type": "json_schema",
-                    "name": "daily_paper_evidence_report",
-                    "strict": True,
-                    "schema": schema,
-                }
-            },
-            "max_output_tokens": self._max_output_tokens,
-            "tools": [],
-            "tool_choice": "none",
-            "store": False,
-            "truncation": "disabled",
-        }
-        counted_tokens = None
-        if self._input_budget is not None or weekly or events:
-            from swing_trading_assistant.token_budget import InputBudgetError
-
-            if self._input_budget is None:
-                return _weekly_fallback_report(source, "COUNT_UNAVAILABLE")
-            try:
-                counted_tokens = self._input_budget.require(
-                    logical_key=(
-                        f"{'weekly' if weekly else 'daily'}-advisor:"
-                        f"{source.signal_session}:"
-                        f"{source.strategy_id}:{source.strategy_version}"
-                    ),
-                    payload=payload,
-                    limit=input_limit,
-                    client=self._client,
-                )
-            except InputBudgetError as error:
-                return _weekly_fallback_report(source, error.reason_code)
-        if self._model_usage is not None:
-            try:
-                body = self._model_usage.request(
-                    logical_key=f"advisor:{source.signal_session}:{source.strategy_id}:{source.strategy_version}",
-                    purpose="advisor",
-                    model=self._model,
-                    payload=payload,
-                    client=self._client,
-                    input_token_upper_bound=counted_tokens,
-                )
-            except (ModelUsageError, httpx.HTTPError) as error:
-                usage_reason = (
-                    str(error)
-                    if isinstance(error, ModelUsageError)
-                    else "MODEL_NETWORK_USAGE_UNKNOWN"
-                )
-                return _weekly_fallback_report(source, usage_reason, generation_requests=None)
-        else:
-            response = self._client.post("/responses", json=payload)
-            response.raise_for_status()
-            body = response.json()
-        if not isinstance(body, dict) or body.get("status") != "completed":
-            details = body.get("incomplete_details") if isinstance(body, dict) else None
-            reason = details.get("reason") if isinstance(details, dict) else None
-            if reason == "max_output_tokens":
-                raise AdvisorError("OpenAI advisor response exceeded its output-token limit.")
-            raise AdvisorError("OpenAI advisor response was not completed.")
+            # The facts come last (the user message), after the cacheable prefix.
+            user=json.dumps(prompt_facts, sort_keys=True, separators=(",", ":")),
+            schema=schema,
+            schema_name=REPORT_SCHEMA_NAME,
+            max_output_tokens=self._max_output_tokens,
+            purpose=self._purpose,
+            usage_key=f"advisor:{identity}{self._key_suffix}",
+            budget_key=f"{'weekly' if weekly else 'daily'}-advisor:{identity}{self._key_suffix}",
+            input_limit=input_limit,
+            require_input_count=weekly or events,
+        )
+        # The weekly critique rides the advisor call; a weekly session is the
+        # critique path (its own model and effort, same provider).
+        route = self._critique_route if weekly else self._advisor_route
+        client = (self._critique or self._advisor) if weekly else self._advisor
         try:
-            value = json.loads(_output_text(body))
-        except (TypeError, json.JSONDecodeError) as error:
-            raise AdvisorError("OpenAI advisor response was not valid JSON.") from error
+            result = client.complete_json(request, model=route.model, effort=route.effort)
+        except LLMError as error:
+            if error.reason_code is not None:
+                fallback = _weekly_fallback_report(
+                    source, error.reason_code,
+                    generation_requests=0 if error.kind in ACCOUNTING_KINDS
+                    and error.kind != "usage" else None,
+                )
+                return replace(fallback, llm_usage={
+                    "attempted_provider": error.provider, "attempted_model": route.model,
+                    "error_kind": error.kind, "reason_code": error.reason_code,
+                })
+            if error.kind in RESPONSE_KINDS:
+                raise AdvisorError(_advisor_error_message(error)) from error
+            raise
         report = _validated_report(
-            value,
-            body=body,
+            result.json,
+            response_id=result.raw_id,
+            model=result.model,
+            usage=result.usage,
             facts=validation_facts,
             expected_session=expected_session,
             expected_as_of=expected_as_of,
         )
+        report = replace(
+            report,
+            provider=result.provider,
+            reasoning_effort=route.effort,
+            llm_usage={
+                "provider": result.provider,
+                "request_model": result.request_model,
+                "served_model": result.model,
+                "effort": route.effort,
+                "path": "critique" if weekly else "advisor",
+                "input_tokens": result.usage.get("input_tokens"),
+                "output_tokens": result.usage.get("output_tokens"),
+                "cache_read_input_tokens": result.usage.get("cache_read_input_tokens"),
+                "cache_creation_input_tokens": result.usage.get("cache_creation_input_tokens"),
+                "cost_usd": result.usage.get("cost_usd"),
+                "cost_status": result.cost_status,
+                "latency_ms": result.latency_ms,
+                "stop_reason": result.stop_reason,
+            },
+        )
+        counted_tokens = result.counted_input_tokens
         if counted_tokens is not None:
-            from dataclasses import replace
-
             report = replace(
                 report,
                 input_budget={
@@ -472,7 +508,47 @@ class OpenAIAdvisorClient:
         return report
 
     def close(self) -> None:
-        self._client.close()
+        self._advisor.close()
+        if self._critique is not None and self._critique is not self._advisor:
+            self._critique.close()
+
+
+class OpenAIAdvisorClient(LLMAdvisorClient):
+    """Pre-W-16 constructor: OpenAI for both paths with one model and effort."""
+
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        model: str,
+        reasoning_effort: str,
+        max_output_tokens: int,
+        base_url: str,
+        transport: httpx.BaseTransport | None = None,
+        input_budget: Any = None,
+        model_usage: DurableModelUsage | None = None,
+    ) -> None:
+        route = LLMRoute("openai", model, reasoning_effort)
+        super().__init__(
+            advisor=OpenAIClient(
+                api_key, base_url=base_url, transport=transport,
+                input_budget=input_budget, model_usage=model_usage,
+            ),
+            advisor_route=route,
+            critique_route=route,
+            max_output_tokens=max_output_tokens,
+        )
+
+
+def _advisor_error_message(error: LLMError) -> str:
+    """Pre-W-16 AdvisorError wording, which ``_advisor_failure_reason`` maps."""
+    label = _PROVIDER_LABELS.get(error.provider, error.provider)
+    return {
+        "truncated": f"{label} advisor response exceeded its output-token limit.",
+        "incomplete": f"{label} advisor response was not completed.",
+        "invalid_json": f"{label} advisor response was not valid JSON.",
+        "refusal": f"{label} refused the advisor request.",
+    }.get(error.kind, f"{label} advisor response contained no output text.")
 
 
 class PostgresAdvisorRepository:
@@ -1219,6 +1295,96 @@ class PostgresAdvisorRepository:
                     append_disposition(session, record)
         return created_id is not None
 
+    def persist_canary(
+        self,
+        *,
+        source: AdvisorInput,
+        report: AdvisorReport,
+        prompt_version: str,
+        created_at: datetime,
+    ) -> bool:
+        """W-16 canary: append the canary report to audit_events, never to
+        advisor_reports, so no reader (notifier, digest, learning, trials) can
+        mail it or use it. One row per session, strategy, provider and prompt."""
+        value = _report_value(report, notification_facts=None, strategy_trial_evidence=None)
+        value.pop("owner_recommendations", None)  # deterministic, identical to primary
+        provider = report.provider or "unknown"
+        data = {
+            "canary": True,
+            "provider": provider,
+            "model": report.model,
+            "reasoning_effort": report.reasoning_effort,
+            "prompt_version": prompt_version,
+            "signal_session": source.signal_session.isoformat(),
+            "strategy_id": source.strategy_id,
+            "strategy_version": source.strategy_version,
+            "source_set_hash": source.source_set_hash,
+            "response_id": report.response_id,
+            "input_tokens": report.input_tokens,
+            "output_tokens": report.output_tokens,
+            "report": value,
+        }
+        return self._append_canary(
+            action=CANARY_REPORT_ACTION, source=source, provider=provider,
+            prompt_version=prompt_version, data=data, created_at=created_at,
+        )
+
+    def record_canary_failure(
+        self,
+        *,
+        source: AdvisorInput,
+        provider: str,
+        model: str,
+        reason: str,
+        prompt_version: str,
+        created_at: datetime,
+    ) -> bool:
+        data = {
+            "canary": True,
+            "provider": provider,
+            "model": model,
+            "reason": reason,
+            "prompt_version": prompt_version,
+            "signal_session": source.signal_session.isoformat(),
+            "strategy_id": source.strategy_id,
+            "strategy_version": source.strategy_version,
+            "source_set_hash": source.source_set_hash,
+        }
+        return self._append_canary(
+            action=CANARY_FAILED_ACTION, source=source, provider=provider,
+            prompt_version=prompt_version, data=data, created_at=created_at,
+        )
+
+    def _append_canary(
+        self, *, action: str, source: AdvisorInput, provider: str, prompt_version: str,
+        data: Mapping[str, Any], created_at: datetime,
+    ) -> bool:
+        identity = (f"{action}:{source.signal_session}:{source.strategy_id}:"
+                    f"{source.strategy_version}:{provider}:{prompt_version}")
+        key = "advisor-canary:" + hashlib.sha256(identity.encode()).hexdigest()
+        with self._factory.begin() as session:
+            created = session.execute(
+                text("""
+                    INSERT INTO audit_events
+                      (id, actor, action, entity_type, entity_id, event_data, occurred_at,
+                       idempotency_key)
+                    VALUES (:id, 'system:advisor-canary', :action, 'advisor_canary_report',
+                            :entity, CAST(:data AS jsonb), :occurred_at, :key)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING id
+                """),
+                {
+                    "id": uuid.uuid5(uuid.NAMESPACE_URL, key),
+                    "action": action,
+                    "entity": uuid.uuid5(uuid.NAMESPACE_URL, identity),
+                    "data": json.dumps(data, sort_keys=True, separators=(",", ":"),
+                                       default=str),
+                    "occurred_at": created_at.astimezone(UTC),
+                    "key": key,
+                },
+            ).scalar_one_or_none()
+        return created is not None
+
     def latest(self) -> dict[str, Any] | None:
         with self._factory() as session:
             row = (
@@ -1271,21 +1437,76 @@ def run_advisor_cycle(
     repository: AdvisorRepository,
     client: AdvisorClient,
     now: datetime,
+    canary_client: AdvisorClient | None = None,
+    canary_repository: AdvisorCanaryRepository | None = None,
 ) -> AdvisorCycleResult:
+    result, source = _run_primary_cycle(
+        settings=settings, repository=repository, client=client, now=now,
+    )
+    if (result.report_created and source is not None and canary_client is not None
+            and canary_repository is not None):
+        result = replace(result, canary_status=run_advisor_canary(
+            client=canary_client, repository=canary_repository, source=source, now=now,
+        ))
+    return result
+
+
+def run_advisor_canary(
+    *,
+    client: AdvisorClient,
+    repository: AdvisorCanaryRepository,
+    source: AdvisorInput,
+    now: datetime,
+) -> str:
+    """Run the canary on the primary's exact facts; never raises.
+
+    The primary report is already persisted and is the only one mailed. A canary
+    failure is recorded (ADVISOR_CANARY_FAILED) and returned as a status.
+    """
+    route = getattr(client, "advisor_route", None)
+    provider = str(getattr(route, "provider", "unknown"))
+    model = str(getattr(route, "model", "unknown"))
+    try:
+        report = client.analyze(source)
+    except Exception as error:
+        reason = _advisor_failure_reason(error)
+        with suppress(Exception):
+            repository.record_canary_failure(
+                source=source, provider=provider, model=model, reason=reason,
+                prompt_version=PROMPT_VERSION, created_at=now,
+            )
+        return f"CANARY_FAILED:{reason}"
+    try:
+        stored = repository.persist_canary(
+            source=source, report=report, prompt_version=PROMPT_VERSION, created_at=now,
+        )
+    except Exception:
+        return "CANARY_FAILED:ADVISOR_CANARY_PERSIST_FAILED"
+    return "CANARY_STORED" if stored else "CANARY_ALREADY_STORED"
+
+
+def _run_primary_cycle(
+    *,
+    settings: Settings,
+    repository: AdvisorRepository,
+    client: AdvisorClient,
+    now: datetime,
+) -> tuple[AdvisorCycleResult, AdvisorInput | None]:
+    source: AdvisorInput | None = None
     try:
         if not settings.advisor_analysis_enabled:
-            return AdvisorCycleResult("IDLE", ("ADVISOR_DISABLED",))
+            return AdvisorCycleResult("IDLE", ("ADVISOR_DISABLED",)), None
         source = repository.next_input(
             model=settings.openai_advisor_model,
             prompt_version=PROMPT_VERSION,
         )
         if source is None:
-            return AdvisorCycleResult("IDLE", ("NO_UNANALYZED_SESSION",))
+            return AdvisorCycleResult("IDLE", ("NO_UNANALYZED_SESSION",)), None
         report = client.analyze(source)
         created = repository.persist(
             source=source,
             report=report,
-            reasoning_effort=settings.effective_advisor_reasoning_effort,
+            reasoning_effort=report.reasoning_effort or settings.effective_advisor_reasoning_effort,
             prompt_version=PROMPT_VERSION,
             created_at=now,
         )
@@ -1296,13 +1517,19 @@ def run_advisor_cycle(
             report_created=created,
             input_tokens=report.input_tokens if created else 0,
             output_tokens=report.output_tokens if created else 0,
-        )
+        ), source
     except Exception as error:
-        return AdvisorCycleResult("FAILED_CLOSED", (_advisor_failure_reason(error),))
+        return AdvisorCycleResult("FAILED_CLOSED", (_advisor_failure_reason(error),)), None
 
 
 def _advisor_failure_reason(error: Exception) -> str:
     """Return a bounded, non-secret diagnostic reason for operator telemetry."""
+    if isinstance(error, LLMError):
+        if error.kind == "timeout":
+            return "ADVISOR_UPSTREAM_TIMEOUT"
+        if error.status_code is not None:
+            return f"ADVISOR_UPSTREAM_HTTP_{error.status_code}"
+        return "ADVISOR_UPSTREAM_REQUEST_FAILED"
     if isinstance(error, httpx.TimeoutException):
         return "ADVISOR_UPSTREAM_TIMEOUT"
     if isinstance(error, httpx.HTTPStatusError):
@@ -1338,6 +1565,8 @@ def run_advisor_loop(
     sleep: Callable[[float], None] = time.sleep,
     emit: Callable[[str], None] = print,
     max_cycles: int | None = None,
+    canary_client: AdvisorClient | None = None,
+    canary_repository: AdvisorCanaryRepository | None = None,
 ) -> None:
     completed = 0
     while max_cycles is None or completed < max_cycles:
@@ -1356,6 +1585,8 @@ def run_advisor_loop(
             repository=repository,
             client=client,
             now=clock(),
+            canary_client=canary_client,
+            canary_repository=canary_repository,
         )
         emit(json.dumps(asdict(result), sort_keys=True))
         completed += 1
@@ -1373,7 +1604,9 @@ def main() -> None:
         build_session_factory(settings),
         event_context_enabled=settings.event_context_enabled,
     )
-    client = OpenAIAdvisorClient.from_settings(settings)
+    client = LLMAdvisorClient.from_settings(settings)
+    canary_client = _build_canary_client(settings)
+    canary_repository = repository if canary_client is not None else None
     if settings.strategy_hypothesis_enabled:
         from swing_trading_assistant.strategy.governance import (
             build_hypothesis_runtime,
@@ -1389,6 +1622,8 @@ def main() -> None:
                     repository=repository,
                     client=client,
                     now=now,
+                    canary_client=canary_client,
+                    canary_repository=canary_repository,
                 ),
                 hypothesis_repository=hypothesis_repository,
                 hypothesis_client=hypothesis_client,
@@ -1396,11 +1631,31 @@ def main() -> None:
         finally:
             hypothesis_client.close()
             client.close()
+            if canary_client is not None:
+                canary_client.close()
         return
     try:
-        run_advisor_loop(settings=settings, repository=repository, client=client)
+        run_advisor_loop(
+            settings=settings, repository=repository, client=client,
+            canary_client=canary_client, canary_repository=canary_repository,
+        )
     finally:
         client.close()
+        if canary_client is not None:
+            canary_client.close()
+
+
+def _build_canary_client(settings: Settings) -> LLMAdvisorClient | None:
+    """The canary never blocks the primary: a canary that cannot be built is
+    logged and skipped."""
+    if settings.llm_canary_provider is None:
+        return None
+    try:
+        return LLMAdvisorClient.from_settings(settings, canary=True)
+    except Exception as error:
+        print(json.dumps({"status": "CANARY_DISABLED",
+                          "reason_codes": [type(error).__name__]}, sort_keys=True))
+        return None
 
 
 def _candidate_fact(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -1972,33 +2227,12 @@ def _hash_json(value: Any) -> str:
     return hashlib.sha256(payload.encode()).hexdigest()
 
 
-def _output_text(body: Mapping[str, Any]) -> str:
-    direct = body.get("output_text")
-    if isinstance(direct, str) and direct:
-        return direct
-    output = body.get("output")
-    if not isinstance(output, list):
-        raise AdvisorError("OpenAI advisor response contained no output.")
-    for item in output:
-        if not isinstance(item, dict) or item.get("type") != "message":
-            continue
-        content = item.get("content")
-        if not isinstance(content, list):
-            continue
-        for part in content:
-            if isinstance(part, dict) and part.get("type") == "refusal":
-                raise AdvisorError("OpenAI refused the advisor request.")
-            if isinstance(part, dict) and part.get("type") == "output_text":
-                value = part.get("text")
-                if isinstance(value, str) and value:
-                    return value
-    raise AdvisorError("OpenAI advisor response contained no output text.")
-
-
 def _validated_report(
     value: Any,
     *,
-    body: Mapping[str, Any],
+    response_id: object,
+    model: object,
+    usage: object,
     facts: Mapping[str, Any],
     expected_session: str,
     expected_as_of: str,
@@ -2065,10 +2299,9 @@ def _validated_report(
     expected_sufficient = activity.get("sample_sufficient_for_strategy_change")
     if value["sample_sufficient_for_strategy_change"] is not expected_sufficient:
         raise AdvisorError("Advisor report changed deterministic sample sufficiency.")
-    response_id = _nonempty_string(body.get("id"), "response id")
-    model = _nonempty_string(body.get("model"), "response model")
-    usage = body.get("usage")
-    if not isinstance(usage, dict):
+    valid_response_id = _nonempty_string(response_id, "response id")
+    valid_model = _nonempty_string(model, "response model")
+    if not isinstance(usage, dict) or not usage:
         raise AdvisorError("Advisor response is missing token usage.")
     return AdvisorReport(
         schema_version=REPORT_SCHEMA_VERSION,
@@ -2109,8 +2342,8 @@ def _validated_report(
             "strategy change rationale",
             max_length=1_200,
         ),
-        response_id=response_id,
-        model=model,
+        response_id=valid_response_id,
+        model=valid_model,
         input_tokens=_token_count(usage, "input_tokens"),
         output_tokens=_token_count(usage, "output_tokens"),
         owner_recommendations=_validated_owner_recommendations(facts),
@@ -2156,6 +2389,7 @@ def _weekly_fallback_report(
         strategy_change_rationale="No AI strategy verdict; execution gates are unchanged.",
         response_id=f"deterministic:{source.source_set_hash}",
         model="deterministic-fallback",
+        provider="deterministic",
         input_tokens=0,
         output_tokens=0,
         owner_recommendations=_validated_owner_recommendations(source.facts),
@@ -2180,16 +2414,20 @@ def _weekly_fallback_report(
 def _report_value(
     report: AdvisorReport,
     *,
-    notification_facts: DailyNotificationFacts,
-    strategy_trial_evidence: Mapping[str, object],
+    notification_facts: DailyNotificationFacts | None,
+    strategy_trial_evidence: Mapping[str, object] | None,
 ) -> dict[str, Any]:
     value = asdict(report)
     for key in ("response_id", "model", "input_tokens", "output_tokens"):
         value.pop(key)
+    # W-16: provider (from asdict) and model are stored in the report JSON too.
+    value["model"] = report.model
     if report.owner_recommendations is not None:
         value["owner_recommendations"] = report.owner_recommendations.as_json_value()
-    value["notification_facts"] = notification_facts.as_json_value()
-    value["strategy_trial_evidence"] = dict(strategy_trial_evidence)
+    if notification_facts is not None:
+        value["notification_facts"] = notification_facts.as_json_value()
+    if strategy_trial_evidence is not None:
+        value["strategy_trial_evidence"] = dict(strategy_trial_evidence)
     return value
 
 
