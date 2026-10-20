@@ -53,4 +53,5 @@ def build_client(
     if not settings.anthropic_api_key and sdk_client is None:
         raise ConfigurationError("ANTHROPIC_API_KEY is required for the Anthropic provider.")
     return AnthropicClient(settings.anthropic_api_key, sdk_client=sdk_client,
-                           input_budget=budget, model_usage=usage, price_table=prices)
+                           input_budget=budget, model_usage=usage, price_table=prices,
+                           timeout_seconds=settings.llm_request_timeout_seconds)

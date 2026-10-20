@@ -173,3 +173,19 @@ def test_input_cap_names_and_openai_alias() -> None:
         _settings(CRITIQUE_MAX_INPUT_TOKENS="32001")
     with pytest.raises(ConfigurationError, match="ADVISOR_MAX_INPUT_TOKENS must be positive"):
         _settings(ADVISOR_MAX_INPUT_TOKENS="0")
+
+
+def test_request_timeout_setting() -> None:
+    assert _settings().llm_request_timeout_seconds == 180
+    assert _settings(LLM_REQUEST_TIMEOUT_SECONDS="").llm_request_timeout_seconds == 180
+    assert _settings(LLM_REQUEST_TIMEOUT_SECONDS="240").llm_request_timeout_seconds == 240
+    with pytest.raises(ConfigurationError, match="LLM_REQUEST_TIMEOUT_SECONDS must be 1 through"):
+        _settings(LLM_REQUEST_TIMEOUT_SECONDS="601")
+    factory: Any = object()
+    client = build_client(Settings.from_env({**GATE, "LLM_PROVIDER": "anthropic",
+                                             "ANTHROPIC_API_KEY": "sk-ant-test",
+                                             "LLM_REQUEST_TIMEOUT_SECONDS": "240"}),
+                          "advisor", session_factory=factory)
+    assert isinstance(client, AnthropicClient)
+    assert client._sdk.timeout == 240.0 and client._sdk.max_retries == 0
+    client.close()

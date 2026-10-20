@@ -150,6 +150,8 @@ class Settings:
     llm_canary_critique_model: str | None = None
     llm_canary_advisor_effort: str | None = None
     llm_canary_critique_effort: str | None = None
+    # Per-call Anthropic timeout (s); the SDK makes no retries (W-16 review).
+    llm_request_timeout_seconds: int = 180
     advisor_max_input_tokens: int | None = None  # ADVISOR_MAX_INPUT_TOKENS
     critique_max_input_tokens: int | None = None  # CRITIQUE_MAX_INPUT_TOKENS
     advisor_analysis_enabled: bool = False
@@ -265,6 +267,10 @@ class Settings:
             ),
             llm_canary_critique_effort=_optional_text(
                 source.get("LLM_CANARY_CRITIQUE_EFFORT"), lower=True
+            ),
+            llm_request_timeout_seconds=_as_positive_int(
+                _optional_text(source.get("LLM_REQUEST_TIMEOUT_SECONDS")),
+                default=180, name="LLM_REQUEST_TIMEOUT_SECONDS",
             ),
             advisor_max_input_tokens=(
                 _as_positive_int(source.get("ADVISOR_MAX_INPUT_TOKENS"), default=1,
@@ -412,6 +418,8 @@ class Settings:
         return LLMRoute(provider, critique_model, critique_effort, critique_cap)
 
     def _validate_llm(self) -> None:
+        if not 0 < self.llm_request_timeout_seconds <= 600:
+            raise ConfigurationError("LLM_REQUEST_TIMEOUT_SECONDS must be 1 through 600.")
         if self.llm_provider not in LLM_PROVIDERS:
             raise ConfigurationError("LLM_PROVIDER must be one of: openai, anthropic.")
         if self.llm_canary_provider is not None:

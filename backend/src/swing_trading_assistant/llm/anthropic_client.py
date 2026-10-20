@@ -12,7 +12,11 @@ One non-streaming ``beta.messages.create`` per request:
   ledger still record cache read/creation tokens, and the price table keeps
   cache rates, for a future multi-call path;
 - ``stop_reason`` checked before any content is read.
-No tools, no execution capability. SDK timeout 600 s, ``max_retries`` 2.
+No tools, no execution capability. ``max_retries`` 0: one ledgered attempt is
+exactly one HTTP request (the advisor cycle and the durable ledger own retries).
+Each call has a bounded timeout (``LLM_REQUEST_TIMEOUT_SECONDS``, default 180 s,
+raised only when the request's output-token ceiling needs longer); a timeout is a
+retryable ``LLMError(kind="timeout")``.
 """
 
 from __future__ import annotations
@@ -29,8 +33,19 @@ from swing_trading_assistant.llm.pricing import priced_usage
 from swing_trading_assistant.model_usage import DurableModelUsage, ModelPrice, ModelUsageError
 
 FALLBACK_BETA = "server-side-fallback-2026-07-01"
-SDK_TIMEOUT_SECONDS = 600.0
-SDK_MAX_RETRIES = 2
+DEFAULT_REQUEST_TIMEOUT_SECONDS = 180.0
+MAX_REQUEST_TIMEOUT_SECONDS = 600.0
+SDK_MAX_RETRIES = 0
+# Generation time floor used to stretch the timeout for a large output ceiling:
+# a request may produce max_output_tokens at no less than this rate.
+MIN_OUTPUT_TOKENS_PER_SECOND = 60
+
+
+def request_timeout_seconds(max_output_tokens: int, configured: float) -> float:
+    """The configured timeout, raised only when the output ceiling needs longer
+    at MIN_OUTPUT_TOKENS_PER_SECOND; never above MAX_REQUEST_TIMEOUT_SECONDS."""
+    needed = max_output_tokens / MIN_OUTPUT_TOKENS_PER_SECOND
+    return min(max(configured, needed), MAX_REQUEST_TIMEOUT_SECONDS)
 
 
 class AnthropicClient:
@@ -44,12 +59,16 @@ class AnthropicClient:
         input_budget: Any = None,
         model_usage: DurableModelUsage | None = None,
         price_table: Mapping[str, ModelPrice] | None = None,
+        timeout_seconds: float = DEFAULT_REQUEST_TIMEOUT_SECONDS,
     ) -> None:
+        if not 0 < timeout_seconds <= MAX_REQUEST_TIMEOUT_SECONDS:
+            raise ValueError("AnthropicClient timeout must be 1 through 600 seconds.")
+        self._timeout_seconds = float(timeout_seconds)
         if sdk_client is None:
             if not api_key:
                 raise ValueError("AnthropicClient requires ANTHROPIC_API_KEY.")
             sdk_client = anthropic.Anthropic(
-                api_key=api_key, timeout=SDK_TIMEOUT_SECONDS, max_retries=SDK_MAX_RETRIES,
+                api_key=api_key, timeout=self._timeout_seconds, max_retries=SDK_MAX_RETRIES,
             )
         self._sdk = sdk_client
         self._input_budget = input_budget
@@ -143,7 +162,8 @@ class AnthropicClient:
                            reason_code="COUNT_UNAVAILABLE")
 
         def counter(frozen: dict[str, Any]) -> int:
-            result = self._sdk.beta.messages.count_tokens(**frozen)
+            result = self._sdk.beta.messages.count_tokens(**frozen,
+                                                          timeout=self._timeout_seconds)
             tokens = getattr(result, "input_tokens", None)
             if type(tokens) is not int:
                 raise ValueError("count_tokens returned no input_tokens")
@@ -165,7 +185,8 @@ class AnthropicClient:
                   counted: int | None) -> Any:
         if self._model_usage is None:
             try:
-                return self._sdk.beta.messages.create(**params)
+                return self._sdk.beta.messages.create(
+                    **params, timeout=self._request_timeout(request))
             except anthropic.APIError as error:
                 raise _sdk_error(error) from error
         if request.usage_key is None or request.purpose is None:
@@ -173,7 +194,8 @@ class AnthropicClient:
                            reason_code="MODEL_RESERVATION_INVALID")
 
         def attempt() -> tuple[Any, str, Mapping[str, Any]]:
-            message = self._sdk.beta.messages.create(**params)
+            message = self._sdk.beta.messages.create(
+                **params, timeout=self._request_timeout(request))
             completed = getattr(message, "stop_reason", None) == "end_turn"
             # The served model differs from ``model`` after a server-side
             # refusal fallback; the ledger prices by the served model.
@@ -197,6 +219,9 @@ class AnthropicClient:
                            reason_code=str(error)) from error
         except anthropic.APIError as error:
             raise _sdk_error(error, reason_code="MODEL_NETWORK_USAGE_UNKNOWN") from error
+
+    def _request_timeout(self, request: LLMRequest) -> float:
+        return request_timeout_seconds(request.max_output_tokens, self._timeout_seconds)
 
     def close(self) -> None:
         close = getattr(self._sdk, "close", None)

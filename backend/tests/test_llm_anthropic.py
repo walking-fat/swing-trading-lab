@@ -11,9 +11,10 @@ import pytest
 
 from swing_trading_assistant.llm.anthropic_client import (
     FALLBACK_BETA,
+    DEFAULT_REQUEST_TIMEOUT_SECONDS,
     SDK_MAX_RETRIES,
-    SDK_TIMEOUT_SECONDS,
     AnthropicClient,
+    request_timeout_seconds,
 )
 from swing_trading_assistant.llm.base import LLMError, LLMRequest
 from swing_trading_assistant.model_usage import ModelUsageError
@@ -200,12 +201,17 @@ def test_sdk_errors_map_most_specific_first(error: Exception, kind: str, retryab
     assert raised.value.__cause__ is error
 
 
-def test_sdk_client_uses_timeout_and_retries() -> None:
+def test_sdk_client_makes_no_retries_and_has_a_bounded_timeout() -> None:
     client = AnthropicClient("sk-ant-test-not-real")
     sdk = client._sdk  # construction only; no request is made
-    assert sdk.timeout == SDK_TIMEOUT_SECONDS == 600.0
-    assert sdk.max_retries == SDK_MAX_RETRIES == 2
+    assert sdk.max_retries == SDK_MAX_RETRIES == 0
+    assert sdk.timeout == DEFAULT_REQUEST_TIMEOUT_SECONDS == 180.0
     client.close()
+    longer = AnthropicClient("sk-ant-test-not-real", timeout_seconds=240)
+    assert longer._sdk.timeout == 240.0
+    longer.close()
+    with pytest.raises(ValueError, match="timeout"):
+        AnthropicClient("sk-ant-test-not-real", timeout_seconds=601)
     with pytest.raises(ValueError):
         AnthropicClient(None)
 
@@ -311,6 +317,7 @@ def test_input_budget_counts_with_the_sdk_and_enforces_the_limit() -> None:
     result = client.complete_json(_budget_request(), model="claude-opus-5-5", effort="medium")
     assert result.counted_input_tokens == 4321
     (counted,) = messages.count_calls
+    assert counted.pop("timeout") == 180.0
     generated = messages.calls[0]
     assert counted == {key: generated[key] for key in
                        ("model", "system", "messages", "thinking", "output_config")}
@@ -338,3 +345,24 @@ def test_close_closes_the_sdk_client() -> None:
     sdk = FakeSDK(messages)
     AnthropicClient(sdk_client=sdk).close()
     assert sdk.closed
+
+
+def test_every_call_carries_a_bounded_timeout() -> None:
+    client, messages = _client()
+    client.complete_json(REQUEST, model="claude-opus-5-5", effort="medium")
+    assert messages.calls[0]["timeout"] == 180.0  # 8000 tokens fit in 180 s at 60/s
+    assert request_timeout_seconds(8000, 180) == 180
+    assert request_timeout_seconds(24000, 180) == 400  # a larger ceiling justifies more
+    assert request_timeout_seconds(128000, 180) == 600  # never above the SDK default
+    assert request_timeout_seconds(8000, 300) == 300
+
+
+def test_timeout_is_one_retryable_attempt_and_a_fallback_reason_under_the_ledger() -> None:
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    usage = _Usage()
+    client, messages = _client(anthropic.APITimeoutError(request=request), model_usage=usage)
+    with pytest.raises(LLMError) as raised:
+        client.complete_json(_usage_request(), model="claude-opus-5-5", effort="medium")
+    assert raised.value.kind == "timeout" and raised.value.retryable is True
+    assert raised.value.reason_code == "MODEL_NETWORK_USAGE_UNKNOWN"
+    assert len(messages.calls) == 1 and len(usage.calls) == 1
