@@ -31,6 +31,7 @@ The advisor's daily report and the weekly critique (which rides the weekly-sessi
 - `ANTHROPIC_API_KEY`: required when the gate is on and Anthropic is the provider or the canary. Compose blanks it for every role except the advisor.
 - `LLM_CANARY_PROVIDER` (empty = off) and `LLM_CANARY_{ADVISOR,CRITIQUE}_{MODEL,EFFORT}`: after the primary report is stored, the canary provider runs on the same facts. Its report goes to `audit_events` (`ADVISOR_CANARY_REPORT`; failures `ADVISOR_CANARY_FAILED`), never to `advisor_reports`, so it is never mailed or used downstream. A canary failure only sets `canary_status` in the cycle log line. The canary uses its own reservation purpose (`advisor-canary`) under the same global cap of two generation attempts per UTC day.
 - Every reservation and finished row in the generation ledger carries `provider` and, for Anthropic, cache read/creation tokens. Stored advisor reports carry `provider`, `model` and `llm_usage`.
+- `/health/ready` `providers` shows `llm_provider`, `llm_advisor` / `llm_critique` (`provider:model:effort`), the canary provider and routes, and whether each key is configured (never the key).
 - Compare the two providers with `python -m scripts.compare_llm_reports --since YYYY-MM-DD --psql-command ...` from `backend/` (read-only).
 
 Strategy and risk: [Champion strategy](../backend/docs/07-champion-v1-strategy.md) and [trading and risk policy](../backend/docs/02-trading-and-risk-policy.md). The key points:

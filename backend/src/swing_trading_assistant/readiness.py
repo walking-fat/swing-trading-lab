@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import Literal
 
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import SQLAlchemyError
@@ -39,16 +40,39 @@ def check_database(settings: Settings) -> DatabaseReadiness:
     return DatabaseReadiness("ready", revision)
 
 
+def llm_configuration(settings: Settings) -> dict[str, str]:
+    """W-16: active LLM provider, model/effort per path and the canary; no secrets."""
+
+    def route(path: Literal["advisor", "critique"], *, canary: bool = False) -> str:
+        value = settings.llm_route(path, canary=canary)
+        if value is None:
+            return "disabled"
+        return f"{value.provider}:{value.model}:{value.effort}"
+
+    gate = settings.openai_research_enabled
+    return {
+        "anthropic": "configured" if gate and settings.anthropic_api_key else "disabled",
+        "llm_provider": settings.llm_provider,
+        "llm_advisor": route("advisor"),
+        "llm_critique": route("critique"),
+        "llm_canary_provider": settings.llm_canary_provider or "disabled",
+        "llm_canary_advisor": route("advisor", canary=True),
+        "llm_canary_critique": route("critique", canary=True),
+    }
+
+
 def provider_configuration(settings: Settings) -> dict[str, str]:
+    openai = (
+        "configured"
+        if settings.openai_research_enabled and settings.openai_api_key
+        else "disabled"
+    )
     if not settings.provider_connectivity_enabled:
         return {
             "massive": "disabled",
             "alpaca_paper": "disabled",
-            "openai": (
-                "configured"
-                if settings.openai_research_enabled and settings.openai_api_key
-                else "disabled"
-            ),
+            "openai": openai,
+            **llm_configuration(settings),
         }
     return {
         "massive": "configured" if settings.massive_api_key else "missing",
@@ -57,9 +81,6 @@ def provider_configuration(settings: Settings) -> dict[str, str]:
             if settings.alpaca_paper_api_key and settings.alpaca_paper_api_secret
             else "missing"
         ),
-        "openai": (
-            "configured"
-            if settings.openai_research_enabled and settings.openai_api_key
-            else "disabled"
-        ),
+        "openai": openai,
+        **llm_configuration(settings),
     }
