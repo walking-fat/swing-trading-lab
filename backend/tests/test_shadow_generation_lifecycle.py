@@ -361,9 +361,12 @@ def test_identity_change_emits_its_reason_code_and_still_fails_closed(change: st
     program = generation_program("V3")
     repository = _GenerationRepository((program,), CALENDAR)
     inputs = _inputs(10, program)
-    changed = replace(
-        inputs, base_release=replace(inputs.base_release, **{change: "changed-" + change})
+    other = replace(B0, stop_atr_multiple=Decimal("0.50"))
+    values: dict[str, object] = (
+        {"parameter_hash": other.parameter_hash, "parameters": other}
+        if change == "parameter_hash" else {change: "changed-" + change.replace("_", "-")}
     )
+    changed = replace(inputs, base_release=replace(inputs.base_release, **values))
     result = ShadowClosePlanner(repository).run(changed)
     assert result == ShadowClosePlanResult(
         status="FAILED_CLOSED", reason_codes=(AUTHORITY_IDENTITY_CHANGED,)
