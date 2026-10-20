@@ -16,6 +16,9 @@ COUNT_FIELDS = frozenset({
     "parallel_tool_calls", "personality", "truncation",
 })
 NON_INPUT_FIELDS = frozenset({"max_output_tokens", "store"})
+# Hard ceiling on any configured preflight cap (W-16: Anthropic's default
+# advisor cap is 32k in its own token count; OpenAI paths stay at 16k).
+MAX_INPUT_LIMIT = 32_000
 
 
 class InputBudgetError(RuntimeError):
@@ -65,7 +68,8 @@ class DurableInputBudget:
         """Count once per logical key, durably. ``client`` counts through the
         OpenAI endpoint (unchanged); ``counter`` is a provider SDK's own count
         call (W-16) and any failure it raises is recorded as COUNT_UNAVAILABLE."""
-        if not logical_key or not 0 < limit <= 16000 or (client is None) == (counter is None):
+        if (not logical_key or not 0 < limit <= MAX_INPUT_LIMIT
+                or (client is None) == (counter is None)):
             raise InputBudgetError("COUNT_UNAVAILABLE")
         request = count_request(payload) if counter is None else frozen_count_request(payload)
         encoded = json.dumps(request, sort_keys=True, separators=(",", ":"))

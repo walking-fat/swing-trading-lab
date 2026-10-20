@@ -160,3 +160,33 @@ def test_canary_is_stored_in_audit_events_and_compares_with_the_primary() -> Non
         outer.rollback()
         connection.close()
         engine.dispose()
+
+
+def test_durable_input_budget_accepts_the_anthropic_cap() -> None:
+    from swing_trading_assistant.token_budget import (
+        MAX_INPUT_LIMIT,
+        DurableInputBudget,
+        InputBudgetError,
+    )
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    connection = engine.connect()
+    outer = connection.begin()
+    factory = sessionmaker(bind=connection, class_=Session, expire_on_commit=False,
+                           join_transaction_mode="create_savepoint")
+    try:
+        budget = DurableInputBudget(factory)
+        payload = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x"}]}
+        counted = budget.require(logical_key=str(uuid4()), payload=payload,
+                                 limit=MAX_INPUT_LIMIT, counter=lambda request: 20_000)
+        assert counted == 20_000 and MAX_INPUT_LIMIT == 32_000
+        with pytest.raises(InputBudgetError, match="INPUT_BUDGET_EXCEEDED"):
+            budget.require(logical_key=str(uuid4()), payload=payload, limit=16_000,
+                           counter=lambda request: 20_000)
+        with pytest.raises(InputBudgetError, match="COUNT_UNAVAILABLE"):
+            budget.require(logical_key=str(uuid4()), payload=payload,
+                           limit=MAX_INPUT_LIMIT + 1, counter=lambda request: 1)
+    finally:
+        outer.rollback()
+        connection.close()
+        engine.dispose()

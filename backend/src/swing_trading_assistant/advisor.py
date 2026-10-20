@@ -403,7 +403,10 @@ class LLMAdvisorClient:
         expected_as_of = source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
         weekly = isinstance(source.facts.get("weekly_review"), Mapping)
         events = isinstance(source.facts.get("event_context"), Mapping)
-        input_limit = 10_000 if weekly else 16_000
+        # The weekly critique rides the advisor call; a weekly session is the
+        # critique path (its own model, effort and input cap; same provider).
+        route = self._critique_route if weekly else self._advisor_route
+        input_limit = route.max_input_tokens or (10_000 if weekly else 16_000)
         prompt_facts, validation_facts = compact_event_input(source.facts, weekly=weekly)
         from swing_trading_assistant.research_input import compact_advisor_input
 
@@ -411,7 +414,8 @@ class LLMAdvisorClient:
         if weekly:
             cadence = source.facts["weekly_review"].get("cadence", {})
             if cadence.get("status") == "UNAVAILABLE":
-                return _weekly_fallback_report(source, str(cadence.get("reason", "UNAVAILABLE")))
+                return _weekly_fallback_report(source, str(cadence.get("reason", "UNAVAILABLE")),
+                                               hard_limit=input_limit)
         schema = REPORT_SCHEMA
         if weekly:
             schema = {
@@ -443,9 +447,6 @@ class LLMAdvisorClient:
             input_limit=input_limit,
             require_input_count=weekly or events,
         )
-        # The weekly critique rides the advisor call; a weekly session is the
-        # critique path (its own model and effort, same provider).
-        route = self._critique_route if weekly else self._advisor_route
         client = (self._critique or self._advisor) if weekly else self._advisor
         try:
             result = client.complete_json(request, model=route.model, effort=route.effort)
@@ -455,6 +456,7 @@ class LLMAdvisorClient:
                     source, error.reason_code,
                     generation_requests=0 if error.kind in ACCOUNTING_KINDS
                     and error.kind != "usage" else None,
+                    hard_limit=input_limit,
                 )
                 return replace(fallback, llm_usage={
                     "attempted_provider": error.provider, "attempted_model": route.model,
@@ -2369,6 +2371,7 @@ def _event_analysis_or_fallback(value: object, context: object) -> Mapping[str, 
 
 def _weekly_fallback_report(
     source: AdvisorInput, reason: str, *, generation_requests: int | None = 0,
+    hard_limit: int | None = None,
 ) -> AdvisorReport:
     """Preserve dated deterministic facts without paying for unbounded input."""
     activity = source.facts.get("paper_activity", {})
@@ -2402,7 +2405,7 @@ def _weekly_fallback_report(
         event_analysis=_event_analysis_or_fallback(None, source.facts.get("event_context")),
         input_budget={
             "status": reason,
-            "hard_limit": (
+            "hard_limit": hard_limit or (
                 10_000 if isinstance(source.facts.get("weekly_review"), Mapping) else 16_000
             ),
             "generation_requests": generation_requests,

@@ -316,13 +316,73 @@ def test_canary_keys_and_purpose_from_settings() -> None:
                                             session_factory=object())  # type: ignore[arg-type]
     primary = LLMAdvisorClient.from_settings(settings, session_factory=object())  # type: ignore[arg-type]
     try:
-        assert canary.advisor_route == LLMRoute("anthropic", "claude-opus-5-5", "medium")
-        assert canary._critique_route == LLMRoute("anthropic", "claude-opus-5-5", "high")
+        assert canary.advisor_route == LLMRoute("anthropic", "claude-opus-5-5", "medium", 32000)
+        assert canary._critique_route == LLMRoute("anthropic", "claude-opus-5-5", "high", 20000)
         assert canary._purpose == "advisor-canary"
         assert canary._key_suffix == ":canary:anthropic"
-        assert primary.advisor_route == LLMRoute("openai", "gpt-5.6-terra", "medium")
+        assert primary.advisor_route == LLMRoute("openai", "gpt-5.6-terra", "medium", 16000)
         assert primary._purpose == "advisor" and primary._key_suffix == ""
     finally:
         canary.close()
         primary.close()
     assert sdk.closed
+
+
+class _LimitBudget:
+    """Enforces the cap the way DurableInputBudget does, on a fixed count."""
+
+    def __init__(self, tokens: int) -> None:
+        self.tokens = tokens
+        self.limits: list[int] = []
+
+    def require(self, *, logical_key: str, payload: Any, limit: int, client: Any = None,
+                counter: Any = None) -> int:
+        from swing_trading_assistant.token_budget import InputBudgetError
+
+        self.limits.append(limit)
+        if self.tokens > limit:
+            raise InputBudgetError("INPUT_BUDGET_EXCEEDED")
+        return self.tokens
+
+
+def test_facts_over_the_openai_cap_pass_on_the_anthropic_route() -> None:
+    import httpx
+
+    from swing_trading_assistant.advisor import OpenAIAdvisorClient
+    from swing_trading_assistant.config import Settings
+
+    source = _source()
+    openai_budget = _LimitBudget(20_000)
+    openai = OpenAIAdvisorClient(
+        "unused", model="gpt-5.6-terra", reasoning_effort="medium", max_output_tokens=8000,
+        base_url="https://api.openai.com/v1", input_budget=openai_budget,
+        transport=httpx.MockTransport(lambda request: httpx.Response(500)))
+    try:
+        blocked = openai.analyze(source)
+    finally:
+        openai.close()
+    assert openai_budget.limits == [16000]
+    assert blocked.model == "deterministic-fallback"
+    assert blocked.data_quality_observations == ("INPUT_BUDGET_EXCEEDED",)
+
+    route = Settings.from_env({"LLM_PROVIDER": "anthropic"}).llm_route("advisor")
+    assert route is not None and route.max_input_tokens == 32000
+    anthropic_budget = _LimitBudget(20_000)
+    messages = FakeMessages(_message(content=[anthropic_text(json.dumps(_report_json()))]))
+    advisor = LLMAdvisorClient(
+        advisor=AnthropicClient(sdk_client=FakeSDK(messages), input_budget=anthropic_budget),
+        advisor_route=route, max_output_tokens=8000, key_suffix=":anthropic")
+    passed = advisor.analyze(source)
+    assert anthropic_budget.limits == [32000]
+    assert passed.provider == "anthropic" and passed.model == "claude-opus-5-5"
+    assert passed.input_budget is not None
+    assert passed.input_budget["counted_input_tokens"] == 20_000
+    assert passed.input_budget["hard_limit"] == 32000
+
+
+def test_fallback_report_records_the_route_cap() -> None:
+    advisor = LLMAdvisorClient(advisor=_ReasonClient("input_budget", "INPUT_BUDGET_EXCEEDED"),
+                               advisor_route=replace(ADVISOR, max_input_tokens=32000),
+                               max_output_tokens=8000)
+    report = advisor.analyze(_source())
+    assert report.input_budget is not None and report.input_budget["hard_limit"] == 32000

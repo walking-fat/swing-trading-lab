@@ -18,11 +18,15 @@ def _settings(**env: str) -> Settings:
     return Settings.from_env(env)
 
 
+def _triple(route: LLMRoute | None) -> tuple[str, str, str] | None:
+    return None if route is None else (route.provider, route.model, route.effort)
+
+
 def test_defaults_are_todays_openai_advisor() -> None:
     settings = _settings()
     assert settings.llm_provider == "openai" and settings.llm_canary_provider is None
-    assert settings.llm_route("advisor") == LLMRoute("openai", "gpt-5.6-terra", "medium")
-    assert settings.llm_route("critique") == LLMRoute("openai", "gpt-5.6-terra", "medium")
+    assert _triple(settings.llm_route("advisor")) == ("openai", "gpt-5.6-terra", "medium")
+    assert _triple(settings.llm_route("critique")) == ("openai", "gpt-5.6-terra", "medium")
     assert settings.llm_route("advisor", canary=True) is None
     assert settings.advisor_max_output_tokens == 8000
 
@@ -30,12 +34,12 @@ def test_defaults_are_todays_openai_advisor() -> None:
 def test_openai_names_remain_aliases_for_the_openai_provider() -> None:
     settings = _settings(OPENAI_ADVISOR_MODEL="gpt-legacy", OPENAI_REASONING_EFFORT="high",
                          OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000")
-    assert settings.llm_route("advisor") == LLMRoute("openai", "gpt-legacy", "high")
-    assert settings.llm_route("critique") == LLMRoute("openai", "gpt-legacy", "high")
+    assert _triple(settings.llm_route("advisor")) == ("openai", "gpt-legacy", "high")
+    assert _triple(settings.llm_route("critique")) == ("openai", "gpt-legacy", "high")
     assert settings.advisor_max_output_tokens == 9000
     advisor_effort = _settings(OPENAI_REASONING_EFFORT="high",
                                OPENAI_ADVISOR_REASONING_EFFORT="low")
-    assert advisor_effort.llm_route("advisor") == LLMRoute("openai", "gpt-5.6-terra", "low")
+    assert _triple(advisor_effort.llm_route("advisor")) == ("openai", "gpt-5.6-terra", "low")
 
 
 def test_neutral_names_win_over_aliases() -> None:
@@ -44,8 +48,8 @@ def test_neutral_names_win_over_aliases() -> None:
                          CRITIQUE_MODEL="gpt-critic", CRITIQUE_EFFORT="high",
                          OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000",
                          ADVISOR_MAX_OUTPUT_TOKENS="12000")
-    assert settings.llm_route("advisor") == LLMRoute("openai", "gpt-new", "medium")
-    assert settings.llm_route("critique") == LLMRoute("openai", "gpt-critic", "high")
+    assert _triple(settings.llm_route("advisor")) == ("openai", "gpt-new", "medium")
+    assert _triple(settings.llm_route("critique")) == ("openai", "gpt-critic", "high")
     assert settings.advisor_max_output_tokens == 12000
     with pytest.raises(ConfigurationError, match="ADVISOR_MAX_OUTPUT_TOKENS"):
         _settings(ADVISOR_MAX_OUTPUT_TOKENS="0")
@@ -54,25 +58,25 @@ def test_neutral_names_win_over_aliases() -> None:
 def test_anthropic_provider_defaults_ignore_openai_aliases() -> None:
     settings = _settings(LLM_PROVIDER="Anthropic", OPENAI_ADVISOR_MODEL="gpt-5.6-terra",
                          OPENAI_ADVISOR_REASONING_EFFORT="low")
-    assert settings.llm_route("advisor") == LLMRoute("anthropic", "claude-opus-5-5", "medium")
-    assert settings.llm_route("critique") == LLMRoute("anthropic", "claude-opus-5-5", "high")
+    assert _triple(settings.llm_route("advisor")) == ("anthropic", "claude-opus-5-5", "medium")
+    assert _triple(settings.llm_route("critique")) == ("anthropic", "claude-opus-5-5", "high")
     explicit = _settings(LLM_PROVIDER="anthropic", ADVISOR_MODEL="claude-sonnet-5-5",
                          ADVISOR_EFFORT="low", CRITIQUE_EFFORT="xhigh")
-    assert explicit.llm_route("advisor") == LLMRoute("anthropic", "claude-sonnet-5-5", "low")
-    assert explicit.llm_route("critique") == LLMRoute("anthropic", "claude-sonnet-5-5", "xhigh")
+    assert _triple(explicit.llm_route("advisor")) == ("anthropic", "claude-sonnet-5-5", "low")
+    assert _triple(explicit.llm_route("critique")) == ("anthropic", "claude-sonnet-5-5", "xhigh")
 
 
 def test_canary_routes_default_to_the_canary_provider_and_can_be_overridden() -> None:
     settings = _settings(LLM_CANARY_PROVIDER="anthropic")
-    assert settings.llm_route("advisor") == LLMRoute("openai", "gpt-5.6-terra", "medium")
-    assert settings.llm_route("advisor", canary=True) == LLMRoute(
+    assert _triple(settings.llm_route("advisor")) == ("openai", "gpt-5.6-terra", "medium")
+    assert _triple(settings.llm_route("advisor", canary=True)) == (
         "anthropic", "claude-opus-5-5", "medium")
-    assert settings.llm_route("critique", canary=True) == LLMRoute(
+    assert _triple(settings.llm_route("critique", canary=True)) == (
         "anthropic", "claude-opus-5-5", "high")
     tuned = _settings(LLM_CANARY_PROVIDER="anthropic",
                       LLM_CANARY_ADVISOR_MODEL="claude-sonnet-5-5",
                       LLM_CANARY_ADVISOR_EFFORT="low", LLM_CANARY_CRITIQUE_EFFORT="max")
-    assert tuned.llm_route("critique", canary=True) == LLMRoute(
+    assert _triple(tuned.llm_route("critique", canary=True)) == (
         "anthropic", "claude-sonnet-5-5", "max")
 
 
@@ -137,3 +141,35 @@ def test_build_client_selects_the_provider() -> None:
     switched.close()
     with pytest.raises(ConfigurationError, match="LLM_CANARY_PROVIDER is not set"):
         build_client(_settings(), "advisor", canary=True)
+
+
+def _cap(settings: Settings, path: str, *, canary: bool = False) -> int | None:
+    route = settings.llm_route(path, canary=canary)  # type: ignore[arg-type]
+    assert route is not None
+    return route.max_input_tokens
+
+
+def test_input_caps_are_provider_aware() -> None:
+    openai = _settings()
+    assert (_cap(openai, "advisor"), _cap(openai, "critique")) == (16000, 10000)
+    anthropic = _settings(LLM_PROVIDER="anthropic")
+    assert (_cap(anthropic, "advisor"), _cap(anthropic, "critique")) == (32000, 20000)
+    canary = _settings(LLM_CANARY_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="12000")
+    assert _cap(canary, "advisor") == 12000
+    # The canary always uses its provider's defaults.
+    assert _cap(canary, "advisor", canary=True) == 32000
+    assert _cap(canary, "critique", canary=True) == 20000
+
+
+def test_input_cap_names_and_openai_alias() -> None:
+    alias = _settings(OPENAI_STRATEGY_MAX_INPUT_TOKENS="12000")
+    assert (_cap(alias, "advisor"), _cap(alias, "critique")) == (12000, 10000)
+    ignored = _settings(LLM_PROVIDER="anthropic", OPENAI_STRATEGY_MAX_INPUT_TOKENS="12000")
+    assert _cap(ignored, "advisor") == 32000
+    neutral = _settings(LLM_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="24000",
+                        CRITIQUE_MAX_INPUT_TOKENS="15000")
+    assert (_cap(neutral, "advisor"), _cap(neutral, "critique")) == (24000, 15000)
+    with pytest.raises(ConfigurationError, match="CRITIQUE_MAX_INPUT_TOKENS must be 1 through"):
+        _settings(CRITIQUE_MAX_INPUT_TOKENS="32001")
+    with pytest.raises(ConfigurationError, match="ADVISOR_MAX_INPUT_TOKENS must be positive"):
+        _settings(ADVISOR_MAX_INPUT_TOKENS="0")

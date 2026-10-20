@@ -20,6 +20,7 @@ from swing_trading_assistant.notification_policy import (
     NotificationPolicyError,
     parse_overrides,
 )
+from swing_trading_assistant.token_budget import MAX_INPUT_LIMIT
 
 
 class ConfigurationError(ValueError):
@@ -82,6 +83,13 @@ LLM_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str]] = {
     "openai": ("gpt-5.6-terra", "medium", "medium"),
     "anthropic": ("claude-opus-5-5", "medium", "high"),
 }
+# Per-provider input caps (advisor, critique), in that provider's own token
+# count. OpenAI keeps the pre-W-16 16k/10k; Anthropic's tokenizer and structured
+# output overhead count the same facts higher, so its caps are doubled.
+LLM_INPUT_CAP_DEFAULTS: dict[str, tuple[int, int]] = {
+    "openai": (16_000, 10_000),
+    "anthropic": (32_000, 20_000),
+}
 
 
 def _optional_text(value: str | None, *, lower: bool = False) -> str | None:
@@ -97,6 +105,9 @@ class LLMRoute:
     provider: str
     model: str
     effort: str
+    # Preflight input-token cap for this path; None means the pre-W-16 OpenAI
+    # caps (16k daily, 10k weekly).
+    max_input_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,6 +150,8 @@ class Settings:
     llm_canary_critique_model: str | None = None
     llm_canary_advisor_effort: str | None = None
     llm_canary_critique_effort: str | None = None
+    advisor_max_input_tokens: int | None = None  # ADVISOR_MAX_INPUT_TOKENS
+    critique_max_input_tokens: int | None = None  # CRITIQUE_MAX_INPUT_TOKENS
     advisor_analysis_enabled: bool = False
     strategy_hypothesis_enabled: bool = False
     strategy_trial_enabled: bool = False
@@ -253,6 +266,16 @@ class Settings:
             llm_canary_critique_effort=_optional_text(
                 source.get("LLM_CANARY_CRITIQUE_EFFORT"), lower=True
             ),
+            advisor_max_input_tokens=(
+                _as_positive_int(source.get("ADVISOR_MAX_INPUT_TOKENS"), default=1,
+                                 name="ADVISOR_MAX_INPUT_TOKENS")
+                if _optional_text(source.get("ADVISOR_MAX_INPUT_TOKENS")) else None
+            ),
+            critique_max_input_tokens=(
+                _as_positive_int(source.get("CRITIQUE_MAX_INPUT_TOKENS"), default=1,
+                                 name="CRITIQUE_MAX_INPUT_TOKENS")
+                if _optional_text(source.get("CRITIQUE_MAX_INPUT_TOKENS")) else None
+            ),
             advisor_analysis_enabled=_as_bool(source.get("ADVISOR_ANALYSIS_ENABLED")),
             strategy_hypothesis_enabled=_as_bool(source.get("STRATEGY_HYPOTHESIS_ENABLED")),
             strategy_trial_enabled=_as_bool(source.get("STRATEGY_TRIAL_ENABLED")),
@@ -345,6 +368,11 @@ class Settings:
         on OpenAI the critique effort defaults to the advisor effort (the weekly
         critique has always ridden the advisor call). Canary: the
         LLM_CANARY_* values, else the canary provider's defaults.
+
+        Input caps: ADVISOR_MAX_INPUT_TOKENS / CRITIQUE_MAX_INPUT_TOKENS, else
+        (openai, advisor path only) the OPENAI_STRATEGY_MAX_INPUT_TOKENS alias,
+        else the provider default (LLM_INPUT_CAP_DEFAULTS). The canary always
+        uses its provider's default caps.
         """
         provider = self.llm_canary_provider if canary else self.llm_provider
         if provider is None:
@@ -352,7 +380,11 @@ class Settings:
         default_model, default_effort, default_critique_effort = LLM_PROVIDER_DEFAULTS.get(
             provider, ("", "", "")
         )
+        default_advisor_cap, default_critique_cap = LLM_INPUT_CAP_DEFAULTS.get(
+            provider, LLM_INPUT_CAP_DEFAULTS["openai"]
+        )
         if canary:
+            advisor_cap, critique_cap = default_advisor_cap, default_critique_cap
             advisor_model = self.llm_canary_advisor_model or default_model
             advisor_effort = self.llm_canary_advisor_effort or default_effort
             critique_model = self.llm_canary_critique_model or advisor_model
@@ -371,9 +403,13 @@ class Settings:
             critique_effort = self.critique_effort or (
                 advisor_effort if legacy else default_critique_effort
             )
+            advisor_cap = self.advisor_max_input_tokens or (
+                self.openai_strategy_max_input_tokens if legacy else default_advisor_cap
+            )
+            critique_cap = self.critique_max_input_tokens or default_critique_cap
         if path == "advisor":
-            return LLMRoute(provider, advisor_model, advisor_effort)
-        return LLMRoute(provider, critique_model, critique_effort)
+            return LLMRoute(provider, advisor_model, advisor_effort, advisor_cap)
+        return LLMRoute(provider, critique_model, critique_effort, critique_cap)
 
     def _validate_llm(self) -> None:
         if self.llm_provider not in LLM_PROVIDERS:
@@ -398,6 +434,11 @@ class Settings:
                     raise ConfigurationError(
                         f"{name}_MODEL {route.model!r} does not belong to provider "
                         f"{route.provider}."
+                    )
+                cap = route.max_input_tokens
+                if cap is not None and not 0 < cap <= MAX_INPUT_LIMIT:
+                    raise ConfigurationError(
+                        f"{path.upper()}_MAX_INPUT_TOKENS must be 1 through {MAX_INPUT_LIMIT}."
                     )
                 allowed = ANTHROPIC_EFFORTS if route.provider == "anthropic" else OPENAI_EFFORTS
                 if route.effort not in allowed:
