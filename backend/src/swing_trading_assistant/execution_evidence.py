@@ -86,6 +86,9 @@ FILLED_OPEN = "FILLED_OPEN"
 FILLED_CLOSED = "FILLED_CLOSED"
 EXPIRED = "EXPIRED"
 UNRECONCILED = "UNRECONCILED"
+# Not a ledger category: a plan still inside its validity window at ``as_of``. The
+# ledger excludes it; the W-17 signal-loss rollup counts it as still open.
+OPEN_WINDOW = "OPEN_WINDOW"
 TERMINAL_CATEGORIES = (
     NEVER_TRIGGERED, CANCELLED_BEFORE_SUBMISSION, CLAIM_BLOCKED, FILLED_OPEN, FILLED_CLOSED,
     EXPIRED,
@@ -164,7 +167,8 @@ ORDER BY p.published_at, p.id
 BUCKETS_SQL = f"""
 SELECT CAST(b.trade_plan_id AS text) AS plan_id, b.market_session,
        b.bucket_started_at, b.bucket_ended_at, b.valid_quote_count, b.maximum_ask,
-       b.outcome_counts, b.reason_counts
+       b.outcome_counts, b.reason_counts, b.first_cycle_received_at,
+       b.last_cycle_received_at, b.observation_count
 FROM paper_plan_execution_observation_buckets b
 JOIN trade_plans p ON p.id = b.trade_plan_id
 WHERE {_PLAN_SCOPE}
@@ -270,6 +274,18 @@ class PlanEvidence:
     terminal_reason_codes: tuple[str, ...] = ()
     manual_response: str | None = None  # T10 manual evidence: UNKNOWN until it exists
     manual_delay_seconds: Decimal | None = None
+    # Entry-latency evidence (W-17) from the 5-minute buckets. An ELIGIBLE outcome is
+    # only possible on a quote that passed the 5-second freshness check, so these
+    # mean "eligible on fresh quotes". ``first_eligible_at`` is the first receipt of
+    # the first bucket holding an ELIGIBLE check (a lower bound; exact when every
+    # check of that bucket was ELIGIBLE); ``last_eligible_at`` is the last receipt of
+    # the last such bucket (an upper bound). None when the plan was never ELIGIBLE
+    # or has no observations (``observation_counts`` tells the two apart).
+    first_eligible_at: datetime | None = None
+    first_eligible_exact: bool | None = None
+    last_eligible_at: datetime | None = None
+    # Stale-quote checks inside buckets that also held an ELIGIBLE check.
+    stale_quote_skips_while_eligible: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,9 +486,34 @@ def _replay(
     return "TRADED", trade
 
 
+def _eligible_span(
+    buckets: Sequence[Mapping[str, Any]],
+) -> tuple[datetime | None, bool | None, datetime | None, int]:
+    """First/last ELIGIBLE receipt bounds and the stale checks inside ELIGIBLE buckets."""
+    eligible: list[tuple[datetime, datetime, bool, int]] = []
+    for bucket in buckets:
+        outcome = _counts(bucket["outcome_counts"])
+        if outcome.get("ELIGIBLE", 0) <= 0:
+            continue
+        started = _dt(bucket.get("first_cycle_received_at")) or _dt(bucket["bucket_started_at"])
+        ended = _dt(bucket.get("last_cycle_received_at")) or _dt(bucket["bucket_ended_at"])
+        if started is None or ended is None:
+            continue
+        total = _dec(bucket.get("observation_count"))
+        observed = int(total) if total is not None else sum(outcome.values())
+        stale = _counts(bucket["reason_counts"]).get(STALE_QUOTE_CODE, 0)
+        eligible.append((started, ended, outcome["ELIGIBLE"] == observed, stale))
+    if not eligible:
+        return None, None, None, 0
+    eligible.sort(key=lambda item: item[0])
+    return (eligible[0][0], eligible[0][2], max(item[1] for item in eligible),
+            sum(item[3] for item in eligible))
+
+
 def _plan_row(
     run: QueryRunner, plan: Mapping[str, Any], buckets: Sequence[Mapping[str, Any]],
     fills: _Fills, kinds: set[str], *, as_of: datetime, read: list[str],
+    replay: bool = True, open_window: bool = False,
 ) -> PlanEvidence:
     counts: dict[str, int] | None = None
     reasons: Counter[str] = Counter()
@@ -491,6 +532,7 @@ def _plan_row(
         if session is not None:
             sessions.add(session)
     stale = None if counts is None else reasons.get(STALE_QUOTE_CODE, 0)
+    first_eligible, first_exact, last_eligible, stale_eligible = _eligible_span(buckets)
 
     claimed_at = _dt(plan["claimed_at"])
     claim_ask = claim_exact = None
@@ -535,8 +577,10 @@ def _plan_row(
         )
         exit_slippage = weighted / sum((f.quantity for f in fills.exit), Decimal(0))
 
-    if has_fill:
+    if has_fill and replay:
         replay_status, trade = _replay(run, plan, as_of=as_of, read=read)
+    elif has_fill:
+        replay_status, trade = "NOT_READ", None  # classification-only caller (W-17)
     else:
         replay_status, trade = "NOT_TRADED_NOT_READ", None
     replay_entry = replay_exit = replay_r = None
@@ -551,6 +595,8 @@ def _plan_row(
         closed=closed, counts=counts, block_codes=tuple(sorted(block_codes)),
         terminal_action=plan["terminal_action"], performance_error=performance_error,
     )
+    if open_window:
+        category, terminal_reason, unreconciled = OPEN_WINDOW, None, ()
     if category == CANCELLED_BEFORE_SUBMISSION and terminal_codes:
         terminal_reason = ",".join(terminal_codes)
     entry_claim = (
@@ -618,6 +664,10 @@ def _plan_row(
         terminal_reason=terminal_reason,
         unreconciled_reasons=unreconciled,
         terminal_reason_codes=terminal_codes,
+        first_eligible_at=first_eligible,
+        first_eligible_exact=first_exact,
+        last_eligible_at=last_eligible,
+        stale_quote_skips_while_eligible=None if counts is None else stale_eligible,
     )
 
 
@@ -722,10 +772,36 @@ def build_evidence(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class CollectedPlans:
+    """Per-plan rows before aggregation: the ledger rows and the still-open plans."""
+
+    rows: tuple[PlanEvidence, ...]  # terminal at as_of: exactly the ledger rows
+    open_rows: tuple[PlanEvidence, ...]  # validity window still open (OPEN_WINDOW)
+    bar_symbols_read: tuple[str, ...]
+
+
 def collect_execution_evidence(
     run: QueryRunner, *, start_date: date, end_date: date, as_of: datetime,
 ) -> ExecutionEvidence:
     """Read-only collection; every query is a SELECT bound to the same plan scope."""
+    collected = collect_plan_rows(run, start_date=start_date, end_date=end_date, as_of=as_of)
+    return build_evidence(
+        collected.rows, start_date=start_date, end_date=end_date, as_of=as_of.astimezone(UTC),
+        open_window_excluded=[row.plan_id for row in collected.open_rows],
+        bar_symbols_read=collected.bar_symbols_read,
+    )
+
+
+def collect_plan_rows(
+    run: QueryRunner, *, start_date: date, end_date: date, as_of: datetime,
+    replay: bool = True,
+) -> CollectedPlans:
+    """The one W-15 per-plan classification, shared by the ledger and the W-17 rollup.
+
+    ``replay=False`` skips the daily-bar replay, so no bar is read at all; the
+    terminal category never depends on the replay.
+    """
     if as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be timezone-aware")
     if end_date < start_date:
@@ -753,27 +829,22 @@ def collect_execution_evidence(
     for row in run(COMMAND_KINDS_SQL, scope):
         kinds.setdefault(str(row["plan_id"]), set()).add(str(row["kind"]))
     rows: list[PlanEvidence] = []
-    excluded: list[str] = []
+    open_rows: list[PlanEvidence] = []
     read: list[str] = []
     for plan in plans:
         plan_id = str(plan["plan_id"])
         plan_fills = fills.get(plan_id, _Fills())
         expires_at = _dt(plan["expires_at"])
-        if (
+        open_window = (  # window still open: not terminal yet
             not plan_fills.entry
             and str(plan["state"]) in {"PUBLISHED_NO_SUBMISSION", "ACTIVE"}
             and expires_at is not None and expires_at > as_of
-        ):
-            excluded.append(plan_id)  # window still open: not terminal yet
-            continue
-        rows.append(_plan_row(
+        )
+        (open_rows if open_window else rows).append(_plan_row(
             run, plan, buckets.get(plan_id, []), plan_fills, kinds.get(plan_id, set()),
-            as_of=as_of, read=read,
+            as_of=as_of, read=read, replay=replay, open_window=open_window,
         ))
-    return build_evidence(
-        rows, start_date=start_date, end_date=end_date, as_of=as_of,
-        open_window_excluded=excluded, bar_symbols_read=read,
-    )
+    return CollectedPlans(tuple(rows), tuple(open_rows), tuple(read))
 
 
 # --- rendering ---
