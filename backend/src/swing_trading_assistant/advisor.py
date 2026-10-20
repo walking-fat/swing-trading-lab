@@ -436,7 +436,7 @@ class LLMAdvisorClient:
                 + (WEEKLY_INSTRUCTIONS if weekly else "")
                 + (EVENT_INSTRUCTIONS if events else "")
             ),
-            # The facts come last (the user message), after the cacheable prefix.
+            # The facts come last (the user message), after the stable system prompt.
             user=json.dumps(prompt_facts, sort_keys=True, separators=(",", ":")),
             schema=schema,
             schema_name=REPORT_SCHEMA_NAME,

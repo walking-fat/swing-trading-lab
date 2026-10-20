@@ -7,8 +7,10 @@ One non-streaming ``beta.messages.create`` per request:
   ``maxLength`` become descriptions; the caller still validates them;
 - adaptive thinking, ``output_config.effort`` from config;
 - server-side refusal fallback (``fallbacks="default"`` + its beta header);
-- one ``cache_control`` breakpoint on the system prompt (system and schema are
-  the stable prefix; the facts are the user message, last);
+- no prompt-cache breakpoint: the advisor makes one call a day, so a 5-minute
+  entry is never read and would only add the write premium. The usage and
+  ledger still record cache read/creation tokens, and the price table keeps
+  cache rates, for a future multi-call path;
 - ``stop_reason`` checked before any content is read.
 No tools, no execution capability. SDK timeout 600 s, ``max_retries`` 2.
 """
@@ -59,11 +61,7 @@ class AnthropicClient:
         """Everything that shapes the prompt: what ``count_tokens`` prices."""
         return {
             "model": model,
-            "system": [{
-                "type": "text",
-                "text": request.system,
-                "cache_control": {"type": "ephemeral"},
-            }],
+            "system": request.system,
             "messages": [{"role": "user", "content": request.user}],
             "thinking": {"type": "adaptive"},
             "output_config": {

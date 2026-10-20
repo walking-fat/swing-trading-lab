@@ -67,7 +67,7 @@ def test_anthropic_daily_report_is_validated_and_carries_provider_and_usage() ->
     params = messages.calls[0]
     assert params["output_config"]["effort"] == "medium"
     assert params["max_tokens"] == 8000
-    assert params["system"][0]["text"].startswith("You are the concise analysis component")
+    assert params["system"].startswith("You are the concise analysis component")
     assert json.loads(params["messages"][0]["content"])["paper_activity"]
 
 
@@ -80,7 +80,7 @@ def test_weekly_session_takes_the_critique_route_and_validates_the_critique() ->
     params = messages.calls[0]
     assert params["output_config"]["effort"] == "high"
     assert "weekly_critique" in params["output_config"]["format"]["schema"]["properties"]
-    assert "Rejection reasons overlap" in params["system"][0]["text"]
+    assert "Rejection reasons overlap" in params["system"]
     assert report.weekly_critique is not None and report.weekly_critique["verdict"] == "CHANGE"
     assert report.reasoning_effort == "high"
     assert budget.calls[0]["logical_key"].endswith(":anthropic")

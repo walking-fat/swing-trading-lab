@@ -117,14 +117,14 @@ def test_structured_output_parsed_and_request_shape() -> None:
     assert params["messages"] == [{"role": "user", "content": '{"facts":1}'}]
 
 
-def test_one_cache_breakpoint_after_system_prompt() -> None:
+def test_no_prompt_cache_breakpoint() -> None:
+    """One call a day never reads a 5-minute cache entry, so none is written."""
     client, messages = _client()
     client.complete_json(REQUEST, model="claude-opus-5-5", effort="high")
     params = messages.calls[0]
-    assert params["system"] == [{"type": "text", "text": "SYSTEM PROMPT",
-                                 "cache_control": {"type": "ephemeral"}}]
-    assert json.dumps(params).count("cache_control") == 1
-    assert "cache_control" not in params  # no top-level auto breakpoint
+    assert params["system"] == "SYSTEM PROMPT"
+    assert "cache_control" not in json.dumps(params)
+    assert "cache_control" not in json.dumps(messages.count_calls)
 
 
 def test_refusal_is_typed_and_checked_before_content() -> None:
