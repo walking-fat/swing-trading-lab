@@ -695,6 +695,9 @@ class StageReleaseTests(unittest.TestCase):
 
 LOCK_A = ("alembic==1.20.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
           "tzdata==2026.5 ; sys_platform == 'win32' \\\n    --hash=sha256:" + "b" * 64 + "\n")
+PINNED = "python:3.12.14-slim-bookworm@sha256:" + "7" * 64
+FLOATING = "FROM python:3.12-slim-bookworm AS base\n"
+LOCKED_RUN = "RUN pip install --require-hashes --no-deps -r requirements.lock\n"
 FREEZE_A = ["alembic==1.20.0", "pip==25.0.1", "swing-trading-assistant @ file:///app/backend"]
 
 
@@ -729,6 +732,7 @@ class StageFullBuildTests(unittest.TestCase):
 
     def test_full_build_commands_touch_nothing_running(self):
         p = stage_release.plan(self.manifest("backend/requirements.lock"), full_build=True)
+        p["base_ref"] = PINNED
         commands = stage_release.build_commands(p)
         self.assertIn("docker build -q --pull=false --target runtime -f tree/backend/Dockerfile",
                       commands)
@@ -742,6 +746,80 @@ class StageFullBuildTests(unittest.TestCase):
         self.assertIn("FREEZE", commands)
         self.assertIn("RUNNING", commands)
         self.assertIn("swing-trading-assistant-api:stage-" + "d" * 12, commands)
+        for key in ("BASE_LAYERS", "CANDIDATE_LAYERS", "RUNNING_LAYERS", "BASE_PYTHON",
+                    "CANDIDATE_PYTHON", "RUNNING_PYTHON"):
+            self.assertIn(f"echo {key}=", commands)
+        self.assertIn(f"docker pull -q {PINNED}", commands)  # by digest, only if missing
+        self.assertNotIn("3.12-slim-bookworm)", commands)
+
+    def test_dockerfile_base_must_be_digest_pinned(self):
+        repo_dockerfile = (Path(stage_release.REPO) / "backend/Dockerfile").read_text()
+        self.assertRegex(stage_release.from_refs(repo_dockerfile)[0],
+                         r"^python:3\.12\.14-slim-bookworm@sha256:[0-9a-f]{64}$")
+        self.assertEqual(stage_release.from_refs(
+            "FROM a@sha256:1 AS base\nFROM base AS dev\nFROM --platform=x base AS rt\n"),
+            ["a@sha256:1"])
+        floating = FLOATING + LOCKED_RUN
+        self.assertTrue(any("not pinned by digest" in item
+                            for item in stage_release.dockerfile_problems(floating)))
+        self.assertEqual(stage_release.dockerfile_problems(f"FROM {PINNED} AS base\n"
+                                                           + LOCKED_RUN), [])
+        two = f"FROM {PINNED} AS a\nFROM {PINNED[:-1]}0 AS b\n" + LOCKED_RUN
+        self.assertTrue(any("more than one" in item
+                            for item in stage_release.dockerfile_problems(two)))
+
+    def test_reviewed_base_change_only_moves_a_pinned_from(self):
+        pinned = f"FROM {PINNED} AS base\n"
+        other = f"FROM {PINNED[:-1]}0 AS base\n"
+        self.assertTrue(stage_release.reviewed_base_change(pinned, other))
+        self.assertFalse(stage_release.reviewed_base_change(pinned, pinned + "RUN x\n"))
+        # Floating -> pinned (this release) is not a reviewed base: still enforced.
+        self.assertFalse(stage_release.reviewed_base_change(FLOATING, pinned))
+        self.assertFalse(stage_release.reviewed_base_change(None, pinned))
+
+    def base_result(self, **over):
+        result = {"base_image_digest": "python@sha256:" + "7" * 64,
+                  "base_layers": "l1 l2", "base_python": "3.12.14",
+                  "candidate_layers": "l1 l2 c3", "candidate_python": "3.12.14",
+                  "running_layers": "l1 l2 r3 r4", "running_python": "3.12.14"}
+        result.update(over)
+        return result
+
+    def test_base_matching_running_image_passes_and_is_recorded(self):
+        problems, record = stage_release.verify_base(self.base_result())
+        self.assertEqual(problems, [])
+        self.assertEqual(record["python_version"], "3.12.14")
+        self.assertEqual(record["base_layers"], ["l1", "l2"])
+        self.assertEqual(record["base_image_digest"], "python@sha256:" + "7" * 64)
+        self.assertFalse(record["base_change_reviewed"])
+
+    def test_base_drift_from_running_image_is_no_stage(self):
+        newer = self.base_result(base_layers="n1 n2", candidate_layers="n1 n2 c3",
+                                 base_python="3.12.15", candidate_python="3.12.15")
+        problems, _ = stage_release.verify_base(newer)
+        self.assertTrue(any("lower layers" in item for item in problems))
+        self.assertTrue(any("!= running '3.12.14'" in item for item in problems))
+        # Same Python, different Debian layers: still refused.
+        problems, _ = stage_release.verify_base(self.base_result(
+            base_layers="n1 n2", candidate_layers="n1 n2 c3"))
+        self.assertTrue(any("lower layers" in item for item in problems))
+        # A reviewed base change (pinned FROM moved) records but does not refuse.
+        problems, record = stage_release.verify_base(newer, base_change=True)
+        self.assertEqual(problems, [])
+        self.assertTrue(record["base_change_reviewed"])
+
+    def test_candidate_must_sit_on_the_pinned_base(self):
+        problems, _ = stage_release.verify_base(self.base_result(candidate_layers="x l2 c3"),
+                                                base_change=True)
+        self.assertTrue(any("not built on the pinned base" in item for item in problems))
+        problems, _ = stage_release.verify_base({})
+        self.assertTrue(any("not recorded" in item for item in problems))
+
+    def test_parse_output_collects_base_identity(self):
+        out = stage_release.parse_output("BASE_LAYERS=sha256:a sha256:b \n"
+                                         "RUNNING_PYTHON=3.12.14\n")
+        self.assertEqual(out["base_layers"].split(), ["sha256:a", "sha256:b"])
+        self.assertEqual(out["running_python"], "3.12.14")
 
     def test_dockerfile_must_install_only_from_hash_lock(self):
         repo_dockerfile = (Path(stage_release.REPO) / "backend/Dockerfile").read_text()

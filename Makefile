@@ -73,9 +73,11 @@ sync-check:
 # LOCK_CONSTRAINTS=path/inside/backend pins to e.g. a running image's `pip freeze`.
 # The lock diff is reviewed per .claude/skills/swing-release/SKILL.md ("Dependency changes").
 UV_VERSION := 0.13.3
+# Same digest-pinned base as backend/Dockerfile.
+PY_BASE := $(shell sed -n 's/^FROM \([^ ]*\) AS base$$/\1/p' backend/Dockerfile)
 LOCK_FLAGS := --universal --python-version 3.12 --generate-hashes --quiet --custom-compile-command "make lock"
 lock:
-	docker run --rm -v "$(CURDIR)/backend:/w" -w /w python:3.12-slim-bookworm sh -ec '\
+	docker run --rm -v "$(CURDIR)/backend:/w" -w /w $(PY_BASE) sh -ec '\
 	  pip install -q --disable-pip-version-check --root-user-action=ignore uv==$(UV_VERSION); \
 	  $(if $(LOCK_CONSTRAINTS),grep -v -e "^pip==" -e " @ " $(LOCK_CONSTRAINTS) > /tmp/constraints.txt;) \
 	  uv pip compile $(LOCK_FLAGS) $(if $(LOCK_CONSTRAINTS),-c /tmp/constraints.txt) pyproject.toml -o requirements.lock; \

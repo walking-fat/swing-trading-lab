@@ -25,6 +25,13 @@ layer. Steps 3-4 are unchanged; additionally the image's `pip freeze` must equal
 and every package that differs from the running worker image must be in the reviewed lock
 diff (manifest base -> revision). stage.json records the freeze, the base image digest and
 the diff against the running image.
+The base image: every external FROM must be digest-pinned (`image:tag@sha256:...`); the
+host pulls it by digest only if missing. The candidate must sit on that base's RootFS
+layers, and the base's layers and PYTHON_VERSION must equal the running worker image's
+lower layers and PYTHON_VERSION, else NO-STAGE. The only exception is a reviewed base
+change: the manifest's Dockerfile diff changes a FROM line that was already digest-pinned
+(a floating old FROM is never a reviewed base). stage.json records the base ref, digest,
+layers and Python version.
 """
 from __future__ import annotations
 
@@ -43,6 +50,7 @@ from _common import REPO, git, sha256_bytes, write_json  # noqa: E402
 STAGING_ROOT = "/opt/swing-release-staging"
 ROLES = ("worker", "planner", "governor", "advisor", "notifier", "api", "migrate")
 ROLE_MODULES = ("worker", "governor", "notifier", "api", "config")
+PINNED_REF = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 HOST_SCRIPTS = ("backend/scripts/cloud_healthcheck.py", "backend/scripts/cloud_health_alert.py",
                 "backend/scripts/cloud_backup.py")
 RUNTIME_LOCK = "backend/requirements.lock"
@@ -146,10 +154,37 @@ def freeze_pins(lines: list[str]) -> dict[str, str]:
     return out
 
 
+def from_refs(text: str | None) -> list[str]:
+    """External images named by FROM lines (stage aliases excluded), in order."""
+    refs, stages = [], set()
+    for line in (text or "").splitlines():
+        words = line.split()
+        if len(words) < 2 or words[0].upper() != "FROM":
+            continue
+        words = [w for w in words[1:] if not w.startswith("--")]
+        if words and words[0].lower() not in stages:
+            refs.append(words[0])
+        if len(words) >= 3 and words[1].upper() == "AS":
+            stages.add(words[2].lower())
+    return refs
+
+
+def reviewed_base_change(old_dockerfile: str | None, new_dockerfile: str | None) -> bool:
+    """True only when the reviewed Dockerfile diff moves an already digest-pinned FROM."""
+    old, new = from_refs(old_dockerfile), from_refs(new_dockerfile)
+    return bool(old) and old != new and all(PINNED_REF.fullmatch(ref) for ref in old)
+
+
 def dockerfile_problems(text: str) -> list[str]:
-    """Every pip install must be hash-locked (-r *.lock) or the --no-deps project install."""
+    """Every pip install must be hash-locked (-r *.lock) or the --no-deps project install,
+    and every external FROM image must be pinned by digest."""
     joined = text.replace("\\\n", " ")
     problems = []
+    for ref in from_refs(text):
+        if not PINNED_REF.fullmatch(ref):
+            problems.append(f"Dockerfile FROM {ref} is not pinned by digest (@sha256:)")
+    if len(set(from_refs(text))) > 1:
+        problems.append("Dockerfile uses more than one external base image")
     for command in re.split(r"&&|;|\n", joined):
         if "pip install" not in command:
             continue
@@ -206,9 +241,10 @@ def revision_file(revision: str | None, path: str) -> str | None:
     return blob.stdout if blob.returncode == 0 else None
 
 
-def full_build_preflight(revision: str) -> dict[str, dict]:
-    """Revision-side checks before anything is built: locks are exact and hashed, and the
-    Dockerfile installs only from them. Returns the revision's runtime lock pins."""
+def full_build_preflight(revision: str) -> tuple[dict[str, dict], str]:
+    """Revision-side checks before anything is built: locks are exact and hashed, the
+    Dockerfile installs only from them and its base is digest-pinned. Returns the
+    revision's runtime lock pins and the base image ref."""
     dockerfile = revision_file(revision, "backend/Dockerfile")
     if dockerfile is None:
         raise ValueError("revision has no backend/Dockerfile")
@@ -223,7 +259,10 @@ def full_build_preflight(revision: str) -> dict[str, dict]:
         parsed = lock_pins(text)
         if lock == RUNTIME_LOCK:
             pins = parsed
-    return pins
+    refs = from_refs(dockerfile)
+    if not refs:
+        raise ValueError("revision Dockerfile has no FROM image")
+    return pins, refs[0]
 
 
 def build_commands(p: dict) -> str:
@@ -232,17 +271,30 @@ def build_commands(p: dict) -> str:
     running = f"sudo docker inspect -f '{{{{.Image}}}}' {q(p['worker_container'])}"
     if p.get("full_build"):
         freeze = "sudo docker run --rm --network none --entrypoint python {} -m pip freeze --all"
+        ref = q(p["base_ref"])  # digest-pinned (full_build_preflight)
+        layers = ("echo {}_LAYERS=$(sudo docker image inspect -f "
+                  "'{{{{range .RootFS.Layers}}}}{{{{.}}}} {{{{end}}}}' {})")
+        python = ("echo {}_PYTHON=$(sudo docker image inspect -f "
+                  "'{{{{range .Config.Env}}}}{{{{println .}}}}{{{{end}}}}' {} "
+                  "| sed -n 's/^PYTHON_VERSION=//p')")
         base_steps = [
             # Reviewed full build: the revision's own Dockerfile, pip --require-hashes from
-            # the lock. Network only for this build; the base image is pulled only if missing.
+            # the lock. Network only for this build; the base is pulled by digest if missing.
+            f"sudo docker image inspect {ref} >/dev/null 2>&1 || sudo docker pull -q {ref} "
+            ">/dev/null",
             f"sudo docker build -q --pull=false --target runtime -f tree/backend/Dockerfile "
             f"-t {q(p['base_tag'])} tree >/dev/null",
             "echo BASE_IMAGE_DIGEST=$(sudo docker image inspect -f "
-            "'{{index .RepoDigests 0}}' python:3.12-slim-bookworm)",
+            f"'{{{{index .RepoDigests 0}}}}' {ref})",
             freeze.format(q(p["base_tag"])) + " | sed 's/^/FREEZE /'",
             # Read-only: a throwaway container of the running worker image's freeze.
             f"running=$({running})",
             freeze.format('"$running"') + " | sed 's/^/RUNNING /'",
+            # Base identity: pinned base vs candidate vs running image (inspect only).
+            layers.format("BASE", ref), python.format("BASE", ref),
+            layers.format("CANDIDATE", q(p["base_tag"])),
+            python.format("CANDIDATE", q(p["base_tag"])),
+            layers.format("RUNNING", '"$running"'), python.format("RUNNING", '"$running"'),
         ]
     else:
         base_steps = [
@@ -347,6 +399,37 @@ def verify_full_build(result: dict, pins: dict[str, dict],
     return problems, diff
 
 
+def verify_base(result: dict, base_change: bool = False) -> tuple[list[str], dict]:
+    """The candidate sits on the pinned base, and that base is the running worker image's
+    base (RootFS lower layers + PYTHON_VERSION) unless the base change was reviewed."""
+    base = result.get("base_layers", "").split()
+    candidate = result.get("candidate_layers", "").split()
+    running = result.get("running_layers", "").split()
+    base_py = result.get("base_python", "")
+    candidate_py = result.get("candidate_python", "")
+    running_py = result.get("running_python", "")
+    problems = []
+    if not base or not base_py:
+        problems.append("base image layers / PYTHON_VERSION not recorded")
+    if not candidate or candidate[:len(base)] != base:
+        problems.append("candidate image is not built on the pinned base image layers")
+    if candidate_py != base_py:
+        problems.append(f"candidate PYTHON_VERSION {candidate_py!r} != base {base_py!r}")
+    if not base_change:
+        if not running:
+            problems.append("running worker image layers not recorded")
+        elif running[:len(base)] != base:
+            problems.append("base RootFS layers differ from the running worker image's lower "
+                            "layers (unreviewed base change)")
+        if candidate_py != running_py:
+            problems.append(f"candidate PYTHON_VERSION {candidate_py!r} != running "
+                            f"{running_py!r} (unreviewed base change)")
+    record = {"base_image_digest": result.get("base_image_digest"),
+              "python_version": candidate_py, "running_python_version": running_py,
+              "base_layers": base, "base_change_reviewed": base_change}
+    return problems, record
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -358,11 +441,15 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     pins: dict[str, dict] = {}
     base_pins: dict[str, dict] = {}
+    base_change = False
     try:
         p = plan(json.loads(args.manifest.read_text()), full_build=args.full_build)
         head = local_alembic_head(p["revision"])
         if p["full_build"]:
-            pins = full_build_preflight(p["revision"])
+            pins, p["base_ref"] = full_build_preflight(p["revision"])
+            base_change = reviewed_base_change(revision_file(p["base"], "backend/Dockerfile"),
+                                               revision_file(p["revision"],
+                                                             "backend/Dockerfile"))
             base_lock = revision_file(p["base"], RUNTIME_LOCK)
             base_pins = lock_pins(base_lock) if base_lock else {}
     except (OSError, ValueError, KeyError) as error:
@@ -394,9 +481,10 @@ def main(argv: list[str] | None = None) -> int:
                "host_script_sha256": result["hashes"]}
     if p["full_build"]:
         extra, diff = verify_full_build(result, pins, base_pins)
-        problems += extra
+        base_problems, base_record = verify_base(result, base_change)
+        problems += extra + base_problems
         summary.update({"dependency_files": p["dependency_files"],
-                        "base_image_digest": result.get("base_image_digest"),
+                        "base_image_ref": p["base_ref"], **base_record,
                         "pip_freeze": result["freeze"],
                         "dependency_diff_vs_running": diff})
     summary.update({"problems": problems, "verdict": "STAGED" if not problems else "NO-STAGE"})
