@@ -10,11 +10,11 @@ T2 policy (docs/18, owner decisions 2/3, 2026-09-27):
 * Every incident (critical or degraded) and its resolution is appended to the
   JSON-lines incident log under the health state dir for the weekly digest.
 * Stale-data skip counters reported by the worker are rolled into the same log
-  once per trading day for the 2-week review of decision 2.
+  once per trading day.
 
 The P1 email for a critical incident is always sent: HEALTH_INCIDENT is an
 IMMEDIATE-only safety source (T12), so ``NOTIFICATION_POLICY_HEALTH_INCIDENT``
-can no longer defer it to the digest or turn it off. After each append the
+cannot defer it to the digest or turn it off. After each append the
 incident log is mirrored, world-readable, to ``digest-share/`` so the
 unprivileged notifier container can read it via a read-only bind mount.
 
