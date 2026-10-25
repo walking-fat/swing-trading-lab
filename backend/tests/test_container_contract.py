@@ -175,6 +175,25 @@ def test_service_credentials_are_minimized_by_role() -> None:
     assert 'OPENAI_API_KEY: ""' in planner
 
 
+def test_anthropic_key_is_available_only_to_the_advisor() -> None:
+    """W-16: the Anthropic key follows the OpenAI key's least-privilege rule."""
+    compose = (ROOT / "compose.yaml").read_text()
+    advisor = compose.split("  advisor:\n", maxsplit=1)[1].split("\n  governor:\n", maxsplit=1)[0]
+    for service, next_service in (
+        ("migrate", "api"),
+        ("api", "worker"),
+        ("worker", "planner"),
+        ("planner", "advisor"),
+        ("governor", "notifier"),
+        ("notifier", "test"),
+    ):
+        block = compose.split(f"  {service}:\n", maxsplit=1)[1].split(
+            f"\n  {next_service}:\n", maxsplit=1
+        )[0]
+        assert 'ANTHROPIC_API_KEY: ""' in block
+    assert "ANTHROPIC_API_KEY" not in advisor
+
+
 def test_host_healthcheck_uses_independent_root_email_alert_wrapper() -> None:
     service = (ROOT / "deploy/systemd/swing-healthcheck.service").read_text()
     assert "User=root" in service
