@@ -1,8 +1,8 @@
 # Swing Trading Assistant
 
 Private research and autonomous Alpaca Paper experiments; the owner is informed by
-email. Live-account execution is not implemented. The private UI was deprecated on
-2026-09-28 (code preserved only in tag `archive/ui-dashboard-e546ae0` and git history).
+email. Live-account execution is not implemented. The private UI was removed on
+2026-09-28 (archive bundle: [architecture and operations](docs/architecture-and-operations.md#remote-and-backup)).
 
 ## Repository
 

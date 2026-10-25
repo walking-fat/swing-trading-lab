@@ -56,7 +56,7 @@ requirements for every strategy or execution change.
 - [Local Development Setup](docs/setup/local-development.md)
 - [Architecture Decision Records](docs/decisions/README.md)
 
-The private UI was removed on 2026-09-28 (tag `archive/ui-dashboard-e546ae0`).
+The private UI was removed on 2026-09-28 (archive bundle: [Remote and backup](../docs/architecture-and-operations.md#remote-and-backup)).
 
 ## Offline account-review foundation
 
