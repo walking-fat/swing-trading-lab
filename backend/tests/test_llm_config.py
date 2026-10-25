@@ -81,6 +81,23 @@ def test_canary_routes_default_to_the_canary_provider_and_can_be_overridden() ->
         "anthropic", "claude-sonnet-5-5", "max")
 
 
+def test_owner_target_canary_fable_critique_is_valid(
+        caplog: pytest.LogCaptureFixture) -> None:
+    """Owner decision (AI models): Opus 5.5 advisor, Fable 5.1 critique, both medium."""
+    with caplog.at_level("WARNING", logger="swing_trading_assistant.config"):
+        settings = _settings(LLM_CANARY_PROVIDER="anthropic",
+                             LLM_CANARY_ADVISOR_MODEL="claude-opus-5-5",
+                             LLM_CANARY_ADVISOR_EFFORT="medium",
+                             LLM_CANARY_CRITIQUE_MODEL="claude-fable-5-1",
+                             LLM_CANARY_CRITIQUE_EFFORT="medium")
+    assert settings.llm_canary_disabled_reason is None and caplog.records == []
+    assert _triple(settings.llm_route("advisor", canary=True)) == (
+        "anthropic", "claude-opus-5-5", "medium")
+    assert _triple(settings.llm_route("critique", canary=True)) == (
+        "anthropic", "claude-fable-5-1", "medium")
+    assert _triple(settings.llm_route("critique")) == ("openai", "gpt-5.6-terra", "medium")
+
+
 @pytest.mark.parametrize(("env", "message"), [
     ({"LLM_PROVIDER": "gemini"}, "LLM_PROVIDER must be one of"),
     ({"ADVISOR_MODEL": "claude-opus-5-5"}, "does not belong to provider openai"),
