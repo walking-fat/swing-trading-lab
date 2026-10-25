@@ -14,7 +14,6 @@ from typing import Any, Literal, Protocol
 
 Provider = Literal["openai", "anthropic"]
 Path = Literal["advisor", "critique"]
-PROVIDERS: tuple[Provider, ...] = ("openai", "anthropic")
 
 # LLMError.kind values. Response kinds come back from a completed HTTP exchange;
 # transport kinds are the SDK/HTTP failures; accounting kinds never reached (or

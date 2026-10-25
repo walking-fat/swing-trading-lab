@@ -74,12 +74,6 @@ PROMOTION_COOLDOWN_REASON = "PAPER_PROMOTION_COOLDOWN_ACTIVE"
 CLEAN_UNIVERSE_GATE_MISSING_REASON = "CLEAN_UNIVERSE_GATE_EVIDENCE_MISSING"
 CLEAN_UNIVERSE_GATE_FAILED_REASON = "CLEAN_UNIVERSE_GATE_FAILED"
 
-# Weekly research runs in BOUNDED_RESEARCH_REPLAY mode before 30 Paper closes
-# exist. v1 promoted on that evidence alone; v2 does not (it never reaches the
-# bar above), so the codes are kept only to name the retired envelope.
-REPLAY_ONLY_GAP = "BOUNDED_RESEARCH_REPLAY_NON_PROMOTABLE"
-REPLAY_ONLY_MODE = "BOUNDED_RESEARCH_REPLAY"
-
 
 def replay_qualified(status: str, reason_codes: Sequence[str]) -> bool:
     """Replay passed every gate: QUALIFIED with no reason codes.

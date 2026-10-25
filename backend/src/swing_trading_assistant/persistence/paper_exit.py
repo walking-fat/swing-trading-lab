@@ -72,6 +72,7 @@ from swing_trading_assistant.workflows.paper_exit_application import (
     ExitDispatchOutcome,
     ExitOrderIdentity,
     JournaledExitDispatch,
+    _same_observation_emergency_fallback,
 )
 
 EXIT_PLAN_SQL = """
@@ -2582,23 +2583,6 @@ def refused_replace_release(
         and current.pending_command_id is None
         and current.pending_runner_stop is None
         and current.previous_confirmed_stop == previous.previous_confirmed_stop
-    )
-
-
-def _same_observation_emergency_fallback(
-    previous: PaperExit,
-    transition: PaperExitTransition,
-) -> bool:
-    return (
-        previous.phase
-        in {
-            PaperExitPhase.FIRST_REDUCTION_PENDING,
-            PaperExitPhase.RUNNER_STOP_PENDING,
-        }
-        and transition.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
-        and len(transition.commands) == 1
-        and transition.commands[0].kind is PaperExitCommandKind.EMERGENCY_EXIT
-        and transition.exit.pending_command_id == transition.commands[0].command_id
     )
 
 
