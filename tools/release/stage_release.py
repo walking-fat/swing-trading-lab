@@ -4,7 +4,7 @@
 Usage: stage_release.py [.release/manifest.json] [--out .release/stage.json] [--dry-run]
                         [--full-build]
 
-Replaces the hand-written T7a/T7b staging. For the manifest revision it:
+For the manifest revision it:
 1. builds `git archive` of the revision locally, uploads it to
    /opt/swing-release-staging/<rev>/ and extracts it to tree/ (tarball sha256 checked);
 2. builds the candidate image with `--network none`: the revision's source over the

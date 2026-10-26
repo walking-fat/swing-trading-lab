@@ -21,6 +21,8 @@ __pycache__/
 *.egg-info/
 
 coverage/
+htmlcov/
+.hypothesis/
 
 # Runtime data and logs
 data/
@@ -30,19 +32,25 @@ backups/
 *.parquet
 *.log
 .coverage
+.coverage.*
 
 # Local tooling and operating system
 .claude/settings.local.json
+.claude/worktrees/
 .DS_Store
+._*
 .idea/
 .vscode/
 
 # Local database state
 postgres-data/
 
+# Merge/patch leftovers
+*.orig
+*.rej
 
 # Release tooling scratch (tools/release)
 .release/
 
 # Running-image freeze used as lock constraints (make lock LOCK_CONSTRAINTS=...)
-backend/.running-freeze.txt
+.running-freeze.txt

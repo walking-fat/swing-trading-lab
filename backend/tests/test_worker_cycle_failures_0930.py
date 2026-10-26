@@ -1,23 +1,13 @@
 """W-09a (PS-089): the 42 failed worker cycles of 2026-09-30.
 
-Review: docs/reviews/2026-10-worker-cycle-failures-0930.md.
-
-Production 2026-09-30, US session. At 13:45:37Z the worker claimed SNOW
-(``core_technology``), the ninth ACTIVE plan and the fifth in that bucket. From
-13:50Z the pending FTNT plan ``ed65f2fc`` (``core_technology``, published 09-28)
-was ELIGIBLE on 41 cycles (plus one for the second FTNT plan ``4c250402``). The
-candidate gate of that build only checked the plan's own frozen sizing snapshot,
-so FTNT passed preflight; the atomic claim then rejected it with
-PORTFOLIO_BUCKET_CONCENTRATION_LIMIT by raising an untyped PersistenceConflict,
-which the cycle loop turned into FAILED_CLOSED / WORKER_CYCLE_FAILED. The failures
-stopped at 15:04:58Z when FTNT exceeded its maximum entry and both plans were
-canceled. Numbers below are the production values (trade_plans, signals and the
-pre-entry checkpoints at 13:45:26Z and 13:46:48Z).
-
-The mechanism was removed by claimgate (2c142a0, deployed 2026-10-02 00:16Z as
-``govfix``): one rule set for the candidate gate and the claim, and a claim-time
-policy rejection is a typed PortfolioPolicyClaimBlocked that ends the cycle
-BLOCKED [EXPOSURE_INELIGIBLE]. These tests pin that behaviour to the 09-30 facts.
+Review (timeline and mechanism): docs/reviews/2026-10-worker-cycle-failures-0930.md.
+The pending FTNT plan passed the candidate gate but the atomic claim rejected it
+with PORTFOLIO_BUCKET_CONCENTRATION_LIMIT as an untyped PersistenceConflict, so
+the cycle failed closed. Since claimgate the gate and the claim share one rule set
+and a claim-time rejection is a typed PortfolioPolicyClaimBlocked that ends the
+cycle BLOCKED [EXPOSURE_INELIGIBLE]. These tests pin that behaviour to the
+production values of 09-30 (trade_plans, signals and the 13:45:26Z/13:46:48Z
+pre-entry checkpoints).
 """
 
 from __future__ import annotations

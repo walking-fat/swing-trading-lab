@@ -28,8 +28,6 @@ CHAMPION_CANDIDATE_EXCLUSION_POLICY = "benchmark-sensor-exclusion-v1"
 # First signal session evaluated under the exclusion. Earlier sessions keep their
 # original admission so a partial Champion recompute and every Shadow planning
 # replay (verify_planning_run) reproduce the decisions recorded under older code.
-# Deploy constraint: the planner must run this code before it starts this session;
-# if the deploy slips, move the date forward before deploying.
 CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION = date(2026, 10, 5)
 
 
@@ -46,10 +44,8 @@ def champion_candidate_excluded(symbol: str, *, signal_session: date) -> bool:
 # signal session on, Champion evaluations record each member's frozen sector and
 # portfolio selection, the publication gate and the claim enforce the
 # five-per-sector cap. Earlier sessions keep their original admission (and
-# decision hashes) and only record the dry-run admission delta. Deploy
-# constraint: the planner must run this code before it starts this session. The
-# release deploys the night of 2026-10-05, so sessions 10-06, 10-07, 10-08,
-# 10-09 and 10-12 record legacy-vs-sector deltas before the cap applies.
+# decision hashes) and only record the dry-run admission delta (sessions
+# 2026-10-06 .. 2026-10-12).
 SECTOR_POLICY_EFFECTIVE_SESSION = date(2026, 10, 13)
 
 

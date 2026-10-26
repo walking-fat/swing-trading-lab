@@ -757,13 +757,9 @@ API_UNREADY_SUSTAIN = timedelta(minutes=10)
 RUNTIME_FAILURE_SUSTAIN = timedelta(minutes=10)
 EXIT_DATA_UNAVAILABLE_SUSTAIN = timedelta(minutes=15)
 EXIT_DISCREPANCY_SUSTAIN = timedelta(minutes=15)
-# W-09a (2026-09-30): 42 WORKER_CYCLE_FAILED cycles in 72 min never paged because a
-# failed-closed cycle is only the degraded ``worker_execution`` warning. In session
-# the worker completes a cycle every ~44 s (30 s poll + ~14 s cycle), so a 10-minute
-# window holds about 13 cycles. The 09-30 failures were interleaved with healthy
-# cycles (candidate rotation): every 10-minute window from 13:51Z to 15:03Z held
-# 4-7 of them, in runs of at most 3 or 4. Either bound below would have paged by
-# ~14:00Z; three isolated failures in 10 minutes (one transient every ~3 min) do not.
+# W-09a (PS-089): repeated failed-closed cycles page. A 10-minute window holds ~13
+# in-session cycles (~44 s each). Either bound pages the 09-30 pattern (4-7 per
+# window, runs of 3-4) within ~10 min; three isolated transients in 10 min do not.
 WORKER_CYCLE_FAILED_WINDOW = timedelta(minutes=10)
 WORKER_CYCLE_FAILED_PAGE_COUNT = 4
 WORKER_CYCLE_FAILED_CONSECUTIVE = 3

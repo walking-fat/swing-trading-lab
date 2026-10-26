@@ -13,7 +13,7 @@ Metrics per window (month-to-date and since Paper start):
   symbol whose stored dividend fetch windows do not cover the window is
   total-return UNKNOWN for it (flagged; never silently price-only). The
   price-only figures stay available under ``<key>_price_only`` (SPY, QQQ,
-  60/40, T-bill, ExpMatch), computed exactly as before W-01a;
+  60/40, T-bill, ExpMatch);
 * observed Paper equity ("Paper") is unchanged. "Paper + cash yield" (W-01b) is
   a separate hypothetical line: observed Paper plus an interest account that
   earns the T-bill (BIL total return) daily return on Paper's prior-close idle
@@ -45,15 +45,14 @@ windows, on ``ScorecardFacts.data_gaps``. A terminal gap (no observed value on
 the window's last session, so the last mark would be a carried, stale value)
 makes that series' metrics UNKNOWN (``None``) for the window, and with it every
 series derived from it (60/40 from SPY and bonds, ExpMatch from SPY and Paper).
-A missing base close is UNKNOWN as before. Paper's invested value is a series of
+A missing base close is UNKNOWN. Paper's invested value is a series of
 its own ("invested"): a session with equity observed but no invested value is a
 recorded gap whose weight is carried from the prior session, and a terminal one
 makes ExpMatch UNKNOWN. Later eligibility code refuses incomplete sources through
 this metadata.
 
 Three outputs (W-01d), each its own dataclass on ``ScorecardFacts``. None of
-them is a verdict word; the former ON_TRACK / BEHIND / STOP_OR_PIVOT verdict is
-gone (nothing outside this module read it) and the stop rule lives on as flags.
+them is a verdict word; the stop rule is expressed as flags.
 
 * ``performance``: total return, max drawdown and Sharpe for Paper, QQQ, SPY,
   60/40, T-bill (BIL) and ExpMatch, since start and for the reported month, plus
@@ -75,8 +74,9 @@ gone (nothing outside this module read it) and the stop rule lives on as flags.
   ``UNREGISTERED`` = no Shadow generation program is registered (today's only
   value; there is no such program and no date for one).
   ``capital_eligibility`` takes a value from ``CAPITAL_ELIGIBILITY_VOCABULARY``:
-  ``UNKNOWN`` = the N-06 capital-eligibility engine (W-10) does not exist yet, so
-  nothing can be said either way (today's only value; never "none" or a pass).
+  ``UNKNOWN`` = no N-06 capital-eligibility result is wired in (W-10 inputs
+  await T10), so nothing can be said either way (today's only value; never
+  "none" or a pass).
 
 The email is plain English for a non-expert, at most 14 lines, in this order:
 the reported month vs QQQ in points; since start vs QQQ in points; the same-risk
