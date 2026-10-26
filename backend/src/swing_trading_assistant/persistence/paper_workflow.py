@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import cast
@@ -41,6 +41,7 @@ from swing_trading_assistant.execution import (
 from swing_trading_assistant.persistence.paper_execution import (
     PS102_REJECTED_STOP_REASON,
     PS102_REJECTED_STOP_RECONCILED_REASON,
+    IntentTransitionRefused,
     PersistenceConflict,
     _hydrate_execution_command,
     canonical_hash,
@@ -221,7 +222,7 @@ class PostgresPaperExecutionJournal:
             entry_intent_id = _entry_intent_id(session, plan_id)
             _append_execution_event(session, entry_intent_id, transition.execution, recorded_at)
             _append_domain_intent_state(
-                session, entry_intent_id, transition.execution.state, recorded_at
+                session, entry_intent_id, transition.execution, recorded_at
             )
             _release_unfilled_terminal_plan(session, plan_id, transition.execution, recorded_at)
             if broker_order is not None:
@@ -930,6 +931,8 @@ def _ensure_followup_dispatch(
     command: ExecutionCommand,
     prepared_at: datetime,
 ) -> JournaledDispatch:
+    if command.kind is CommandKind.CANCEL_ENTRY_REMAINDER:
+        command = _journaled_cancel_command(session, plan_id=plan_id, command=command)
     intent_id = _ensure_intent(session, plan_id=plan_id, command=command, created_at=prepared_at)
     _ensure_submission_states(session, intent_id, prepared_at)
     return _ensure_dispatch(
@@ -939,6 +942,45 @@ def _ensure_followup_dispatch(
         command=command,
         prepared_at=prepared_at,
     )
+
+
+def _journaled_cancel_command(
+    session: Session, *, plan_id: uuid.UUID, command: ExecutionCommand,
+) -> ExecutionCommand:
+    """PS-106: a later read with a smaller remainder is the same cancel.
+
+    ``cancel:{entry}:protection-pending`` carries ``requested - filled``, which
+    shrinks when another fill lands while the cancel works (TMO: 2, then 1).
+    The DELETE targets the whole BUY either way, so the journaled command is
+    reused (same intent, same dispatch, never a second DELETE) when only the
+    quantity is lower. Any other difference is left to the ordinary conflict.
+    """
+    row = (
+        session.execute(
+            text(
+                "SELECT trade_plan_id, command_kind, command_hash, command_snapshot "
+                "FROM paper_dispatches WHERE idempotency_key = :key"
+            ),
+            {"key": command.idempotency_key},
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None or row["trade_plan_id"] != plan_id:
+        return command
+    snapshot = row["command_snapshot"]
+    stored_quantity = snapshot.get("quantity") if isinstance(snapshot, Mapping) else None
+    if (
+        row["command_kind"] != CommandKind.CANCEL_ENTRY_REMAINDER.value
+        or isinstance(stored_quantity, bool)
+        or not isinstance(stored_quantity, int)
+        or stored_quantity <= command.quantity
+    ):
+        return command
+    journaled = replace(command, quantity=stored_quantity)
+    if canonical_hash(_command_snapshot(journaled)) != row["command_hash"]:
+        return command
+    return journaled
 
 
 def _ensure_dispatch(
@@ -1144,12 +1186,19 @@ def _append_execution_event(
     )
 
 
+# PS-106: terminal intent states a broker fact can set before the entry
+# journal's own QUARANTINED arrives (exit journal sees the BUY canceled first).
+PS106_TERMINAL_BROKER_FACT_STATES = frozenset({"CANCELED", "EXPIRED"})
+PS106_REASON = "PS106_QUARANTINE_AFTER_TERMINAL_BROKER_FACT"
+
+
 def _append_domain_intent_state(
     session: Session,
     intent_id: uuid.UUID,
-    state: PaperExecutionState,
+    execution: PaperExecution,
     occurred_at: datetime,
 ) -> None:
+    state = execution.state
     target = {
         PaperExecutionState.PUBLISHED: "PROPOSED",
         PaperExecutionState.SUBMISSION_PENDING: "SUBMITTING",
@@ -1166,6 +1215,11 @@ def _append_domain_intent_state(
     }[state]
     current, _ = _latest_intent_state(session, intent_id)
     if current == target:
+        return
+    if target == "QUARANTINED" and current in PS106_TERMINAL_BROKER_FACT_STATES:
+        _escalate_terminal_entry_to_quarantine(
+            session, intent_id, execution, current, occurred_at
+        )
         return
     intermediate: tuple[str, ...] = ()
     if current in {"SUBMITTING", "UNKNOWN"} and target in {
@@ -1189,6 +1243,49 @@ def _append_domain_intent_state(
             key=f"intent-domain-state:{intent_id}:{next_state}:{state.value}",
             occurred_at=occurred_at,
         )
+
+
+def _escalate_terminal_entry_to_quarantine(
+    session: Session,
+    intent_id: uuid.UUID,
+    execution: PaperExecution,
+    current: str,
+    occurred_at: datetime,
+) -> None:
+    """PS-106: QUARANTINED after a terminal broker fact, append-only and scoped.
+
+    The exit journal may record the BUY ``canceled``/``expired`` (intent
+    CANCELED/EXPIRED) before the entry journal records its own QUARANTINED
+    (e.g. FILL_INCREASED_WHILE_RISK_FROZEN for a late fill). Quarantine is
+    stricter and is what PS-101/PS-103 key off, so one escalation event is
+    appended. Only for an ENTRY intent with filled shares; INTENT_TRANSITIONS
+    is unchanged, so no other path gains the edge, and anything else is refused
+    with the typed error (the worker isolates it to its plan).
+    """
+    purpose = session.execute(
+        text("SELECT purpose FROM order_intents WHERE id = :id"), {"id": intent_id}
+    ).scalar_one()
+    if purpose != "ENTRY" or execution.filled_quantity <= 0:
+        raise IntentTransitionRefused(
+            f"Invalid order-intent transition: {current} -> QUARANTINED"
+        )
+    _insert_intent_event(
+        session,
+        intent_id=intent_id,
+        version=_latest_intent_state(session, intent_id)[1] + 1,
+        state="QUARANTINED",
+        reason=PS106_REASON,
+        data={
+            "safety_rule": "PS-106",
+            "prior_state": current,
+            "domain_state": execution.state.value,
+            "filled_quantity": execution.filled_quantity,
+            "protected_quantity": execution.protected_quantity,
+            "discrepancy_codes": list(execution.discrepancy_codes),
+        },
+        key=f"intent-ps106-quarantine:{intent_id}:{current}",
+        occurred_at=occurred_at,
+    )
 
 
 def _append_broker_order(

@@ -774,8 +774,11 @@ def apply_broker_observation(
                 protective_stop_price=plan.initial_stop,
             )
         )
-    cancel_needed = filled < execution.requested_quantity and (
-        forced_cancel_requested or filled > 0
+    # PS-106: a BUY that is terminal at the broker has nothing left to cancel.
+    cancel_needed = (
+        observation.status not in _TERMINAL_BROKER_STATUSES
+        and filled < execution.requested_quantity
+        and (forced_cancel_requested or filled > 0)
     )
     if cancel_needed:
         commands.append(

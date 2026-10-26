@@ -192,6 +192,15 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
             database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
         )
         ps101_rollback.rollback()
+    from test_ps106_terminal_then_quarantine import (
+        assert_postgres_ps106_terminal_then_quarantine,
+    )
+
+    with connection.begin_nested() as ps106_rollback:
+        assert_postgres_ps106_terminal_then_quarantine(
+            database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        ps106_rollback.rollback()
     from test_ps102_rejected_entry_stop_resolution import (
         assert_postgres_ps102_rejected_entry_stop,
     )

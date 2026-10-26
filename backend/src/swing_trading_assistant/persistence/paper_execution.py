@@ -619,6 +619,16 @@ class PersistenceConflict(RuntimeError):
     """Raised when an idempotency key is reused for different immutable content."""
 
 
+class IntentTransitionRefused(PersistenceConflict, ValueError):
+    """PS-106: the journal refused an order-intent state change (typed, fail closed).
+
+    Still a ``ValueError`` for existing callers; as a ``PersistenceConflict``
+    the transaction rolls back and the worker isolates it to its plan.
+    """
+
+    code = "ENTRY_RECOVERY_JOURNAL_REFUSED"
+
+
 class PortfolioPolicyClaimBlocked(PersistenceConflict):
     """The exact ENTRY claim is a portfolio-policy gate block, not a conflict.
 
@@ -2250,9 +2260,11 @@ class PostgresPaperExecutionRepository:
 
 def validate_intent_transition(previous: str, requested: str) -> None:
     if previous not in INTENT_TRANSITIONS or requested not in INTENT_TRANSITIONS:
-        raise ValueError("Unknown order-intent state.")
+        raise IntentTransitionRefused("Unknown order-intent state.")
     if requested not in INTENT_TRANSITIONS[previous]:
-        raise ValueError(f"Invalid order-intent transition: {previous} -> {requested}")
+        raise IntentTransitionRefused(
+            f"Invalid order-intent transition: {previous} -> {requested}"
+        )
 
 
 def record_terminal_broker_fact_while_quarantined(

@@ -87,6 +87,9 @@ MAX_EXIT_FACT_AGE = timedelta(seconds=5)
 # Entry preflight could not verify broker truth in a cycle whose exit chain had
 # just made broker calls: a benign, fail-closed skip (BLOCKED), retried next cycle.
 ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS = "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"
+# PS-106: one plan's entry recovery raised (its transaction rolled back); the
+# cycle still completes for the other plans and reports BLOCKED with this code.
+ENTRY_RECOVERY_JOURNAL_REFUSED = "ENTRY_RECOVERY_JOURNAL_REFUSED"
 
 
 class WorkerMode(StrEnum):
@@ -1070,6 +1073,7 @@ def _run_paper_cycle(
             exit_result,
         )
     recovery_results: list[PaperExecutionWorkflowResult] = []
+    refused_recovery_states: list[str] = []
     recovery_preflight_codes: list[str] = []
     for work in work_items:
         recovery_preflight = preflight
@@ -1118,9 +1122,10 @@ def _run_paper_cycle(
             # protection dispatch per plan per cycle; the next cycle reconciles
             # anything that changed since.
             recovery_results.append(early)
-        elif work.recovery_dispatches:
-            recovery_results.append(
-                runtime.execution_workflow.recover_entry_dispatches(
+            continue
+        try:
+            if work.recovery_dispatches:
+                result = runtime.execution_workflow.recover_entry_dispatches(
                     plan=work.plan,
                     execution=work.execution,
                     dispatches=work.recovery_dispatches,
@@ -1132,21 +1137,31 @@ def _run_paper_cycle(
                     approval=approval,
                     now=now,
                 )
-            )
-        else:
-            recovery_results.append(
-                runtime.execution_workflow.reconcile(
+            else:
+                result = runtime.execution_workflow.reconcile(
                     plan=work.plan,
                     execution=work.execution,
                     gates=gates,
                     approval=approval,
                     now=now,
                 )
-            )
+        except Exception as error:
+            # PS-106: one plan's refused journal write (its transaction rolled
+            # back) must not fail the cycle for every plan. That plan stays
+            # fail closed: BLOCKED, attention required, no new entries.
+            diagnostics.worker_cycle_exception(error)
+            refused_recovery_states.append(work.execution.state.value)
+            continue
+        recovery_results.append(result)
 
-    review_states = tuple(result.execution.state.value for result in recovery_results)
+    review_states = (
+        *(result.execution.state.value for result in recovery_results),
+        *refused_recovery_states,
+    )
     if work_items:
-        recovery_safe = all(_recovery_is_stable(result) for result in recovery_results)
+        recovery_safe = not refused_recovery_states and all(
+            _recovery_is_stable(result) for result in recovery_results
+        )
         combined_safe = recovery_safe and exit_result.stable
         protected_and_observational = combined_safe and all(
             _execution_is_fully_protected(result.execution)
@@ -1172,6 +1187,11 @@ def _run_paper_cycle(
                                         ()
                                         if recovery_safe
                                         else ("EXISTING_INTENT_REQUIRES_ATTENTION",)
+                                    ),
+                                    *(
+                                        (ENTRY_RECOVERY_JOURNAL_REFUSED,)
+                                        if refused_recovery_states
+                                        else ()
                                     ),
                                     *exit_result.reason_codes,
                                     *recovery_preflight_codes,
@@ -1529,23 +1549,28 @@ def _protect_entries_before_exit_supervision(
                 or not _exit_awaits_entry_protection(exit_work)
             ):
                 continue
-            if work.recovery_dispatches:
-                result = runtime.execution_workflow.recover_entry_dispatches(
-                    plan=work.plan,
-                    execution=work.execution,
-                    dispatches=work.recovery_dispatches,
-                    gates=gates,
-                    approval=approval,
-                    now=now,
-                )
-            else:
-                result = runtime.execution_workflow.reconcile(
-                    plan=work.plan,
-                    execution=work.execution,
-                    gates=gates,
-                    approval=approval,
-                    now=now,
-                )
+            try:
+                if work.recovery_dispatches:
+                    result = runtime.execution_workflow.recover_entry_dispatches(
+                        plan=work.plan,
+                        execution=work.execution,
+                        dispatches=work.recovery_dispatches,
+                        gates=gates,
+                        approval=approval,
+                        now=now,
+                    )
+                else:
+                    result = runtime.execution_workflow.reconcile(
+                        plan=work.plan,
+                        execution=work.execution,
+                        gates=gates,
+                        approval=approval,
+                        now=now,
+                    )
+            except Exception as error:
+                # PS-106: per plan; the ordinary recovery retries (and isolates) it.
+                diagnostics.worker_cycle_exception(error)
+                continue
             results[work.plan.decision_hash] = result
     except Exception as error:
         diagnostics.worker_cycle_exception(error)
