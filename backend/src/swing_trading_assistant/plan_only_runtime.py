@@ -946,6 +946,9 @@ class ChampionPlanOnlyRunner:
                 champion_conflict=champion_conflict, post_step_failed=post_step_failed,
                 shadow_code=shadow_code,
             )
+            # The backfill commits before the session is recorded as processed;
+            # it never raises, so the record below is unchanged by its outcome.
+            self._run_history_backfill(alpaca, massive, now)
             # A failed state write raises into the FAILURE path below; the next
             # cycle then finds the verified output and still does not recompute.
             self._record_processed(
@@ -953,7 +956,6 @@ class ChampionPlanOnlyRunner:
                 coverage_complete=coverage_complete, degraded=degraded,
                 retry_post_publication=post_step_failed or shadow_pending,
             )
-            self._run_history_backfill(alpaca, massive, now)
             self._run_signal_loss_rollup(signal_session, now)
             return PlanOnlyCycleResult(
                 nomination_coverage_complete=coverage_complete,
@@ -1138,8 +1140,8 @@ class ChampionPlanOnlyRunner:
 
     def _run_history_backfill(self, alpaca: ReadOnlyCalendarSource | None,
                               massive: ClosableDailyBarsSource | None, now: datetime) -> None:
-        # Runs only after durable planner SUCCESS; bounded and must never turn
-        # the recorded success into a failure.
+        # Runs only after durable, verified Champion output; bounded and must
+        # never turn that success into a failure.
         if self._history_backfill is not None and alpaca is not None:
             try:
                 self._history_backfill.run(

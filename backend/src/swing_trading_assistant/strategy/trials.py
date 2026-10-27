@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
@@ -49,6 +50,7 @@ from swing_trading_assistant.strategy.champion_v1.identity import (
     SUPPORTED_BASELINE_IDENTITIES,
 )
 
+_LOGGER = logging.getLogger(__name__)
 TRIAL_NAMESPACE = uuid.UUID("8d3f8080-604f-4bc6-b762-83cc9a330748")
 EVALUATOR_VERSION = "trend-pullback-governance-v5"
 TRIAL_GOVERNANCE_SCHEMA_VERSION = "paper-challenger-governance-v4"
@@ -58,6 +60,7 @@ MAXIMUM_VALID_TRIALS_PER_GENERATION = 8
 MAXIMUM_TRIALS_PER_GOVERNOR_CYCLE = MAXIMUM_VALID_TRIALS_PER_GENERATION
 REVIEWED_CORE_UNIVERSE_SIZE = 54
 CHAMPION_EVALUATION_LINEAGE_SESSIONS = 252
+FROZEN_REPLAY_EVIDENCE_CHANGED = "FROZEN_REPLAY_EVIDENCE_CHANGED"
 
 
 @dataclass(frozen=True, slots=True)
@@ -335,7 +338,15 @@ class PostgresTrialRepository:
                 data_cutoff=data_cutoff,
             )
             if frozen is not None and source_set_hash != frozen[1]:
-                raise RuntimeError("Frozen Challenger replay evidence changed.")
+                # The frozen generation stays authoritative; it produces no
+                # further trials until the next data cutoff starts a new one.
+                _LOGGER.warning(
+                    "STRATEGY_TRIAL_WAITING reason=%s data_cutoff=%s; frozen "
+                    "generation kept, no trial this cycle.",
+                    FROZEN_REPLAY_EVIDENCE_CHANGED, data_cutoff.isoformat(),
+                )
+                self.wait_reasons = (FROZEN_REPLAY_EVIDENCE_CHANGED,)
+                return None
             valid_trial_ordinal = _next_valid_trial_ordinal(0 if frozen is None else frozen[3])
             if valid_trial_ordinal is None:
                 return None
@@ -806,11 +817,27 @@ def run_trial_cycle(
         )
     except Exception as error:
         reason_code = f"STRATEGY_TRIAL_{type(error).__name__.upper()}"
+        if source is None:
+            _LOGGER.error(
+                "STRATEGY_TRIAL_FAILED_CLOSED reason=%s; failed before a trial input "
+                "was loaded, so the failure could not be recorded.",
+                reason_code, exc_info=True,
+            )
+        else:
+            _LOGGER.error(
+                "STRATEGY_TRIAL_FAILED_CLOSED reason=%s hypothesis_id=%s; nothing persisted.",
+                reason_code, source.hypothesis_id, exc_info=True,
+            )
         recorder = getattr(repository, "record_evaluation_failure", None)
         if source is not None and not evaluation_finished and callable(recorder):
             try:
                 recorder(source=source, reason_code=reason_code, occurred_at=now)
             except Exception:
+                _LOGGER.error(
+                    "STRATEGY_TRIAL_FAILED_CLOSED reason=%s error_reason=%s; the "
+                    "failure record could not be written.",
+                    "TRIAL_RECOVERY_AUDIT_UNAVAILABLE", reason_code, exc_info=True,
+                )
                 return TrialCycleResult(
                     "FAILED_CLOSED", (reason_code, "TRIAL_RECOVERY_AUDIT_UNAVAILABLE")
                 )

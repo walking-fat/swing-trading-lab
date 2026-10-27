@@ -489,6 +489,125 @@ def test_trial_cycle_is_independently_disabled_and_sanitizes_failures() -> None:
     assert failed.reason_codes == ("STRATEGY_TRIAL_RUNTIMEERROR",)
 
 
+def test_ps_107_backfill_after_freeze_waits_without_persisting_or_failing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import swing_trading_assistant.strategy.trials as trials
+
+    bars = _bars()
+    executed: list[object] = []
+
+    class _Result:
+        def scalar_one(self) -> bool:
+            return True
+
+    class _Session:
+        def __enter__(self) -> _Session:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+        def execute(self, statement: object, *args: object) -> _Result:
+            executed.append(statement)
+            return _Result()
+
+    frozen_cutoffs: list[date] = []
+
+    def frozen(session: object, *, evaluator_version: str, data_cutoff: date):  # type: ignore[no-untyped-def]
+        frozen_cutoffs.append(data_cutoff)
+        return data_cutoff, "d" * 64, "e" * 64, 3
+
+    monkeypatch.setattr(
+        trials, "_load_replay_bars",
+        lambda session: trials._LoadedReplaySource(
+            bars_by_symbol={"SPY": bars, "QQQ": bars},
+            symbol_buckets={"QQQ": "broad_growth_etf"},
+            source_set_hash="c" * 64,
+            strategy_id="champion_trend_pullback",
+            strategy_version="1.1.0",
+        ),
+    )
+    monkeypatch.setattr(trials, "_frozen_generation_context", frozen)
+    recorded: list[dict[str, object]] = []
+
+    class Repository(trials.PostgresTrialRepository):
+        def persist(self, **values: object) -> bool:
+            raise AssertionError("a changed frozen generation must persist nothing")
+
+        def record_evaluation_failure(self, **values: object) -> None:
+            recorded.append(values)
+
+    repository = Repository(lambda: _Session())  # type: ignore[arg-type]
+
+    result = run_trial_cycle(settings=_settings(), repository=repository, now=NOW)
+
+    assert result.status == "IDLE"
+    assert result.reason_codes == ("FROZEN_REPLAY_EVIDENCE_CHANGED",)
+    assert not result.trial_created
+    assert frozen_cutoffs == [bars[-1].session]
+    assert len(executed) == 1  # only the candidate probe; nothing re-evaluated
+    assert recorded == []
+    # The next cycle with unchanged evidence still waits; nothing is re-frozen.
+    again = run_trial_batch(settings=_settings(), repository=repository, now=NOW)
+    assert again.status == "IDLE"
+    assert again.reason_codes == ("FROZEN_REPLAY_EVIDENCE_CHANGED",)
+
+
+@pytest.fixture
+def trials_log(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> pytest.LogCaptureFixture:
+    # Migration tests run alembic's fileConfig, which disables existing loggers.
+    import swing_trading_assistant.strategy.trials as trials
+
+    monkeypatch.setattr(trials._LOGGER, "disabled", False)
+    caplog.set_level("ERROR", logger="swing_trading_assistant.strategy.trials")
+    return caplog
+
+
+def test_ps_107_trial_failure_logs_traceback_and_unrecordable_input_failure(
+    trials_log: pytest.LogCaptureFixture,
+) -> None:
+    result = run_trial_cycle(
+        settings=_settings(),
+        repository=_Repository(_source(), failure=RuntimeError("secret-value")),
+        now=NOW,
+    )
+    assert result.reason_codes == ("STRATEGY_TRIAL_RUNTIMEERROR",)
+    [record] = trials_log.records
+    assert "STRATEGY_TRIAL_FAILED_CLOSED" in record.getMessage()
+    assert "STRATEGY_TRIAL_RUNTIMEERROR" in record.getMessage()
+    assert "could not be recorded" in record.getMessage()
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], RuntimeError)
+
+
+def test_ps_107_unwritable_failure_record_logs_both_tracebacks(
+    monkeypatch: pytest.MonkeyPatch, trials_log: pytest.LogCaptureFixture,
+) -> None:
+    import swing_trading_assistant.strategy.trials as trials
+
+    class Repository(_Repository):
+        def record_evaluation_failure(self, **kwargs: object) -> None:
+            raise OSError("audit offline")
+
+    def fail(**kwargs: object) -> None:
+        raise ValueError("unrecoverable data")
+
+    monkeypatch.setattr(trials, "evaluate_challenger", fail)
+    result = run_trial_cycle(settings=_settings(), repository=Repository(_source()), now=NOW)
+
+    assert result.reason_codes == (
+        "STRATEGY_TRIAL_VALUEERROR", "TRIAL_RECOVERY_AUDIT_UNAVAILABLE",
+    )
+    first, second = trials_log.records
+    assert "STRATEGY_TRIAL_VALUEERROR" in first.getMessage()
+    assert first.exc_info is not None and isinstance(first.exc_info[1], ValueError)
+    assert "TRIAL_RECOVERY_AUDIT_UNAVAILABLE" in second.getMessage()
+    assert second.exc_info is not None and isinstance(second.exc_info[1], OSError)
+
+
 def test_trial_batch_drains_multiple_pending_hypotheses_without_polling_delay() -> None:
     repository = _QueueRepository([_source(), _source(), _source()])
 

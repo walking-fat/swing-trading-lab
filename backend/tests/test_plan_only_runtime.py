@@ -521,6 +521,52 @@ def test_w17_signal_loss_rollup_runs_after_planner_success_and_never_fails_it(
     assert workflow.run_count == 1
 
 
+@pytest.mark.parametrize("backfill_fails", [False, True])
+def test_ps_107_history_backfill_commits_before_the_cut_is_recorded_processed(
+    monkeypatch: pytest.MonkeyPatch, backfill_fails: bool,
+) -> None:
+    repository = FakeRepository()
+    factory, _, _, _, workflow = _factory(repository=repository)
+    seen: list[tuple[str | None, date | None]] = []
+
+    class Backfill:
+        def run(self, **values: object) -> None:
+            assert values["now"] == NOW
+            state = repository.runtime_state
+            seen.append((
+                None if state is None else state.outcome,
+                None if state is None else state.signal_session,
+            ))
+            if backfill_fails:
+                raise RuntimeError("provider unavailable")
+
+    create = factory.create_plan_only
+
+    def with_backfill(settings: Settings) -> Any:
+        runner = create(settings)
+        runner._history_backfill = Backfill()  # type: ignore[attr-defined]
+        return runner
+
+    monkeypatch.setattr(factory, "create_plan_only", with_backfill)
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert report.plan_only_published == 1
+    # The governor must not see this cut as processed before the backfill ran.
+    assert len(seen) == 1
+    assert seen[0][0] != "SUCCESS"
+    # A failed backfill never drops the cut: the session is still recorded.
+    assert repository.runtime_state is not None
+    assert repository.runtime_state.outcome == "SUCCESS"
+    assert repository.runtime_state.signal_session == workflow.values[
+        "history_sessions"][-1].session_date  # type: ignore[index]
+    again = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(seconds=30),
+    )
+    assert again.status == WorkerCycleStatus.IDLE
+    assert workflow.run_count == 1
+
+
 def test_enabled_discovery_is_read_only_bounded_and_reported_separately() -> None:
     factory, massive, alpaca, arms, workflow = _factory()
     settings = replace(_settings(), universe_discovery_enabled=True)
