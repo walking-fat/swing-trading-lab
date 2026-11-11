@@ -14,7 +14,10 @@ from sqlalchemy.orm import Session
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.paper_universe_coverage import research_release_complete
 from swing_trading_assistant.planning import PortfolioSnapshot
-from swing_trading_assistant.portfolio_policy import PortfolioSelectionSeed
+from swing_trading_assistant.portfolio_policy import (
+    RESEARCH_SIZING_POLICY,
+    PortfolioSelectionSeed,
+)
 from swing_trading_assistant.providers.massive import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.backtest import RESEARCH_STARTING_CAPITAL
 from swing_trading_assistant.strategy.champion_v1.models import TrendPullbackParameters
@@ -131,7 +134,10 @@ def verify_planning_run(
         planning_policy_hash=program.planning_policy_hash,
         commitments=ledger,
     )
-    ChampionDailyWorkflow(source, collector, release=release).run(
+    # Shadow sizing is pinned to the research policy (W-24 never applies here).
+    ChampionDailyWorkflow(
+        source, collector, release=release, sizing_policy=RESEARCH_SIZING_POLICY
+    ).run(
         symbols=symbols,
         universe_version=universe_version,
         universe_buckets=buckets,

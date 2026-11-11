@@ -135,6 +135,7 @@ SELECT CAST(p.id AS text) AS plan_id, i.symbol, v.strategy_id,
        p.decision_snapshot->'exit_lifecycle'->>'fixed_atr14' AS atr14,
        p.published_at, p.valid_from, p.expires_at, p.state,
        p.entry_trigger, p.maximum_entry, p.initial_stop, p.quantity,
+       p.decision_snapshot->>'portfolio_policy_version' AS portfolio_policy_version,
        EXISTS (SELECT 1 FROM order_intents oi
                WHERE oi.trade_plan_id = p.id AND oi.purpose = 'ENTRY'
                  AND oi.created_at <= CAST(:as_of AS timestamptz)) AS has_entry_intent,
@@ -286,6 +287,9 @@ class PlanEvidence:
     last_eligible_at: datetime | None = None
     # Stale-quote checks inside buckets that also held an ELIGIBLE check.
     stale_quote_skips_while_eligible: int | None = None
+    # W-24: the sizing/capacity policy recorded on the plan (quantity scale only;
+    # R and bp discrepancies are size-invariant). None: not read.
+    portfolio_policy_version: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -668,6 +672,10 @@ def _plan_row(
         first_eligible_exact=first_exact,
         last_eligible_at=last_eligible,
         stale_quote_skips_while_eligible=None if counts is None else stale_eligible,
+        portfolio_policy_version=(
+            None if plan.get("portfolio_policy_version") is None
+            else str(plan["portfolio_policy_version"])
+        ),
     )
 
 

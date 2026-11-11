@@ -36,6 +36,7 @@ from swing_trading_assistant.paper_universe_coverage import research_release_com
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.planning import PaperTradePlan, PortfolioSnapshot
 from swing_trading_assistant.portfolio_policy import (
+    RESEARCH_SIZING_POLICY,
     PortfolioPolicyEvidence,
     PortfolioSelectionSeed,
 )
@@ -983,7 +984,11 @@ class ShadowClosePlanner:
                 planning_policy_hash=program.planning_policy_hash,
                 commitments=commitments,
             )
-            summary = ChampionDailyWorkflow(inputs.source, collector, release=release).run(
+            # Shadow sizing is pinned to the research policy (W-24 never applies).
+            summary = ChampionDailyWorkflow(
+                inputs.source, collector, release=release,
+                sizing_policy=RESEARCH_SIZING_POLICY,
+            ).run(
                 symbols=inputs.symbols,
                 universe_version=inputs.universe_version,
                 universe_buckets=inputs.universe_buckets,

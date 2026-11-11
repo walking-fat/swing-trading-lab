@@ -94,11 +94,10 @@ from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
     ACCEPTED_PLAN_POLICY_VERSIONS,
     CHAMPION_PORTFOLIO_POLICY_VERSION,
-    MAX_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
-    MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
     MAX_POSITIONS_PER_SECTOR,
     PortfolioPolicyEvidence,
+    claim_limits_policy,
     sizing_policy,
     validate_frozen_sector,
 )
@@ -2978,13 +2977,15 @@ def _lifecycle_allows_candidate(
     values = (active_risk, active_notional, candidate_risk, candidate_notional, equity)
     if any(not value.is_finite() or value < 0 for value in values) or equity <= 0:
         return unavailable
+    # W-24 coexistence rule: the candidate's own recorded version picks the limits.
+    limits = claim_limits_policy(plan_snapshot.get("portfolio_policy_version"))
     allowed = all(
         (
-            0 <= active_count - int(reserved_entry) < MAX_ACTIVE_OR_PENDING_POSITIONS,
+            0 <= active_count - int(reserved_entry) < limits.active_or_pending_positions,
             same_symbol == int(reserved_entry),
             candidate_intents == int(reserved_entry),
             active_risk + (0 if reserved_entry else candidate_risk)
-            <= equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
+            <= equity * limits.portfolio_planned_risk_fraction,
             active_notional + (0 if reserved_entry else candidate_notional)
             <= equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
             not reserved_entry or (
