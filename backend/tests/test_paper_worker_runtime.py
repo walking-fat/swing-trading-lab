@@ -2011,6 +2011,48 @@ def test_same_symbol_held_pending_plan_is_not_a_context_failure(held: bool) -> N
         assert "NO_PENDING_PLAN" not in result.reason_codes
 
 
+def test_w19_held_symbol_block_records_the_specific_reason_code() -> None:
+    class Recorder:
+        def __init__(self) -> None:
+            self.items: list[PlanActivationObservation] = []
+
+        def begin_cycle(self, *, started_at: datetime) -> None:
+            del started_at
+
+        def observe(self, observation: PlanActivationObservation) -> None:
+            self.items.append(observation)
+
+    class Held:
+        def inputs_for_candidate(
+            self, *, plan: PaperTradePlan, now: datetime
+        ) -> PaperBootstrapInputs:
+            return _inputs(
+                plan, exposure_eligible=False, same_symbol_active_plan=True,
+                market_session_open_at=NOW - timedelta(minutes=30),
+                market_session_close_at=NOW + timedelta(hours=6),
+            )
+
+    plan = _plan()
+    repository = FakeRepository()
+    repository.pending = (_pending(plan),)
+    recorder = Recorder()
+    result = PostgresPendingPlanInputSource(
+        repository=repository,
+        context=Held(),
+        evidence=recorder,  # type: ignore[arg-type]
+        clock=lambda: NOW,
+        idle=FixedInputs(replace(_inputs(plan), candidate_plan=None)),
+    ).inputs_for_cycle(now=NOW)
+
+    # Unchanged behaviour: pending, gate-blocked, never a candidate or a claim.
+    assert result is not None and result.candidate_plan is None
+    assert repository.claim_values is None
+    # The generic code stays first; the specific one names the held symbol.
+    assert [(item.outcome, item.reason_codes) for item in recorder.items] == [
+        ("BLOCKED", ("PLAN_CONTEXT_GATES_BLOCKED", "SAME_SYMBOL_ACTIVE_PLAN")),
+    ]
+
+
 def test_held_plan_does_not_mask_another_plans_missing_context() -> None:
     held_plan = _plan()
     other = replace(held_plan, symbol="NEXT", decision_hash="b" * 64)
