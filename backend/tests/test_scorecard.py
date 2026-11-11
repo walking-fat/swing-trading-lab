@@ -456,7 +456,7 @@ def test_collect_records_gaps_and_reads_two_checkpoints_for_the_rolling_flag() -
     lines = body.splitlines()
     # The interior QQQ gap leaves no QQQ level that session: the core+sleeve line is
     # not available (never a partial number); the reason stays in the data.
-    assert lines[4] == "As a QQQ core plus this sleeve: not available yet"
+    assert lines[4] == CORE_LINE_NA
     assert facts.core_satellite is not None
     assert facts.core_satellite.reasons == ("2026-10-15 QQQ_LEVEL",)
     assert lines[5].startswith("Stop rule: Paper has trailed QQQ by more than 3 points")
@@ -545,18 +545,18 @@ def test_collect_without_sessions_is_unknown_everywhere() -> None:
 # reconstruction is the QQQ core alone, so it matches QQQ).
 CASH_LINE_OCTOBER = ("If idle cash had earned T-bills: Paper +1.0% this month, +2.0% since "
                      "start (hypothetical).")
-CORE_LINE_OCTOBER = ("As a QQQ core plus this sleeve: +1.0% this month vs QQQ +1.0%, +2.0% "
-                     "since start vs QQQ +2.0% (hypothetical; sleeve funded by selling QQQ, "
-                     "0.10% costs).")
+CORE_LINE_OCTOBER = ("If the money not in trades had been held in QQQ: +1.0% this month "
+                     "(QQQ alone +1.0%), +2.0% since start (QQQ alone +2.0%) (hypothetical, "
+                     "after 0.10% trading costs).")
 CASH_LINE_NA = "If idle cash had earned T-bills: not available yet"
-CORE_LINE_NA = "As a QQQ core plus this sleeve: not available yet"
+CORE_LINE_NA = "If the money not in trades had been held in QQQ: not available yet"
 
 SEPTEMBER_PREVIEW = """\
 Sep 2026: Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
 Since Sep 10 (3 weeks, simulated money): Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
 Same risk as Paper, in SPY: -0.1%
 If idle cash had earned T-bills: not available yet
-As a QQQ core plus this sleeve: not available yet
+If the money not in trades had been held in QQQ: not available yet
 Lab status: no Shadow generation registered yet; next formal review 2026-12-10"""
 
 
@@ -770,8 +770,8 @@ def test_owner_mail_is_unchanged_by_costs() -> None:
             plain, month="2026-10")
         subject, body = render_scorecard_email(facts, month="2026-10")
         assert body.splitlines() == OCTOBER_LINES
-        # Running costs are never mailed; the only "costs" word is the W-23 line's
-        # modelled 0.10 % trading cost.
+        # Running costs are never mailed; the only "costs" word is the W-23 line B's
+        # "after 0.10% trading costs" (stripped by its HYPOTHETICAL_PREFIXES entry).
         assert "cost" not in _without_hypothetical(body).lower()
         assert "$" not in body and "USD" not in body and "running" not in body.lower()
 

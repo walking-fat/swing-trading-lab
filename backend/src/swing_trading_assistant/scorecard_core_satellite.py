@@ -1,4 +1,4 @@
-"""Hypothetical "QQQ core plus this sleeve" line for the monthly scorecard (W-23).
+"""Hypothetical "If the money not in trades had been held in QQQ" scorecard line (W-23).
 
 Reporting only. It re-runs the Paper sleeve's actual fills through the W-06
 self-financing core+satellite reconstruction (``strategy.core_satellite``,

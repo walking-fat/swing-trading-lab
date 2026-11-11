@@ -81,9 +81,9 @@ them is a verdict word; the stop rule is expressed as flags.
 The email is plain English for a non-expert, at most 14 lines, in this order:
 the reported month vs QQQ in points; since start vs QQQ in points; the same-risk
 SPY line; two labelled hypothetical lines (W-23): "If idle cash had earned
-T-bills" (the W-01b series, month and since start) and "As a QQQ core plus this
-sleeve" (``scorecard_core_satellite``: the W-06 self-financing reconstruction on
-the Paper fills vs the same-calendar QQQ comparator; data on
+T-bills" (the W-01b series, month and since start) and "If the money not in
+trades had been held in QQQ" (``scorecard_core_satellite``: the W-06
+self-financing reconstruction on the Paper fills vs the same-calendar QQQ comparator; data on
 ``ScorecardFacts.core_satellite``, never in ``performance``, the safety flags or
 eligibility), each "not available yet" when any input is missing; one line per
 safety flag that is TRUE (none if none); the lab status
@@ -806,7 +806,7 @@ class ScorecardFacts:
     # configured) and the benchmarks whose total return was UNKNOWN in a window.
     dividend_source: str | None = None
     total_return_unknown: tuple[str, ...] = ()
-    # W-23 hypothetical "QQQ core plus this sleeve" (scorecard_core_satellite). Mailed
+    # W-23 hypothetical QQQ core plus the sleeve (scorecard_core_satellite). Mailed
     # as a labelled hypothetical line; never feeds performance, safety flags or
     # eligibility. None = not computed (rendered "not available yet").
     core_satellite: CoreSatelliteLine | None = None
@@ -1217,7 +1217,7 @@ def _flag_line(flag: SafetyFlag) -> str:
 
 
 CASH_YIELD_LABEL = "If idle cash had earned T-bills"
-CORE_SATELLITE_LABEL = "As a QQQ core plus this sleeve"
+CORE_SATELLITE_LABEL = "If the money not in trades had been held in QQQ"
 HYPOTHETICAL_PREFIXES = (CASH_YIELD_LABEL + ":", CORE_SATELLITE_LABEL + ":")
 
 
@@ -1239,9 +1239,9 @@ def _core_satellite_line(line: CoreSatelliteLine | None) -> str:
     if values is None or any(value is None for value in values):
         return f"{CORE_SATELLITE_LABEL}: {NOT_AVAILABLE}"
     month, qqq_month, since, qqq_since = values
-    return (f"{CORE_SATELLITE_LABEL}: {_signed(month)} this month vs QQQ {_signed(qqq_month)}, "
-            f"{_signed(since)} since start vs QQQ {_signed(qqq_since)} (hypothetical; sleeve "
-            "funded by selling QQQ, 0.10% costs).")
+    return (f"{CORE_SATELLITE_LABEL}: {_signed(month)} this month (QQQ alone "
+            f"{_signed(qqq_month)}), {_signed(since)} since start (QQQ alone {_signed(qqq_since)}) "
+            "(hypothetical, after 0.10% trading costs).")
 
 
 def _status_line(facts: ScorecardFacts, end: date | None) -> str:

@@ -51,7 +51,7 @@ from swing_trading_assistant.strategy.core_satellite import (
 )
 
 CASH_NA = "If idle cash had earned T-bills: not available yet"
-CORE_NA = "As a QQQ core plus this sleeve: not available yet"
+CORE_NA = "If the money not in trades had been held in QQQ: not available yet"
 AS_OF = datetime(2026, 11, 2, 16, tzinfo=UTC)
 FULL = [{"symbol": s, "requested_start": date(2021, 9, 29), "requested_end": date(2027, 1, 1)}
         for s in ("SPY", "QQQ", "IEF", "AGG", "BIL")]
@@ -96,8 +96,8 @@ def test_line_b_renders_the_known_values_exactly() -> None:
     facts = dataclasses.replace(_september_facts(), core_satellite=line)
     _, body = render_scorecard_email(facts, month="2026-10")
     assert body.splitlines()[4] == (
-        "As a QQQ core plus this sleeve: -5.9% this month vs QQQ -6.7%, +1.2% since start vs "
-        "QQQ +2.0% (hypothetical; sleeve funded by selling QQQ, 0.10% costs).")
+        "If the money not in trades had been held in QQQ: -5.9% this month (QQQ alone -6.7%), "
+        "+1.2% since start (QQQ alone +2.0%) (hypothetical, after 0.10% trading costs).")
     for missing in (None, CoreSatelliteLine.unavailable("2026-10-15 QQQ_LEVEL"),
                     dataclasses.replace(line, qqq_month=None)):
         facts = dataclasses.replace(_september_facts(), core_satellite=missing)
@@ -257,8 +257,8 @@ FIXTURE_LINES = [
     "Same risk as Paper, in SPY: +1.9%",
     "If idle cash had earned T-bills: Paper +2.7% this month, +4.6% since start "
     "(hypothetical).",
-    "As a QQQ core plus this sleeve: +6.0% this month vs QQQ +6.8%, +11.5% since start vs "
-    "QQQ +12.9% (hypothetical; sleeve funded by selling QQQ, 0.10% costs).",
+    "If the money not in trades had been held in QQQ: +6.0% this month (QQQ alone +6.8%), "
+    "+11.5% since start (QQQ alone +12.9%) (hypothetical, after 0.10% trading costs).",
     "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
 ]
 
