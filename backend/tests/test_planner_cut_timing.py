@@ -357,8 +357,10 @@ def test_cut_never_starts_before_close_plus_20_minutes() -> None:
 
 
 def test_success_retry_after_rule_and_unknown_calendar_fallback(
-    caplog: pytest.LogCaptureFixture,
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Migration tests run alembic's fileConfig, which disables existing loggers.
+    monkeypatch.setattr(runtime._LOGGER, "disabled", False)
     now = datetime(2026, 11, 17, 23, 0, tzinfo=UTC)
     signal = date(2026, 11, 17)
     nxt = MarketSession(date(2026, 11, 18), datetime(2026, 11, 18, 14, 30, tzinfo=UTC),
