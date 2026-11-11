@@ -80,7 +80,13 @@ them is a verdict word; the stop rule is expressed as flags.
 
 The email is plain English for a non-expert, at most 14 lines, in this order:
 the reported month vs QQQ in points; since start vs QQQ in points; the same-risk
-SPY line; one line per safety flag that is TRUE (none if none); the lab status
+SPY line; two labelled hypothetical lines (W-23): "If idle cash had earned
+T-bills" (the W-01b series, month and since start) and "As a QQQ core plus this
+sleeve" (``scorecard_core_satellite``: the W-06 self-financing reconstruction on
+the Paper fills vs the same-calendar QQQ comparator; data on
+``ScorecardFacts.core_satellite``, never in ``performance``, the safety flags or
+eligibility), each "not available yet" when any input is missing; one line per
+safety flag that is TRUE (none if none); the lab status
 line (no Shadow generation registered, next formal review date); one plain
 sentence only when a terminal gap leaves a displayed number unavailable. Gap
 details, Sharpe, collection flags and the raw exit line stay in the computed facts
@@ -115,6 +121,11 @@ from swing_trading_assistant.persistence.benchmark_dividends import dividend_cov
 from swing_trading_assistant.persistence.research_dispositions import (
     ResearchDispositionSummary,
     collect_disposition_summary,
+)
+from swing_trading_assistant.scorecard_core_satellite import (
+    CoreSatelliteLine,
+    collect_sleeve_rows,
+    core_satellite_line,
 )
 from swing_trading_assistant.total_return import TotalReturnError, total_return_closes
 
@@ -795,6 +806,10 @@ class ScorecardFacts:
     # configured) and the benchmarks whose total return was UNKNOWN in a window.
     dividend_source: str | None = None
     total_return_unknown: tuple[str, ...] = ()
+    # W-23 hypothetical "QQQ core plus this sleeve" (scorecard_core_satellite). Mailed
+    # as a labelled hypothetical line; never feeds performance, safety flags or
+    # eligibility. None = not computed (rendered "not available yet").
+    core_satellite: CoreSatelliteLine | None = None
 
     @property
     def data_gaps(self) -> tuple[SeriesGap, ...]:
@@ -984,7 +999,8 @@ def collect_scorecard_facts(
 
     def window_for(label: str, start: date, end: date) -> tuple[WindowScore, tuple[str, ...],
                                                               dict[str, list[float | None]],
-                                                              list[float | None]]:
+                                                              list[float | None],
+                                                              dict[str, list[float | None]]]:
         indexes = [i for i, s in enumerate(sessions_all) if start <= s <= end]
         sessions = [sessions_all[i] for i in indexes]
         equity = [_float(rows[i]["equity"]) for i in indexes]
@@ -1016,10 +1032,13 @@ def collect_scorecard_facts(
                     unknown_total_return.append(symbol)
         window, window_flags = score_window(label, sessions, equity, invested, levels,
                                             price_only=closes)
-        return window, window_flags, closes, equity
+        return window, window_flags, closes, equity, levels
 
+    since_inputs: tuple[list[date], list[float | None], dict[str, list[float | None]]] | None = None
     for label, start in starts.items():
-        window, window_flags, closes, equity = window_for(label, start, last)
+        window, window_flags, closes, equity, levels = window_for(label, start, last)
+        if since_inputs is None:  # the since-start window comes first
+            since_inputs = ([s for s in sessions_all if since_base <= s <= last], equity, levels)
         windows.append(window)
         flags.extend(flag for flag in window_flags if flag not in flags)
         for symbol in ("SPY", "QQQ"):
@@ -1046,12 +1065,19 @@ def collect_scorecard_facts(
             continue
         lookback = [s for s in sessions_all if s <= six_months_before(checkpoint)]
         start = max(lookback[-1] if lookback else since_base, since_base)
-        window, _, _, _ = window_for(f"6M to {checkpoint.isoformat()}", start, expected_end)
+        window, _, _, _, _ = window_for(f"6M to {checkpoint.isoformat()}", start, expected_end)
         readings.append(CheckpointReading(
             checkpoint, window.start, window.end,
             window.series["Paper"].total_return, window.series["QQQ"].total_return,
         ))
     exit_line, trade_summary = _exit_comparison(run, as_of)
+    assert since_inputs is not None
+    since_sessions, since_equity, since_levels = since_inputs
+    core_satellite = core_satellite_line(
+        since_sessions, month_base, since_levels["QQQ"], since_levels["BIL"],
+        since_equity[0] if since_equity else None,
+        collect_sleeve_rows(run, start=since_base, end=last, as_of=as_of),
+    )
     return ScorecardFacts(
         as_of, tuple(windows),
         performance=performance_from_windows(windows),
@@ -1065,6 +1091,7 @@ def collect_scorecard_facts(
         research_dispositions=_research_dispositions(run, as_of, last),
         dividend_source=dividend_source,
         total_return_unknown=tuple(unknown_total_return),
+        core_satellite=core_satellite,
     )
 
 
@@ -1189,6 +1216,34 @@ def _flag_line(flag: SafetyFlag) -> str:
             f"{_drop(inputs['paper_max_drawdown'])}, QQQ {_drop(inputs['qqq_max_drawdown'])}.")
 
 
+CASH_YIELD_LABEL = "If idle cash had earned T-bills"
+CORE_SATELLITE_LABEL = "As a QQQ core plus this sleeve"
+HYPOTHETICAL_PREFIXES = (CASH_YIELD_LABEL + ":", CORE_SATELLITE_LABEL + ":")
+
+
+def _cash_yield_line(performance: Performance) -> str:
+    """W-23 line A: the W-01b "Paper + cash yield" series (hypothetical), both windows
+    or nothing."""
+    month = performance.month.get(PAPER_CASH_YIELD, EMPTY_METRICS).total_return
+    since = performance.since_start.get(PAPER_CASH_YIELD, EMPTY_METRICS).total_return
+    if month is None or since is None:
+        return f"{CASH_YIELD_LABEL}: {NOT_AVAILABLE}"
+    return (f"{CASH_YIELD_LABEL}: Paper {_signed(month)} this month, {_signed(since)} "
+            "since start (hypothetical).")
+
+
+def _core_satellite_line(line: CoreSatelliteLine | None) -> str:
+    """W-23 line B: the self-financing QQQ core plus the Paper sleeve (hypothetical)."""
+    values = (None if line is None else
+              (line.month, line.qqq_month, line.since_start, line.qqq_since_start))
+    if values is None or any(value is None for value in values):
+        return f"{CORE_SATELLITE_LABEL}: {NOT_AVAILABLE}"
+    month, qqq_month, since, qqq_since = values
+    return (f"{CORE_SATELLITE_LABEL}: {_signed(month)} this month vs QQQ {_signed(qqq_month)}, "
+            f"{_signed(since)} since start vs QQQ {_signed(qqq_since)} (hypothetical; sleeve "
+            "funded by selling QQQ, 0.10% costs).")
+
+
 def _status_line(facts: ScorecardFacts, end: date | None) -> str:
     upcoming = [c for c in CHECKPOINTS if end is None or c > end]
     review = (upcoming[0].isoformat() if upcoming
@@ -1222,6 +1277,9 @@ def render_scorecard_email(facts: ScorecardFacts, *, month: str) -> tuple[str, s
                      + _paper_qqq(performance.since_start, performance.since_start_vs_qqq_pp))
         lines.append("Same risk as Paper, in SPY: "
                      + _signed(performance.since_start.get("ExpMatch", EMPTY_METRICS).total_return))
+        # W-23 hypothetical lines (labelled; never merged into the observed numbers).
+        lines.append(_cash_yield_line(performance))
+        lines.append(_core_satellite_line(facts.core_satellite))
     else:
         lines.append(f"Paper lab results: {NOT_AVAILABLE}.")
     lines.extend(_flag_line(flag) for flag in facts.safety_flags.all() if flag.triggered)
