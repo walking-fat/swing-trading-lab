@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0047_signal_loss_sessions"
+ALEMBIC_HEAD = "0048_planner_cut_times"
 
 
 @dataclass(frozen=True, slots=True)

@@ -97,7 +97,7 @@ class _Workflow(FakeWorkflow):
 
 
 class _DiscoveryRepository(FakeRepository):
-    """Discovery on: each new signal session needs some enrichment batches first.
+    """Discovery on: each new signal session is discovered, then needs enrichment batches.
 
     ``started`` records when the first cycle of each session's cut began (the
     cut's start); the workflow records the final cycle.
@@ -108,8 +108,13 @@ class _DiscoveryRepository(FakeRepository):
         self.now: datetime | None = None
         self.remaining: dict[date, int] = {}
         self.started: dict[date, datetime] = {}
+        self.discovered: set[date] = set()
 
     def has_processed_discovery(self, *, signal_session: date, discovery_version: str) -> bool:
+        return signal_session in self.discovered
+
+    def persist_discovery(self, **values: Any) -> bool:
+        self.discovered.add(values["summary"].signal_session)
         return True
 
     def _remaining(self, signal_session: date) -> int:
@@ -128,6 +133,24 @@ class _DiscoveryRepository(FakeRepository):
         session = values["signal_session"]
         self.remaining[session] = max(0, self._remaining(session) - 1)
         return ()
+
+
+class _CutTimesRepository(_DiscoveryRepository):
+    """The 0048 columns with the repository's SQL semantics."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cut: tuple[date, datetime, datetime | None] | None = None
+
+    def record_plan_only_cut_started(self, *, signal_session: date, started_at: datetime) -> None:
+        if self.cut is None or self.cut[0] != signal_session:
+            self.cut = (signal_session, started_at, None)
+
+    def record_plan_only_cut_finished(
+        self, *, signal_session: date, finished_at: datetime,
+    ) -> None:
+        if self.cut is not None and self.cut[0] == signal_session and self.cut[2] is None:
+            self.cut = (signal_session, self.cut[1], max(finished_at, self.cut[1]))
 
 
 @dataclass
@@ -159,8 +182,14 @@ class _Planner:
             cadence=self.cadence,
             shadow_coordinator_builder=None,
         )
-        return factory.create_plan_only(
+        runner = factory.create_plan_only(
             replace(_settings(), universe_discovery_enabled=self.discovery))
+        repository = self.repository
+        if isinstance(repository, _DiscoveryRepository):
+            # The simulated wall clock at the end of the final cycle.
+            runner._clock = lambda: (repository.now or datetime.min.replace(tzinfo=UTC)) + (
+                FINAL_CYCLE_DURATION)
+        return runner
 
 
 def _simulate(planner: _Planner, start: datetime, end: datetime) -> list[datetime]:
@@ -350,3 +379,23 @@ def test_success_retry_after_rule_and_unknown_calendar_fallback(
                 now, probe=probe, signal_session=signal, next_session=unknown,
             ) == now + timedelta(minutes=15)
     assert caplog.text.count(runtime.NEXT_CUT_CALENDAR_UNKNOWN) == 2
+
+
+def test_probes_do_not_touch_the_recorded_cut_times() -> None:
+    repository = _CutTimesRepository()
+    planner = _Planner(repository, _Workflow())
+    _simulate(planner, datetime(2026, 11, 16, 21, 20, tzinfo=UTC),
+              datetime(2026, 11, 17, 21, 0, tzinfo=UTC))
+    started = repository.started[date(2026, 11, 16)]
+    (final,) = [at for session, at in planner.workflow.cuts if session == date(2026, 11, 16)]
+    assert repository.cut == (date(2026, 11, 16), started, final + FINAL_CYCLE_DURATION)
+    assert started == datetime(2026, 11, 16, 21, 20, tzinfo=UTC)
+    # Several 4-hourly probes rewrote the task state (updated_at) since; the cut
+    # times did not move.
+    state = repository.runtime_state
+    assert state is not None and state.updated_at > final + timedelta(hours=16)
+    # The next cut replaces them: started first, finished when it publishes.
+    _simulate(planner, datetime(2026, 11, 17, 21, 20, tzinfo=UTC),
+              datetime(2026, 11, 17, 21, 25, tzinfo=UTC))
+    assert repository.cut == (date(2026, 11, 17), datetime(2026, 11, 17, 21, 20, tzinfo=UTC),
+                              None)

@@ -12,7 +12,7 @@ import os
 import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Lock
@@ -560,7 +560,9 @@ class ChampionPlanOnlyRunner:
         history_backfill: HistoryBackfillRunner | None = None,
         sector_holdings_builder: SectorHoldingsSourceBuilder | None = None,
         signal_loss_rollup: SignalLossRollupRunner | None = None,
+        clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
+        self._clock = clock
         self._history_backfill = history_backfill
         self._signal_loss_rollup = signal_loss_rollup
         self._sector_holdings_builder = sector_holdings_builder
@@ -709,6 +711,7 @@ class ChampionPlanOnlyRunner:
             evaluated = published = 0
             discovery_source_count = discovery_nominated = 0
             if not discovery_processed:
+                self._record_cut_started(repository, signal_session, now)
                 provider_snapshot = massive.full_market_snapshot()
                 discovery = nominate_from_full_market_snapshot(
                     provider_snapshot,
@@ -838,6 +841,7 @@ class ChampionPlanOnlyRunner:
                 # selecting only the unprocessed suffix could publish a second
                 # independent set of plans. Persistence remains idempotent for
                 # outcomes already committed before the crash.
+                self._record_cut_started(repository, signal_session, now)
                 source = _MemoizedDailyBarsSource(massive)
                 workflow = self._workflow_builder(source, repository, release=release)
                 universe_sectors = self._freeze_sector_classification(
@@ -967,6 +971,8 @@ class ChampionPlanOnlyRunner:
                 retry_post_publication=post_step_failed or shadow_pending,
                 next_session=activation[0],
             )
+            if unprocessed_symbols:
+                self._record_cut_finished(repository, signal_session, now)
             self._run_signal_loss_rollup(signal_session, now)
             return PlanOnlyCycleResult(
                 nomination_coverage_complete=coverage_complete,
@@ -1157,6 +1163,36 @@ class ChampionPlanOnlyRunner:
             nomination_coverage_complete=coverage_complete,
             degraded_reason_codes=degraded, retry_after=retry_after,
         )
+
+    def _record_cut_started(
+        self, repository: PlanOnlyRepository, signal_session: date, now: datetime,
+    ) -> None:
+        """W-19: first cycle doing cut work for the session (idempotent; measures only)."""
+        record = getattr(repository, "record_plan_only_cut_started", None)
+        if record is None:
+            return
+        try:
+            record(signal_session=signal_session, started_at=now)
+        except Exception as error:
+            _LOGGER.warning("PLANNER_CUT_TIME_NOT_RECORDED stage=started signal_session=%s "
+                            "error=%s", signal_session.isoformat(), type(error).__name__)
+
+    def _record_cut_finished(
+        self, repository: PlanOnlyRepository, signal_session: date, now: datetime,
+    ) -> None:
+        """W-19: the cycle that recorded the Champion output for the session ended."""
+        record = getattr(repository, "record_plan_only_cut_finished", None)
+        if record is None:
+            return
+        finished_at = max(self._clock(), now)
+        try:
+            record(signal_session=signal_session, finished_at=finished_at)
+        except Exception as error:
+            _LOGGER.warning("PLANNER_CUT_TIME_NOT_RECORDED stage=finished signal_session=%s "
+                            "error=%s", signal_session.isoformat(), type(error).__name__)
+        else:
+            _LOGGER.info("PLANNER_CUT_FINISHED signal_session=%s finished_at=%s",
+                         signal_session.isoformat(), finished_at.isoformat())
 
     def _run_history_backfill(self, alpaca: ReadOnlyCalendarSource | None,
                               massive: ClosableDailyBarsSource | None, now: datetime) -> None:

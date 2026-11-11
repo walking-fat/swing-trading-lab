@@ -159,6 +159,49 @@ class PostgresChampionRepository:
             if updated is None:
                 raise ValueError("Planner task state cannot move backward in time.")
 
+    def record_plan_only_cut_started(self, *, signal_session: date, started_at: datetime) -> None:
+        """W-19 (0048): the first cycle doing cut work for ``signal_session``.
+
+        Idempotent per session: a retry or a later cycle of the same cut keeps the
+        first start. Requires the task-state row, which every cut cycle reserves first.
+        """
+        with self._factory.begin() as session:
+            session.execute(text("""
+                UPDATE planner_runtime_state
+                SET last_cut_signal_session = CAST(:signal_session AS date),
+                    last_cut_started_at = CAST(:started_at AS timestamptz),
+                    last_cut_finished_at = NULL
+                WHERE release_key = :key
+                  AND last_cut_signal_session IS DISTINCT FROM CAST(:signal_session AS date)
+            """), {"key": self._planner_release_key(), "signal_session": signal_session,
+                   "started_at": started_at})
+
+    def record_plan_only_cut_finished(
+        self, *, signal_session: date, finished_at: datetime,
+    ) -> None:
+        """W-19 (0048): the cycle that recorded this session's Champion output ended."""
+        with self._factory.begin() as session:
+            session.execute(text("""
+                UPDATE planner_runtime_state
+                SET last_cut_finished_at = greatest(
+                    CAST(:finished_at AS timestamptz), last_cut_started_at)
+                WHERE release_key = :key
+                  AND last_cut_signal_session = CAST(:signal_session AS date)
+                  AND last_cut_finished_at IS NULL
+            """), {"key": self._planner_release_key(), "signal_session": signal_session,
+                   "finished_at": finished_at})
+
+    def get_plan_only_cut_times(self) -> tuple[date, datetime, datetime | None] | None:
+        """(signal session, started_at, finished_at) of the last cut, or None."""
+        with self._factory() as session:
+            row = session.execute(text("""
+                SELECT last_cut_signal_session, last_cut_started_at, last_cut_finished_at
+                FROM planner_runtime_state WHERE release_key = :key
+            """), {"key": self._planner_release_key()}).one_or_none()
+        if row is None or row[0] is None:
+            return None
+        return row[0], row[1], row[2]
+
     def _shadow_planning_entity(self, signal_session: date) -> uuid.UUID:
         return _id(f"shadow-planning-session:{self._planner_release_key()}:{signal_session}")
 

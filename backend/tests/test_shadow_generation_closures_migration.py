@@ -33,7 +33,7 @@ def _offline(args: str, *, downgrade: bool = False) -> str:
 def test_0046_follows_0045_and_precedes_the_readiness_head() -> None:
     script = ScriptDirectory.from_config(Config("alembic.ini"))
     assert script.get_revision(REVISION).down_revision == PREVIOUS
-    # W-17's 0047_signal_loss_sessions follows 0046 and is now the head.
+    # W-17's 0047_signal_loss_sessions follows 0046 (W-19's 0048 is the head).
     chain = [revision.revision for revision in script.iterate_revisions(ALEMBIC_HEAD, PREVIOUS)]
     assert REVISION in chain
     assert script.get_current_head() == ALEMBIC_HEAD
