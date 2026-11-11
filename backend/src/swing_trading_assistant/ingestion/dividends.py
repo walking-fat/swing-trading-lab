@@ -383,6 +383,81 @@ def source_for(name: str, *, massive_client: MassiveClient | None = None,
 # ---------------------------------------------------------------------------
 # Validation (completion test: TR vs Yahoo adjclose within 0.1 % at every date)
 
+# Reference lag: Yahoo can miss a recent distribution for weeks (bond ETFs paying on
+# the first business day of the month) while staying internally consistent. A
+# source-only ex-date at most this many calendar days before the last validated
+# session is accepted as ``unconfirmed_recent`` when it fits the symbol's own
+# history; older source-only ex-dates are never excused.
+REFERENCE_LAG_DAYS = 45
+UNCONFIRMED_PRIOR_EVENTS = 3
+UNCONFIRMED_AMOUNT_TOLERANCE = 0.25  # relative to the median of the prior events
+UNCONFIRMED_MAX_YIELD = 0.01  # amount / last stored close before the ex-date
+CADENCE_GAP_DAYS = {"monthly": (20, 40), "quarterly": (75, 105)}
+
+
+@dataclass(frozen=True, slots=True)
+class UnconfirmedEvent:
+    """A recent source-only ex-date and whether it fits the symbol's own history."""
+
+    ex_date: date
+    amount: float
+    accepted: bool
+    reasons: tuple[str, ...]
+
+    def as_data(self) -> dict[str, Any]:
+        return {"ex_date": self.ex_date.isoformat(), "amount": self.amount,
+                "reasons": list(self.reasons)}
+
+
+def _cadence(gap_days: int) -> str | None:
+    for name, (low, high) in CADENCE_GAP_DAYS.items():
+        if low <= gap_days <= high:
+            return name
+    return None
+
+
+def assess_unconfirmed(ex_date: date, history: Mapping[date, float],
+                       closes: Mapping[date, float]) -> UnconfirmedEvent:
+    """Cadence, amount and yield of one source-only event against the symbol's prior
+    events from the same source (``history`` must contain ``ex_date``)."""
+    amount = history[ex_date]
+    prior = sorted(day for day in history if day < ex_date)[-UNCONFIRMED_PRIOR_EVENTS:]
+    if len(prior) < UNCONFIRMED_PRIOR_EVENTS:
+        return UnconfirmedEvent(ex_date, amount, False, (
+            f"only {len(prior)} prior events (need {UNCONFIRMED_PRIOR_EVENTS})",))
+    reasons: list[str] = []
+    problems: list[str] = []
+    cadences = {_cadence((later - earlier).days)
+                for earlier, later in zip(prior, prior[1:], strict=False)}
+    cadence = cadences.pop() if len(cadences) == 1 else None
+    gap = (ex_date - prior[-1]).days
+    if cadence is None:
+        problems.append("prior events have no regular monthly or quarterly cadence")
+    elif _cadence(gap) != cadence:
+        problems.append(f"{gap} days after the previous event breaks the {cadence} cadence")
+    else:
+        reasons.append(f"{cadence} cadence ({gap} days after {prior[-1].isoformat()})")
+    amounts = sorted(history[day] for day in prior)
+    median = amounts[len(amounts) // 2]
+    deviation = abs(amount / median - 1)
+    if deviation > UNCONFIRMED_AMOUNT_TOLERANCE:
+        problems.append(f"amount {amount} is {deviation:.0%} from the prior median {median}")
+    else:
+        reasons.append(f"amount within {deviation:.0%} of the prior median {median}")
+    before = [day for day in closes if day < ex_date]
+    if not before:
+        problems.append("no stored close before the ex-date")
+    else:
+        close = closes[max(before)]
+        dividend_yield = amount / close
+        if dividend_yield >= UNCONFIRMED_MAX_YIELD:
+            problems.append(f"yield {dividend_yield:.2%} of the close {close}")
+        else:
+            reasons.append(f"yield {dividend_yield:.2%}")
+    if problems:
+        return UnconfirmedEvent(ex_date, amount, False, tuple(problems))
+    return UnconfirmedEvent(ex_date, amount, True, ("not in the Yahoo reference", *reasons))
+
 
 @dataclass(frozen=True, slots=True)
 class ValidationReport:
@@ -396,48 +471,87 @@ class ValidationReport:
     ex_dates_only_in_yahoo: tuple[date, ...]
     years_missing_dividends: tuple[int, ...]
     splits_in_window: tuple[tuple[date, str], ...]
+    unconfirmed: tuple[UnconfirmedEvent, ...] = ()
+    # The comparison with every source event, kept when ``tr_vs_adjclose`` left out
+    # the accepted unconfirmed ones.
+    tr_vs_adjclose_all_events: CrossCheck | None = None
 
     @property
     def passed(self) -> bool:
         return (self.tr_vs_adjclose.passed and self.yahoo_internal.passed
                 and not self.years_missing_dividends)
 
+    @property
+    def unconfirmed_recent(self) -> tuple[UnconfirmedEvent, ...]:
+        return tuple(event for event in self.unconfirmed if event.accepted)
+
     def as_data(self) -> dict[str, Any]:
         return {
             "symbol": self.symbol, "source": self.source, "passed": self.passed,
             "tr_vs_adjclose": self.tr_vs_adjclose.as_data(),
+            "tr_vs_adjclose_all_events": (None if self.tr_vs_adjclose_all_events is None
+                                          else self.tr_vs_adjclose_all_events.as_data()),
             "yahoo_internal": self.yahoo_internal.as_data(),
             "dividend_events": self.dividend_events,
             "yahoo_dividend_events": self.yahoo_dividend_events,
             "ex_dates_only_in_source": [d.isoformat() for d in self.ex_dates_only_in_source],
             "ex_dates_only_in_yahoo": [d.isoformat() for d in self.ex_dates_only_in_yahoo],
+            "unconfirmed_recent": [e.as_data() for e in self.unconfirmed if e.accepted],
+            "unconfirmed_rejected": [e.as_data() for e in self.unconfirmed if not e.accepted],
             "years_missing_dividends": list(self.years_missing_dividends),
             "splits_in_window": [[d.isoformat(), r] for d, r in self.splits_in_window],
         }
 
 
+def _tr_check(symbol: str, sessions: Sequence[date], closes: Mapping[date, float],
+              dividends: Mapping[date, float], chart: YahooChart,
+              threshold: float) -> CrossCheck:
+    levels = total_return_closes(sessions, [closes[d] for d in sessions], dividends)
+    if any(level is None for level in levels):
+        raise TotalReturnError(f"{symbol}: non-positive stored close")
+    return adjclose_cross_check(symbol, "tr_vs_adjclose", sessions,
+                                [float(level or 0.0) for level in levels],
+                                chart.adjclose_by_date(), threshold)
+
+
 def validate_total_return(
     symbol: str, source: str, closes: Mapping[date, float], dividends: Mapping[date, float],
     chart: YahooChart, *, threshold: float = MAX_TR_VS_ADJCLOSE,
+    reference_lag_days: int = 0, history: Mapping[date, float] | None = None,
 ) -> ValidationReport:
     """Our TR level (stored closes + source dividends) vs Yahoo adjclose on every stored
     session, plus the docs/22 Yahoo-internal check and a missing-dividend-year check.
 
+    With ``reference_lag_days`` and a passing Yahoo-internal check, each source-only
+    ex-date within that many days of the last session is assessed against the
+    symbol's prior events (``history`` from the same source, plus ``dividends``).
+    Accepted ones are left out of the TR comparison: Yahoo's adjclose lacks them
+    too, so the comparison still checks every other event and close through the
+    last session (and fails if Yahoo's adjclose did include them).
     ``chart`` must already be cut to the same window (``chart_within``)."""
     sessions = sorted(closes)
-    levels = total_return_closes(sessions, [closes[d] for d in sessions], dividends)
-    if any(level is None for level in levels):
-        raise TotalReturnError(f"{symbol}: non-positive stored close")
-    ours = adjclose_cross_check(symbol, "tr_vs_adjclose", sessions,
-                                [float(level or 0.0) for level in levels],
-                                chart.adjclose_by_date(), threshold)
+    ours = _tr_check(symbol, sessions, closes, dividends, chart, threshold)
     yahoo_levels = total_return_index(list(chart.dates), list(chart.close),
                                       dict(chart.dividends))
     internal = adjclose_cross_check(symbol, "yahoo_internal", list(chart.dates), yahoo_levels,
                                     chart.adjclose_by_date(), MAX_YAHOO_INTERNAL_DISCREPANCY)
     ours_dates, yahoo_dates = set(dividends), set(chart.dividends)
     missing_years = tuple(sorted({d.year for d in yahoo_dates} - {d.year for d in ours_dates}))
+    only_source = tuple(sorted(ours_dates - yahoo_dates))
+    unconfirmed: tuple[UnconfirmedEvent, ...] = ()
+    all_events: CrossCheck | None = None
+    if reference_lag_days > 0 and internal.passed and sessions:
+        horizon = sessions[-1] - timedelta(days=reference_lag_days)
+        known = {**(history or {}), **dividends}
+        unconfirmed = tuple(assess_unconfirmed(day, known, closes)
+                            for day in only_source if day >= horizon)
+        accepted = {event.ex_date for event in unconfirmed if event.accepted}
+        if accepted:
+            all_events = ours
+            ours = _tr_check(symbol, sessions, closes,
+                             {d: a for d, a in dividends.items() if d not in accepted},
+                             chart, threshold)
     return ValidationReport(
         symbol, source, ours, internal, len(ours_dates), len(yahoo_dates),
-        tuple(sorted(ours_dates - yahoo_dates)), tuple(sorted(yahoo_dates - ours_dates)),
-        missing_years, chart.splits)
+        only_source, tuple(sorted(yahoo_dates - ours_dates)),
+        missing_years, chart.splits, unconfirmed, all_events)
