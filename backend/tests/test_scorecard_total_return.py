@@ -11,6 +11,7 @@ import pytest
 from swing_trading_assistant.owner_advice import is_trading_day
 from swing_trading_assistant.scorecard import (
     BENCHMARK_SYMBOLS,
+    HYPOTHETICAL_PREFIXES,
     MISSING_DATA_SENTENCE,
     PAPER_CASH_YIELD,
     PRICE_ONLY_KEYS,
@@ -122,7 +123,10 @@ def test_without_distributions_everything_equals_main_byte_for_byte() -> None:
             if key != "Paper":  # the labelled price-only copy is the legacy value too
                 assert window.series[f"{key}_price_only"] == metrics, key
     assert facts.flags == MAIN_FLAGS
-    assert render_scorecard_email(facts, month="2026-10")[1] == MAIN_BODY
+    body = render_scorecard_email(facts, month="2026-10")[1]
+    # W-23 adds two labelled hypothetical lines; every other line is main's, byte for byte.
+    assert "\n".join(line for line in body.splitlines()
+                     if not line.startswith(HYPOTHETICAL_PREFIXES)) == MAIN_BODY
     assert facts.total_return_unknown == ()
 
 
@@ -206,8 +210,14 @@ def test_paper_plus_cash_yield_is_a_separate_hypothetical_line() -> None:
     assert no_bil.series[PAPER_CASH_YIELD] == SeriesMetrics(None, None, None)
 
 
-def test_paper_plus_cash_yield_is_not_mailed() -> None:
+def test_paper_plus_cash_yield_is_mailed_only_as_the_labelled_hypothetical_line() -> None:
+    # W-23 (owner 2026-11-11): the W-01b series is mailed as its own labelled line.
     facts = _facts()
-    assert facts.windows[0].series[PAPER_CASH_YIELD].total_return is not None
+    month = facts.windows[1].series[PAPER_CASH_YIELD].total_return
+    since = facts.windows[0].series[PAPER_CASH_YIELD].total_return
+    assert month is not None and since is not None
     body = render_scorecard_email(facts, month="2026-10")[1]
+    assert body.splitlines()[3] == (
+        f"If idle cash had earned T-bills: Paper {month * 100:+.1f}% this month, "
+        f"{since * 100:+.1f}% since start (hypothetical).")
     assert "cash yield" not in body and "price-only" not in body

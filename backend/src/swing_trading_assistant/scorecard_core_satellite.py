@@ -223,7 +223,7 @@ def build_inputs(
     equity = _level(initial_equity)
     if equity is None:
         reasons.append("Paper equity missing at the base session")
-    if reasons:
+    if reasons or equity is None:
         return None, tuple(reasons), 0
     calendar = tuple(sessions)
     known = set(calendar)

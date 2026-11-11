@@ -18,6 +18,7 @@ from swing_trading_assistant.scorecard import (
     BENCHMARK_SYMBOLS,
     CAPITAL_ELIGIBILITY_UNKNOWN,
     CHECKPOINTS,
+    HYPOTHETICAL_PREFIXES,
     MISSING_DATA_SENTENCE,
     PAPER_ELIGIBILITY_UNREGISTERED,
     UNKNOWN,
@@ -47,6 +48,7 @@ from swing_trading_assistant.scorecard import (
     sixty_forty,
     total_return,
 )
+from swing_trading_assistant.scorecard_core_satellite import SLEEVE_FILLS_SQL, SLEEVE_MARKS_SQL
 
 # ---------------------------------------------------------------------------
 # Pure math
@@ -362,6 +364,10 @@ FULL_COVERAGE = [{"symbol": s, "requested_start": date(2021, 9, 29),
 
 def _runner(rows: dict[str, list[dict[str, Any]]]) -> Any:
     def run(sql: str, params: Any) -> list[dict[str, Any]]:
+        if sql == SLEEVE_FILLS_SQL:  # W-23 sleeve fills and marks (none unless given)
+            return rows.get("fills", [])
+        if sql == SLEEVE_MARKS_SQL:
+            return rows.get("marks", [])
         if "benchmark_dividend_fetches" in sql:
             return rows.get("coverage", FULL_COVERAGE)
         if "benchmark_dividends" in sql:
@@ -416,6 +422,8 @@ def test_collect_facts_has_three_outputs_and_no_verdict() -> None:
         "Oct 2026: Paper +1.0%, QQQ +1.0%, Paper level with QQQ",
         "Since Sep 10 (3 weeks, simulated money): Paper +2.0%, QQQ +2.0%, Paper level with QQQ",
         "Same risk as Paper, in SPY: +0.5%",
+        CASH_LINE_OCTOBER,
+        CORE_LINE_OCTOBER,
         "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
     ]
     assert "Sharpe" not in body and "UNKNOWN" not in body
@@ -446,10 +454,15 @@ def test_collect_records_gaps_and_reads_two_checkpoints_for_the_rolling_flag() -
     assert facts.safety_flags.drawdown_excess_vs_qqq.triggered is False  # 8.0 pp is not > 8
     _, body = render_scorecard_email(facts, month="2027-03")
     lines = body.splitlines()
-    assert lines[3].startswith("Stop rule: Paper has trailed QQQ by more than 3 points")
-    assert lines[4] == ("Lab status: no Shadow generation registered yet; next formal review "
+    # The interior QQQ gap leaves no QQQ level that session: the core+sleeve line is
+    # not available (never a partial number); the reason stays in the data.
+    assert lines[4] == "As a QQQ core plus this sleeve: not available yet"
+    assert facts.core_satellite is not None
+    assert facts.core_satellite.reasons == ("2026-10-15 QQQ_LEVEL",)
+    assert lines[5].startswith("Stop rule: Paper has trailed QQQ by more than 3 points")
+    assert lines[6] == ("Lab status: no Shadow generation registered yet; next formal review "
                         "2027-09-10")
-    assert len(lines) == 5  # an interior gap is data, not mail
+    assert len(lines) == 7  # an interior gap is data, not mail
 
 
 def test_reached_checkpoint_without_data_is_unknown_never_false() -> None:
@@ -528,10 +541,22 @@ def test_collect_without_sessions_is_unknown_everywhere() -> None:
 # Owner email
 
 
+# W-23 hypothetical lines of the October collection fixture (no sleeve fills: the
+# reconstruction is the QQQ core alone, so it matches QQQ).
+CASH_LINE_OCTOBER = ("If idle cash had earned T-bills: Paper +1.0% this month, +2.0% since "
+                     "start (hypothetical).")
+CORE_LINE_OCTOBER = ("As a QQQ core plus this sleeve: +1.0% this month vs QQQ +1.0%, +2.0% "
+                     "since start vs QQQ +2.0% (hypothetical; sleeve funded by selling QQQ, "
+                     "0.10% costs).")
+CASH_LINE_NA = "If idle cash had earned T-bills: not available yet"
+CORE_LINE_NA = "As a QQQ core plus this sleeve: not available yet"
+
 SEPTEMBER_PREVIEW = """\
 Sep 2026: Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
 Since Sep 10 (3 weeks, simulated money): Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
 Same risk as Paper, in SPY: -0.1%
+If idle cash had earned T-bills: not available yet
+As a QQQ core plus this sleeve: not available yet
 Lab status: no Shadow generation registered yet; next formal review 2026-12-10"""
 
 
@@ -579,6 +604,8 @@ def test_email_line_order_with_true_flags_and_data_gaps() -> None:
         "Since Sep 10 (3 weeks, simulated money): Paper -12.0%, QQQ +3.3%, "
         "Paper behind QQQ by 15.3 pts",
         "Same risk as Paper, in SPY: not available yet",
+        CASH_LINE_NA,
+        CORE_LINE_NA,
         "Stop rule: after 160 closed trades the average trade lost 0.20 times its planned risk "
         "(worse than the 0.10 limit).",
         "Stop rule: 160 trades closed and the average trade has not made money.",
@@ -616,6 +643,8 @@ def test_email_handles_missing_values_without_jargon() -> None:
         "Since Sep 10 (3 weeks, simulated money): Paper -0.7%, QQQ not available yet, "
         "Paper vs QQQ not available yet",
         "Same risk as Paper, in SPY: not available yet",
+        CASH_LINE_NA,
+        CORE_LINE_NA,
         "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
     ]
     assert facts.safety_flags.drawdown_excess_vs_qqq.status == UNKNOWN  # no excess input
@@ -633,6 +662,8 @@ OCTOBER_LINES = [
     "Oct 2026: Paper +1.0%, QQQ +1.0%, Paper level with QQQ",
     "Since Sep 10 (3 weeks, simulated money): Paper +2.0%, QQQ +2.0%, Paper level with QQQ",
     "Same risk as Paper, in SPY: +0.5%",
+    CASH_LINE_OCTOBER,
+    CORE_LINE_OCTOBER,
     "Lab status: no Shadow generation registered yet; next formal review 2026-12-10",
 ]
 
@@ -739,4 +770,43 @@ def test_owner_mail_is_unchanged_by_costs() -> None:
             plain, month="2026-10")
         subject, body = render_scorecard_email(facts, month="2026-10")
         assert body.splitlines() == OCTOBER_LINES
-        assert "cost" not in body.lower() and "$" not in body and "USD" not in body
+        # Running costs are never mailed; the only "costs" word is the W-23 line's
+        # modelled 0.10 % trading cost.
+        assert "cost" not in _without_hypothetical(body).lower()
+        assert "$" not in body and "USD" not in body and "running" not in body.lower()
+
+
+# ---------------------------------------------------------------------------
+# W-23 snapshot: every pre-existing mail line is byte-identical
+
+
+# Bodies rendered by main (cdbfdcd) before W-23, copied verbatim from the assertions above.
+PRE_W23_SEPTEMBER = """\
+Sep 2026: Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
+Since Sep 10 (3 weeks, simulated money): Paper -0.7%, QQQ +3.3%, Paper behind QQQ by 4.0 pts
+Same risk as Paper, in SPY: -0.1%
+Lab status: no Shadow generation registered yet; next formal review 2026-12-10"""
+PRE_W23_OCTOBER = """\
+Oct 2026: Paper +1.0%, QQQ +1.0%, Paper level with QQQ
+Since Sep 10 (3 weeks, simulated money): Paper +2.0%, QQQ +2.0%, Paper level with QQQ
+Same risk as Paper, in SPY: +0.5%
+Lab status: no Shadow generation registered yet; next formal review 2026-12-10"""
+
+
+def _without_hypothetical(body: str) -> str:
+    return "\n".join(line for line in body.splitlines()
+                     if not line.startswith(HYPOTHETICAL_PREFIXES))
+
+
+def test_w23_leaves_every_existing_line_and_metric_byte_identical() -> None:
+    september = _september_facts()
+    subject, body = render_scorecard_email(september, month="2026-09")
+    assert subject == "[Swing] Monthly scorecard Sep 2026: Paper behind QQQ by 4.0 pts"
+    assert _without_hypothetical(body) == PRE_W23_SEPTEMBER
+    october = _october_facts(None)
+    subject, body = render_scorecard_email(october, month="2026-10")
+    assert subject == "[Swing] Monthly scorecard Oct 2026: Paper level with QQQ"
+    assert _without_hypothetical(body) == PRE_W23_OCTOBER
+    # The new lines sit right after the same-risk line, in a fixed order.
+    assert body.splitlines()[3:5] == [CASH_LINE_OCTOBER, CORE_LINE_OCTOBER]
+    assert october.core_satellite is not None and october.core_satellite.status == "AVAILABLE"
