@@ -106,8 +106,13 @@ _CALENDAR_LOOKBACK = timedelta(days=500)
 _CALENDAR_LOOKAHEAD = timedelta(days=60)
 _LOGGER = logging.getLogger(__name__)
 _BAR_CLOSE_DELAY = timedelta(minutes=20)
+# Idle probe after a success (post-publication steps, health). W-19: it never
+# delays the next cut; that wake-up is the next session's close + _BAR_CLOSE_DELAY.
 _SUCCESS_PROBE_INTERVAL = timedelta(hours=4)
 _FAILURE_RETRY_INTERVAL = timedelta(minutes=15)
+# W-19: probe used when the next session's close is unknown (never 4 hours).
+_NEXT_CUT_UNKNOWN_PROBE_INTERVAL = timedelta(minutes=15)
+NEXT_CUT_CALENDAR_UNKNOWN = "PLAN_ONLY_NEXT_CUT_CALENDAR_UNKNOWN"
 _PROGRESS_INTERVAL = timedelta(minutes=1)
 # A failed post-publication step is retried on the shorter failure cadence at
 # most this many times per signal session; the session stays processed.
@@ -264,13 +269,16 @@ class ProcessLocalPlanOnlyCadence:
         nomination_coverage_complete: bool = True,
         degraded_reason_codes: tuple[str, ...] = (),
         probe_interval: timedelta | None = None,
+        retry_after: datetime | None = None,
     ) -> None:
         with self._lock:
             if self._release != release:
                 return
             self._successful_signal_session = signal_session
             self._last_outcome = "SUCCESS"
-            self._not_before = now + (
+            # ``retry_after`` (W-19) is the exact durable wake-up, capped at the next
+            # cut; the interval form is kept for callers without a calendar.
+            self._not_before = retry_after if retry_after is not None else now + (
                 self._success_probe_interval if probe_interval is None else probe_interval
             )
             self._nomination_coverage_complete = nomination_coverage_complete
@@ -663,6 +671,7 @@ class ChampionPlanOnlyRunner:
                     repository, release=release, signal_session=signal_session, now=now,
                     coverage_complete=coverage_complete, degraded=degraded,
                     retry_post_publication=post_step_failed or shadow_pending,
+                    next_session=activation[0],
                 )
                 self._collect_event_context(signal_session, release)
                 self._run_history_backfill(alpaca, None, now)
@@ -686,6 +695,7 @@ class ChampionPlanOnlyRunner:
                         repository, release=release, signal_session=signal_session, now=now,
                         coverage_complete=True, degraded=degraded,
                         retry_post_publication=post_step_failed,
+                        next_session=activation[0],
                     )
                     self._collect_event_context(signal_session, release)
                     self._run_history_backfill(alpaca, None, now)
@@ -955,6 +965,7 @@ class ChampionPlanOnlyRunner:
                 repository, release=release, signal_session=signal_session, now=now,
                 coverage_complete=coverage_complete, degraded=degraded,
                 retry_post_publication=post_step_failed or shadow_pending,
+                next_session=activation[0],
             )
             self._run_signal_loss_rollup(signal_session, now)
             return PlanOnlyCycleResult(
@@ -1119,23 +1130,32 @@ class ChampionPlanOnlyRunner:
         self, repository: PlanOnlyRepository, *, release: StrategyRelease,
         signal_session: date, now: datetime, coverage_complete: bool,
         degraded: tuple[str, ...], retry_post_publication: bool,
+        next_session: MarketSession | None,
     ) -> None:
-        """Record the session as processed for Champion, whatever later steps did."""
-        probe: timedelta | None = None
+        """Record the session as processed for Champion, whatever later steps did.
+
+        W-19: the wake-up is the earlier of the probe (4 h idle, or the 15-minute
+        post-publication retry) and the next session's cut time, ``close_at`` of
+        the session after ``signal_session`` plus ``_BAR_CLOSE_DELAY``. The cut is
+        therefore anchored on the market calendar, never on when this cycle ran.
+        """
+        probe = _SUCCESS_PROBE_INTERVAL
         if retry_post_publication and self._cadence.reserve_post_publication_retry(
             signal_session, release=release,
         ):
             # Retry only the failed step soon; Champion output is never recomputed.
             probe = _FAILURE_RETRY_INTERVAL
+        retry_after = _success_retry_after(
+            now, probe=probe, signal_session=signal_session, next_session=next_session,
+        )
         repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
-            outcome="SUCCESS", updated_at=now,
-            retry_after=now + (_SUCCESS_PROBE_INTERVAL if probe is None else probe),
+            outcome="SUCCESS", updated_at=now, retry_after=retry_after,
             signal_session=signal_session, nomination_coverage_complete=coverage_complete,
         ))
         self._cadence.record_success(
             signal_session, now, release=release,
             nomination_coverage_complete=coverage_complete,
-            degraded_reason_codes=degraded, probe_interval=probe,
+            degraded_reason_codes=degraded, retry_after=retry_after,
         )
 
     def _run_history_backfill(self, alpaca: ReadOnlyCalendarSource | None,
@@ -1450,6 +1470,36 @@ def _calendar_windows(
     if study_calendar is not None:
         study_calendar(calendar)
     return completed[-_HISTORY_SESSION_COUNT:], (future[0], future[1])
+
+
+def next_cut_at(next_session: MarketSession) -> datetime:
+    """When the cut for ``next_session`` may start: the first instant at which
+    ``_calendar_windows`` counts it as completed (``close_at + _BAR_CLOSE_DELAY``)."""
+    return next_session.close_at + _BAR_CLOSE_DELAY
+
+
+def _success_retry_after(
+    now: datetime, *, probe: timedelta, signal_session: date,
+    next_session: MarketSession | None,
+) -> datetime:
+    """W-19: the wake-up after a SUCCESS for ``signal_session``.
+
+    The earlier of ``now + probe`` and the next session's cut time, so the next
+    cut starts at the first loop tick at or after ``close + 20 min`` however late
+    this cycle ran. A missing or inconsistent next session (not after
+    ``signal_session``, or a cut time already passed, which the completed-session
+    rule makes impossible for a consistent calendar) falls back to a short probe.
+    """
+    cut_at = None if next_session is None else next_cut_at(next_session)
+    if (next_session is None or cut_at is None
+            or next_session.session_date <= signal_session or cut_at <= now):
+        _LOGGER.warning(
+            "%s signal_session=%s; next cut time unknown, probing every %d minutes.",
+            NEXT_CUT_CALENDAR_UNKNOWN, signal_session.isoformat(),
+            int(_NEXT_CUT_UNKNOWN_PROBE_INTERVAL.total_seconds() // 60),
+        )
+        return now + min(probe, _NEXT_CUT_UNKNOWN_PROBE_INTERVAL)
+    return min(now + probe, cut_at)
 
 
 def _champion_output_status(
