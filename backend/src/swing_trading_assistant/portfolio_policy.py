@@ -111,9 +111,11 @@ MAX_PORTFOLIO_PLANNED_RISK_FRACTION = RESEARCH_SIZING_POLICY.portfolio_planned_r
 
 # First Champion signal session planned under 20-v3: the first signal session
 # after the W-24 deploy (owner decision 2026-11-11, docs/owner-decisions.md).
-# Plans for earlier sessions stay 15-v2. This is the single line to edit;
-# rollback = set it back to date(2099, 1, 1).
-SIZING_V3_EFFECTIVE_SESSION = date(2026, 11, 12)
+# Deployed 2026-11-12 PT after that session's planner cut (published 15-v2),
+# so 20-v3 starts at signal session 2026-11-13. Plans for earlier sessions stay
+# 15-v2. This is the single line to edit; rollback = set it back to
+# date(2099, 1, 1).
+SIZING_V3_EFFECTIVE_SESSION = date(2026, 11, 13)
 
 
 def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:

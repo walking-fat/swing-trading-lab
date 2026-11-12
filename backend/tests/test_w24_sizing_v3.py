@@ -63,8 +63,8 @@ from swing_trading_assistant.workflows import ChampionDailyWorkflow
 V2 = "champion-paper-research-15-v2"
 V3 = "champion-paper-research-20-v3"
 PAST = date(2000, 1, 1)
-SIGNAL = date(2026, 11, 12)  # first signal session after the W-24 deploy
-LAST_V2 = date(2026, 11, 11)  # last signal session planned before the deploy
+SIGNAL = date(2026, 11, 13)  # first signal session after the W-24 deploy (2026-11-12 PT)
+LAST_V2 = date(2026, 11, 12)  # last signal session planned before the deploy (published 15-v2)
 # Computed on main (cdbfdcd) before W-24; must never follow the Champion switch.
 SHADOW_RISK_ENVELOPE_HASH = "60796dd64833da95f38ae878dad97c6c1fe705aece920cc0722d717344876f26"
 SHADOW_PLANNING_POLICY_HASH = "a17d28c07a28817e661c764e7bdb49498456675915f84b6717cf818dd569b292"
@@ -103,9 +103,11 @@ def test_activation_date_is_the_first_session_after_deploy() -> None:
     # Owner decision 2026-11-11: v3 from the next signal session after deploy.
     assert SIGNAL == SIZING_V3_EFFECTIVE_SESSION
     assert champion_sizing_policy(LAST_V2) is PAPER_DATA_VOLUME_15_SLOT_POLICY
-    assert champion_sizing_policy(date(2026, 11, 10)).version == V2
+    assert champion_sizing_policy(date(2026, 11, 11)).version == V2
+    assert champion_sizing_policy(date(2026, 11, 12)).version == V2
     assert champion_sizing_policy(SIGNAL) is PAPER_RESEARCH_20_SLOT_POLICY
     assert champion_sizing_policy(date(2026, 11, 13)).version == V3
+    assert champion_sizing_policy(date(2026, 11, 16)).version == V3
     # Portfolio-row identity and research pin do not move with the switch.
     assert CHAMPION_PORTFOLIO_POLICY_VERSION == V2
     assert RESEARCH_SIZING_POLICY is PAPER_DATA_VOLUME_15_SLOT_POLICY
@@ -228,7 +230,7 @@ def test_workflow_publishes_v3_plans_and_records_v3_selection(switch_in_past: No
 def test_workflow_before_the_switch_is_byte_identical_to_v2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # The real switch: the last pre-deploy session (2026-11-11) is pure 15-v2.
+    # The real switch: the last pre-deploy session (2026-11-12) is pure 15-v2.
     default_summary, default_repository, _ = _workflow_run(LAST_V2)
     pinned_summary, pinned_repository, _ = _workflow_run(
         LAST_V2, sizing=PAPER_DATA_VOLUME_15_SLOT_POLICY
