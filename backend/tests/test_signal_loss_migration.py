@@ -24,11 +24,13 @@ def _offline(args: str, *, downgrade: bool = False) -> str:
     return output.getvalue()
 
 
-def test_0047_follows_0046_and_is_the_readiness_head() -> None:
+def test_0047_follows_0046_and_precedes_the_readiness_head() -> None:
     script = ScriptDirectory.from_config(Config("alembic.ini"))
     assert script.get_revision(REVISION).down_revision == PREVIOUS
-    assert ALEMBIC_HEAD == REVISION
-    assert script.get_current_head() == REVISION
+    # W-19's 0048_planner_cut_times follows 0047 and is now the head.
+    chain = [revision.revision for revision in script.iterate_revisions(ALEMBIC_HEAD, PREVIOUS)]
+    assert REVISION in chain
+    assert script.get_current_head() == ALEMBIC_HEAD
     assert len(REVISION) <= 32  # alembic_version.version_num is varchar(32)
 
 

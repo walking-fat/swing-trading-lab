@@ -63,6 +63,7 @@ class Data:
         self.fills: list[dict[str, Any]] = []
         self.skips: list[dict[str, Any]] = []
         self.sessions: list[date] = []
+        self.closes: dict[date, datetime] = {}
 
     def plan(self, symbol: str, signal: date, *, state: str, has_intent: bool = False,
              claimed_at: datetime | None = None, closed_at: datetime | None = None,
@@ -137,7 +138,8 @@ class FakeRunner:
             return []
         first, last = params["first_session"], params["last_session"]
         if sql is sl.MARKET_SESSIONS_SQL:
-            return [{"session_date": day} for day in self.data.sessions if first <= day <= last]
+            return [{"session_date": day, "close_at": self.data.closes.get(day)}
+                    for day in self.data.sessions if first <= day <= last]
         if sql is sl.SKIP_CYCLES_SQL:
             return [dict(row) for row in self.data.skips if first <= row["market_date"] <= last]
         if sql is sl.ELIGIBLE_BUCKETS_SQL:
@@ -373,7 +375,7 @@ MAIL_BLOCK = (
     "Signals 2026-10-13: 0 published; 0 never triggered; 0 cancelled at setup floor; "
     "0 claim-blocked; 0 expired; 0 filled; slowest claim none; quote skips 0 plan checks, "
     "2 cycles (entry 1, exit 1), affected: ENTRY TXN 17:51Z (plan eligible).\n"
-    "Signals 2026-10-12: 1 published; 0 never triggered; 0 cancelled at setup floor; "
+    "Signals 2026-10-12: 1 published 21:00Z; 0 never triggered; 0 cancelled at setup floor; "
     "0 claim-blocked; 1 expired (eligible, never claimed, for 70 min: TXN); 0 filled; "
     "slowest claim none; quote skips 2 plan checks, 0 cycles (entry 0, exit 0), "
     "affected: TXN 2 plan checks while eligible.\n"
@@ -399,7 +401,7 @@ def test_daily_mail_block_text() -> None:
     assert sl.render_mail_block(records) == MAIL_BLOCK
     abbv = sl.render_session_line(records[-1])
     assert abbv == (
-        "Signals 2026-10-02: 1 published; 0 never triggered; 0 cancelled at setup floor; "
+        "Signals 2026-10-02: 1 published 21:00Z; 0 never triggered; 0 cancelled at setup floor; "
         "0 claim-blocked; 0 expired; 1 filled; slowest claim 126 min (ABBV); quote skips "
         "0 plan checks, UNKNOWN cycles, no eligible plan affected."
     )
@@ -687,3 +689,46 @@ def test_skip_recorder_engine_bounds_connecting_but_main_factory_is_unchanged(
         {"pool_pre_ping": True, "connect_args": {"connect_timeout": 2}},
         {"pool_pre_ping": True},
     ]
+
+
+def test_w19_held_symbol_block_and_publication_time_in_the_rollup() -> None:
+    """10-27 LLY shape: held symbol, BLOCKED for the whole window, 0 eligible checks."""
+    data = Data()
+    signal = date(2026, 10, 27)
+    data.sessions = [signal]
+    data.closes = {signal: _ts("2026-10-27T20:00:00")}
+    plan = data.plan("LLY", signal, state="EXPIRED", terminal=EXPIRY)
+    for day in (_ts("2026-10-28T14:00:00"), _ts("2026-10-29T14:00:00")):
+        # What the Paper worker now records per held-symbol check (W-19).
+        data.bucket(plan, day, outcomes={"BLOCKED": 60},
+                    reasons={"PLAN_CONTEXT_GATES_BLOCKED": 60, "SAME_SYMBOL_ACTIVE_PLAN": 60})
+    later = datetime(2026, 11, 2, tzinfo=UTC)
+
+    def rollup() -> sl.SessionLoss:
+        (loss,) = sl.collect_signal_loss(FakeRunner(data), first_session=signal,
+                                         last_session=signal, as_of=later)
+        return loss
+
+    loss = rollup()
+    (row,) = loss.plans
+    assert row.category == ee.CLAIM_BLOCKED and row.eligible_checks == 0
+    assert loss.claim_block_reasons == {"SAME_SYMBOL_ACTIVE_PLAN": 1}
+    assert row.published_at == _ts("2026-10-27T21:00:00")
+    assert row.published_after_close_seconds == Decimal("3600.000")
+    record = sl.session_record(loss)
+    assert record["schema_version"] == "signal-loss-v2"
+    assert record["plans"][0]["published_at"] == "2026-10-27T21:00:00+00:00"
+    assert record["plans"][0]["published_after_close_seconds"] == "3600.000"
+    params = sl.insert_params(loss, computed_at=later)
+    assert len(json.loads(params["plans"])) == params["plans_published"] == 1  # constraint
+    assert sl.render_session_line(record).startswith(
+        "Signals 2026-10-27: 1 published 21:00Z (close + 60 min); 0 never triggered; "
+        "0 cancelled at setup floor; 1 claim-blocked (SAME_SYMBOL_ACTIVE_PLAN 1);")
+    # A row stored before W-19 (no published_at) renders exactly as before.
+    old = {**record, "plans": [{key: value for key, value in record["plans"][0].items()
+                                if not key.startswith("published")}]}
+    assert sl.render_session_line(old).startswith("Signals 2026-10-27: 1 published; ")
+    # Without the specific code the rollup still falls back to the generic one.
+    data.buckets = [{**bucket, "reason_counts": {"PLAN_CONTEXT_GATES_BLOCKED": 60}}
+                    for bucket in data.buckets]
+    assert rollup().claim_block_reasons == {"PLAN_CONTEXT_GATES_BLOCKED": 1}

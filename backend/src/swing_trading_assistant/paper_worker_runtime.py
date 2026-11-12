@@ -155,6 +155,7 @@ from swing_trading_assistant.worker import (
     PaperRuntimeSafety,
     PaperWorkerRuntime,
 )
+from swing_trading_assistant.workflows.champion_daily import SAME_SYMBOL_ACTIVE_PLAN
 from swing_trading_assistant.workflows.event_eligibility import (
     earnings_calendar_from_alpha_vantage,
     evaluate_event_eligibility,
@@ -1194,14 +1195,17 @@ class PostgresPendingPlanInputSource:
             if inputs is not None and inputs.candidate_plan == plan:
                 if inputs.same_symbol_active_plan:
                     # Held symbol: the plan stays pending but gate-blocked. It
-                    # is not an entry candidate and not a context failure.
+                    # is not an entry candidate and not a context failure. W-19:
+                    # the specific code (the planner's name for the same ACTIVE
+                    # same-symbol condition) follows the generic one; nothing reads
+                    # it to decide anything.
                     self._record_observation(
                         candidate=candidate,
                         inputs=inputs,
                         snapshot=None,
                         received_at=now,
                         outcome="BLOCKED",
-                        reason_codes=("PLAN_CONTEXT_GATES_BLOCKED",),
+                        reason_codes=("PLAN_CONTEXT_GATES_BLOCKED", SAME_SYMBOL_ACTIVE_PLAN),
                     )
                     continue
                 first_verified = first_verified or inputs
