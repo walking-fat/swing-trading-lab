@@ -4,7 +4,7 @@ Runs on the host as ``swing-dividends.service`` (stdlib only, like
 ``cloud_backup.py``). It execs two commands in the worker container:
 
 * ``refresh --source massive --through auto`` (live scorecard window, last
-  completed session; idempotent, stores only when the Yahoo cross-check passes);
+  completed session; idempotent, stores each symbol whose Yahoo cross-check passes);
 * ``validate --source massive --start 2021-09-29`` (read-only, history up to the
   2026-09-25 research cap).
 

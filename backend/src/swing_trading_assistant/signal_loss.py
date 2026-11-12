@@ -24,6 +24,12 @@ Sources (no new hot-path write except the cycle-level skip record):
 Storage: ``signal_loss_sessions``, append-only, one row per signal session per
 computation whose content differs from the latest stored row for that session.
 
+W-19 (``signal-loss-v2``): each plan also carries ``published_at`` (the plan row's
+publication time, which the planner stamps with the start of the cycle that
+published it) and ``published_after_close_seconds`` (that time minus the signal
+session's ``market_sessions.close_at``; None when the close is unknown), so cut
+timing is visible per session. Rows written before v2 are unchanged.
+
 This module measures. It reads no gate, window, cap or freshness bound to decide
 anything, and nothing in the execution path reads what it writes.
 """
@@ -49,7 +55,7 @@ from swing_trading_assistant import execution_evidence as ee
 
 QueryRunner = Callable[[str, Mapping[str, Any]], list[dict[str, Any]]]
 
-SCHEMA_VERSION = "signal-loss-v1"
+SCHEMA_VERSION = "signal-loss-v2"  # v2 (W-19): per-plan published_at
 NEW_YORK = ZoneInfo("America/New_York")
 SETUP_FLOOR_CODE = "SETUP_PRICE_FLOOR_BREACHED"
 GENERIC_BLOCK_CODE = "PLAN_CONTEXT_GATES_BLOCKED"
@@ -78,10 +84,11 @@ _CATEGORY_COLUMN = {
 }
 
 MARKET_SESSIONS_SQL = """
-SELECT DISTINCT session_date
+SELECT session_date, max(close_at) AS close_at
 FROM market_sessions
 WHERE session_date BETWEEN CAST(:first_session AS date) AND CAST(:last_session AS date)
   AND close_at <= CAST(:as_of AS timestamptz)
+GROUP BY session_date
 ORDER BY session_date
 """
 
@@ -157,6 +164,8 @@ class PlanLoss:
 
     plan_id: str
     symbol: str
+    published_at: datetime | None  # W-19: plan publication (start of the cut's final cycle)
+    published_after_close_seconds: Decimal | None  # None: the session's close is unknown
     category: str  # a W-15 terminal category, UNRECONCILED or OPEN_WINDOW
     terminal_reason: str | None
     terminal_reason_codes: tuple[str, ...]
@@ -225,8 +234,12 @@ def _seconds(later: datetime, earlier: datetime) -> Decimal:
     return Decimal(str((later - earlier).total_seconds())).quantize(Decimal("0.001"))
 
 
-def plan_loss(row: ee.PlanEvidence) -> PlanLoss:
+def plan_loss(row: ee.PlanEvidence, *, close_at: datetime | None = None) -> PlanLoss:
     first, last, claimed = row.first_eligible_at, row.last_eligible_at, row.claimed_at
+    published = row.published_at
+    after_close = None
+    if published is not None and close_at is not None:
+        after_close = _seconds(published, close_at)
     to_claim = None
     if claimed is not None and first is not None and claimed >= first:
         to_claim = _seconds(claimed, first)
@@ -237,6 +250,8 @@ def plan_loss(row: ee.PlanEvidence) -> PlanLoss:
     return PlanLoss(
         plan_id=row.plan_id,
         symbol=row.symbol,
+        published_at=published,
+        published_after_close_seconds=after_close,
         category=row.terminal_category,
         terminal_reason=row.terminal_reason,
         terminal_reason_codes=row.terminal_reason_codes,
@@ -267,9 +282,10 @@ def _sum_known(values: Iterable[int | None], *, plans: int) -> int | None:
 
 def rollup_session(
     signal_session: date, rows: Sequence[ee.PlanEvidence], *, as_of: datetime,
-    cycle_skips: CycleSkips | None,
+    cycle_skips: CycleSkips | None, close_at: datetime | None = None,
 ) -> SessionLoss:
-    plans = tuple(sorted((plan_loss(row) for row in rows), key=lambda p: (p.symbol, p.plan_id)))
+    plans = tuple(sorted(
+        (plan_loss(row, close_at=close_at) for row in rows), key=lambda p: (p.symbol, p.plan_id)))
     counts = dict.fromkeys(COUNT_COLUMNS, 0)
     blocks: Counter[str] = Counter()
     cancels: Counter[str] = Counter()
@@ -384,14 +400,16 @@ def collect_signal_loss(
     sessions = set(by_session) | {
         session for session in ensure_sessions if first_session <= session <= last_session
     }
+    closes: dict[date, datetime | None] = {}
     for market in run(MARKET_SESSIONS_SQL, scope):
         closed = ee._date(market["session_date"])
         if closed is not None:
             sessions.add(closed)
+            closes[closed] = ee._dt(market.get("close_at"))
     skips = cycle_skips_by_date(run(SKIP_CYCLES_SQL, scope), run(ELIGIBLE_BUCKETS_SQL, scope))
     return tuple(
         rollup_session(session, by_session.get(session, ()), as_of=as_of,
-                       cycle_skips=skips.get(session))
+                       cycle_skips=skips.get(session), close_at=closes.get(session))
         for session in sorted(sessions)
     )
 
@@ -597,10 +615,24 @@ def _object(value: object) -> Mapping[str, Any] | None:
     return value if isinstance(value, Mapping) else None
 
 
+def _published(plans: Sequence[Mapping[str, Any]]) -> str:
+    """W-19: " 21:21Z (close + 21 min)" from the earliest plan; "" for pre-v2 rows."""
+    stamped = [plan for plan in plans if plan.get("published_at")]
+    if not stamped:
+        return ""
+    first = min(stamped, key=lambda plan: str(plan["published_at"]))
+    at = ee._dt(first["published_at"])
+    if at is None:
+        return ""
+    text = f" {at.astimezone(UTC).strftime('%H:%MZ')}"
+    lag = _minutes(first.get("published_after_close_seconds"))
+    return text if lag is None else f"{text} (close + {lag} min)"
+
+
 def render_session_line(record: Mapping[str, Any]) -> str:
     """One mail line from a stored row (DB mapping or ``session_record`` output)."""
     plans = [plan for plan in _json_list(record["plans"]) if isinstance(plan, Mapping)]
-    parts = [f"{record['plans_published']} published"]
+    parts = [f"{record['plans_published']} published{_published(plans)}"]
     if record["open_window"]:
         parts.append(f"{record['open_window']} still open")
     parts.append(f"{record['never_triggered']} never triggered")
