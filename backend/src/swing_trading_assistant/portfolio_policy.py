@@ -73,15 +73,86 @@ PAPER_DATA_VOLUME_15_SLOT_POLICY = PaperSizingPolicy(
     active_or_pending_positions=15,
     portfolio_planned_risk_fraction=Decimal("0.06"),
 )
-CURRENT_SIZING_POLICY = PAPER_DATA_VOLUME_15_SLOT_POLICY
+# W-24 larger Paper envelope (owner request 2026-11-11; docs/19 §4 "2x sizing"
+# replay row plus five slots). New Champion Paper plans only, from
+# SIZING_V3_EFFECTIVE_SESSION on; see docs/reviews/2026-11-w24-sizing-v3.md.
+PAPER_RESEARCH_20_SLOT_POLICY = PaperSizingPolicy(
+    version="champion-paper-research-20-v3",
+    per_trade_risk_fraction=Decimal("0.010"),
+    single_plan_notional_fraction=Decimal("0.30"),
+    active_or_pending_positions=20,
+    portfolio_planned_risk_fraction=Decimal("0.12"),
+)
+# Research, replay and Shadow sizing is pinned to 15-v2 (backtest constants and
+# replay evidence, Shadow program payload hashes, generation-1 B0 ledgers). It
+# never follows the Champion switch below.
+RESEARCH_SIZING_POLICY = PAPER_DATA_VOLUME_15_SLOT_POLICY
+# Deprecated alias kept for existing imports; it is the pinned research policy,
+# NOT the Champion policy in force (use champion_sizing_policy(signal_session)).
+CURRENT_SIZING_POLICY = RESEARCH_SIZING_POLICY
 SIZING_POLICIES: dict[str, PaperSizingPolicy] = {
-    policy.version: policy for policy in (LEGACY_12_SLOT_POLICY, PAPER_DATA_VOLUME_15_SLOT_POLICY)
+    policy.version: policy
+    for policy in (
+        LEGACY_12_SLOT_POLICY,
+        PAPER_DATA_VOLUME_15_SLOT_POLICY,
+        PAPER_RESEARCH_20_SLOT_POLICY,
+    )
 }
-# Portfolio-level (current) limits; a plan's own frozen sizing comes from its version.
-CHAMPION_PORTFOLIO_POLICY_VERSION = CURRENT_SIZING_POLICY.version
+# Identity of the CHAMPION_PAPER `portfolios` row (set by migration 0038) and the
+# tag inside every commitment-ledger snapshot hash. It is portfolio metadata, not
+# the limits in force: it stays 15-v2 across the W-24 switch so no stored row or
+# ledger hash changes. Limits come from champion_sizing_policy() (planner) and
+# claim_limits_policy() (claim gate); a plan's own sizing from its recorded version.
+CHAMPION_PORTFOLIO_POLICY_VERSION = PAPER_DATA_VOLUME_15_SLOT_POLICY.version
 ACCEPTED_PLAN_POLICY_VERSIONS = frozenset(SIZING_POLICIES)
-MAX_ACTIVE_OR_PENDING_POSITIONS = CURRENT_SIZING_POLICY.active_or_pending_positions
-MAX_PORTFOLIO_PLANNED_RISK_FRACTION = CURRENT_SIZING_POLICY.portfolio_planned_risk_fraction
+# Research/Shadow (pinned 15-v2) limits. Champion code must not read these.
+MAX_ACTIVE_OR_PENDING_POSITIONS = RESEARCH_SIZING_POLICY.active_or_pending_positions
+MAX_PORTFOLIO_PLANNED_RISK_FRACTION = RESEARCH_SIZING_POLICY.portfolio_planned_risk_fraction
+
+# First Champion signal session planned under 20-v3: the first signal session
+# after the W-24 deploy (owner decision 2026-11-11, docs/owner-decisions.md).
+# Plans for earlier sessions stay 15-v2. This is the single line to edit;
+# rollback = set it back to date(2099, 1, 1).
+SIZING_V3_EFFECTIVE_SESSION = date(2026, 11, 12)
+
+
+def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:
+    """The sizing/capacity policy a new Champion Paper plan is published under.
+
+    15-v2 before ``SIZING_V3_EFFECTIVE_SESSION``, 20-v3 from it. Published plans
+    keep the version recorded on them for life (``sizing_policy``).
+    """
+    if signal_session >= SIZING_V3_EFFECTIVE_SESSION:
+        return PAPER_RESEARCH_20_SLOT_POLICY
+    return PAPER_DATA_VOLUME_15_SLOT_POLICY
+
+
+# Coexistence rule (W-24) for the Champion ENTRY claim, the candidate gate, the
+# publication holdings gate and the worker's lifecycle gate: a candidate plan is
+# admitted under the portfolio limits (slots, aggregate planned risk) of the
+# Champion policy in force for the signal session it was published for, as
+# recorded on the plan; every committed plan counts at its own recorded size.
+# 15-v2 plans and legacy 12-v1 plans (claimed under 15-v2 limits since T5) map to
+# 15-v2; 20-v3 plans to 20-v3. An unknown version is already rejected by the
+# gate (PORTFOLIO_PLAN_POLICY_VERSION_UNACCEPTED) and gets the 15-v2 limits.
+_CLAIM_LIMITS_BY_PLAN_VERSION: dict[str, PaperSizingPolicy] = {
+    LEGACY_12_SLOT_POLICY.version: PAPER_DATA_VOLUME_15_SLOT_POLICY,
+    PAPER_DATA_VOLUME_15_SLOT_POLICY.version: PAPER_DATA_VOLUME_15_SLOT_POLICY,
+    PAPER_RESEARCH_20_SLOT_POLICY.version: PAPER_RESEARCH_20_SLOT_POLICY,
+}
+# Most active plans any accepted envelope admits (commitment-ledger read bound).
+MAX_CHAMPION_ACTIVE_OR_PENDING_POSITIONS = max(
+    policy.active_or_pending_positions for policy in _CLAIM_LIMITS_BY_PLAN_VERSION.values()
+)
+
+
+def claim_limits_policy(plan_policy_version: object) -> PaperSizingPolicy:
+    """Portfolio limits a Champion candidate is claimed under (coexistence rule)."""
+    if isinstance(plan_policy_version, str):
+        return _CLAIM_LIMITS_BY_PLAN_VERSION.get(
+            plan_policy_version, PAPER_DATA_VOLUME_15_SLOT_POLICY
+        )
+    return PAPER_DATA_VOLUME_15_SLOT_POLICY
 
 
 def sizing_policy(version: object) -> PaperSizingPolicy:
@@ -178,8 +249,14 @@ def portfolio_capacity_reasons(
     equity: Decimal,
     cash: Decimal,
     buying_power: Decimal,
+    policy: PaperSizingPolicy = RESEARCH_SIZING_POLICY,
 ) -> tuple[str, ...]:
     """Shared numeric limits for actual Paper and independent Shadow claims.
+
+    ``policy`` supplies the slot and aggregate planned-risk limits. Shadow and
+    research callers keep the pinned research default; Champion callers pass
+    the policy of the coexistence rule (``claim_limits_policy``) or the
+    session's ``champion_sizing_policy``.
 
     Cash and buying power must already exclude pending reservations. Shadow
     callers supply their own cohort's ledger, never the Champion's spare cash.
@@ -198,9 +275,9 @@ def portfolio_capacity_reasons(
     ):
         return ("PORTFOLIO_CAPACITY_FACTS_INVALID",)
     reasons: list[str] = []
-    if active_plan_count >= MAX_ACTIVE_OR_PENDING_POSITIONS:
+    if active_plan_count >= policy.active_or_pending_positions:
         reasons.append("PORTFOLIO_SLOT_LIMIT")
-    if committed_risk + candidate_risk > equity * MAX_PORTFOLIO_PLANNED_RISK_FRACTION:
+    if committed_risk + candidate_risk > equity * policy.portfolio_planned_risk_fraction:
         reasons.append("PORTFOLIO_PLANNED_RISK_LIMIT")
     if committed_notional + candidate_notional > equity * MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION:
         reasons.append("PORTFOLIO_GROSS_NOTIONAL_LIMIT")
@@ -344,11 +421,13 @@ def select_ranked_portfolio_candidates(
     seed: PortfolioSelectionSeed,
     candidate_sectors: Mapping[str, str | None] | None = None,
     seed_sectors: tuple[str | None, ...] | None = None,
+    policy: PaperSizingPolicy = RESEARCH_SIZING_POLICY,
 ) -> PortfolioSelection:
     """Select ranked candidates exactly once against an immutable starting ledger.
 
     ``candidate_sectors`` maps a candidate symbol to its canonical sector (absent
     or None: legacy rules only); ``seed_sectors`` aligns with the seed evidence.
+    ``policy`` supplies the slot and planned-risk limits (research default).
     """
     symbols = tuple(candidate.symbol for candidate, _ in candidates)
     if len(symbols) != len(set(symbols)):
@@ -398,6 +477,7 @@ def select_ranked_portfolio_candidates(
                         equity=seed.equity,
                         cash=available_cash,
                         buying_power=available_buying_power,
+                        policy=policy,
                     ),
                     *incremental_portfolio_policy_reasons(
                         tuple(evidence_so_far),
@@ -455,6 +535,7 @@ def sector_policy_admission_delta(
     seed: PortfolioSelectionSeed,
     candidate_sectors: Mapping[str, str | None],
     seed_sectors: tuple[str | None, ...] | None = None,
+    policy: PaperSizingPolicy = RESEARCH_SIZING_POLICY,
 ) -> SectorPolicyAdmissionDelta:
     """Dry-run the sector policy against the legacy policy on one ranked population.
 
@@ -462,12 +543,13 @@ def sector_policy_admission_delta(
     planner records it per session before the policy takes effect, so the
     admission change can be measured on real populations first.
     """
-    legacy = select_ranked_portfolio_candidates(candidates, seed=seed)
+    legacy = select_ranked_portfolio_candidates(candidates, seed=seed, policy=policy)
     sector = select_ranked_portfolio_candidates(
         candidates,
         seed=seed,
         candidate_sectors=candidate_sectors,
         seed_sectors=seed_sectors,
+        policy=policy,
     )
     legacy_set = set(legacy.selected_symbols)
     sector_set = set(sector.selected_symbols)

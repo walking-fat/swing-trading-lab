@@ -40,14 +40,13 @@ from swing_trading_assistant.execution.paper_exit import (
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
-    CHAMPION_PORTFOLIO_POLICY_VERSION,
-    CURRENT_SIZING_POLICY,
     MAX_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PAIRWISE_CORRELATION,
     MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION,
     MAX_PORTFOLIO_PLANNED_RISK_FRACTION,
     MAX_POSITIONS_PER_BUCKET,
     MAX_TECHNOLOGY_ETFS,
+    RESEARCH_SIZING_POLICY,
     PortfolioPolicyEvidence,
 )
 from swing_trading_assistant.strategy.champion_v1.models import TrendPullbackParameters
@@ -98,10 +97,12 @@ GENERATION_DESCRIPTIVE_READ_INDEXES = (126, 252, 504, 756)
 GENERATION_INITIAL_EQUITY = Decimal("100000")
 GENERATION_COHORT_LABELS = ("B0", "V1", "V2", "V3")
 RESEARCH_STARTING_CAPITAL = Decimal("100000")
+# Frozen Shadow program payload: pinned to the research policy (15-v2), so the
+# legacy program hashes never follow the Champion W-24 switch.
 PRODUCTION_RISK_ENVELOPE = {
-    "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
-    "per_trade_risk_fraction": str(CURRENT_SIZING_POLICY.per_trade_risk_fraction),
-    "single_plan_notional_fraction": str(CURRENT_SIZING_POLICY.single_plan_notional_fraction),
+    "portfolio_policy_version": RESEARCH_SIZING_POLICY.version,
+    "per_trade_risk_fraction": str(RESEARCH_SIZING_POLICY.per_trade_risk_fraction),
+    "single_plan_notional_fraction": str(RESEARCH_SIZING_POLICY.single_plan_notional_fraction),
     "active_or_pending_positions": MAX_ACTIVE_OR_PENDING_POSITIONS,
     "portfolio_risk_fraction": str(MAX_PORTFOLIO_PLANNED_RISK_FRACTION),
     "portfolio_notional_fraction": str(MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION),
@@ -139,7 +140,7 @@ def _hash(value: object) -> str:
 PRODUCTION_RISK_ENVELOPE_HASH = _hash(PRODUCTION_RISK_ENVELOPE)
 PRODUCTION_PLANNING_POLICY_HASH = _hash(
     {
-        "portfolio_policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+        "portfolio_policy_version": RESEARCH_SIZING_POLICY.version,
         "entry_window": "09:45_ET_THROUGH_SECOND_SESSION_15:45_ET",
         "entry_order": "BOUNDED_MARKETABLE_LIMIT",
         "exit_lifecycle": "CHAMPION_V1",

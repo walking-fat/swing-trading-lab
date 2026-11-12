@@ -29,14 +29,14 @@ from swing_trading_assistant.planning import (
     build_paper_trade_plan,
 )
 from swing_trading_assistant.portfolio_policy import (
-    CHAMPION_PORTFOLIO_POLICY_VERSION,
-    CURRENT_SIZING_POLICY,
     MAX_POSITIONS_PER_SECTOR,
     HoldingsPolicyDecision,
+    PaperSizingPolicy,
     PortfolioCandidate,
     PortfolioPolicyEvidence,
     PortfolioSelectionSeed,
     SectorPolicyAdmissionDelta,
+    champion_sizing_policy,
     sector_policy_admission_delta,
     select_ranked_portfolio_candidates,
 )
@@ -153,10 +153,15 @@ class ChampionDailyWorkflow:
         repository: ChampionRepository,
         *,
         release: StrategyRelease = BASELINE_RELEASE,
+        sizing_policy: PaperSizingPolicy | None = None,
     ) -> None:
+        """``sizing_policy`` pins one policy (Shadow/replay pass the research
+        policy); None, the Champion default, uses ``champion_sizing_policy`` of
+        each run's signal session (W-24)."""
         self._source = source
         self._repository = repository
         self._release = release
+        self._sizing_policy = sizing_policy
 
     def run(
         self,
@@ -216,6 +221,13 @@ class ChampionDailyWorkflow:
             sectors = {member.symbol: member.canonical_sector for member in members}
         sector_policy = universe_sectors is not None and sector_policy_effective(
             signal_session
+        )
+        # W-24: new plans, selection limits and the recorded selection evidence
+        # all use one policy per session; published plans keep their own.
+        sizing = (
+            champion_sizing_policy(signal_session)
+            if self._sizing_policy is None
+            else self._sizing_policy
         )
         if activation_sessions[0].session_date <= signal_session:
             raise ValueError("Activation sessions must follow the signal session.")
@@ -365,6 +377,7 @@ class ChampionDailyWorkflow:
                 portfolio=portfolio,
                 activation_sessions=activation_sessions,
                 release=self._release,
+                policy=sizing,
             )
             if plan is not None:
                 plans_by_symbol[symbol] = plan
@@ -411,10 +424,12 @@ class ChampionDailyWorkflow:
             tuple(candidate_plans),
             seed=seed,
             candidate_sectors=sectors if sector_policy else None,
+            policy=sizing,
         )
         sector_delta = (
             sector_policy_admission_delta(
                 tuple(candidate_plans), seed=seed, candidate_sectors=sectors,
+                policy=sizing,
             )
             if universe_sectors is not None
             else None
@@ -467,7 +482,7 @@ class ChampionDailyWorkflow:
             held_skip = symbol in held and symbol in selection.selection_ranks
             policy_skip = holdings_blocked.get(symbol, ())
             selection_snapshot: dict[str, object] = {
-                "policy_version": CHAMPION_PORTFOLIO_POLICY_VERSION,
+                "policy_version": sizing.version,
                 "bucket": buckets[symbol],
                 "selected": symbol in selected_plans,
                 "selection_rank": (
@@ -483,7 +498,7 @@ class ChampionDailyWorkflow:
                     else list(selection.skipped_reasons.get(symbol, ()))
                 ),
                 "pairwise_correlations": selection.pairwise_correlations.get(symbol, {}),
-                "limits": CURRENT_SIZING_POLICY.limits_snapshot(),
+                "limits": sizing.limits_snapshot(),
             }
             if sector_policy:
                 # Sector-policy sessions only (earlier decision hashes unchanged).

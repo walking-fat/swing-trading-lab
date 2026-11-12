@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.portfolio_policy import (
     CHAMPION_PORTFOLIO_POLICY_VERSION,
-    CURRENT_SIZING_POLICY,
+    RESEARCH_SIZING_POLICY,
     YELLOW_REGIME_SIZING_MULTIPLIER,
     PaperSizingPolicy,
 )
@@ -112,9 +112,13 @@ def size_paper_plan_values(
     initial_stop: Decimal,
     regime: Regime,
     portfolio: PortfolioSnapshot,
-    policy: PaperSizingPolicy = CURRENT_SIZING_POLICY,
+    policy: PaperSizingPolicy = RESEARCH_SIZING_POLICY,
 ) -> tuple[Decimal, Decimal, Decimal, int]:
-    """Shared fixed policy arithmetic for executable plans and research references."""
+    """Shared fixed policy arithmetic for executable plans and research references.
+
+    The default is the pinned research policy; the Champion workflow always
+    passes ``champion_sizing_policy(signal_session)`` explicitly.
+    """
     if regime not in {Regime.GREEN, Regime.YELLOW}:
         raise ValueError("Sizing requires an entry-eligible regime.")
     if portfolio.equity <= 0 or portfolio.settled_unreserved_cash < 0:
@@ -143,7 +147,7 @@ def build_paper_trade_plan(
     portfolio: PortfolioSnapshot,
     activation_sessions: tuple[MarketSession, MarketSession],
     release: StrategyRelease = BASELINE_RELEASE,
-    policy: PaperSizingPolicy = CURRENT_SIZING_POLICY,
+    policy: PaperSizingPolicy = RESEARCH_SIZING_POLICY,
 ) -> PaperTradePlan | None:
     """Size and publish a plan artifact; this function cannot submit an order.
 

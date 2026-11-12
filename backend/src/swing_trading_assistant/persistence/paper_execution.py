@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -41,9 +41,11 @@ from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
     ACCEPTED_PLAN_POLICY_VERSIONS,
     CHAMPION_PORTFOLIO_POLICY_VERSION,
-    MAX_ACTIVE_OR_PENDING_POSITIONS,
+    MAX_CHAMPION_ACTIVE_OR_PENDING_POSITIONS,
     MAX_PORTFOLIO_POLICY_EVIDENCE_BARS,
+    RESEARCH_SIZING_POLICY,
     PortfolioPolicyEvidence,
+    claim_limits_policy,
     incremental_portfolio_policy_reasons,
     portfolio_capacity_reasons,
     validate_frozen_sector,
@@ -2501,6 +2503,10 @@ def entry_portfolio_policy_reasons(
     ``candidate_sector`` is the plan's sector frozen at publication; the
     commitment carries each active plan's frozen sector, so a later remapping
     can neither free nor take an occupied sector slot.
+
+    W-24 coexistence rule: the slot limit is that of ``claim_limits_policy``
+    for the candidate's recorded policy version (20-v3 plans: 20; 15-v2 and
+    legacy plans: 15), counted over every active plan of any version.
     """
     reasons: list[str] = []
     if not commitment.complete:
@@ -2511,7 +2517,8 @@ def entry_portfolio_policy_reasons(
         reasons.append("PORTFOLIO_PLAN_POLICY_VERSION_UNACCEPTED")
     if plan.symbol in commitment.symbols:
         reasons.append("PORTFOLIO_SYMBOL_DUPLICATE")
-    if commitment.active_plan_count >= MAX_ACTIVE_OR_PENDING_POSITIONS:
+    limits = claim_limits_policy(plan.portfolio_policy_version)
+    if commitment.active_plan_count >= limits.active_or_pending_positions:
         reasons.append("PORTFOLIO_SLOT_LIMIT")
     try:
         reasons.extend(
@@ -2537,7 +2544,12 @@ def entry_portfolio_claim_reasons(
     buying_power: Decimal,
     candidate_sector: str | None = None,
 ) -> tuple[str, ...]:
-    """Every portfolio rule of the atomic ENTRY claim, given exact account facts."""
+    """Every portfolio rule of the atomic ENTRY claim, given exact account facts.
+
+    Slot and aggregate planned-risk limits follow the W-24 coexistence rule
+    (``claim_limits_policy`` of the candidate's recorded version); committed
+    risk is each active plan's recorded planned risk, whatever its version.
+    """
     return tuple(
         dict.fromkeys(
             (
@@ -2556,6 +2568,7 @@ def entry_portfolio_claim_reasons(
                     equity=equity,
                     cash=cash,
                     buying_power=buying_power,
+                    policy=claim_limits_policy(plan.portfolio_policy_version),
                 ),
             )
         )
@@ -3036,6 +3049,21 @@ def _known_terminal_recent_orders_from_session(
     )
 
 
+def _commitment_slot_bound(rows: Sequence[RowMapping]) -> int:
+    """Largest claim slot limit among the active plans' recorded versions."""
+    bound = RESEARCH_SIZING_POLICY.active_or_pending_positions
+    for row in rows:
+        snapshot = row.get("decision_snapshot")
+        if isinstance(snapshot, Mapping):
+            bound = max(
+                bound,
+                claim_limits_policy(
+                    snapshot.get("portfolio_policy_version")
+                ).active_or_pending_positions,
+            )
+    return bound
+
+
 def _portfolio_commitment_from_session(
     session: Session, *, portfolio_id: uuid.UUID
 ) -> PortfolioCommitment:
@@ -3064,18 +3092,22 @@ def _portfolio_commitment_from_session(
         codes.append("PAPER_PORTFOLIO_POLICY_INVALID")
         rows: list[RowMapping] = []
     else:
-        # One row beyond the current slot limit so an over-limit set is
-        # detected instead of silently truncated (was a legacy 12+1 cap).
+        # One row beyond the largest accepted slot limit so an over-limit set
+        # is detected instead of silently truncated (was a legacy 12+1 cap).
         rows = list(
             session.execute(
                 text(PORTFOLIO_COMMITMENT_SQL),
-                {"row_limit": MAX_ACTIVE_OR_PENDING_POSITIONS + 1},
+                {"row_limit": MAX_CHAMPION_ACTIVE_OR_PENDING_POSITIONS + 1},
             )
             .mappings()
             .all()
         )
-    if len(rows) > MAX_ACTIVE_OR_PENDING_POSITIONS:
+    # W-24: the ledger may hold as many active plans as the largest envelope
+    # among its own plans' recorded versions (15 until a 20-v3 plan is active).
+    slot_bound = _commitment_slot_bound(rows)
+    if len(rows) > slot_bound:
         codes.append("PORTFOLIO_ACTIVE_PLAN_LIMIT_EXCEEDED")
+        rows = rows[: slot_bound + 1]
 
     positions: dict[uuid.UUID, Decimal] = {}
     identities: list[tuple[str, str, str]] = []
