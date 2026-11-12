@@ -63,7 +63,8 @@ from swing_trading_assistant.workflows import ChampionDailyWorkflow
 V2 = "champion-paper-research-15-v2"
 V3 = "champion-paper-research-20-v3"
 PAST = date(2000, 1, 1)
-SIGNAL = date(2026, 11, 12)
+SIGNAL = date(2026, 11, 12)  # first signal session after the W-24 deploy
+LAST_V2 = date(2026, 11, 11)  # last signal session planned before the deploy
 # Computed on main (cdbfdcd) before W-24; must never follow the Champion switch.
 SHADOW_RISK_ENVELOPE_HASH = "60796dd64833da95f38ae878dad97c6c1fe705aece920cc0722d717344876f26"
 SHADOW_PLANNING_POLICY_HASH = "a17d28c07a28817e661c764e7bdb49498456675915f84b6717cf818dd569b292"
@@ -98,10 +99,13 @@ def test_v3_values_and_unchanged_portfolio_rules() -> None:
         policy.per_trade_risk_fraction = Decimal("1")  # type: ignore[misc]
 
 
-def test_placeholder_keeps_every_session_on_v2() -> None:
-    assert date(2099, 1, 1) == SIZING_V3_EFFECTIVE_SESSION
-    assert champion_sizing_policy(SIGNAL) is PAPER_DATA_VOLUME_15_SLOT_POLICY
-    assert champion_sizing_policy(date(2098, 12, 31)).version == V2
+def test_activation_date_is_the_first_session_after_deploy() -> None:
+    # Owner decision 2026-11-11: v3 from the next signal session after deploy.
+    assert SIGNAL == SIZING_V3_EFFECTIVE_SESSION
+    assert champion_sizing_policy(LAST_V2) is PAPER_DATA_VOLUME_15_SLOT_POLICY
+    assert champion_sizing_policy(date(2026, 11, 10)).version == V2
+    assert champion_sizing_policy(SIGNAL) is PAPER_RESEARCH_20_SLOT_POLICY
+    assert champion_sizing_policy(date(2026, 11, 13)).version == V3
     # Portfolio-row identity and research pin do not move with the switch.
     assert CHAMPION_PORTFOLIO_POLICY_VERSION == V2
     assert RESEARCH_SIZING_POLICY is PAPER_DATA_VOLUME_15_SLOT_POLICY
@@ -224,9 +228,10 @@ def test_workflow_publishes_v3_plans_and_records_v3_selection(switch_in_past: No
 def test_workflow_before_the_switch_is_byte_identical_to_v2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    default_summary, default_repository, _ = _workflow_run(SIGNAL)
+    # The real switch: the last pre-deploy session (2026-11-11) is pure 15-v2.
+    default_summary, default_repository, _ = _workflow_run(LAST_V2)
     pinned_summary, pinned_repository, _ = _workflow_run(
-        SIGNAL, sizing=PAPER_DATA_VOLUME_15_SLOT_POLICY
+        LAST_V2, sizing=PAPER_DATA_VOLUME_15_SLOT_POLICY
     )
     assert default_summary.published_plan_hashes == pinned_summary.published_plan_hashes
     assert _snapshots(default_repository) == _snapshots(pinned_repository)
@@ -235,8 +240,19 @@ def test_workflow_before_the_switch_is_byte_identical_to_v2(
         portfolio_policy, "SIZING_V3_EFFECTIVE_SESSION", SIGNAL + timedelta(days=1)
     )
     later_summary, _, plans = _workflow_run(SIGNAL)
-    assert later_summary.published_plan_hashes == default_summary.published_plan_hashes
+    pinned_signal, _, _ = _workflow_run(SIGNAL, sizing=PAPER_DATA_VOLUME_15_SLOT_POLICY)
+    assert later_summary.published_plan_hashes == pinned_signal.published_plan_hashes
     assert {plan.portfolio_policy_version for plan in plans} == {V2}  # type: ignore[union-attr]
+
+
+def test_workflow_on_the_effective_session_publishes_v3_without_monkeypatch() -> None:
+    summary, repository, plans = _workflow_run(SIGNAL)
+    assert plans and summary.published_plan_symbols
+    assert {plan.portfolio_policy_version for plan in plans} == {V3}  # type: ignore[union-attr]
+    for symbol in summary.published_plan_symbols:
+        selection = _snapshots(repository)[symbol]["portfolio_selection"]
+        assert selection["policy_version"] == V3  # type: ignore[index]
+        assert selection["limits"] == PAPER_RESEARCH_20_SLOT_POLICY.limits_snapshot()  # type: ignore[index]
 
 
 def test_shadow_pin_keeps_v2_after_the_switch(switch_in_past: None) -> None:
