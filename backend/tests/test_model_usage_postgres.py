@@ -103,9 +103,12 @@ def test_global_cap_is_shared_and_cutoff_excludes_later_result(factory):
                    input_token_upper_bound=16000, output_token_upper_bound=24000)
     cutoff = datetime.now(UTC)
     budget.reserve(logical_key="second", purpose="hypothesis", model="test")
+    # Global cap 3 per UTC day since 2026-11-16 (Friday: Fable daily, advisor
+    # fallback, weekly critique).
+    budget.reserve(logical_key="third", purpose="weekly-critique", model="test")
     with pytest.raises(ModelUsageError, match="GLOBAL_DAILY"):
-        budget.reserve(logical_key="third", purpose="other", model="test")
+        budget.reserve(logical_key="fourth", purpose="other", model="test")
     with factory() as session:
         summary = summarize_model_usage(session, since=cutoff, as_of=datetime.now(UTC))
-        assert summary["attempts"] == 1
+        assert summary["attempts"] == 2
         assert summarize_model_usage(session, since=cutoff, as_of=cutoff)["attempts"] == 0

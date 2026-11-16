@@ -54,7 +54,7 @@ def test_count_cached_across_restarts_and_budget_limits(factory):  # type: ignor
         with pytest.raises(InputBudgetError, match="INPUT_BUDGET_EXCEEDED"):
             DurableInputBudget(factory).require(logical_key=logical, payload=_payload(),
                                                  limit=10000, client=client)
-        with pytest.raises(InputBudgetError, match="COUNT_UNAVAILABLE"):
+        with pytest.raises(InputBudgetError, match="COUNT_REQUEST_CHANGED"):
             DurableInputBudget(factory).require(logical_key=logical,
                                                  payload={**_payload(), "input": "changed asof"},
                                                  limit=16000, client=client)

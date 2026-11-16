@@ -4,7 +4,7 @@ from datetime import date
 from decimal import Decimal
 
 from swing_trading_assistant.config import ConfigurationError, Settings
-from swing_trading_assistant.model_usage import ModelPrice
+from swing_trading_assistant.model_usage import BUILTIN_MODEL_PRICES, ModelPrice
 
 
 class SettingsTest(unittest.TestCase):
@@ -322,11 +322,26 @@ class RunningCostConfigTest(unittest.TestCase):
         self.assertEqual(settings.running_cost_usd_monthly, Decimal("42.10"))
         self.assertEqual(settings.running_cost_as_of, date(2026, 10, 5))
         self.assertEqual(settings.model_price_table, {
+            **BUILTIN_MODEL_PRICES,
             "model-a": ModelPrice(Decimal("1.5"), Decimal("12"), date(2026, 10, 1))})
         summary = settings.safe_summary()
         self.assertEqual(summary["running_cost_usd_monthly"], "42.10")
         self.assertEqual(summary["running_cost_as_of"], "2026-10-05")
         json.dumps(summary)
+
+    def test_built_in_critique_prices_fill_gaps_and_never_override(self) -> None:
+        table = Settings.from_env({"MODEL_PRICE_TABLE_JSON": json.dumps(self.PRICE)}
+                                  ).model_price_table
+        assert table is not None
+        self.assertEqual(table["claude-fable-5-1"].input_usd_per_million, Decimal("10.00"))
+        self.assertEqual(table["claude-fable-5-1"].output_usd_per_million, Decimal("50.00"))
+        self.assertEqual(table["claude-fable-5-2"].input_usd_per_million, Decimal("8.00"))
+        self.assertEqual(table["claude-fable-5-2"].output_usd_per_million, Decimal("40.00"))
+        own = {"claude-fable-5-2": {"input_usd_per_million": "7", "output_usd_per_million": "35",
+                                    "as_of": "2026-12-01"}}
+        table = Settings.from_env({"MODEL_PRICE_TABLE_JSON": json.dumps(own)}).model_price_table
+        assert table is not None
+        self.assertEqual(table["claude-fable-5-2"].input_usd_per_million, Decimal("7"))
 
     def test_json_floats_are_read_as_exact_decimals(self) -> None:
         raw = ('{"m": {"input_usd_per_million": 0.1, "output_usd_per_million": 0.3,'

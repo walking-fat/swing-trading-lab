@@ -67,9 +67,12 @@ class FakeMessages:
 
     def create(self, **kwargs: Any) -> Any:
         self.calls.append(kwargs)
-        if isinstance(self.result, Exception):
-            raise self.result
-        return self.result
+        # A list answers the calls in order (the weekly daily + critique pair).
+        result = (self.result[min(len(self.calls), len(self.result)) - 1]
+                  if isinstance(self.result, list) else self.result)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
     def count_tokens(self, **kwargs: Any) -> Any:
         self.count_calls.append(kwargs)
@@ -355,6 +358,38 @@ def test_every_call_carries_a_bounded_timeout() -> None:
     assert request_timeout_seconds(24000, 180) == 400  # a larger ceiling justifies more
     assert request_timeout_seconds(128000, 180) == 600  # never above the SDK default
     assert request_timeout_seconds(8000, 300) == 300
+
+
+def test_request_timeout_floor_is_bounded_and_only_where_asked() -> None:
+    # The weekly critique (16k output) asks for the 600 s ceiling; the daily
+    # request keeps the configured 180 s.
+    critique = LLMRequest(system="S", user="{}", schema=SCHEMA, schema_name="c",
+                          max_output_tokens=16000, timeout_seconds=600.0)
+    client, messages = _client([_message(), _message()])
+    client.complete_json(critique, model="claude-fable-5-1", effort="medium")
+    client.complete_json(REQUEST, model="claude-opus-5-5", effort="medium")
+    assert [call["timeout"] for call in messages.calls] == [600.0, 180.0]
+    assert messages.calls[0]["max_tokens"] == 16000
+    huge = LLMRequest(system="S", user="{}", schema=SCHEMA, schema_name="c",
+                      max_output_tokens=16000, timeout_seconds=9999.0)
+    client.complete_json(huge, model="claude-fable-5-1", effort="medium")
+    assert messages.calls[-1]["timeout"] == 600.0
+
+
+def test_fable_is_priced_from_the_built_in_row_when_the_table_lacks_it() -> None:
+    from datetime import date
+    from decimal import Decimal
+
+    from swing_trading_assistant.model_usage import ModelPrice, with_builtin_prices
+
+    table = with_builtin_prices({"claude-opus-5-5": ModelPrice(
+        Decimal("4.00"), Decimal("20.00"), date(2026, 10, 19))})
+    usage = _usage(input_tokens=31_581, output_tokens=8_000, read=None, created=None)
+    client, _ = _client(_message(model="claude-fable-5-1", usage=usage), price_table=table)
+    result = client.complete_json(REQUEST, model="claude-fable-5-1", effort="medium")
+    assert result.cost_status == "KNOWN"
+    # 31,581 x $10/M + 8,000 x $50/M
+    assert Decimal(result.usage["cost_usd"]) == Decimal("0.71581")
 
 
 def test_timeout_is_one_retryable_attempt_and_a_fallback_reason_under_the_ledger() -> None:

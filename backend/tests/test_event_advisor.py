@@ -39,10 +39,10 @@ def _run(budget, analysis, *, weekly=False):
     def handler(request):
         requests.append(json.loads(request.content))
         value = _report_json()
-        if weekly:
-            value["weekly_critique"] = _critique()
         if analysis is not None:
             value["event_analysis"] = analysis
+        if "verdict" in requests[-1]["text"]["format"]["schema"]["properties"]:
+            value = _critique()  # the separate weekly critique request
         return httpx.Response(200, json={
             "id": "event-response", "model": "gpt-5.6-terra", "status": "completed",
             "output_text": json.dumps(value),
@@ -87,28 +87,34 @@ def test_invalid_event_analysis_preserves_existing_daily_brief_without_retry(bad
     assert report.event_analysis["assessments"] == []
 
 
-def test_weekly_event_compaction_keeps_original_ten_k_cap_and_one_identical_count():
+def test_weekly_event_daily_keeps_the_daily_cap_and_the_critique_its_own_count():
     budget = Budget()
     report, requests = _run(budget, {"assessments": [], "coverage_note": "Partial"}, weekly=True)
-    assert len(requests) == len(budget.calls) == 1
-    assert budget.calls[0]["payload"] == requests[0]
-    assert budget.calls[0]["limit"] == report.input_budget["hard_limit"] == 10000
+    assert len(requests) == len(budget.calls) == 2
+    assert [call["payload"] for call in budget.calls] == requests
+    # The daily request (with event analysis) is the Mon-Thu one; the critique
+    # keeps the weekly event compaction and its own 10k (OpenAI) cap.
+    assert budget.calls[0]["limit"] == report.input_budget["hard_limit"] == 16000
+    assert "event_analysis" in requests[0]["text"]["format"]["schema"]["required"]
+    assert budget.calls[1]["limit"] == 10000
+    assert "event_analysis" not in requests[1]["text"]["format"]["schema"]["properties"]
+    assert report.event_analysis is not None
+    assert report.weekly_critique is not None and report.weekly_critique["verdict"] == "CHANGE"
 
 
-@pytest.mark.parametrize("weekly,limit", [(False, 16000), (True, 10000)])
-def test_even_core_over_limit_never_recounts_or_generates(weekly, limit):
+@pytest.mark.parametrize("weekly,limits", [(False, [16000]), (True, [16000, 10000])])
+def test_even_core_over_limit_never_recounts_or_generates(weekly, limits):
     from swing_trading_assistant.token_budget import InputBudgetError
 
     class OverLimit(Budget):
         def require(self, **kwargs):
             self.calls.append(kwargs)
-            assert kwargs["limit"] == limit
             raise InputBudgetError("INPUT_BUDGET_EXCEEDED")
 
     budget = OverLimit()
     report, requests = _run(budget, None, weekly=weekly)
-    assert requests == [] and len(budget.calls) == 1
-    assert report.input_budget["hard_limit"] == limit
+    assert requests == [] and [call["limit"] for call in budget.calls] == limits
+    assert report.input_budget["hard_limit"] == 16000
     assert report.input_budget["generation_requests"] == 0
 
 

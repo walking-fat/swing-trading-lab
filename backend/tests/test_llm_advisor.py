@@ -71,27 +71,221 @@ def test_anthropic_daily_report_is_validated_and_carries_provider_and_usage() ->
     assert json.loads(params["messages"][0]["content"])["paper_activity"]
 
 
-def test_weekly_session_takes_the_critique_route_and_validates_the_critique() -> None:
-    value = {**_report_json(), "weekly_critique": _critique()}
+FABLE = LLMRoute("anthropic", "claude-fable-5-2", "medium", 64000)
+
+
+def _text_message(value: dict[str, Any], *, model: str = "claude-fable-5-2",
+                  stop_reason: str = "end_turn", usage: Any = None) -> Any:
+    return _message(content=[anthropic_text(json.dumps(value))], model=model,
+                    stop_reason=stop_reason, usage=usage)
+
+
+class _Ledger:
+    """DurableModelUsage.spent stand-in: what the usage ledger holds per key."""
+
+    def __init__(self, spent: dict[tuple[str, str], dict[str, Any]] | None = None) -> None:
+        self.spent_by_key = spent or {}
+        self.reads: list[tuple[str, str]] = []
+
+    def spent(self, *, logical_key: str, purpose: str) -> dict[str, Any]:
+        self.reads.append((purpose, logical_key))
+        return self.spent_by_key.get((purpose, logical_key), {
+            "generation_requests": 0, "status": "NOT_SENT",
+            "input_tokens": 0, "output_tokens": 0})
+
+
+def _friday(results: list[Any], *, budget: Any = None, ledger: Any = None,
+            critique_route: LLMRoute = FABLE) -> tuple[LLMAdvisorClient, FakeMessages]:
+    messages = FakeMessages(results)
+    client = AnthropicClient(sdk_client=FakeSDK(messages), input_budget=budget or Budget())
+    advisor = LLMAdvisorClient(
+        advisor=client, advisor_route=replace(ADVISOR, max_input_tokens=32000),
+        critique_route=critique_route, max_output_tokens=8000,
+        critique_max_output_tokens=16000, key_suffix=":anthropic",
+        usage_ledger=ledger)
+    return advisor, messages
+
+
+def test_friday_daily_runs_on_the_critique_model_then_a_separate_critique() -> None:
     budget = Budget()
-    advisor, messages = _anthropic_advisor(value, budget=budget)
-    messages.count = 9000
+    advisor, messages = _friday([_text_message(_report_json()), _text_message(_critique())],
+                                budget=budget)
     report = advisor.analyze(_weekly_source())
-    params = messages.calls[0]
-    assert params["output_config"]["effort"] == "high"
-    assert "weekly_critique" in params["output_config"]["format"]["schema"]["properties"]
-    assert "Rejection reasons overlap" in params["system"]
+    daily, critique = messages.calls
+    # Friday daily: Mon-Thu prompt and schema on claude-fable-5-2, 16k output,
+    # the advisor's input cap and its own keys.
+    assert daily["model"] == "claude-fable-5-2" and daily["max_tokens"] == 16000
+    assert daily["thinking"] == {"type": "adaptive"} and daily["timeout"] == 600.0
+    assert "weekly_critique" not in daily["output_config"]["format"]["schema"]["properties"]
+    assert "weekly_review" not in json.loads(daily["messages"][0]["content"])
+    assert "Rejection reasons overlap" not in daily["system"]
+    assert budget.calls[0]["logical_key"].startswith("weekly-daily:")
+    assert budget.calls[0]["limit"] == 32000
+    # Critique: its own call, only the critique schema, 64k in / 16k out.
+    assert critique["model"] == "claude-fable-5-2" and critique["max_tokens"] == 16000
+    assert critique["timeout"] == 600.0
+    assert set(critique["output_config"]["format"]["schema"]["required"]) == set(_critique())
+    assert "weekly_review" in json.loads(critique["messages"][0]["content"])
+    assert "Rejection reasons overlap" in critique["system"]
+    assert budget.calls[1]["logical_key"].startswith("weekly-critique:")
+    assert budget.calls[1]["logical_key"].endswith(":anthropic")
+    assert budget.calls[1]["limit"] == 64000
+    assert report.model == "claude-fable-5-2" and report.reasoning_effort == "medium"
+    assert report.llm_usage is not None and report.llm_usage["path"] == "friday-daily"
+    assert "friday_model_attempt" not in report.llm_usage
     assert report.weekly_critique is not None and report.weekly_critique["verdict"] == "CHANGE"
-    assert report.reasoning_effort == "high"
-    assert budget.calls[0]["logical_key"].endswith(":anthropic")
-    assert budget.calls[0]["limit"] == 10000
+    usage = report.llm_usage["weekly_critique"]
+    assert usage["status"] == "VALID" and usage["generation_requests"] == 1
+    assert usage["served_model"] == "claude-fable-5-2" and usage["hard_limit"] == 64000
 
 
-def test_invalid_critique_is_rejected_exactly_as_before() -> None:
-    bad = {**_report_json(), "weekly_critique": {**_critique(), "verdict": "MAYBE"}}
-    advisor, _ = _anthropic_advisor(bad, budget=Budget())
-    with pytest.raises(ValueError, match="verdict"):
-        advisor.analyze(_weekly_source())
+def test_mon_thu_daily_stays_on_the_advisor_model() -> None:
+    advisor, messages = _friday([_text_message(_report_json(), model="claude-opus-5-5")])
+    report = advisor.analyze(_source())
+    (call,) = messages.calls
+    assert call["model"] == "claude-opus-5-5" and call["max_tokens"] == 8000
+    assert call["timeout"] == 180.0
+    assert report.weekly_critique is None and report.llm_usage["path"] == "advisor"
+
+
+@pytest.mark.parametrize(("fable_daily", "reason"), [
+    (_message(stop_reason="refusal", content=[]), "ADVISOR_RESPONSE_REFUSED"),
+    (_message(stop_reason="max_tokens", content=[]), "ADVISOR_RESPONSE_TOKEN_LIMIT"),
+    (_text_message({**_report_json(), "schema_version": "9"}), "ADVISOR_RESPONSE_SCHEMA_INVALID"),
+])
+def test_failed_friday_model_daily_falls_back_to_the_advisor_model(
+        fable_daily: Any, reason: str) -> None:
+    advisor, messages = _friday([
+        fable_daily, _text_message(_report_json(), model="claude-opus-5-5"),
+        _text_message(_critique())])
+    report = advisor.analyze(_weekly_source())
+    fable, opus, critique = messages.calls
+    assert fable["model"] == "claude-fable-5-2" and opus["model"] == "claude-opus-5-5"
+    assert opus["max_tokens"] == 8000 and opus["timeout"] == 180.0
+    assert critique["model"] == "claude-fable-5-2"
+    assert report.model == "claude-opus-5-5" and report.llm_usage is not None
+    assert report.llm_usage["path"] == "advisor"
+    attempt = report.llm_usage["friday_model_attempt"]
+    assert attempt["request_model"] == "claude-fable-5-2"
+    assert attempt["reason_code"] == reason and attempt["generation_requests"] == 1
+    assert report.weekly_critique is not None and report.weekly_critique["verdict"] == "CHANGE"
+
+
+def test_friday_fallback_uses_distinct_keys_and_ledger_purposes() -> None:
+    budget = Budget()
+    ledger = _Ledger()
+    advisor, _ = _friday([anthropic.APITimeoutError(request=httpx2.Request(
+        "POST", "https://api.anthropic.com/v1/messages")),
+        _text_message(_report_json(), model="claude-opus-5-5"), _text_message(_critique())],
+        budget=budget, ledger=ledger)
+    report = advisor.analyze(_weekly_source())
+    keys = [call["logical_key"].split(":", 1)[0] for call in budget.calls]
+    assert keys == ["weekly-daily", "daily-advisor", "weekly-critique"]
+    assert ("weekly-daily", f"weekly-daily:{_weekly_source().signal_session}:"
+            f"{_weekly_source().strategy_id}:{_weekly_source().strategy_version}:anthropic"
+            ) in ledger.reads
+    assert report.model == "claude-opus-5-5"
+    assert report.llm_usage["friday_model_attempt"]["reason_code"] == "ADVISOR_UPSTREAM_TIMEOUT"
+
+
+def test_both_friday_daily_models_refused_leaves_the_deterministic_fallback() -> None:
+    from swing_trading_assistant.token_budget import InputBudgetError
+
+    class _DailyRefused(Budget):
+        def require(self, **kwargs: Any) -> int:
+            self.calls.append(kwargs)
+            if not kwargs["logical_key"].startswith("weekly-critique:"):
+                raise InputBudgetError("INPUT_BUDGET_EXCEEDED")
+            return 30000
+
+    advisor, messages = _friday([_text_message(_critique())], budget=_DailyRefused())
+    report = advisor.analyze(_weekly_source())
+    assert [call["model"] for call in messages.calls] == ["claude-fable-5-2"]
+    assert report.model == "deterministic-fallback"
+    assert report.data_quality_observations == ("INPUT_BUDGET_EXCEEDED",)
+    assert report.llm_usage["friday_model_attempt"]["generation_requests"] == 0
+    assert report.weekly_critique is not None and report.weekly_critique["verdict"] == "CHANGE"
+
+
+def test_same_critique_and_advisor_model_skips_the_friday_model_attempt() -> None:
+    advisor, messages = _friday(
+        [_text_message(_report_json(), model="claude-opus-5-5"),
+         _text_message(_critique(), model="claude-opus-5-5")],
+        critique_route=CRITIQUE)
+    report = advisor.analyze(_weekly_source())
+    assert [call["model"] for call in messages.calls] == ["claude-opus-5-5"] * 2
+    assert messages.calls[0]["max_tokens"] == 8000
+    assert report.llm_usage["path"] == "advisor"
+    assert report.weekly_critique is not None and report.weekly_critique["verdict"] == "CHANGE"
+
+
+@pytest.mark.parametrize(("critique_result", "reason", "spent"), [
+    (_message(stop_reason="max_tokens", content=[]), "CRITIQUE_RESPONSE_TOKEN_LIMIT", 1),
+    (_message(stop_reason="refusal", content=[]), "CRITIQUE_RESPONSE_REFUSED", 1),
+    (_text_message({**_critique(), "verdict": "MAYBE"}), "CRITIQUE_RESPONSE_SCHEMA_INVALID", 1),
+    (anthropic.InternalServerError(
+        "overloaded", response=httpx2.Response(503, request=httpx2.Request(
+            "POST", "https://api.anthropic.com/v1/messages")), body=None),
+     "CRITIQUE_UPSTREAM_HTTP_503", None),
+])
+def test_critique_failure_marks_only_the_critique_unavailable(
+        critique_result: Any, reason: str, spent: int | None) -> None:
+    advisor, _ = _friday([_text_message(_report_json()), critique_result])
+    repository = _Repository(_weekly_source())
+    cycle = run_advisor_cycle(settings=_settings(), repository=repository, client=advisor,
+                              now=NOW)
+    assert cycle.status == "COMPLETE" and cycle.report_created
+    report = repository.persisted[0]["report"]
+    assert report.model == "claude-fable-5-2"  # the daily report is kept
+    assert report.executive_summary == _report_json()["executive_summary"]
+    critique = report.weekly_critique
+    assert critique["verdict"] == "INCONCLUSIVE" and reason in critique["assessment"]
+    assert critique["next_experiment"] is None
+    usage = report.llm_usage["weekly_critique"]
+    assert usage["status"] == "UNAVAILABLE" and usage["reason_code"] == reason
+    assert usage["generation_requests"] == spent
+    if spent == 1:
+        assert "1 paid generation(s) were spent" in critique["assessment"]
+
+
+def test_unavailable_critique_reports_ledger_spend_not_not_sent() -> None:
+    source = _weekly_source()
+    identity = f"{source.signal_session}:{source.strategy_id}:{source.strategy_version}"
+    ledger = _Ledger({("weekly-critique", f"weekly-critique:{identity}:anthropic"): {
+        "generation_requests": 1, "status": "INCOMPLETE",
+        "input_tokens": 31581, "output_tokens": 16000}})
+    advisor = LLMAdvisorClient(
+        advisor=_ReasonClient("usage", "MODEL_ATTEMPT_ALREADY_RESERVED"),
+        advisor_route=ADVISOR, critique_route=FABLE, max_output_tokens=8000,
+        key_suffix=":anthropic", usage_ledger=ledger)  # type: ignore[arg-type]
+    report = advisor.analyze(source)
+    usage = report.llm_usage["weekly_critique"]
+    assert usage["reason_code"] == "MODEL_ATTEMPT_ALREADY_RESERVED"
+    assert usage["generation_requests"] == 1
+    assert usage["generation_usage_status"] == "INCOMPLETE"
+    assert usage["ledger_output_tokens"] == 16000
+    assert "1 paid generation(s) were spent" in report.weekly_critique["assessment"]
+    # The deterministic daily fallback reads the same ledger for its own key.
+    assert report.input_budget["generation_requests"] == 0
+    assert report.input_budget["generation_usage_status"] == "NOT_SENT"
+    ledger.spent_by_key[("advisor", f"advisor:{identity}:anthropic")] = {
+        "generation_requests": 1, "status": "INCOMPLETE",
+        "input_tokens": 20000, "output_tokens": 8000}
+    report = advisor.analyze(source)
+    assert report.input_budget["generation_requests"] == 1
+    assert report.input_budget["generation_usage_status"] == "INCOMPLETE"
+
+
+def test_unavailable_cadence_still_writes_the_llm_daily_report() -> None:
+    source = _weekly_source()
+    source = replace(source, facts={**source.facts, "weekly_review": {
+        "cadence": {"status": "UNAVAILABLE", "reason": "SIGNAL_SESSION_CLOSE_UNVERIFIED"}}})
+    advisor, messages = _friday([_text_message(_report_json())])
+    report = advisor.analyze(source)
+    assert len(messages.calls) == 1 and report.model == "claude-fable-5-2"
+    assert report.weekly_critique["verdict"] == "INCONCLUSIVE"
+    assert "SIGNAL_SESSION_CLOSE_UNVERIFIED" in report.weekly_critique["assessment"]
+    assert report.llm_usage["weekly_critique"]["generation_requests"] == 0
 
 
 def test_anthropic_cannot_widen_the_sample_gate() -> None:
@@ -317,8 +511,12 @@ def test_canary_keys_and_purpose_from_settings() -> None:
     primary = LLMAdvisorClient.from_settings(settings, session_factory=object())  # type: ignore[arg-type]
     try:
         assert canary.advisor_route == LLMRoute("anthropic", "claude-opus-5-5", "medium", 32000)
-        assert canary._critique_route == LLMRoute("anthropic", "claude-opus-5-5", "high", 20000)
+        assert canary._critique_route == LLMRoute("anthropic", "claude-fable-5-2", "high", 64000)
         assert canary._purpose == "advisor-canary"
+        assert canary._critique_purpose == "weekly-critique-canary"
+        assert canary._critique_max_output_tokens == 16000
+        assert canary._max_output_tokens == 8000
+        assert primary._critique_max_output_tokens == 8000
         assert canary._key_suffix == ":canary:anthropic"
         assert primary.advisor_route == LLMRoute("openai", "gpt-5.6-terra", "medium", 16000)
         assert primary._purpose == "advisor" and primary._key_suffix == ""

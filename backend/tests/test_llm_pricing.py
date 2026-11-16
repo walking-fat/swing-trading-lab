@@ -10,6 +10,7 @@ import pytest
 from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.llm.pricing import priced_usage
 from swing_trading_assistant.model_usage import (
+    BUILTIN_MODEL_PRICES,
     ModelPrice,
     parse_model_price_table,
     price_model_usage,
@@ -32,7 +33,7 @@ CLAUDE = ModelPrice(Decimal("4.00"), Decimal("20.00"), date(2026, 10, 19),
 def test_claude_row_with_cache_rates_parses_exactly() -> None:
     raw = json.dumps({"claude-opus-5-5": json.loads(EXAMPLE)["claude-opus-5-5"]})
     table = Settings.from_env({"MODEL_PRICE_TABLE_JSON": raw}).model_price_table
-    assert table == {"claude-opus-5-5": CLAUDE}
+    assert table == {**BUILTIN_MODEL_PRICES, "claude-opus-5-5": CLAUDE}
 
 
 def test_placeholder_example_is_rejected_not_guessed() -> None:

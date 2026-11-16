@@ -60,11 +60,14 @@ def test_anthropic_provider_defaults_ignore_openai_aliases() -> None:
     settings = _settings(LLM_PROVIDER="Anthropic", OPENAI_ADVISOR_MODEL="gpt-5.6-terra",
                          OPENAI_ADVISOR_REASONING_EFFORT="low")
     assert _triple(settings.llm_route("advisor")) == ("anthropic", "claude-opus-5-5", "medium")
-    assert _triple(settings.llm_route("critique")) == ("anthropic", "claude-opus-5-5", "high")
+    # The Anthropic critique model defaults to claude-fable-5-2 (owner, 2026-11-16).
+    assert _triple(settings.llm_route("critique")) == ("anthropic", "claude-fable-5-2", "high")
     explicit = _settings(LLM_PROVIDER="anthropic", ADVISOR_MODEL="claude-sonnet-5-5",
                          ADVISOR_EFFORT="low", CRITIQUE_EFFORT="xhigh")
     assert _triple(explicit.llm_route("advisor")) == ("anthropic", "claude-sonnet-5-5", "low")
-    assert _triple(explicit.llm_route("critique")) == ("anthropic", "claude-sonnet-5-5", "xhigh")
+    assert _triple(explicit.llm_route("critique")) == ("anthropic", "claude-fable-5-2", "xhigh")
+    named = _settings(LLM_PROVIDER="anthropic", CRITIQUE_MODEL="claude-fable-5-1")
+    assert _triple(named.llm_route("critique")) == ("anthropic", "claude-fable-5-1", "high")
 
 
 def test_canary_routes_default_to_the_canary_provider_and_can_be_overridden() -> None:
@@ -73,12 +76,12 @@ def test_canary_routes_default_to_the_canary_provider_and_can_be_overridden() ->
     assert _triple(settings.llm_route("advisor", canary=True)) == (
         "anthropic", "claude-opus-5-5", "medium")
     assert _triple(settings.llm_route("critique", canary=True)) == (
-        "anthropic", "claude-opus-5-5", "high")
+        "anthropic", "claude-fable-5-2", "high")
     tuned = _settings(LLM_CANARY_PROVIDER="anthropic",
                       LLM_CANARY_ADVISOR_MODEL="claude-sonnet-5-5",
                       LLM_CANARY_ADVISOR_EFFORT="low", LLM_CANARY_CRITIQUE_EFFORT="max")
     assert _triple(tuned.llm_route("critique", canary=True)) == (
-        "anthropic", "claude-sonnet-5-5", "max")
+        "anthropic", "claude-fable-5-2", "max")
 
 
 def test_owner_target_canary_fable_critique_is_valid(
@@ -169,12 +172,12 @@ def test_input_caps_are_provider_aware() -> None:
     openai = _settings()
     assert (_cap(openai, "advisor"), _cap(openai, "critique")) == (16000, 10000)
     anthropic = _settings(LLM_PROVIDER="anthropic")
-    assert (_cap(anthropic, "advisor"), _cap(anthropic, "critique")) == (32000, 20000)
+    assert (_cap(anthropic, "advisor"), _cap(anthropic, "critique")) == (32000, 64000)
     canary = _settings(LLM_CANARY_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="12000")
     assert _cap(canary, "advisor") == 12000
     # The canary always uses its provider's defaults.
     assert _cap(canary, "advisor", canary=True) == 32000
-    assert _cap(canary, "critique", canary=True) == 20000
+    assert _cap(canary, "critique", canary=True) == 64000
 
 
 def test_input_cap_names_and_openai_alias() -> None:
@@ -185,8 +188,15 @@ def test_input_cap_names_and_openai_alias() -> None:
     neutral = _settings(LLM_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="24000",
                         CRITIQUE_MAX_INPUT_TOKENS="15000")
     assert (_cap(neutral, "advisor"), _cap(neutral, "critique")) == (24000, 15000)
-    with pytest.raises(ConfigurationError, match="CRITIQUE_MAX_INPUT_TOKENS must be 1 through"):
-        _settings(CRITIQUE_MAX_INPUT_TOKENS="32001")
+    # Per-route hard ceilings: critique 64k (owner, 2026-11-16), advisor 32k.
+    owner = _settings(LLM_PROVIDER="anthropic", CRITIQUE_MAX_INPUT_TOKENS="64000")
+    assert _cap(owner, "critique") == 64000
+    with pytest.raises(ConfigurationError,
+                       match="CRITIQUE_MAX_INPUT_TOKENS must be 1 through 64000"):
+        _settings(CRITIQUE_MAX_INPUT_TOKENS="64001")
+    with pytest.raises(ConfigurationError,
+                       match="ADVISOR_MAX_INPUT_TOKENS must be 1 through 32000"):
+        _settings(LLM_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="32001")
     with pytest.raises(ConfigurationError, match="ADVISOR_MAX_INPUT_TOKENS must be positive"):
         _settings(ADVISOR_MAX_INPUT_TOKENS="0")
 
@@ -219,6 +229,21 @@ def test_openai_output_ceiling_alias_is_openai_only() -> None:
     canary = _settings(LLM_CANARY_PROVIDER="anthropic", OPENAI_ADVISOR_MAX_OUTPUT_TOKENS="9000")
     assert canary.advisor_max_output_tokens == 9000
     assert canary.advisor_max_output_tokens_for("anthropic") == 8000
+
+
+def test_critique_output_cap_is_its_own_setting() -> None:
+    anthropic = _settings(LLM_PROVIDER="anthropic")
+    assert anthropic.critique_max_output_tokens_for("anthropic") == 16000
+    assert anthropic.advisor_max_output_tokens == 8000  # the daily cap is unchanged
+    # OpenAI keeps the advisor output cap the critique always shared.
+    assert _settings().critique_max_output_tokens_for("openai") == 8000
+    tuned = _settings(LLM_PROVIDER="anthropic", CRITIQUE_MAX_OUTPUT_TOKENS="12000")
+    assert tuned.critique_max_output_tokens_for("anthropic") == 12000
+    assert tuned.advisor_max_output_tokens == 8000
+    with pytest.raises(ConfigurationError, match="CRITIQUE_MAX_OUTPUT_TOKENS must be 1 through"):
+        _settings(CRITIQUE_MAX_OUTPUT_TOKENS="16001")
+    with pytest.raises(ConfigurationError, match="CRITIQUE_MAX_OUTPUT_TOKENS must be positive"):
+        _settings(CRITIQUE_MAX_OUTPUT_TOKENS="0")
 
 
 CANARY_CASES = [

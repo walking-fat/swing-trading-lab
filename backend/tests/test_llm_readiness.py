@@ -28,7 +28,7 @@ def test_canary_and_switch_are_visible_without_secrets() -> None:
     assert canary["llm_advisor"] == "openai:gpt-5.6-terra:medium"
     assert canary["llm_canary_provider"] == "anthropic"
     assert canary["llm_canary_advisor"] == "anthropic:claude-opus-5-5:medium"
-    assert canary["llm_canary_critique"] == "anthropic:claude-opus-5-5:high"
+    assert canary["llm_canary_critique"] == "anthropic:claude-fable-5-2:high"
     assert "secret" not in json.dumps(canary)
     switched = provider_configuration(Settings.from_env({
         **gate, "LLM_PROVIDER": "anthropic", "ANTHROPIC_API_KEY": "sk-ant-secret",
@@ -36,6 +36,6 @@ def test_canary_and_switch_are_visible_without_secrets() -> None:
     }))
     assert switched["llm_provider"] == "anthropic"
     assert switched["llm_advisor"] == "anthropic:claude-opus-5-5:medium"
-    assert switched["llm_critique"] == "anthropic:claude-opus-5-5:high"
+    assert switched["llm_critique"] == "anthropic:claude-fable-5-2:high"
     assert switched["openai"] == "disabled"
     assert "secret" not in json.dumps(switched)

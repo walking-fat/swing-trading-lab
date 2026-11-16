@@ -179,7 +179,7 @@ def test_durable_input_budget_accepts_the_anthropic_cap() -> None:
         payload = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x"}]}
         counted = budget.require(logical_key=str(uuid4()), payload=payload,
                                  limit=MAX_INPUT_LIMIT, counter=lambda request: 20_000)
-        assert counted == 20_000 and MAX_INPUT_LIMIT == 32_000
+        assert counted == 20_000 and MAX_INPUT_LIMIT == 64_000
         with pytest.raises(InputBudgetError, match="INPUT_BUDGET_EXCEEDED"):
             budget.require(logical_key=str(uuid4()), payload=payload, limit=16_000,
                            counter=lambda request: 20_000)
@@ -226,3 +226,35 @@ def test_fallback_served_attempt_is_priced_by_the_served_model(usage_factory):  
     assert Decimal(priced["cost_usd"]) == Decimal("13.5")
     assert price_model_usage(rows, {"claude-opus-5-5": table["claude-opus-5-5"]})[
         "unpriced_models"] == ["claude-opus-4-8"]
+
+
+def test_ledger_spent_reports_the_generation_a_key_used(usage_factory):  # type: ignore[no-untyped-def]
+    usage = DurableModelUsage(usage_factory)
+    assert usage.spent(logical_key="weekly-critique:s", purpose="weekly-critique") == {
+        "generation_requests": 0, "status": "NOT_SENT", "input_tokens": 0, "output_tokens": 0}
+    usage.call(logical_key="weekly-critique:s", purpose="weekly-critique",
+               model="claude-fable-5-2", provider="anthropic", output_token_upper_bound=16000,
+               attempt=lambda: ("cut", "INCOMPLETE", {"input_tokens": 31581,
+                                                      "output_tokens": 16000}))
+    assert usage.spent(logical_key="weekly-critique:s", purpose="weekly-critique") == {
+        "generation_requests": 1, "status": "INCOMPLETE",
+        "input_tokens": 31581, "output_tokens": 16000}
+    # The same logical key under another purpose is another attempt.
+    assert usage.spent(logical_key="weekly-critique:s",
+                       purpose="weekly-critique-canary")["generation_requests"] == 0
+
+
+def test_friday_can_spend_three_purposes_but_not_a_fourth(usage_factory):  # type: ignore[no-untyped-def]
+    from swing_trading_assistant.model_usage import GLOBAL_DAILY_ATTEMPT_LIMIT, ModelUsageError
+
+    usage = DurableModelUsage(usage_factory)
+    assert GLOBAL_DAILY_ATTEMPT_LIMIT == 3
+    for purpose in ("weekly-daily", "advisor", "weekly-critique"):
+        usage.reserve(logical_key="friday", purpose=purpose, model="claude-fable-5-2",
+                      provider="anthropic")
+    with pytest.raises(ModelUsageError, match="MODEL_DAILY_ATTEMPT_LIMIT"):
+        usage.reserve(logical_key="other", purpose="advisor", model="claude-opus-5-5",
+                      provider="anthropic")
+    with pytest.raises(ModelUsageError, match="MODEL_GLOBAL_DAILY_ATTEMPT_LIMIT"):
+        usage.reserve(logical_key="friday", purpose="advisor-canary", model="claude-opus-5-5",
+                      provider="anthropic")
