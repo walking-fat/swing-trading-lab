@@ -15,8 +15,11 @@ One non-streaming ``beta.messages.create`` per request:
 No tools, no execution capability. ``max_retries`` 0: one ledgered attempt is
 exactly one HTTP request (the advisor cycle and the durable ledger own retries).
 Each call has a bounded timeout (``LLM_REQUEST_TIMEOUT_SECONDS``, default 180 s,
-raised only when the request's output-token ceiling needs longer); a timeout is a
-retryable ``LLMError(kind="timeout")``.
+raised only when the request's output-token ceiling or its ``timeout_seconds``
+floor needs longer, never above 600 s); a timeout is a retryable
+``LLMError(kind="timeout")``. The weekly critique (16k output, adaptive
+thinking) asks for the 600 s ceiling, the SDK's own non-streaming default; a
+16k ``max_tokens`` stays a non-streaming request per the SDK guidance.
 """
 
 from __future__ import annotations
@@ -221,7 +224,8 @@ class AnthropicClient:
             raise _sdk_error(error, reason_code="MODEL_NETWORK_USAGE_UNKNOWN") from error
 
     def _request_timeout(self, request: LLMRequest) -> float:
-        return request_timeout_seconds(request.max_output_tokens, self._timeout_seconds)
+        configured = max(self._timeout_seconds, request.timeout_seconds or 0.0)
+        return request_timeout_seconds(request.max_output_tokens, configured)
 
     def close(self) -> None:
         close = getattr(self._sdk, "close", None)

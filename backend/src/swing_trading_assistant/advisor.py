@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ai_critique import (
     CRITIQUE_SCHEMA,
+    CRITIQUE_SCHEMA_NAME,
     WEEKLY_INSTRUCTIONS,
     fallback_critique,
     validate_critique,
@@ -46,6 +47,7 @@ from swing_trading_assistant.llm.base import (
     LLMClient,
     LLMError,
     LLMRequest,
+    LLMResult,
 )
 from swing_trading_assistant.llm.openai_client import OpenAIClient
 from swing_trading_assistant.model_usage import (
@@ -82,7 +84,7 @@ from swing_trading_assistant.recommendations import (
 )
 from swing_trading_assistant.research_attribution import collect_research_attribution
 
-PROMPT_VERSION = "daily-paper-evidence-v14"
+PROMPT_VERSION = "daily-paper-evidence-v15"
 REPORT_SCHEMA_VERSION = "1.1"
 MINIMUM_CLOSED_PAPER_TRADES = 30
 MAX_REJECTED_FOCUS_CANDIDATES = 6
@@ -92,7 +94,12 @@ MAX_REPORT_OBSERVATIONS = 3
 REPORT_SCHEMA_NAME = "daily_paper_evidence_report"
 CANARY_REPORT_ACTION = "ADVISOR_CANARY_REPORT"
 CANARY_FAILED_ACTION = "ADVISOR_CANARY_FAILED"
+INPUT_SNAPSHOT_ACTION = "ADVISOR_INPUT_SNAPSHOT_FROZEN"
 _PROVIDER_LABELS = {"openai": "OpenAI", "anthropic": "Anthropic"}
+# Generation timeout floor for critique-model calls (Friday daily and weekly
+# critique, 16k output with adaptive thinking): the 600 s ceiling, which is also
+# the SDK's non-streaming default.
+CRITIQUE_TIMEOUT_SECONDS = 600.0
 
 STRATEGY_SHADOW_OUTCOME_SUMMARY_SQL = """
 SELECT outcome.horizon_sessions, evaluation.status,
@@ -327,10 +334,14 @@ class AdvisorRepository(Protocol):
 class LLMAdvisorClient:
     """Advisor and weekly-critique domain over a provider-neutral ``LLMClient``.
 
-    Builds the same prompt and schema as before W-16, routes daily sessions to
-    the advisor route and weekly (critique-bearing) sessions to the critique
-    route, and validates the output exactly as before (``_validated_report``,
-    ``validate_critique``). No tools and no execution capabilities.
+    Every session's daily report has the same prompt and schema
+    (``_validated_report``). Mon-Thu it runs on the advisor route. A weekly
+    (Friday) session runs it on the critique model first and falls back to the
+    advisor route on any failure, then makes a separate critique call whose
+    output fills only ``weekly_critique`` (``validate_critique``). A critique
+    failure of any kind leaves the daily report intact and stores an
+    INCONCLUSIVE critique with the reason and the generations the usage ledger
+    shows as spent (owner, 2026-11-16). No tools and no execution capabilities.
     """
 
     def __init__(
@@ -341,16 +352,22 @@ class LLMAdvisorClient:
         critique_route: LLMRoute | None = None,
         critique: LLMClient | None = None,
         max_output_tokens: int,
+        critique_max_output_tokens: int | None = None,
         purpose: str = "advisor",
+        critique_purpose: str = "weekly-critique",
         key_suffix: str = "",
+        usage_ledger: DurableModelUsage | None = None,
     ) -> None:
         self._advisor = advisor
         self._critique = critique
         self._advisor_route = advisor_route
         self._critique_route = critique_route or advisor_route
         self._max_output_tokens = max_output_tokens
+        self._critique_max_output_tokens = critique_max_output_tokens or max_output_tokens
         self._purpose = purpose
+        self._critique_purpose = critique_purpose
         self._key_suffix = key_suffix
+        self._usage_ledger = usage_ledger
 
     @property
     def advisor_route(self) -> LLMRoute:
@@ -376,87 +393,158 @@ class LLMAdvisorClient:
         critique_route = settings.llm_route("critique", canary=canary)
         if advisor_route is None or critique_route is None:
             raise AdvisorError("LLM canary provider is not configured.")
+        factory = session_factory or build_session_factory(settings)
         # One client serves both paths: they share the provider and differ only
         # in model and effort, which are passed per call.
         client = build_client(
-            settings, "advisor", canary=canary, session_factory=session_factory,
+            settings, "advisor", canary=canary, session_factory=factory,
             transport=transport, sdk_client=sdk_client,
         )
         provider = advisor_route.provider
         if canary:
             purpose, suffix = "advisor-canary", f":canary:{provider}"
+            critique_purpose = "weekly-critique-canary"
         else:
             # OpenAI keeps its pre-W-16 durable keys; another provider never
             # collides with an OpenAI count or reservation for the same session.
             purpose, suffix = "advisor", "" if provider == "openai" else f":{provider}"
+            critique_purpose = "weekly-critique"
         return cls(
             advisor=client, advisor_route=advisor_route, critique_route=critique_route,
             max_output_tokens=settings.advisor_max_output_tokens_for(provider),
-            purpose=purpose, key_suffix=suffix,
+            critique_max_output_tokens=settings.critique_max_output_tokens_for(provider),
+            purpose=purpose, critique_purpose=critique_purpose, key_suffix=suffix,
+            usage_ledger=DurableModelUsage(factory),
         )
 
     def analyze(self, source: AdvisorInput) -> AdvisorReport:
+        if not isinstance(source.facts.get("weekly_review"), Mapping):
+            return self._daily_report(source)
+        # The Friday daily report has the Mon-Thu prompt and schema (no weekly
+        # facts; weekly_review stays in the saved facts, see persist).
+        daily_source = replace(source, facts={
+            key: value for key, value in source.facts.items() if key != "weekly_review"})
+        report = self._friday_daily_report(daily_source)
+        critique, critique_usage = self._weekly_critique(source)
+        return replace(report, weekly_critique=critique, llm_usage={
+            **(report.llm_usage or {}), "weekly_critique": critique_usage})
+
+    def _identity(self, source: AdvisorInput) -> str:
+        return f"{source.signal_session}:{source.strategy_id}:{source.strategy_version}"
+
+    def _spent(self, *, usage_key: str, purpose: str) -> dict[str, Any] | None:
+        """Generations the usage ledger holds for this key; None when unknown."""
+        if self._usage_ledger is None:
+            return None
+        try:
+            return self._usage_ledger.spent(logical_key=usage_key, purpose=purpose)
+        except Exception:  # accounting read only; the report must still be written
+            return None
+
+    def _friday_daily_report(self, source: AdvisorInput) -> AdvisorReport:
+        """Friday daily report on the critique model (owner, 2026-11-16).
+
+        Its own reservation purpose and keys (``weekly-daily``), the advisor's
+        input cap and the critique output cap. Any failure of that call falls
+        back to the ordinary advisor-model daily report (own keys and purpose,
+        so the Fable attempt never blocks it), which keeps its deterministic
+        fallback. At most one paid generation per key per session on each path.
+        When the critique model is the advisor model there is nothing to try.
+        """
+        route = self._critique_route
+        if (route.provider, route.model) == (self._advisor_route.provider,
+                                             self._advisor_route.model):
+            return self._daily_report(source)
+        usage_key = f"weekly-daily:{self._identity(source)}{self._key_suffix}"
+        purpose = f"weekly-daily{self._purpose.removeprefix('advisor')}"
+        try:
+            report = self._daily_report(
+                source, route=route, purpose=purpose, usage_key=usage_key,
+                budget_key=usage_key, max_output_tokens=self._critique_max_output_tokens,
+                path="friday-daily", deterministic_fallback=False,
+            )
+        except Exception as error:
+            if isinstance(error, LLMError) and error.reason_code is not None:
+                reason = error.reason_code
+                requests: int | None = (
+                    0 if error.kind in ACCOUNTING_KINDS and error.kind != "usage" else None)
+            else:
+                reason = _advisor_failure_reason(error)
+                requests = 1 if isinstance(error, AdvisorError) else None
+            spent = self._spent(usage_key=usage_key, purpose=purpose)
+            attempt: dict[str, Any] = {
+                "provider": route.provider, "request_model": route.model,
+                "effort": route.effort, "reason_code": reason,
+                "generation_requests": (
+                    int(spent["generation_requests"]) if spent is not None else requests),
+                "generation_usage_status": (
+                    spent["status"] if spent is not None else _usage_status(requests)),
+            }
+            if spent is not None:
+                attempt["ledger_input_tokens"] = spent["input_tokens"]
+                attempt["ledger_output_tokens"] = spent["output_tokens"]
+            report = self._daily_report(source)
+            return replace(report, llm_usage={
+                **(report.llm_usage or {}), "friday_model_attempt": attempt})
+        return report
+
+    def _daily_report(
+        self, source: AdvisorInput, *, route: LLMRoute | None = None,
+        purpose: str | None = None, usage_key: str | None = None,
+        budget_key: str | None = None, max_output_tokens: int | None = None,
+        path: str = "advisor", deterministic_fallback: bool = True,
+    ) -> AdvisorReport:
+        """The daily report on ``route`` (default: the advisor route and keys).
+        ``deterministic_fallback=False`` re-raises a budget/ledger refusal
+        instead of writing the deterministic report (the Friday model path)."""
         from swing_trading_assistant.event_analysis import EVENT_ANALYSIS_SCHEMA, EVENT_INSTRUCTIONS
         from swing_trading_assistant.event_input import compact_event_input
+        from swing_trading_assistant.research_input import compact_advisor_input
 
         expected_session = source.signal_session.isoformat()
         expected_as_of = source.as_of.astimezone(UTC).isoformat().replace("+00:00", "Z")
-        weekly = isinstance(source.facts.get("weekly_review"), Mapping)
         events = isinstance(source.facts.get("event_context"), Mapping)
-        # The weekly critique rides the advisor call; a weekly session is the
-        # critique path (its own model, effort and input cap; same provider).
-        route = self._critique_route if weekly else self._advisor_route
-        input_limit = route.max_input_tokens or (10_000 if weekly else 16_000)
-        prompt_facts, validation_facts = compact_event_input(source.facts, weekly=weekly)
-        from swing_trading_assistant.research_input import compact_advisor_input
-
-        prompt_facts = compact_advisor_input(prompt_facts, weekly=weekly)
-        if weekly:
-            cadence = source.facts["weekly_review"].get("cadence", {})
-            if cadence.get("status") == "UNAVAILABLE":
-                return _weekly_fallback_report(source, str(cadence.get("reason", "UNAVAILABLE")),
-                                               hard_limit=input_limit)
+        friday = route is not None
+        route = route or self._advisor_route
+        purpose = purpose or self._purpose
+        # The Friday model call keeps the advisor's input cap (same prompt).
+        input_limit = self._advisor_route.max_input_tokens or 16_000
+        prompt_facts, validation_facts = compact_event_input(source.facts, weekly=False)
+        prompt_facts = compact_advisor_input(prompt_facts, weekly=False)
         schema = REPORT_SCHEMA
-        if weekly:
-            schema = {
-                **REPORT_SCHEMA,
-                "properties": {**REPORT_SCHEMA["properties"], "weekly_critique": CRITIQUE_SCHEMA},
-                "required": [*REPORT_SCHEMA["required"], "weekly_critique"],
-            }
         if events:
             schema = {
                 **schema,
                 "properties": {**schema["properties"], "event_analysis": EVENT_ANALYSIS_SCHEMA},
                 "required": [*schema["required"], "event_analysis"],
             }
-        identity = f"{source.signal_session}:{source.strategy_id}:{source.strategy_version}"
+        identity = self._identity(source)
         request = LLMRequest(
-            system=(
-                BOUNDARY_INSTRUCTIONS
-                + (WEEKLY_INSTRUCTIONS if weekly else "")
-                + (EVENT_INSTRUCTIONS if events else "")
-            ),
+            system=BOUNDARY_INSTRUCTIONS + (EVENT_INSTRUCTIONS if events else ""),
             # The facts come last (the user message), after the stable system prompt.
             user=json.dumps(prompt_facts, sort_keys=True, separators=(",", ":")),
             schema=schema,
             schema_name=REPORT_SCHEMA_NAME,
-            max_output_tokens=self._max_output_tokens,
-            purpose=self._purpose,
-            usage_key=f"advisor:{identity}{self._key_suffix}",
-            budget_key=f"{'weekly' if weekly else 'daily'}-advisor:{identity}{self._key_suffix}",
+            max_output_tokens=max_output_tokens or self._max_output_tokens,
+            purpose=purpose,
+            usage_key=usage_key or f"advisor:{identity}{self._key_suffix}",
+            budget_key=budget_key or f"daily-advisor:{identity}{self._key_suffix}",
             input_limit=input_limit,
-            require_input_count=weekly or events,
+            require_input_count=events or friday,
+            timeout_seconds=CRITIQUE_TIMEOUT_SECONDS if friday else None,
         )
-        client = (self._critique or self._advisor) if weekly else self._advisor
+        client = (self._critique or self._advisor) if friday else self._advisor
         try:
             result = client.complete_json(request, model=route.model, effort=route.effort)
         except LLMError as error:
-            if error.reason_code is not None:
+            if error.reason_code is not None and deterministic_fallback:
+                assert request.usage_key is not None
+                spent = self._spent(usage_key=request.usage_key, purpose=purpose)
                 fallback = _weekly_fallback_report(
                     source, error.reason_code,
                     generation_requests=0 if error.kind in ACCOUNTING_KINDS
                     and error.kind != "usage" else None,
-                    hard_limit=input_limit,
+                    hard_limit=input_limit, spent=spent,
                 )
                 return replace(fallback, llm_usage={
                     "attempted_provider": error.provider, "attempted_model": route.model,
@@ -478,21 +566,7 @@ class LLMAdvisorClient:
             report,
             provider=result.provider,
             reasoning_effort=route.effort,
-            llm_usage={
-                "provider": result.provider,
-                "request_model": result.request_model,
-                "served_model": result.model,
-                "effort": route.effort,
-                "path": "critique" if weekly else "advisor",
-                "input_tokens": result.usage.get("input_tokens"),
-                "output_tokens": result.usage.get("output_tokens"),
-                "cache_read_input_tokens": result.usage.get("cache_read_input_tokens"),
-                "cache_creation_input_tokens": result.usage.get("cache_creation_input_tokens"),
-                "cost_usd": result.usage.get("cost_usd"),
-                "cost_status": result.cost_status,
-                "latency_ms": result.latency_ms,
-                "stop_reason": result.stop_reason,
-            },
+            llm_usage={**_result_usage(result, effort=route.effort), "path": path},
         )
         counted_tokens = result.counted_input_tokens
         if counted_tokens is not None:
@@ -508,6 +582,82 @@ class LLMAdvisorClient:
                 },
             )
         return report
+
+    def _weekly_critique(self, source: AdvisorInput) -> tuple[dict[str, Any], dict[str, Any]]:
+        """The separate critique call: ``(weekly_critique, usage)``; never raises.
+
+        One reservation per session key (usage ledger, purpose
+        ``weekly-critique``): the cycle stores the daily report right after this,
+        so a failed critique is not retried; a retry after a failed store reuses
+        the same count and is refused by the ledger with a named reason.
+        """
+        from swing_trading_assistant.event_input import compact_event_input
+        from swing_trading_assistant.research_input import compact_advisor_input
+
+        route = self._critique_route
+        input_limit = route.max_input_tokens or 10_000
+        usage_key = f"weekly-critique:{self._identity(source)}{self._key_suffix}"
+        base: dict[str, Any] = {
+            "path": "critique", "provider": route.provider, "request_model": route.model,
+            "effort": route.effort, "hard_limit": input_limit,
+            "max_output_tokens": self._critique_max_output_tokens,
+        }
+        cadence = source.facts["weekly_review"].get("cadence", {})
+        if isinstance(cadence, Mapping) and cadence.get("status") == "UNAVAILABLE":
+            return self._critique_fallback(
+                source, str(cadence.get("reason", "UNAVAILABLE")), base, usage_key, 0)
+        result: LLMResult | None = None
+        try:
+            prompt_facts, _ = compact_event_input(source.facts, weekly=True)
+            prompt_facts = compact_advisor_input(prompt_facts, weekly=True)
+            request = LLMRequest(
+                system=BOUNDARY_INSTRUCTIONS + WEEKLY_INSTRUCTIONS,
+                user=json.dumps(prompt_facts, sort_keys=True, separators=(",", ":")),
+                schema=CRITIQUE_SCHEMA,
+                schema_name=CRITIQUE_SCHEMA_NAME,
+                max_output_tokens=self._critique_max_output_tokens,
+                purpose=self._critique_purpose,
+                usage_key=usage_key,
+                budget_key=usage_key,
+                input_limit=input_limit,
+                require_input_count=True,
+                timeout_seconds=CRITIQUE_TIMEOUT_SECONDS,
+            )
+            client = self._critique or self._advisor
+            result = client.complete_json(request, model=route.model, effort=route.effort)
+            critique = validate_critique(result.json)
+        except Exception as error:
+            reason, requests = _critique_failure(error, generated=result is not None)
+            if result is not None:
+                base = {**base, **_result_usage(result, effort=route.effort)}
+            if isinstance(error, LLMError):
+                base = {**base, "error_kind": error.kind}
+            return self._critique_fallback(source, reason, base, usage_key, requests)
+        return critique, {
+            **base, **_result_usage(result, effort=route.effort), "status": "VALID",
+            "response_id": result.raw_id,
+            "counted_input_tokens": result.counted_input_tokens,
+            "generation_requests": 1,
+        }
+
+    def _critique_fallback(
+        self, source: AdvisorInput, reason: str, base: Mapping[str, Any], usage_key: str,
+        requests: int | None,
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        spent = self._spent(usage_key=usage_key, purpose=self._critique_purpose)
+        if spent is not None:
+            requests = int(spent["generation_requests"])
+        usage = {
+            **base, "status": "UNAVAILABLE", "reason_code": reason,
+            "generation_requests": requests,
+            "generation_usage_status": (
+                spent["status"] if spent is not None else _usage_status(requests)),
+        }
+        if spent is not None:
+            usage["ledger_input_tokens"] = spent["input_tokens"]
+            usage["ledger_output_tokens"] = spent["output_tokens"]
+        critique = fallback_critique(reason, source.facts, generation_requests=requests)
+        return critique, usage
 
     def close(self) -> None:
         self._advisor.close()
@@ -540,6 +690,60 @@ class OpenAIAdvisorClient(LLMAdvisorClient):
             critique_route=route,
             max_output_tokens=max_output_tokens,
         )
+
+
+def _result_usage(result: LLMResult, *, effort: str) -> dict[str, Any]:
+    """What one completed generation cost, for ``report.llm_usage``."""
+    return {
+        "provider": result.provider,
+        "request_model": result.request_model,
+        "served_model": result.model,
+        "effort": effort,
+        "input_tokens": result.usage.get("input_tokens"),
+        "output_tokens": result.usage.get("output_tokens"),
+        "cache_read_input_tokens": result.usage.get("cache_read_input_tokens"),
+        "cache_creation_input_tokens": result.usage.get("cache_creation_input_tokens"),
+        "cost_usd": result.usage.get("cost_usd"),
+        "cost_status": result.cost_status,
+        "latency_ms": result.latency_ms,
+        "stop_reason": result.stop_reason,
+    }
+
+
+_CRITIQUE_RESPONSE_REASONS = {
+    "truncated": "CRITIQUE_RESPONSE_TOKEN_LIMIT",
+    "incomplete": "CRITIQUE_RESPONSE_INCOMPLETE",
+    "refusal": "CRITIQUE_RESPONSE_REFUSED",
+    "invalid_json": "CRITIQUE_RESPONSE_SCHEMA_INVALID",
+    "no_output": "CRITIQUE_RESPONSE_SCHEMA_INVALID",
+}
+
+
+def _critique_failure(error: Exception, *, generated: bool) -> tuple[str, int | None]:
+    """``(reason_code, generation_requests)`` for a failed critique call. The
+    count is the best evidence without a ledger read (which replaces it): 0
+    when refused before any generation, 1 when a response came back, None when
+    unknown (a transport failure or a refused re-attempt)."""
+    if generated:  # a completed generation whose critique failed validation
+        return "CRITIQUE_RESPONSE_SCHEMA_INVALID", 1
+    if isinstance(error, LLMError):
+        if error.reason_code is not None:
+            spent = 0 if error.kind in ACCOUNTING_KINDS and error.kind != "usage" else None
+            return error.reason_code, spent
+        if error.kind in RESPONSE_KINDS:
+            return _CRITIQUE_RESPONSE_REASONS[error.kind], 1
+        if error.kind == "timeout":
+            return "CRITIQUE_UPSTREAM_TIMEOUT", None
+        if error.status_code is not None:
+            return f"CRITIQUE_UPSTREAM_HTTP_{error.status_code}", None
+        return "CRITIQUE_UPSTREAM_REQUEST_FAILED", None
+    return "CRITIQUE_FAILED", None
+
+
+def _usage_status(requests: int | None) -> str:
+    if requests is None:
+        return "UNKNOWN"
+    return "NOT_SENT" if requests == 0 else "SENT"
 
 
 def _advisor_error_message(error: LLMError) -> str:
@@ -627,6 +831,16 @@ class PostgresAdvisorRepository:
             ).first()
             if exists is not None:
                 return None
+            # A retry for the same session reuses the first attempt's snapshot
+            # time, so time-bounded facts (lifetime snapshot, same-day model
+            # usage, learning and weekly evidence) and therefore the counted
+            # prompt stay identical across cycles (2026-11-16).
+            snapshot_key = _input_snapshot_key(latest)
+            frozen_snapshot = session.execute(
+                text("SELECT event_data->>'snapshot_at' FROM audit_events "
+                     "WHERE idempotency_key=:key"),
+                {"key": snapshot_key},
+            ).scalar_one_or_none()
             evaluations = (
                 session.execute(
                     text(
@@ -700,7 +914,8 @@ class PostgresAdvisorRepository:
                     text(
                         """
                     SELECT
-                      CURRENT_TIMESTAMP AS snapshot_at,
+                      COALESCE(CAST(:frozen_snapshot AS timestamptz), CURRENT_TIMESTAMP)
+                        AS snapshot_at,
                       (SELECT count(*) FROM strategy_evaluations) AS evaluations,
                       (SELECT count(*) FROM trade_plans) AS plans,
                       (SELECT count(*) FROM order_intents WHERE purpose = 'ENTRY') AS entries,
@@ -709,7 +924,8 @@ class PostgresAdvisorRepository:
                       (SELECT count(DISTINCT trade_plan_id) FROM paper_exit_events
                        WHERE phase = 'CLOSED') AS closed_plan_lifecycles
                     """
-                    )
+                    ),
+                    {"frozen_snapshot": frozen_snapshot},
                 )
                 .mappings()
                 .one()
@@ -966,7 +1182,10 @@ class PostgresAdvisorRepository:
                 # Planner publishes core facts first, then collects optional
                 # context. Give that bounded capture one poll, never an indefinite
                 # gate on the core brief or a paid regeneration of an old report.
-                if event_context.get("status") == "UNKNOWN" and timedelta(0) <= totals[
+                # A frozen snapshot already passed this poll once; never re-gate it.
+                if frozen_snapshot is None and event_context.get(
+                    "status"
+                ) == "UNKNOWN" and timedelta(0) <= totals[
                     "snapshot_at"
                 ] - latest["as_of"] < timedelta(seconds=60):
                     return None
@@ -1179,6 +1398,10 @@ class PostgresAdvisorRepository:
         if event_context is not None:
             facts["event_context"] = event_context
         source_hash = _hash_json(facts)
+        if frozen_snapshot is None and not self._freeze_snapshot(
+            snapshot_key, snapshot_at=snapshot_at, latest=latest,
+        ):
+            return None  # another cycle froze first; the next poll rebuilds on it
         return AdvisorInput(
             signal_session=signal_session,
             as_of=as_of,
@@ -1187,6 +1410,40 @@ class PostgresAdvisorRepository:
             source_set_hash=source_hash,
             facts=facts,
         )
+
+    def _freeze_snapshot(
+        self, key: str, *, snapshot_at: datetime, latest: Mapping[Any, Any],
+    ) -> bool:
+        """Record the session's input snapshot time once (append-only); False
+        when another cycle recorded one first."""
+        identity = (f"{latest['signal_session']}:{latest['strategy_id']}:"
+                    f"{latest['strategy_version']}")
+        with self._factory.begin() as session:
+            created = session.execute(
+                text("""
+                    INSERT INTO audit_events
+                      (id, actor, action, entity_type, entity_id, event_data, occurred_at,
+                       idempotency_key)
+                    VALUES (:id, 'system:advisor', :action, 'advisor_input', :entity,
+                            CAST(:data AS jsonb), :occurred_at, :key)
+                    ON CONFLICT (idempotency_key) DO NOTHING
+                    RETURNING id
+                """),
+                {
+                    "id": uuid.uuid5(uuid.NAMESPACE_URL, key),
+                    "action": INPUT_SNAPSHOT_ACTION,
+                    "entity": uuid.uuid5(uuid.NAMESPACE_URL, identity),
+                    "data": json.dumps({
+                        "snapshot_at": snapshot_at.astimezone(UTC).isoformat(),
+                        "signal_session": str(latest["signal_session"]),
+                        "strategy_id": str(latest["strategy_id"]),
+                        "strategy_version": str(latest["strategy_version"]),
+                    }, sort_keys=True),
+                    "occurred_at": snapshot_at,
+                    "key": key,
+                },
+            ).scalar_one_or_none()
+        return created is not None
 
     def persist(
         self,
@@ -1407,6 +1664,12 @@ class PostgresAdvisorRepository:
                 .one_or_none()
             )
         return None if row is None else _json_safe_mapping(dict(row))
+
+
+def _input_snapshot_key(latest: Mapping[Any, Any]) -> str:
+    identity = (f"{latest['signal_session']}:{latest['strategy_id']}:"
+                f"{latest['strategy_version']}")
+    return "advisor-input-snapshot:" + hashlib.sha256(identity.encode()).hexdigest()
 
 
 def weekly_experiment_disposition(
@@ -2376,9 +2639,30 @@ def _event_analysis_or_fallback(value: object, context: object) -> Mapping[str, 
 
 def _weekly_fallback_report(
     source: AdvisorInput, reason: str, *, generation_requests: int | None = 0,
-    hard_limit: int | None = None,
+    hard_limit: int | None = None, spent: Mapping[str, Any] | None = None,
 ) -> AdvisorReport:
-    """Preserve dated deterministic facts without paying for unbounded input."""
+    """Preserve dated deterministic facts without paying for unbounded input.
+
+    ``spent`` is the usage ledger's record for this report's generation key
+    (``DurableModelUsage.spent``); when given it replaces the estimated
+    ``generation_requests`` so a spent generation is never reported NOT_SENT."""
+    budget: dict[str, Any] = {
+        "status": reason,
+        "hard_limit": hard_limit or (
+            10_000 if isinstance(source.facts.get("weekly_review"), Mapping) else 16_000
+        ),
+        "generation_requests": generation_requests,
+        "generation_usage_status": _usage_status(generation_requests),
+        "count_request_cost": "UNKNOWN",
+    }
+    if spent is not None:
+        budget.update(
+            generation_requests=int(spent["generation_requests"]),
+            generation_usage_status=str(spent["status"]),
+            generation_input_tokens=spent["input_tokens"],
+            generation_output_tokens=spent["output_tokens"],
+        )
+        generation_requests = budget["generation_requests"]
     activity = source.facts.get("paper_activity", {})
     sufficient = bool(activity.get("sample_sufficient_for_strategy_change", False))
     return AdvisorReport(
@@ -2403,20 +2687,12 @@ def _weekly_fallback_report(
         output_tokens=0,
         owner_recommendations=_validated_owner_recommendations(source.facts),
         weekly_critique=(
-            fallback_critique(reason, source.facts)
+            fallback_critique(reason, source.facts, generation_requests=generation_requests)
             if isinstance(source.facts.get("weekly_review"), Mapping)
             else None
         ),
         event_analysis=_event_analysis_or_fallback(None, source.facts.get("event_context")),
-        input_budget={
-            "status": reason,
-            "hard_limit": hard_limit or (
-                10_000 if isinstance(source.facts.get("weekly_review"), Mapping) else 16_000
-            ),
-            "generation_requests": generation_requests,
-            "generation_usage_status": "UNKNOWN" if generation_requests is None else "NOT_SENT",
-            "count_request_cost": "UNKNOWN",
-        },
+        input_budget=budget,
     )
 
 

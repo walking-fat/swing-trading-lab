@@ -31,9 +31,13 @@ CRITIQUE_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+CRITIQUE_SCHEMA_NAME = "weekly_strategy_critique"
+
 WEEKLY_INSTRUCTIONS = """
-This is the final-session weekly research critique, integrated into this one daily
-report. Return weekly_critique using the supplied weekly_review and learning_activity.
+This is the final-session weekly research critique, a separate request from the
+daily report. The daily report fields described above (candidate_notes, summaries,
+observation lists) are produced elsewhere: return only the weekly critique object
+the schema defines, using the supplied weekly_review and learning_activity.
 Assess a specific testable mechanism: entry windows, cancellation rules, selection,
 or execution/data bottlenecks. Cite the supplied fact paths/session/version in your
 support and counterevidence; do not just restate rejection totals. Separate operational
@@ -77,11 +81,21 @@ def validate_critique(value: object) -> dict[str, Any]:
     return dict(value)
 
 
-def fallback_critique(reason: str, facts: Mapping[str, Any]) -> dict[str, Any]:
+def fallback_critique(reason: str, facts: Mapping[str, Any], *,
+                      generation_requests: int | None = 0) -> dict[str, Any]:
+    """INCONCLUSIVE stand-in; the assessment states what was spent (from the
+    usage ledger): none, N paid generations without a usable critique, or unknown."""
+    if generation_requests == 0:
+        spent = "no generation was requested"
+    elif generation_requests is None:
+        spent = "generation usage is unknown"
+    else:
+        spent = (f"{generation_requests} paid generation(s) were spent "
+                 "without a usable critique")
     return {
         "verdict": "INCONCLUSIVE",
         "assessment": f"Weekly AI critique unavailable: {reason}. "
-                      "Deterministic evidence is retained; no generation was requested.",
+                      f"Deterministic evidence is retained; {spent}.",
         "supporting_evidence": [],
         "counterevidence": [],
         "limitations": [reason, "No inference of profitability or strategy conservatism."],

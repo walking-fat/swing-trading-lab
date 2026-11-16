@@ -16,9 +16,10 @@ COUNT_FIELDS = frozenset({
     "parallel_tool_calls", "personality", "truncation",
 })
 NON_INPUT_FIELDS = frozenset({"max_output_tokens", "store"})
-# Hard ceiling on any configured preflight cap (W-16: Anthropic's default
-# advisor cap is 32k in its own token count; OpenAI paths stay at 16k).
-MAX_INPUT_LIMIT = 32_000
+# Absolute ceiling on any preflight cap. Per-route ceilings are tighter
+# (config.ROUTE_INPUT_CEILINGS: advisor 32k; the weekly critique 64k, owner
+# 2026-11-16); OpenAI paths stay at 16k/10k.
+MAX_INPUT_LIMIT = 64_000
 
 
 class InputBudgetError(RuntimeError):
@@ -136,7 +137,9 @@ class DurableInputBudget:
             """), {"key": key}).mappings().one()
             if (stored["request_hash"] != request_hash
                     or stored["request_value"] != json.loads(encoded)):
-                raise InputBudgetError("COUNT_UNAVAILABLE")
+                # Same logical key, different prompt: never a second count or a
+                # second paid attempt for one key; named so the fallback says why.
+                raise InputBudgetError("COUNT_REQUEST_CHANGED")
             rows = session.execute(text("""
                 SELECT a.attempt, r.reason_code, r.input_tokens FROM input_token_attempts a
                 LEFT JOIN input_token_results r USING (logical_key, attempt)

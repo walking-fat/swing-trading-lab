@@ -45,6 +45,9 @@ class LLMRequest:
     budget_key: str | None = None
     input_limit: int | None = None
     require_input_count: bool = False
+    # Generation timeout floor in seconds (Anthropic; capped at 600 s). None uses
+    # the client's configured timeout, stretched for the output ceiling.
+    timeout_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

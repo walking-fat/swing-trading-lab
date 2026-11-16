@@ -3892,7 +3892,24 @@ def test_advisor_facts_separate_current_session_from_lifetime_and_include_lifecy
                 now=checkpoint_at,
             )
         assert source.facts["learning_activity"]["paid_call_count"] is None
-        saved = _weekly_fallback_report(source, "COUNT_UNAVAILABLE")
+        # A retry before the report is stored rebuilds on the frozen snapshot
+        # time, so the counted prompt cannot drift between cycles (2026-11-16).
+        retried = repository.next_input(
+            model="advisor-scope-test-model",
+            prompt_version="advisor-scope-test-v1",
+        )
+        assert retried is not None
+        assert retried.facts == source.facts
+        assert retried.source_set_hash == source.source_set_hash
+        frozen = connection.execute(text(
+            "SELECT event_data->>'snapshot_at' FROM audit_events "
+            "WHERE action='ADVISOR_INPUT_SNAPSHOT_FROZEN' "
+            "AND event_data->>'strategy_id'='advisor_scope_test'")).scalars().all()
+        assert len(frozen) == 1
+        assert source.facts["paper_activity"]["scope_definition"]["lifetime_snapshot_at"] == (
+            datetime.fromisoformat(frozen[0]).astimezone(UTC).isoformat()
+            .replace("+00:00", "Z"))
+        saved =_weekly_fallback_report(source, "COUNT_UNAVAILABLE")
         assert repository.persist(source=source, report=saved, reasoning_effort="medium",
                                   prompt_version="cutover-before", created_at=created_at)
         assert repository.next_input(

@@ -16,6 +16,7 @@ from swing_trading_assistant.model_usage import (
     ModelPrice,
     ModelPriceTableError,
     parse_model_price_table,
+    with_builtin_prices,
 )
 from swing_trading_assistant.notification_policy import (
     NotificationPolicy,
@@ -108,19 +109,31 @@ LLM_PROVIDERS = ("openai", "anthropic")
 OPENAI_EFFORTS = frozenset({"low", "medium", "high"})
 ANTHROPIC_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 # Provider defaults (W-16): (advisor model, advisor effort, critique effort). The
-# critique model defaults to the advisor model. For LLM_PROVIDER=openai the
-# legacy OPENAI_ADVISOR_* settings supply the advisor values (aliases).
+# critique model defaults to CRITIQUE_MODEL_DEFAULTS, else the advisor model. For
+# LLM_PROVIDER=openai the legacy OPENAI_ADVISOR_* settings supply the advisor
+# values (aliases).
 LLM_PROVIDER_DEFAULTS: dict[str, tuple[str, str, str]] = {
     "openai": ("gpt-5.6-terra", "medium", "medium"),
     "anthropic": ("claude-opus-5-5", "medium", "high"),
 }
+# Critique model (weekly critique and, on Anthropic, the Friday daily report):
+# claude-fable-5-2 (owner, 2026-11-16). OpenAI keeps the advisor model.
+CRITIQUE_MODEL_DEFAULTS: dict[str, str] = {"anthropic": "claude-fable-5-2"}
 # Per-provider input caps (advisor, critique), in that provider's own token
 # count. OpenAI keeps the pre-W-16 16k/10k; Anthropic's tokenizer and structured
-# output overhead count the same facts higher, so its caps are doubled.
+# output overhead count the same facts higher, so its advisor cap is doubled.
+# The Anthropic weekly critique cap is 64k (owner, 2026-11-16).
 LLM_INPUT_CAP_DEFAULTS: dict[str, tuple[int, int]] = {
     "openai": (16_000, 10_000),
-    "anthropic": (32_000, 20_000),
+    "anthropic": (32_000, 64_000),
 }
+# Hard ceiling per path for *_MAX_INPUT_TOKENS (never above token_budget.MAX_INPUT_LIMIT).
+ROUTE_INPUT_CEILINGS: dict[str, int] = {"advisor": 32_000, "critique": MAX_INPUT_LIMIT}
+# Weekly critique output cap (CRITIQUE_MAX_OUTPUT_TOKENS): default and hard
+# ceiling 16k on Anthropic (owner, 2026-11-16; adaptive thinking counts against
+# it). OpenAI keeps the advisor output cap it always shared.
+CRITIQUE_MAX_OUTPUT_TOKENS_DEFAULT = 16_000
+CRITIQUE_MAX_OUTPUT_TOKENS_LIMIT = 16_000
 
 
 def _optional_text(value: str | None, *, lower: bool = False) -> str | None:
@@ -156,8 +169,9 @@ def _route_problem(
     if (route.provider == "anthropic") != route.model.startswith("claude-"):
         return f"{name}_MODEL {route.model!r} does not belong to provider {route.provider}."
     cap = route.max_input_tokens
-    if cap is not None and not 0 < cap <= MAX_INPUT_LIMIT:
-        return f"{path.upper()}_MAX_INPUT_TOKENS must be 1 through {MAX_INPUT_LIMIT}."
+    ceiling = ROUTE_INPUT_CEILINGS[path]
+    if cap is not None and not 0 < cap <= ceiling:
+        return f"{path.upper()}_MAX_INPUT_TOKENS must be 1 through {ceiling}."
     allowed = ANTHROPIC_EFFORTS if route.provider == "anthropic" else OPENAI_EFFORTS
     if route.effort not in allowed:
         return f"{name}_EFFORT must be one of: {', '.join(sorted(allowed))}."
@@ -211,6 +225,7 @@ class Settings:
     advisor_max_output_tokens_setting: int | None = None  # ADVISOR_MAX_OUTPUT_TOKENS
     advisor_max_input_tokens: int | None = None  # ADVISOR_MAX_INPUT_TOKENS
     critique_max_input_tokens: int | None = None  # CRITIQUE_MAX_INPUT_TOKENS
+    critique_max_output_tokens_setting: int | None = None  # CRITIQUE_MAX_OUTPUT_TOKENS
     advisor_analysis_enabled: bool = False
     strategy_hypothesis_enabled: bool = False
     strategy_trial_enabled: bool = False
@@ -345,6 +360,11 @@ class Settings:
                                  name="CRITIQUE_MAX_INPUT_TOKENS")
                 if _optional_text(source.get("CRITIQUE_MAX_INPUT_TOKENS")) else None
             ),
+            critique_max_output_tokens_setting=(
+                _as_positive_int(source.get("CRITIQUE_MAX_OUTPUT_TOKENS"), default=1,
+                                 name="CRITIQUE_MAX_OUTPUT_TOKENS")
+                if _optional_text(source.get("CRITIQUE_MAX_OUTPUT_TOKENS")) else None
+            ),
             advisor_analysis_enabled=_as_bool(source.get("ADVISOR_ANALYSIS_ENABLED")),
             strategy_hypothesis_enabled=_as_bool(source.get("STRATEGY_HYPOTHESIS_ENABLED")),
             strategy_trial_enabled=_as_bool(source.get("STRATEGY_TRIAL_ENABLED")),
@@ -415,9 +435,10 @@ class Settings:
 
     @property
     def model_price_table(self) -> dict[str, ModelPrice] | None:
-        """Parsed MODEL_PRICE_TABLE_JSON; None when unset (token cost UNKNOWN)."""
+        """Parsed MODEL_PRICE_TABLE_JSON plus built-in prices for models it lacks
+        (model_usage.BUILTIN_MODEL_PRICES); None when unset (token cost UNKNOWN)."""
         try:
-            return parse_model_price_table(self.model_price_table_json)
+            return with_builtin_prices(parse_model_price_table(self.model_price_table_json))
         except ModelPriceTableError as error:
             raise ConfigurationError(str(error)) from error
 
@@ -449,6 +470,15 @@ class Settings:
             return self.advisor_max_output_tokens_setting
         return self.openai_advisor_max_output_tokens if provider == "openai" else 8000
 
+    def critique_max_output_tokens_for(self, provider: str) -> int:
+        """CRITIQUE_MAX_OUTPUT_TOKENS, else 16000 on Anthropic, else (openai)
+        the advisor output cap. Used only by the separate weekly critique call."""
+        if self.critique_max_output_tokens_setting is not None:
+            return self.critique_max_output_tokens_setting
+        if provider == "anthropic":
+            return CRITIQUE_MAX_OUTPUT_TOKENS_DEFAULT
+        return self.advisor_max_output_tokens_for(provider)
+
     def llm_route(
         self, path: Literal["advisor", "critique"], *, canary: bool = False
     ) -> LLMRoute | None:
@@ -466,7 +496,8 @@ class Settings:
         Primary: ADVISOR_MODEL / ADVISOR_EFFORT / CRITIQUE_MODEL / CRITIQUE_EFFORT,
         else (LLM_PROVIDER=openai only) the legacy OPENAI_ADVISOR_MODEL and
         OPENAI_ADVISOR_REASONING_EFFORT / OPENAI_REASONING_EFFORT aliases, else
-        the provider default. The critique model defaults to the advisor model;
+        the provider default. The critique model defaults to CRITIQUE_MODEL_DEFAULTS,
+        else the advisor model;
         on OpenAI the critique effort defaults to the advisor effort (the weekly
         critique has always ridden the advisor call). Canary: the
         LLM_CANARY_* values, else the canary provider's defaults.
@@ -489,7 +520,8 @@ class Settings:
             advisor_cap, critique_cap = default_advisor_cap, default_critique_cap
             advisor_model = self.llm_canary_advisor_model or default_model
             advisor_effort = self.llm_canary_advisor_effort or default_effort
-            critique_model = self.llm_canary_critique_model or advisor_model
+            critique_model = self.llm_canary_critique_model or CRITIQUE_MODEL_DEFAULTS.get(
+                provider, advisor_model)
             critique_effort = self.llm_canary_critique_effort or (
                 advisor_effort if provider == "openai" else default_critique_effort
             )
@@ -501,7 +533,8 @@ class Settings:
             advisor_effort = self.advisor_effort or (
                 self.effective_advisor_reasoning_effort if legacy else default_effort
             )
-            critique_model = self.critique_model or advisor_model
+            critique_model = self.critique_model or CRITIQUE_MODEL_DEFAULTS.get(
+                provider, advisor_model)
             critique_effort = self.critique_effort or (
                 advisor_effort if legacy else default_critique_effort
             )
@@ -541,6 +574,10 @@ class Settings:
         """Primary route: strict. Canary: see ``llm_canary_disabled_reason``."""
         if not 0 < self.llm_request_timeout_seconds <= 600:
             raise ConfigurationError("LLM_REQUEST_TIMEOUT_SECONDS must be 1 through 600.")
+        output_cap = self.critique_max_output_tokens_setting
+        if output_cap is not None and not 0 < output_cap <= CRITIQUE_MAX_OUTPUT_TOKENS_LIMIT:
+            raise ConfigurationError(
+                f"CRITIQUE_MAX_OUTPUT_TOKENS must be 1 through {CRITIQUE_MAX_OUTPUT_TOKENS_LIMIT}.")
         if self.llm_provider not in LLM_PROVIDERS:
             raise ConfigurationError("LLM_PROVIDER must be one of: openai, anthropic.")
         for path in _LLM_PATHS:

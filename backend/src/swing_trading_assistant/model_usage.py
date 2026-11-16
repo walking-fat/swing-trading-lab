@@ -46,6 +46,29 @@ class ModelPrice:
     cache_write_usd_per_million: Decimal | None = None
 
 
+# Built-in dated list prices that fill gaps in a configured MODEL_PRICE_TABLE_JSON
+# (an entry there always wins). They never turn an absent table into a priced
+# one: no table still means UNKNOWN. Critique-model list prices (owner,
+# 2026-11-16): claude-fable-5-1 $10 in / $50 out per M, claude-fable-5-2 $8 / $40.
+# No cache rates (these calls set no cache breakpoint; cached input would be
+# priced at the input rate).
+BUILTIN_MODEL_PRICES: dict[str, ModelPrice] = {
+    "claude-fable-5-1": ModelPrice(Decimal("10.00"), Decimal("50.00"), date(2026, 11, 16)),
+    "claude-fable-5-2": ModelPrice(Decimal("8.00"), Decimal("40.00"), date(2026, 11, 16)),
+}
+# Generation attempts per UTC day across all purposes. Three since 2026-11-16:
+# a Friday may spend the Fable daily report, its advisor-model fallback and the
+# weekly critique (each purpose still has its own daily limit of one).
+GLOBAL_DAILY_ATTEMPT_LIMIT = 3
+
+
+def with_builtin_prices(table: Mapping[str, ModelPrice] | None) -> dict[str, ModelPrice] | None:
+    """``table`` plus any built-in price it lacks; None stays None."""
+    if table is None:
+        return None
+    return {**BUILTIN_MODEL_PRICES, **table}
+
+
 def _price(model: str, field: str, value: object) -> Decimal:
     # bool is an int subclass; floats are parsed as Decimal by parse_model_price_table.
     if isinstance(value, bool) or not isinstance(value, int | Decimal | str):
@@ -145,9 +168,38 @@ def known_usage(reported: Mapping[str, Any]) -> dict[str, int | None]:
     return {name: token(name) for name in _USAGE_TOKEN_FIELDS}
 
 
+def attempt_key(*, purpose: str, logical_key: str) -> str:
+    """The ledger's attempt identity: one reservation per (purpose, logical key)."""
+    return hashlib.sha256(f"{purpose}:{logical_key}".encode()).hexdigest()
+
+
 class DurableModelUsage:
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
+
+    def spent(self, *, logical_key: str, purpose: str) -> dict[str, Any]:
+        """What the ledger holds for one attempt key: ``generation_requests``
+        (0 or 1, one reservation per key), its finished ``status`` (NOT_SENT,
+        COMPLETED, INCOMPLETE, FAILED, or UNKNOWN while unfinished) and the
+        recorded token counts (None when unknown). Read-only."""
+        key = attempt_key(purpose=purpose, logical_key=logical_key)
+        with self._factory() as session:
+            rows = session.execute(text("""
+                SELECT action, event_data FROM audit_events
+                WHERE idempotency_key IN (:reserved, :finished)
+            """), {"reserved": f"model-generation:reserved:{key}",
+                   "finished": f"model-generation:finished:{key}"}).mappings().all()
+        by_action = {row["action"]: row["event_data"] for row in rows}
+        if RESERVED not in by_action:
+            return {"generation_requests": 0, "status": "NOT_SENT",
+                    "input_tokens": 0, "output_tokens": 0}
+        finished = by_action.get(FINISHED)
+        data = finished if isinstance(finished, Mapping) else {}
+        tokens = known_usage(data)
+        return {"generation_requests": 1,
+                "status": str(data.get("status") or "UNKNOWN"),
+                "input_tokens": tokens["input_tokens"],
+                "output_tokens": tokens["output_tokens"]}
 
     def request(self, *, logical_key: str, purpose: str, model: str,
                 payload: Mapping[str, Any], client: httpx.Client,
@@ -236,7 +288,7 @@ class DurableModelUsage:
         for bound in (input_token_upper_bound, output_token_upper_bound):
             if bound is not None and (type(bound) is not int or bound <= 0):
                 raise ModelUsageError("MODEL_TOKEN_BOUND_INVALID")
-        key = hashlib.sha256(f"{purpose}:{logical_key}".encode()).hexdigest()
+        key = attempt_key(purpose=purpose, logical_key=logical_key)
         now = datetime.now(UTC)
         # Shared lock serializes global and per-purpose caps across processes.
         lock = int(hashlib.sha256(b"model-generation:global").hexdigest()[:15], 16)
@@ -258,13 +310,13 @@ class DurableModelUsage:
                 SELECT count(*) FROM audit_events WHERE action=:action AND occurred_at>=:start
             """), {"action": RESERVED,
                    "start": now.replace(hour=0, minute=0, second=0, microsecond=0)}).scalar_one()
-            if global_count >= 2:
+            if global_count >= GLOBAL_DAILY_ATTEMPT_LIMIT:
                 raise ModelUsageError("MODEL_GLOBAL_DAILY_ATTEMPT_LIMIT")
             _append(session, key=f"model-generation:reserved:{key}", action=RESERVED,
                     data={"attempt_key": key, "purpose": purpose, "model": model,
                           "provider": provider,
                           "status": "RESERVED", "daily_limit": daily_limit,
-                          "global_daily_limit": 2,
+                          "global_daily_limit": GLOBAL_DAILY_ATTEMPT_LIMIT,
                           "input_token_upper_bound": input_token_upper_bound,
                           "output_token_upper_bound": output_token_upper_bound,
                           **usage_fields(None)}, now=now)

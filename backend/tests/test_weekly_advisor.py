@@ -47,9 +47,11 @@ def _weekly_source():
 def _client(budget, requests):
     def handler(request):
         requests.append(json.loads(request.content))
-        value = _report_json()
-        if "weekly_critique" in requests[-1]["text"]["format"]["schema"]["properties"]:
-            value["weekly_critique"] = _critique()
+        # The critique is its own request whose schema is the critique object.
+        if "verdict" in requests[-1]["text"]["format"]["schema"]["properties"]:
+            value = _critique()
+        else:
+            value = _report_json()
         return httpx.Response(200, json={"id": "response_weekly", "model": "gpt-5.6-terra",
             "status": "completed", "output_text": json.dumps(value),
             "usage": {"input_tokens": 9998, "output_tokens": 500}})
@@ -58,7 +60,7 @@ def _client(budget, requests):
         transport=httpx.MockTransport(handler))
 
 
-def test_weekly_single_generation_full_payload_count_and_usage_discrepancy():
+def test_weekly_daily_report_then_a_separate_counted_critique():
     requests = []
     budget = Budget()
     client = _client(budget, requests)
@@ -66,15 +68,26 @@ def test_weekly_single_generation_full_payload_count_and_usage_discrepancy():
         report = client.analyze(_weekly_source())
     finally:
         client.close()
-    assert len(requests) == len(budget.calls) == 1
-    assert budget.calls[0]["payload"] == requests[0]
-    assert budget.calls[0]["limit"] == 10000
-    assert requests[0]["max_output_tokens"] == 8000
-    assert requests[0]["truncation"] == "disabled"
-    assert "Rejection reasons overlap" in requests[0]["instructions"]
+    assert len(requests) == len(budget.calls) == 2
+    daily, critique = requests
+    # The daily request is the Mon-Thu request: no weekly facts, schema or prompt.
+    assert budget.calls[0]["payload"] == daily and budget.calls[0]["limit"] == 16000
+    assert budget.calls[0]["logical_key"].startswith("daily-advisor:")
+    assert "weekly_critique" not in daily["text"]["format"]["schema"]["properties"]
+    assert "weekly_review" not in json.loads(daily["input"])
+    assert "Rejection reasons overlap" not in daily["instructions"]
+    assert budget.calls[1]["payload"] == critique and budget.calls[1]["limit"] == 10000
+    assert budget.calls[1]["logical_key"].startswith("weekly-critique:")
+    assert set(critique["text"]["format"]["schema"]["required"]) == set(_critique())
+    assert "weekly_review" in json.loads(critique["input"])
+    assert "Rejection reasons overlap" in critique["instructions"]
+    assert daily["max_output_tokens"] == critique["max_output_tokens"] == 8000
+    assert critique["truncation"] == "disabled"
     assert report.weekly_critique["verdict"] == "CHANGE"
     assert report.input_budget["usage_minus_count"] == -1
     assert report.sample_sufficient_for_strategy_change is False
+    assert report.llm_usage["weekly_critique"]["status"] == "VALID"
+    assert report.llm_usage["weekly_critique"]["generation_requests"] == 1
 
 
 @pytest.mark.parametrize("reason", ["COUNT_UNAVAILABLE", "INPUT_BUDGET_EXCEEDED"])
@@ -88,6 +101,9 @@ def test_weekly_count_failure_is_deterministic_no_generation(reason):
     assert requests == []
     assert report.weekly_critique["verdict"] == "INCONCLUSIVE"
     assert reason in report.weekly_critique["assessment"]
+    assert "no generation was requested" in report.weekly_critique["assessment"]
+    assert report.llm_usage["weekly_critique"]["generation_requests"] == 0
+    assert report.llm_usage["weekly_critique"]["generation_usage_status"] == "NOT_SENT"
     assert report.model == "deterministic-fallback"
     assert report.input_tokens == report.output_tokens == 0
     assert report.owner_recommendations is not None
