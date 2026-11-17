@@ -27,6 +27,7 @@ there is never a partial number.
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -45,6 +46,8 @@ from swing_trading_assistant.strategy.core_satellite import (
     qqq_comparator_curve,
     reconstruct_core_satellite,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 QueryRunner = Callable[[str, Mapping[str, Any]], list[dict[str, Any]]]
 
@@ -301,7 +304,19 @@ def core_satellite_line(
     sessions: Sequence[date], month_start: date, qqq: Sequence[float | None],
     bil: Sequence[float | None], initial_equity: float | None, rows: SleeveRows,
 ) -> CoreSatelliteLine:
-    """Run the reconstruction and the same-calendar QQQ comparator; all or nothing."""
+    """Run the reconstruction and the same-calendar QQQ comparator; all or nothing.
+    Any unexpected error degrades to UNAVAILABLE (logged), never fails the scorecard."""
+    try:
+        return _core_satellite_line(sessions, month_start, qqq, bil, initial_equity, rows)
+    except Exception as error:  # informational line: degrade, never fail the scorecard
+        _LOGGER.exception("W-23 core+satellite line failed; rendered as not available")
+        return CoreSatelliteLine.unavailable(f"calculation failed: {type(error).__name__}")
+
+
+def _core_satellite_line(
+    sessions: Sequence[date], month_start: date, qqq: Sequence[float | None],
+    bil: Sequence[float | None], initial_equity: float | None, rows: SleeveRows,
+) -> CoreSatelliteLine:
     inputs, reasons, used = build_inputs(sessions, qqq, bil, initial_equity, rows)
     if inputs is None:
         return CoreSatelliteLine.unavailable(*_capped(reasons))

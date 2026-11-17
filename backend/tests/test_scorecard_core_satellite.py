@@ -332,6 +332,35 @@ def test_fills_after_the_last_session_belong_to_a_later_report() -> None:
     assert line is not None and line.status == AVAILABLE and line.fills == 6
 
 
+@pytest.mark.parametrize("target", ["reconstruct_core_satellite", "qqq_comparator_curve",
+                                    "build_inputs"])
+def test_unexpected_error_in_line_b_still_renders_the_mail(
+        target: str, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
+    # Another test's logging setup may disable existing loggers; keep this one live.
+    from swing_trading_assistant import scorecard_core_satellite
+
+    expected_subject, expected_body = render_scorecard_email(_collect(_runner()), month="2026-10")
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("injected")
+
+    monkeypatch.setattr(scorecard_core_satellite, target, boom)
+    monkeypatch.setattr(scorecard_core_satellite._LOGGER, "disabled", False)
+    with caplog.at_level("ERROR", logger=scorecard_core_satellite.__name__):
+        facts = _collect(_runner())
+    line = facts.core_satellite
+    assert line is not None and line.status == UNAVAILABLE
+    assert line.reasons == ("calculation failed: RuntimeError",)
+    assert any(record.exc_info and record.exc_info[0] is RuntimeError
+               for record in caplog.records)
+    subject, body = render_scorecard_email(facts, month="2026-10")
+    assert subject == expected_subject
+    expected = [CORE_NA if line.startswith(HYPOTHETICAL_PREFIXES[1]) else line
+                for line in expected_body.splitlines()]
+    assert body.splitlines() == expected
+    assert CORE_NA in body.splitlines() and expected != expected_body.splitlines()
+
+
 def test_hypothetical_line_does_not_change_any_observed_output() -> None:
     with_fills = _collect(_runner())
     without = _collect(_runner(fills=[]))
