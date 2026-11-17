@@ -13,6 +13,13 @@ append-only ``HISTORY_BACKFILL_FETCHED`` audit marker, so provider-side
 shortfalls (e.g. symbols listed after the window start) are not re-requested.
 Transient failures leave a per-session ``HISTORY_BACKFILL_FAILED`` marker and
 are retried once the next completed session appears.
+
+Forward refresh: benchmark ETFs are kept current, and so is every symbol Paper
+has traded (Champion Paper fills): through the last completed session while the
+position is open, and through its last fill session once it is closed. The
+planner only fetches bars for the day's universe, so without this a held symbol
+that leaves the universe stops getting bars and the scorecard cannot mark it.
+These bars are stored only; the planner universe and its inputs are unchanged.
 """
 
 from __future__ import annotations
@@ -52,6 +59,10 @@ _ADJUSTMENT_BASIS = "split-adjusted-dividend-unadjusted"
 # Benchmark ETFs for the T3c scorecard (SPY/QQQ are also planner sensors). They
 # are backfilled like universe symbols and additionally kept current forward.
 BENCHMARK_SYMBOLS = ("SPY", "QQQ", "IEF", "AGG", "BIL")
+_ENTRY_PURPOSE = "ENTRY"
+# Same fill scope and purposes as the scorecard sleeve (scorecard_core_satellite).
+_EXIT_PURPOSES = ("ENSURE_PROTECTIVE_STOP", "EXIT_SUBMIT_MARKET_SELL",
+                  "EXIT_SUBMIT_STOP_SELL", "EXIT_REPLACE_STOP_SELL")
 FETCHED_ACTION = "HISTORY_BACKFILL_FETCHED"
 FAILED_ACTION = "HISTORY_BACKFILL_FAILED"
 
@@ -135,6 +146,10 @@ class HistoryBackfillRepository(Protocol):
     def latest_stored(
         self, *, symbols: Sequence[str], window_end: date
     ) -> Mapping[str, date | None]: ...
+
+    def traded_symbol_targets(
+        self, *, window_start: date, window_end: date
+    ) -> Mapping[str, date]: ...
 
     def store(
         self,
@@ -333,8 +348,9 @@ def run_history_backfill(
             massive = massive_factory()
         return massive
 
-    forward = _forward_benchmarks(
+    forward = _forward_refresh(
         repository=repository, massive_factory=_source,
+        targets=_forward_targets(repository, window),
         window=window, now=now, deadline=started + config.max_seconds, monotonic=monotonic,
     )
     inserted += forward[0]
@@ -351,27 +367,53 @@ def run_history_backfill(
     )
 
 
-def _forward_benchmarks(
+def _forward_targets(
+    repository: HistoryBackfillRepository, window: tuple[MarketSession, ...]
+) -> dict[str, tuple[str, date]]:
+    """Symbol -> (failure label, last session that must be stored).
+
+    Benchmarks first (unchanged behaviour); then traded symbols in name order.
+    A failed traded-symbol read only drops those targets for this cycle.
+    """
+    window_end = window[-1].session_date
+    targets = {symbol: ("benchmark", window_end) for symbol in BENCHMARK_SYMBOLS}
+    try:
+        traded = repository.traded_symbol_targets(
+            window_start=window[0].session_date, window_end=window_end
+        )
+    except Exception as error:  # informational bars must never abort the hook
+        _LOGGER.warning("Traded-symbol bar targets unavailable: %s", type(error).__name__)
+        return targets
+    for symbol in sorted(traded):
+        if symbol not in targets:
+            targets[symbol] = ("traded", min(traded[symbol], window_end))
+    return targets
+
+
+def _forward_refresh(
     *,
     repository: HistoryBackfillRepository,
     massive_factory: Callable[[], DailyBarsSource],
+    targets: Mapping[str, tuple[str, date]],
     window: tuple[MarketSession, ...],
     now: datetime,
     deadline: float,
     monotonic: Callable[[], float],
 ) -> tuple[int, list[str]]:
-    """Keep benchmark ETFs current: fetch completed sessions after the latest stored bar.
+    """Fetch completed sessions after each symbol's latest stored bar, up to its target.
 
     A symbol without any stored bar is left to the backward backfill above.
     """
     inserted = 0
     failures: list[str] = []
-    latest = repository.latest_stored(symbols=BENCHMARK_SYMBOLS, window_end=window[-1].session_date)
-    for symbol in BENCHMARK_SYMBOLS:
+    latest = repository.latest_stored(symbols=tuple(targets), window_end=window[-1].session_date)
+    for symbol, (label, through) in targets.items():
         last = latest.get(symbol)
         if last is None or monotonic() > deadline:
             continue
-        expected = tuple(session for session in window if session.session_date > last)
+        expected = tuple(
+            session for session in window if last < session.session_date <= through
+        )
         if not expected:
             continue
         try:
@@ -389,9 +431,9 @@ def _forward_benchmarks(
             )
             if outcome.conflict_session is None:
                 inserted += outcome.bars_inserted
-        except Exception as error:  # a benchmark must never abort the planner hook
-            failures.append(f"benchmark:{symbol}")
-            _LOGGER.warning("Benchmark bars failed for %s: %s", symbol, type(error).__name__)
+        except Exception as error:  # one symbol must never abort the planner hook
+            failures.append(f"{label}:{symbol}")
+            _LOGGER.warning("Forward bars failed for %s: %s", symbol, type(error).__name__)
     return inserted, failures
 
 
@@ -447,6 +489,24 @@ class HistoryBackfillRunner:
                     _LOGGER.error("History backfill Massive client close failed.")
         _LOGGER.info("history_backfill %s", asdict(result))
         return result
+
+
+TRADED_SYMBOL_TARGETS_SQL = """
+SELECT instrument.symbol,
+       MAX(CAST(timezone('America/New_York', fill.executed_at) AS date)) AS last_fill_session,
+       SUM(CASE WHEN intent.purpose = :entry THEN fill.quantity ELSE -fill.quantity END)
+         AS net_quantity
+FROM paper_fill_observations fill
+JOIN order_intents intent ON intent.id = fill.order_intent_id
+JOIN trade_plans plan ON plan.id = intent.trade_plan_id
+JOIN signals signal ON signal.id = plan.signal_id
+JOIN instruments instrument ON instrument.id = signal.instrument_id
+WHERE plan.portfolio = 'CHAMPION_PAPER' AND fill.broker = 'ALPACA_PAPER'
+  AND intent.purpose = ANY(CAST(:purposes AS text[]))
+GROUP BY instrument.symbol
+HAVING MAX(CAST(timezone('America/New_York', fill.executed_at) AS date)) >= :window_start
+ORDER BY instrument.symbol
+"""
 
 
 class _StoreConflict(Exception):
@@ -522,6 +582,25 @@ class PostgresHistoryBackfillRepository:
                  "window_end": window_end, "symbols": list(symbols)},
             ).mappings().all()
         return {str(row["symbol"]): row["latest"] for row in rows}
+
+    def traded_symbol_targets(
+        self, *, window_start: date, window_end: date
+    ) -> Mapping[str, date]:
+        """Champion Paper symbols with a fill on or after ``window_start``.
+
+        Open (net filled quantity > 0): ``window_end``; closed: last fill session.
+        """
+        with self._factory() as session:
+            rows = session.execute(text(TRADED_SYMBOL_TARGETS_SQL), {
+                "window_start": window_start, "entry": _ENTRY_PURPOSE,
+                "purposes": [_ENTRY_PURPOSE, *_EXIT_PURPOSES],
+            }).mappings().all()
+        return {
+            str(row["symbol"]): (
+                window_end if row["net_quantity"] > 0 else row["last_fill_session"]
+            )
+            for row in rows
+        }
 
     def candidates(
         self, *, symbols: Sequence[str], window_start: date, window_end: date
