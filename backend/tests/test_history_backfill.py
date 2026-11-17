@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from swing_trading_assistant.history_backfill import (
+    TRADED_SYMBOL_TARGETS_SQL,
     BackfillCandidate,
     BackfillStoreOutcome,
     HistoryBackfillConfig,
@@ -82,9 +83,12 @@ class Massive:
 
 
 class Repository:
-    def __init__(self, stored: dict[str, set[date]], universe: Sequence[str] = ()) -> None:
+    def __init__(self, stored: dict[str, set[date]], universe: Sequence[str] = (),
+                 traded: dict[str, date] | None = None) -> None:
         self.stored = stored
         self.universe = tuple(universe)
+        self.traded = traded or {}
+        self.traded_error: Exception | None = None
         self.fetches: dict[str, date] = {}
         self.failures: set[tuple[str, date]] = set()
         self.store_calls = 0
@@ -100,6 +104,12 @@ class Repository:
             symbol: max((d for d in self.stored[symbol] if d <= window_end), default=None)
             for symbol in symbols if symbol in self.stored
         }
+
+    def traded_symbol_targets(self, *, window_start: date,
+                              window_end: date) -> dict[str, date]:
+        if self.traded_error is not None:
+            raise self.traded_error
+        return dict(self.traded)
 
     def candidates(self, *, symbols: Sequence[str], window_start: date,
                    window_end: date) -> tuple[BackfillCandidate, ...]:
@@ -324,3 +334,116 @@ def test_benchmark_etfs_are_ensured_and_kept_current_forward() -> None:
     assert not any(symbol == "IEF" for symbol, _, _ in massive.requests)
     assert recent[-1] in repository.stored["BIL"]
     assert result.bars_inserted >= 3
+
+
+def test_traded_symbols_outside_the_universe_are_kept_current_to_their_target() -> None:
+    # MDT-style gap: OPEN left the universe while held (target = window end);
+    # CLOSED was sold at recent[-5] (only through its last fill); CURRENT needs nothing.
+    recent = _weekdays(date(2026, 9, 25), TARGET)
+    repository = Repository(
+        {
+            "SPY": set(recent), "OPEN": set(recent[:-6]), "CLOSED": set(recent[:-10]),
+            "CURRENT": set(recent),
+        },
+        traded={"OPEN": recent[-1], "CLOSED": recent[-5], "CURRENT": recent[-1],
+                "UNSTORED": recent[-1]},
+    )
+    massive = Massive()
+    result = _run(repository, massive)
+    assert result.failures == ()
+    assert ("OPEN", recent[-6], recent[-1]) in massive.requests
+    assert ("CLOSED", recent[-10], recent[-5]) in massive.requests
+    assert not any(symbol in {"CURRENT", "UNSTORED"} for symbol, _, _ in massive.requests)
+    assert repository.stored["OPEN"] == set(recent)
+    assert max(repository.stored["CLOSED"]) == recent[-5]
+    assert result.bars_inserted >= 6 + 5
+
+    requests = len(massive.requests)
+    again = _run(repository, massive)
+    assert again.bars_inserted == 0 and len(massive.requests) == requests
+
+
+def test_traded_targets_never_reach_past_the_window_and_failures_are_labelled() -> None:
+    recent = _weekdays(date(2026, 9, 25), TARGET)
+    repository = Repository(
+        {"SPY": set(recent), "LATE": set(recent[:-2]), "BAD": set(recent[:-2])},
+        traded={"LATE": date(2026, 12, 31), "BAD": recent[-1]},
+    )
+    massive = Massive(failing={"BAD"})
+    result = _run(repository, massive)
+    assert ("LATE", recent[-2], recent[-1]) in massive.requests
+    assert result.failures == ("traded:BAD",)
+
+
+def test_traded_target_read_failure_keeps_benchmarks_current() -> None:
+    recent = _weekdays(date(2026, 9, 25), TARGET)
+    repository = Repository({"SPY": set(recent), "BIL": set(recent[:-3])})
+    repository.traded_error = RuntimeError("db down")
+    massive = Massive()
+    result = _run(repository, massive)
+    assert ("BIL", recent[-3], recent[-1]) in massive.requests
+    assert result.failures == ()
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
+    reason="requires migrated isolated PostgreSQL integration database",
+)
+def test_postgres_traded_symbol_targets_scope_and_open_closed_rule() -> None:
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import Session, sessionmaker
+
+    from swing_trading_assistant.history_backfill import PostgresHistoryBackfillRepository
+
+    engine = create_engine(os.environ["DATABASE_URL"])
+    try:
+        with engine.connect() as connection:
+            transaction = connection.begin()
+            try:
+                # Real schema first: every referenced column exists (empty result).
+                assert connection.execute(text(TRADED_SYMBOL_TARGETS_SQL), {
+                    "window_start": date(2026, 1, 1), "entry": "ENTRY",
+                    "purposes": ["ENTRY"],
+                }).all() == []
+                for statement in (
+                    "CREATE TEMP TABLE instruments (id text, symbol text)",
+                    "CREATE TEMP TABLE signals (id text, instrument_id text)",
+                    "CREATE TEMP TABLE trade_plans (id text, signal_id text, portfolio text)",
+                    "CREATE TEMP TABLE order_intents (id text, trade_plan_id text,"
+                    " purpose text)",
+                    "CREATE TEMP TABLE paper_fill_observations (id text,"
+                    " order_intent_id text, broker text, quantity numeric,"
+                    " executed_at timestamptz)",
+                    "INSERT INTO instruments VALUES ('io','OPEN'),('ic','CLOSED'),"
+                    "('ix','OTHER'),('iy','OLD')",
+                    "INSERT INTO signals VALUES ('so','io'),('sc','ic'),('sx','ix'),('sy','iy')",
+                    "INSERT INTO trade_plans VALUES ('po','so','CHAMPION_PAPER'),"
+                    "('pc','sc','CHAMPION_PAPER'),('px','sx','OTHER_PORTFOLIO'),"
+                    "('py','sy','CHAMPION_PAPER')",
+                    "INSERT INTO order_intents VALUES ('eo','po','ENTRY'),"
+                    "('xo','po','EXIT_SUBMIT_STOP_SELL'),('ec','pc','ENTRY'),"
+                    "('xc','pc','EXIT_SUBMIT_MARKET_SELL'),('ex','px','ENTRY'),"
+                    "('ey','py','ENTRY'),('xy','py','EXIT_SUBMIT_MARKET_SELL')",
+                    # OPEN: 60 bought, 20 sold -> open. CLOSED: sold at 21:30 New York on
+                    # 11-09 (UTC already 11-10) -> target 11-09. OTHER: other portfolio.
+                    # OLD: closed before the window start.
+                    "INSERT INTO paper_fill_observations VALUES "
+                    "('f1','eo','ALPACA_PAPER',60,'2026-10-21 14:00+00'),"
+                    "('f2','xo','ALPACA_PAPER',20,'2026-11-03 15:00+00'),"
+                    "('f3','ec','ALPACA_PAPER',10,'2026-10-21 14:00+00'),"
+                    "('f4','xc','ALPACA_PAPER',10,'2026-11-10 02:30+00'),"
+                    "('f5','ex','ALPACA_PAPER',5,'2026-10-21 14:00+00'),"
+                    "('f6','ey','ALPACA_PAPER',5,'2026-08-01 14:00+00'),"
+                    "('f7','xy','ALPACA_PAPER',5,'2026-08-05 14:00+00')",
+                ):
+                    connection.execute(text(statement))
+                factory = sessionmaker(bind=connection, class_=Session,
+                                       join_transaction_mode="create_savepoint")
+                targets = PostgresHistoryBackfillRepository(factory).traded_symbol_targets(
+                    window_start=date(2026, 9, 1), window_end=date(2026, 11, 16)
+                )
+                assert targets == {"OPEN": date(2026, 11, 16), "CLOSED": date(2026, 11, 9)}
+            finally:
+                transaction.rollback()
+    finally:
+        engine.dispose()
