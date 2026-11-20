@@ -17,7 +17,10 @@ from test_champion_v1 import _bar
 
 from swing_trading_assistant.persistence.champion import _verify_promoted_release
 from swing_trading_assistant.strategy import promotion
-from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
+from swing_trading_assistant.strategy.activation import (
+    PaperStrategyFrozen,
+    PostgresPaperStrategyAuthority,
+)
 from swing_trading_assistant.strategy.champion_v1 import Regime, evaluate
 from swing_trading_assistant.strategy.promotion import (
     RESEARCH_PARAMETERS,
@@ -300,7 +303,7 @@ def test_research_pg_preflight_activation_retry_planning_freeze_and_rollback(mon
             assert provenance["qualification"] == "UNPROVEN_OWNER_AUTHORIZED_RESEARCH"
             assessed = governor.reconcile(now=NOW + timedelta(seconds=2))
             assert assessed.assessment_status == "INSUFFICIENT"
-            # Force only the risk verdict; real immutable freeze and rollback paths run.
+            # Force only the risk verdict; the real immutable freeze path runs.
             monkeypatch.setattr(
                 promotion,
                 "_assess_promoted_release",
@@ -310,10 +313,13 @@ def test_research_pg_preflight_activation_retry_planning_freeze_and_rollback(mon
             )
             frozen = governor.reconcile(now=NOW + timedelta(seconds=3))
             assert frozen.action == "FROZEN"
-            rolled_back = governor.reconcile(now=NOW + timedelta(seconds=4))
-            assert rolled_back.action == "ROLLED_BACK"
-            assert PostgresPaperStrategyAuthority(factory).active_release() == BASELINE_RELEASE
-            with pytest.raises(RuntimeError, match="already ran"):
+            # W-27: held FROZEN for the owner, never rolled back automatically.
+            held = governor.reconcile(now=NOW + timedelta(seconds=4))
+            assert (held.status, held.action, held.reason_codes) == (
+                "DEFERRED", "FROZEN", (promotion.FROZEN_AWAITING_OWNER_REACTIVATION,))
+            with pytest.raises(PaperStrategyFrozen):
+                PostgresPaperStrategyAuthority(factory).active_release()
+            with pytest.raises(RuntimeError, match="authority changed"):
                 governor.activate_owner_research(
                     now=NOW + timedelta(seconds=5), execute=True, **REQUEST
                 )

@@ -8,6 +8,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from threading import Event
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -33,6 +34,7 @@ from swing_trading_assistant.strategy.promotion import (
     _valid_trial_ordinal_for_promotion,
     run_strategy_activation_cycle,
 )
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE
 from swing_trading_assistant.strategy.shadow_challenger import (
     PRODUCTION_PLANNING_POLICY_HASH,
     PRODUCTION_RISK_ENVELOPE_HASH,
@@ -803,41 +805,95 @@ class _LockOnlyFactory:
         return self._Transaction()
 
 
-def test_frozen_release_with_unknown_drawdown_stays_frozen(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """T12: no drawdown evidence must not roll back (and resume entries)."""
-    active = {
-        "action": "FROZEN", "version": "paper-current", "reason_codes": ["X"],
+def _frozen_active(reason: str = "PROMOTED_CONSECUTIVE_LOSS_LIMIT_BREACHED") -> dict[str, Any]:
+    return {
+        "action": "FROZEN", "version": "paper-current", "reason_codes": [reason],
         "trial_hash": "a" * 64, "prior_strategy_version_id": "prior-id",
+        "strategy_version_id": "frozen-id", "activation_event_id": "event-id",
+        "trial_id": None,
     }
+
+
+@pytest.mark.parametrize("drawdown", [Decimal("0"), Decimal("0.10"), None])
+def test_w27_frozen_release_is_held_for_owner_reactivation_never_rolled_back(
+    monkeypatch: pytest.MonkeyPatch, drawdown: Decimal | None,
+) -> None:
+    """Production 2026-11-20: a safe switch must not append ROLLED_BACK."""
+    active = _frozen_active()
     _patch_autopilot_reads(monkeypatch)
-    monkeypatch.setattr(strategy_promotion, "_account_drawdown", lambda *_a, **_k: None)
+    monkeypatch.setattr(strategy_promotion, "_account_drawdown", lambda *_a, **_k: drawdown)
     monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
     monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
-    rollback = MagicMock()
-    monkeypatch.setattr(strategy_promotion, "_rollback_if_safe", rollback)
+    monkeypatch.setattr(strategy_promotion, "_switch_safety_reasons", lambda *_a, **_k: ())
+    append = MagicMock()
+    retire = MagicMock()
+    monkeypatch.setattr(strategy_promotion, "_append_activation", append)
+    monkeypatch.setattr(strategy_promotion, "_retire_unsubmitted_plans", retire)
 
     result = PostgresPaperStrategyGovernor(_LockOnlyFactory()).reconcile(now=NOW)  # type: ignore[arg-type]
 
-    assert (result.status, result.action) == ("DEFERRED", "FROZEN")
-    assert result.reason_codes == (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,)
-    rollback.assert_not_called()
+    assert result == StrategyActivationCycleResult(
+        "DEFERRED", (strategy_promotion.FROZEN_AWAITING_OWNER_REACTIVATION,),
+        action="FROZEN", strategy_version="paper-current", trial_hash="a" * 64,
+    )
+    append.assert_not_called()
+    retire.assert_not_called()
+    assert not hasattr(strategy_promotion, "_rollback_if_safe")
 
 
-def test_frozen_release_with_known_drawdown_may_roll_back(
+def test_w27_hard_frozen_release_is_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    active = _frozen_active(paper_autopilot.HARD_FREEZE_REASON)
+    monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
+    monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    drawdown = MagicMock()
+    monkeypatch.setattr(strategy_promotion, "_account_drawdown", drawdown)
+
+    result = PostgresPaperStrategyGovernor(_LockOnlyFactory()).reconcile(now=NOW)  # type: ignore[arg-type]
+
+    assert (result.status, result.action, result.reason_codes) == (
+        "DEFERRED", "FROZEN", (paper_autopilot.HARD_FREEZE_REASON,))
+    drawdown.assert_not_called()
+
+
+def test_w27_frozen_release_still_hard_freezes_past_the_account_limit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    active = {"action": "FROZEN", "version": "paper-current", "reason_codes": ["X"]}
-    _patch_autopilot_reads(monkeypatch)
+    active = _frozen_active()
     monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
     monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
-    rolled = StrategyActivationCycleResult("COMPLETE", (), action="ROLLED_BACK")
-    monkeypatch.setattr(strategy_promotion, "_rollback_if_safe", lambda *_a, **_k: rolled)
+    monkeypatch.setattr(
+        strategy_promotion, "_account_drawdown", lambda *_a, **_k: Decimal("0.16"))
+    frozen = StrategyActivationCycleResult(
+        "COMPLETE", (paper_autopilot.HARD_FREEZE_REASON,), action="FROZEN")
+    freeze = MagicMock(return_value=frozen)
+    monkeypatch.setattr(strategy_promotion, "_freeze", freeze)
 
     result = PostgresPaperStrategyGovernor(_LockOnlyFactory()).reconcile(now=NOW)  # type: ignore[arg-type]
 
-    assert result == rolled
+    assert result == frozen
+    assert freeze.call_args.kwargs["reason_codes"] == (paper_autopilot.HARD_FREEZE_REASON,)
+    assert freeze.call_args.kwargs["identity_suffix"] == "hard-freeze:event-id"
+
+
+def test_w27_owner_research_activation_does_not_unfreeze(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The only owner activation entry point refuses a FROZEN release today."""
+    factory = MagicMock()
+    active = {**_frozen_active(), "version": BASELINE_RELEASE.version,
+              "parameter_hash": BASELINE_RELEASE.parameter_hash}
+    monkeypatch.setattr(strategy_promotion, "_latest_activation", lambda _: active)
+    monkeypatch.setattr(strategy_promotion, "_validate_active_identity", lambda _: None)
+    activate = MagicMock()
+    monkeypatch.setattr(strategy_promotion, "_activate_parameters", activate)
+
+    with pytest.raises(RuntimeError, match="authority changed"):
+        PostgresPaperStrategyGovernor(factory).activate_owner_research(
+            now=NOW, approval_reference="owner-test",
+            expected_base_version=BASELINE_RELEASE.version,
+            expected_base_parameter_hash=BASELINE_RELEASE.parameter_hash, execute=True,
+        )
+    activate.assert_not_called()
 
 
 def test_unknown_drawdown_blocks_promotion_of_qualified_challenger(

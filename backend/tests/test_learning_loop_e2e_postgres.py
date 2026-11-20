@@ -378,7 +378,7 @@ def _promote(
     return governor, portfolio_id, baseline_id, promoted_at
 
 
-def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_advisor_to_promotion_freeze_and_hard_freeze(monkeypatch: pytest.MonkeyPatch) -> None:
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     assert engine.url.database.startswith("swing_ui_positions_")
     connection = engine.connect()
@@ -389,16 +389,19 @@ def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatc
         governor, portfolio_id, baseline_id, promoted_at = _promote(
             connection, factory, monkeypatch)
 
-        # 6. envelope rollback: Paper equity down > 8% since promotion.
+        # 6. envelope breach: Paper equity down > 8% since promotion freezes it.
         _observe_equity(connection, portfolio_id, "100000", promoted_at + timedelta(minutes=1))
         _observe_equity(connection, portfolio_id, "91000", promoted_at + timedelta(minutes=2))
         frozen = governor.reconcile(now=promoted_at + timedelta(minutes=3))
         assert frozen.action == "FROZEN"
         assert frozen.reason_codes == (paper_autopilot.ROLLBACK_EQUITY_REASON,)
-        rolled_back = governor.reconcile(now=promoted_at + timedelta(minutes=4))
-        assert rolled_back.action == "ROLLED_BACK"
+        # W-27: no automatic rollback; it waits for the owner's re-activation.
+        waiting = governor.reconcile(now=promoted_at + timedelta(minutes=4))
+        assert (waiting.status, waiting.action, waiting.reason_codes) == (
+            "DEFERRED", "FROZEN", (strategy_promotion.FROZEN_AWAITING_OWNER_REACTIVATION,))
         active = strategy_promotion._latest_activation(factory())
-        assert active is not None and active["strategy_version_id"] == baseline_id
+        assert active is not None and active["action"] == "FROZEN"
+        assert active["strategy_version_id"] != baseline_id
 
         # 7. hard freeze: account > 15% below its peak; never auto-unfreezes.
         _observe_equity(connection, portfolio_id, "84000", promoted_at + timedelta(minutes=5))
@@ -413,12 +416,16 @@ def test_advisor_to_promotion_rollback_and_freeze(monkeypatch: pytest.MonkeyPatc
             "SELECT count(*) FROM paper_strategy_activation_events WHERE live_authority"
         )).scalar_one() == 0
 
-        # 8. every promotion/rollback/freeze -> IMMEDIATE mail with thesis and diff.
+        assert connection.execute(text(
+            "SELECT count(*) FROM paper_strategy_activation_events WHERE action = 'ROLLED_BACK'"
+        )).scalar_one() == 0
+
+        # 8. every promotion/freeze -> IMMEDIATE mail with thesis and diff.
         notifications = PostgresNotificationRepository(factory)
         assert notifications.enqueue_strategy_activation_events(
             recipient_hash="0" * 64, not_before=promoted_at,
             now=promoted_at + timedelta(minutes=8),
-        ) == 4
+        ) == 3
         bodies = [row[0] for row in connection.execute(text(
             "SELECT body FROM notification_outbox WHERE source_type='PAPER_STRATEGY_ACTIVATION' "
             "ORDER BY created_at, id"))]

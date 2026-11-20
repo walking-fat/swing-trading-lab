@@ -54,6 +54,9 @@ MAXIMUM_CONSECUTIVE_LOSSES = 5
 MAXIMUM_CHECKPOINT_AGE = timedelta(minutes=10)
 RESEARCH_VERSION = "research-shallow-pullback-v1"
 RESEARCH_PARAMETERS = replace(BASELINE_RELEASE.parameters, pullback_depth_min=Decimal("0.02"))
+# W-27 (owner-delegated, 2026-11-20): a FROZEN release is never rolled back
+# automatically; it stays FROZEN until an explicit owner re-activation.
+FROZEN_AWAITING_OWNER_REACTIVATION = "FROZEN_AWAITING_OWNER_REACTIVATION"
 _EXIT_PURPOSES = frozenset(
     {
         "ENSURE_PROTECTIVE_STOP",
@@ -224,9 +227,8 @@ class PostgresPaperStrategyGovernor:
                     action="FROZEN",
                     strategy_version=str(active["version"]),
                 )
-            # The account hard freeze is evaluated before any rollback or
-            # promotion: a FROZEN release must never roll back (and resume
-            # entries) while drawdown from peak exceeds 15%.
+            # The account hard freeze is evaluated before any promotion, and on
+            # a FROZEN release too, so a hard freeze always records its reason.
             account_drawdown = _account_drawdown(session, since=None)
             if paper_autopilot.hard_freeze_required(account_drawdown):
                 return _freeze(
@@ -236,17 +238,16 @@ class PostgresPaperStrategyGovernor:
                     assessment_status="ACCOUNT_DRAWDOWN",
                 )
             if active["action"] == "FROZEN":
-                if account_drawdown is None:
-                    # Fail closed: without drawdown evidence a rollback could
-                    # resume entries past the hard freeze. Stay FROZEN.
-                    return StrategyActivationCycleResult(
-                        "DEFERRED",
-                        (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,),
-                        action="FROZEN",
-                        strategy_version=str(active["version"]),
-                        trial_hash=_optional_string(active["trial_hash"]),
-                    )
-                return _rollback_if_safe(session, active=active, now=occurred_at)
+                # W-27: never roll back automatically; new entries stay stopped
+                # until the owner re-activates. Open positions keep their exits.
+                # DEFERRED keeps host health green; the freeze already mailed.
+                return StrategyActivationCycleResult(
+                    "DEFERRED",
+                    (FROZEN_AWAITING_OWNER_REACTIVATION,),
+                    action="FROZEN",
+                    strategy_version=str(active["version"]),
+                    trial_hash=_optional_string(active["trial_hash"]),
+                )
 
             assessment: RuntimeAssessment | None = None
             if active["action"] in {"PROMOTED", "EXPERIMENTAL"}:
@@ -892,70 +893,6 @@ def _activate_parameters(
         trial_hash=evidence_hash,
         assessment_status=(assessment.status if assessment else None),
     ), activation_id
-
-
-def _rollback_if_safe(
-    session: Session, *, active: Mapping[str, Any], now: datetime
-) -> StrategyActivationCycleResult:
-    prior_id = active["prior_strategy_version_id"]
-    if prior_id is None:
-        return StrategyActivationCycleResult(
-            "FAILED_CLOSED",
-            ("FROZEN_RELEASE_HAS_NO_ROLLBACK_TARGET",),
-            action="FROZEN",
-            strategy_version=str(active["version"]),
-        )
-    safety_reasons = _switch_safety_reasons(session, now=now)
-    if safety_reasons:
-        return StrategyActivationCycleResult(
-            "DEFERRED",
-            safety_reasons,
-            action="FROZEN",
-            strategy_version=str(active["version"]),
-            trial_hash=_optional_string(active["trial_hash"]),
-        )
-    target = (
-        session.execute(
-            text(
-                """
-                SELECT strategy.id AS strategy_version_id, strategy.strategy_id,
-                       strategy.version, strategy.parameter_hash, strategy.code_hash,
-                       parameters.schema_version, parameters.family,
-                       parameters.parameter_hash AS stored_parameter_hash,
-                       parameters.parameters
-                FROM strategy_versions strategy
-                JOIN strategy_parameter_sets parameters
-                  ON parameters.strategy_version_id = strategy.id
-                WHERE strategy.id = :strategy_version_id
-                """
-            ),
-            {"strategy_version_id": prior_id},
-        )
-        .mappings()
-        .one_or_none()
-    )
-    if target is None:
-        raise RuntimeError("Rollback target is unavailable.")
-    target_value = dict(target)
-    _validate_target_identity(target_value)
-    _append_activation(
-        session,
-        strategy_version_id=target_value["strategy_version_id"],
-        prior_strategy_version_id=active["strategy_version_id"],
-        trial_id=active["trial_id"],
-        action="ROLLED_BACK",
-        reason_codes=("AUTOMATIC_PAPER_STRATEGY_ROLLBACK",),
-        paper_authority=True,
-        now=now,
-        identity_suffix=str(active["activation_event_id"]),
-    )
-    return StrategyActivationCycleResult(
-        "COMPLETE",
-        ("AUTOMATIC_PAPER_STRATEGY_ROLLBACK",),
-        action="ROLLED_BACK",
-        strategy_version=str(target_value["version"]),
-        trial_hash=_optional_string(active["trial_hash"]),
-    )
 
 
 def _validate_target_identity(target: Mapping[str, Any]) -> None:

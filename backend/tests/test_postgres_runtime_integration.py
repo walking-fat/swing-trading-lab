@@ -1200,8 +1200,34 @@ def test_ps_053_paper_strategy_promotion_assessment_and_rollback_are_transaction
         # A prior PROMOTED assessment must never be relabeled as evidence for
         # the newer FROZEN authority event, even though the strategy version is shared.
         assert frozen_review["runtime_assessment"] is None
-        rolled_back = governor.reconcile(now=now + timedelta(minutes=4))
-        assert rolled_back.action == "ROLLED_BACK"
+        # W-27: the governor holds FROZEN for the owner instead of rolling back.
+        held = governor.reconcile(now=now + timedelta(minutes=4))
+        assert (held.status, held.action, held.reason_codes) == (
+            "DEFERRED", "FROZEN", (strategy_promotion.FROZEN_AWAITING_OWNER_REACTIVATION,))
+        # There is no re-activation tool yet: the owner's explicit ROLLED_BACK
+        # journal row is appended directly, as an operator would.
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_strategy_activation_events
+                  (id, strategy_version_id, prior_strategy_version_id, trial_id,
+                   action, reason_codes, idempotency_key, paper_authority,
+                   live_authority, occurred_at)
+                VALUES
+                  (:id, :strategy_version_id, :prior_strategy_version_id, :trial_id,
+                   'ROLLED_BACK', '["OWNER_PAPER_STRATEGY_REACTIVATION"]'::jsonb,
+                   :idempotency_key, true, false, :occurred_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "strategy_version_id": baseline_id,
+                "prior_strategy_version_id": promoted_version_id,
+                "trial_id": trial_id,
+                "idempotency_key": f"integration-owner-reactivation:{trial_id}",
+                "occurred_at": now + timedelta(minutes=4),
+            },
+        )
         release = PostgresPaperStrategyAuthority(factory).active_release()
         assert release.version == STRATEGY_VERSION
         assert release.parameter_hash == PARAMETER_HASH
