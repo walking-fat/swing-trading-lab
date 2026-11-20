@@ -19,6 +19,13 @@ class PaperStrategyFrozen(RuntimeError):
     """Raised when the latest immutable authority event blocks Paper planning."""
 
 
+class PaperStrategyAuthorityFrozen(PaperStrategyFrozen):
+    """The latest activation is FROZEN or grants no Paper authority (a governor freeze).
+
+    Only this case is a healthy idle planner; any other block still fails closed.
+    """
+
+
 class PostgresPaperStrategyAuthority:
     """Resolve exactly one active release from the append-only activation journal."""
 
@@ -62,7 +69,7 @@ class PostgresPaperStrategyAuthority:
 
 def _release_from_authority_row(row: dict[str, Any]) -> StrategyRelease:
     if row.get("action") == "FROZEN" or not row.get("paper_authority"):
-        raise PaperStrategyFrozen("Paper strategy authority is frozen.")
+        raise PaperStrategyAuthorityFrozen("Paper strategy authority is frozen.")
     if row.get("live_authority"):
         raise RuntimeError("Paper strategy authority unexpectedly grants Live authority.")
     if row.get("action") not in {"BASELINE", "PROMOTED", "EXPERIMENTAL", "ROLLED_BACK"}:

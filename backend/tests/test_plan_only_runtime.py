@@ -610,9 +610,10 @@ def _with_upkeep_spies(
 def test_frozen_strategy_is_a_healthy_idle_cycle_that_keeps_bar_upkeep_running(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from swing_trading_assistant.strategy.activation import PaperStrategyFrozen
+    from swing_trading_assistant.strategy.activation import PaperStrategyAuthorityFrozen
 
-    authority = _SwitchableAuthority(PaperStrategyFrozen("Paper strategy authority is frozen."))
+    authority = _SwitchableAuthority(
+        PaperStrategyAuthorityFrozen("Paper strategy authority is frozen."))
     repository = FakeRepository()
     factory, massive, alpaca, arms, workflow = _factory(
         repository=repository, authority=authority,
@@ -668,13 +669,70 @@ def test_frozen_strategy_is_a_healthy_idle_cycle_that_keeps_bar_upkeep_running(
     assert workflow.run_count == 1
 
 
+def test_unfreeze_clears_frozen_upkeep_and_the_normal_cut_runs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from swing_trading_assistant.strategy.activation import PaperStrategyAuthorityFrozen
+
+    cadence = ProcessLocalPlanOnlyCadence()
+    authority = _SwitchableAuthority(PaperStrategyAuthorityFrozen("frozen"))
+    repository = FakeRepository()
+    factory, _, _, _, workflow = _factory(
+        repository=repository, authority=authority, cadence=cadence,
+    )
+    backfills, _ = _with_upkeep_spies(monkeypatch, factory)
+    assert run_worker_cycle(settings=_settings(), factory=factory, now=NOW).reason_codes == (
+        "PAPER_STRATEGY_FROZEN",)
+    assert cadence.frozen_upkeep_deferred(NOW + timedelta(minutes=1)) is not None
+
+    authority.error = None
+    resumed = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=1),
+    )
+    # The normal cut ran and recorded its release-keyed success.
+    assert resumed.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert resumed.planner_task_status == "COMPLETE"
+    assert workflow.run_count == 1
+    assert repository.runtime_state is not None
+    assert repository.runtime_state.outcome == "SUCCESS"
+    # The frozen throttle was reset: a later re-freeze runs its upkeep at once.
+    authority.error = PaperStrategyAuthorityFrozen("frozen again")
+    refrozen = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=2),
+    )
+    assert refrozen.reason_codes == ("PAPER_STRATEGY_FROZEN",)
+    assert len(backfills) == 3  # freeze, normal cut, immediate re-freeze upkeep
+
+
+def test_research_only_exit_policy_block_still_fails_closed_and_pages() -> None:
+    """Only a governor freeze is a healthy idle; this block must keep paging."""
+    from dataclasses import asdict
+
+    from scripts import cloud_healthcheck
+    from swing_trading_assistant.strategy.activation import PaperStrategyFrozen
+
+    factory, massive, alpaca, _, workflow = _factory(
+        authority=_SwitchableAuthority(PaperStrategyFrozen(
+            "Active exit policy is research-only; planning is blocked.")),
+    )
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert (report.mode, report.status, report.reason_codes) == (
+        "DISABLED", WorkerCycleStatus.FAILED_CLOSED, ("WORKER_CYCLE_FAILED",))
+    assert workflow.run_count == 0 and massive == [] and alpaca == []
+    emitted = {**asdict(report), "status": str(report.status)}
+    assert not cloud_healthcheck._heartbeat("planner", emitted)
+    assert not cloud_healthcheck._runtime_report_healthy("planner", emitted)
+
+
 def test_frozen_upkeep_calendar_failure_still_fails_closed_until_it_recovers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from swing_trading_assistant.strategy.activation import PaperStrategyFrozen
+    from swing_trading_assistant.strategy.activation import PaperStrategyAuthorityFrozen
 
     factory, _, alpaca, _, workflow = _factory(
-        authority=_SwitchableAuthority(PaperStrategyFrozen("frozen")),
+        authority=_SwitchableAuthority(PaperStrategyAuthorityFrozen("frozen")),
     )
     backfills, _ = _with_upkeep_spies(monkeypatch, factory)
     monkeypatch.setattr(FakeAlpacaCalendar, "calendar", lambda self, start, end: [])

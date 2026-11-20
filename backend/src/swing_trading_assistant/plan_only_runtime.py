@@ -66,7 +66,7 @@ from swing_trading_assistant.sector_classification import (
 )
 from swing_trading_assistant.signal_loss import SignalLossRollup
 from swing_trading_assistant.strategy.activation import (
-    PaperStrategyFrozen,
+    PaperStrategyAuthorityFrozen,
     PostgresPaperStrategyAuthority,
 )
 from swing_trading_assistant.strategy.cancellation_study_runtime import CancellationStudyPlanner
@@ -616,9 +616,10 @@ class ChampionPlanOnlyRunner:
         # planning immediately even when the signal session was already processed.
         try:
             release = self._authority.active_release()
-        except PaperStrategyFrozen:
-            # Frozen stops NEW plans only; it is not a planner failure (the
-            # governor reports the same state as DEFERRED).
+        except PaperStrategyAuthorityFrozen:
+            # A governor freeze stops NEW plans only; it is not a planner failure
+            # (the governor reports the same state as DEFERRED). Any other block,
+            # such as a research-only exit policy, still fails closed.
             return self._run_frozen_cycle(now)
         self._cadence.clear_frozen_upkeep()
         repository = self._repository_builder(self._settings, release=release)

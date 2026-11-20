@@ -1,6 +1,7 @@
 import pytest
 
 from swing_trading_assistant.strategy.activation import (
+    PaperStrategyAuthorityFrozen,
     PaperStrategyFrozen,
     _release_from_authority_row,
 )
@@ -44,8 +45,24 @@ def test_frozen_paper_authority_fails_closed() -> None:
     row["action"] = "FROZEN"
     row["paper_authority"] = False
 
-    with pytest.raises(PaperStrategyFrozen):
+    with pytest.raises(PaperStrategyAuthorityFrozen):
         _release_from_authority_row(row)
+
+
+def test_research_only_exit_policy_is_not_a_governor_freeze() -> None:
+    from dataclasses import replace
+
+    from swing_trading_assistant.strategy.exit_policy import TRAILING_V2_POLICY
+
+    parameters = replace(DEFAULT_PARAMETERS, exit_policy=TRAILING_V2_POLICY)
+    row = _row()
+    row.update(action="PROMOTED", parameters=parameters.as_json_value(), version="v",
+               parameter_hash=parameters.parameter_hash,
+               stored_parameter_hash=parameters.parameter_hash)
+
+    with pytest.raises(PaperStrategyFrozen, match="research-only") as raised:
+        _release_from_authority_row(row)
+    assert not isinstance(raised.value, PaperStrategyAuthorityFrozen)
 
 
 @pytest.mark.parametrize("field,value", (("live_authority", True), ("code_hash", "0" * 64)))
