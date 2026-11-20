@@ -19,6 +19,10 @@ has traded (Champion Paper fills): through the last completed session while the
 position is open, and through its last fill session once it is closed. The
 planner only fetches bars for the day's universe, so without this a held symbol
 that leaves the universe stops getting bars and the scorecard cannot mark it.
+Universe members (latest Paper universe release plus the configured core) are
+kept current too: normally the Champion cut already stored them, so nothing is
+fetched, but while the strategy is frozen there is no cut and this is their
+only daily bar source.
 These bars are stored only; the planner universe and its inputs are unchanged.
 """
 
@@ -350,7 +354,7 @@ def run_history_backfill(
 
     forward = _forward_refresh(
         repository=repository, massive_factory=_source,
-        targets=_forward_targets(repository, window),
+        targets=_forward_targets(repository, window, universe=symbols),
         window=window, now=now, deadline=started + config.max_seconds, monotonic=monotonic,
     )
     inserted += forward[0]
@@ -368,12 +372,14 @@ def run_history_backfill(
 
 
 def _forward_targets(
-    repository: HistoryBackfillRepository, window: tuple[MarketSession, ...]
+    repository: HistoryBackfillRepository, window: tuple[MarketSession, ...],
+    *, universe: Sequence[str] = (),
 ) -> dict[str, tuple[str, date]]:
     """Symbol -> (failure label, last session that must be stored).
 
-    Benchmarks first (unchanged behaviour); then traded symbols in name order.
-    A failed traded-symbol read only drops those targets for this cycle.
+    Benchmarks first (unchanged behaviour); then traded symbols in name order;
+    then universe members, always through the window end. A failed traded-symbol
+    read only drops those targets for this cycle.
     """
     window_end = window[-1].session_date
     targets = {symbol: ("benchmark", window_end) for symbol in BENCHMARK_SYMBOLS}
@@ -383,10 +389,13 @@ def _forward_targets(
         )
     except Exception as error:  # informational bars must never abort the hook
         _LOGGER.warning("Traded-symbol bar targets unavailable: %s", type(error).__name__)
-        return targets
+        traded = {}
     for symbol in sorted(traded):
         if symbol not in targets:
             targets[symbol] = ("traded", min(traded[symbol], window_end))
+    for symbol in universe:
+        label, _through = targets.get(symbol, ("universe", window_end))
+        targets[symbol] = (label, window_end)
     return targets
 
 

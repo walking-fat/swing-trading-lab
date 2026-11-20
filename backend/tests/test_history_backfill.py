@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
@@ -314,6 +315,35 @@ def test_postgres_backfill_stores_bars_and_second_run_is_noop() -> None:
                 second = run()
                 assert second.symbols_attempted == 0 and second.bars_inserted == 0
                 assert len(massive.requests) == requests
+
+                # After an un-freeze the Champion cut re-stores the same provider bars
+                # through the same writer: a MATCH, never a duplicate, revision or conflict.
+                from swing_trading_assistant.history_backfill import contiguous_tail
+                from swing_trading_assistant.ingestion import (
+                    normalize_market_calendar,
+                    normalize_massive_daily_bars,
+                )
+                from swing_trading_assistant.persistence.champion import _store_bars
+
+                sessions = tuple(normalize_market_calendar(Calendar().calendar(
+                    window[0], window[-1])))
+                response = massive.daily_bars_response("HBFA", window[0], window[-1])
+                bars = normalize_massive_daily_bars(
+                    response, expected_sessions=contiguous_tail(response, sessions),
+                    ingested_at=NOW + timedelta(days=1))
+                with factory() as session, session.begin():
+                    instrument_id = session.execute(text(
+                        "SELECT id FROM instruments WHERE symbol = 'HBFA'")).scalar_one()
+                    result = _store_bars(session, instrument_id, uuid.uuid4(), bars)
+                    assert result.conflict_session is None
+                    assert result.revised_sessions == ()
+                    assert session.execute(text(
+                        "SELECT count(*) FROM daily_bar_revisions"
+                        " WHERE instrument_id = :i"), {"i": instrument_id}).scalar_one() == 0
+                assert connection.execute(text(
+                    "SELECT count(*) FROM daily_bars b JOIN instruments i"
+                    " ON i.id = b.instrument_id WHERE i.symbol = 'HBFA'"
+                    " AND b.session_date >= :start"), {"start": window[0]}).scalar_one() == TARGET
             finally:
                 transaction.rollback()
     finally:
@@ -383,6 +413,47 @@ def test_traded_target_read_failure_keeps_benchmarks_current() -> None:
     result = _run(repository, massive)
     assert ("BIL", recent[-3], recent[-1]) in massive.requests
     assert result.failures == ()
+
+
+def test_frozen_strategy_universe_bars_are_kept_current_without_refetching() -> None:
+    """W-27: no Champion cut while frozen; the hook stores the universe's last session."""
+    recent = _weekdays(date(2026, 9, 25), TARGET)
+    repository = Repository(
+        {"SPY": set(recent), "UNI": set(recent[:-1]), "CORE": set(recent[:-2]),
+         "SOLD": set(recent[:-3])},
+        universe=("UNI", "SOLD"),
+        # A closed traded symbol still in the universe is kept current to the end.
+        traded={"SOLD": recent[-5]},
+    )
+    massive = Massive()
+    runner = HistoryBackfillRunner(repository_factory=lambda: repository,
+                                   config=HistoryBackfillConfig(target_sessions=TARGET))
+
+    def run(now: datetime = NOW) -> Any:
+        return runner.run(calendar_source=Calendar(), massive=None,
+                          massive_builder=lambda: massive, now=now, extra_symbols=("CORE",))
+
+    result = run()
+    assert result.failures == ()
+    assert massive.requests == [
+        ("SOLD", recent[-3], recent[-1]),
+        ("UNI", recent[-1], recent[-1]),
+        ("CORE", recent[-2], recent[-1]),
+    ]
+    assert all(max(repository.stored[s]) == recent[-1] for s in ("UNI", "CORE", "SOLD"))
+    run(NOW + timedelta(minutes=15))
+    assert len(massive.requests) == 3  # stored: no refetch until the next session
+
+
+def test_universe_forward_refresh_is_skipped_during_market_hours() -> None:
+    calendar = Calendar()
+    calendar.days.append(date(2026, 9, 28))
+    during = datetime(2026, 9, 28, 15, 0, tzinfo=UTC)  # 11:00 New York
+    recent = _weekdays(date(2026, 9, 25), TARGET)
+    repository = Repository({"SPY": set(recent), "UNI": set(recent[:-3])}, universe=("UNI",))
+    massive = Massive()
+    result = _run(repository, massive, calendar=calendar, now=during)
+    assert result.status == "SKIPPED_MARKET_HOURS" and massive.requests == []
 
 
 @pytest.mark.skipif(

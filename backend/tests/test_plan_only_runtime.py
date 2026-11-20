@@ -639,6 +639,8 @@ def test_frozen_strategy_is_a_healthy_idle_cycle_that_keeps_bar_upkeep_running(
     assert len(backfills) == 1
     assert backfills[0]["calendar_source"] is alpaca[0]
     assert backfills[0]["now"] == NOW
+    # The configured core universe is passed on; the hook adds the latest release.
+    assert backfills[0]["extra_symbols"] == ("AAPL", "MSFT")
     signal_session = _calendar_windows(FakeAlpacaCalendar(), NOW)[0][-1].session_date
     assert rollups == [(signal_session, NOW)]
 
