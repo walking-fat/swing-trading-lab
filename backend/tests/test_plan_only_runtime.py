@@ -270,6 +270,7 @@ def _factory(
     processed_symbols: frozenset[str] | None = None,
     shadow: FakeShadowCloseCoordinator | None = None,
     repository: FakeRepository | None = None,
+    authority: Any = None,
 ) -> tuple[
     DefaultWorkerRuntimeFactory,
     list[FakeMassive],
@@ -309,7 +310,7 @@ def _factory(
         alpaca_builder=build_alpaca,
         repository_builder=lambda settings, *, release: selected_repository,
         workflow_builder=lambda source, repository, *, release: selected_workflow,
-        authority_builder=lambda settings: _BaselineAuthority(),
+        authority_builder=lambda settings: authority or _BaselineAuthority(),
         cadence=cadence,
         shadow_coordinator_builder=(
             None if shadow is None else lambda settings: shadow
@@ -565,6 +566,150 @@ def test_ps_107_history_backfill_commits_before_the_cut_is_recorded_processed(
     )
     assert again.status == WorkerCycleStatus.IDLE
     assert workflow.run_count == 1
+
+
+class _SwitchableAuthority:
+    """Production 2026-11-20: the governor froze the strategy (FROZEN journal row)."""
+
+    def __init__(self, error: Exception | None = None) -> None:
+        self.error: Exception | None = error
+
+    def active_release(self):  # type: ignore[no-untyped-def]
+        if self.error is not None:
+            raise self.error
+        return BASELINE_RELEASE
+
+
+def _with_upkeep_spies(
+    monkeypatch: pytest.MonkeyPatch, factory: DefaultWorkerRuntimeFactory,
+) -> tuple[list[dict[str, object]], list[tuple[date, datetime]]]:
+    backfills: list[dict[str, object]] = []
+    rollups: list[tuple[date, datetime]] = []
+
+    class Backfill:
+        def run(self, **values: object) -> None:
+            backfills.append(values)
+
+    class Rollup:
+        def run(self, *, signal_session: date, now: datetime) -> int:
+            rollups.append((signal_session, now))
+            return 0
+
+    create = factory.create_plan_only
+
+    def with_spies(settings: Settings) -> Any:
+        runner = create(settings)
+        runner._history_backfill = Backfill()  # type: ignore[attr-defined]
+        runner._signal_loss_rollup = Rollup()  # type: ignore[attr-defined]
+        return runner
+
+    monkeypatch.setattr(factory, "create_plan_only", with_spies)
+    return backfills, rollups
+
+
+def test_frozen_strategy_is_a_healthy_idle_cycle_that_keeps_bar_upkeep_running(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from swing_trading_assistant.strategy.activation import PaperStrategyFrozen
+
+    authority = _SwitchableAuthority(PaperStrategyFrozen("Paper strategy authority is frozen."))
+    repository = FakeRepository()
+    factory, massive, alpaca, arms, workflow = _factory(
+        repository=repository, authority=authority,
+    )
+    backfills, rollups = _with_upkeep_spies(monkeypatch, factory)
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.mode == "PLAN_ONLY"
+    assert report.status == WorkerCycleStatus.IDLE
+    assert report.reason_codes == ("PAPER_STRATEGY_FROZEN",)
+    assert report.planner_task_status == "FROZEN"
+    assert report.planner_nomination_coverage_complete is True
+    assert report.plan_only_evaluated == report.plan_only_published == 0
+    assert report.submission_attempted is False
+    # No new plans: no Champion run, no provider bars cut, no release-keyed state.
+    assert workflow.run_count == 0
+    assert massive == []
+    assert repository.runtime_state is None
+    assert repository.calendar_records == []
+    # Release-independent upkeep still ran on a disarmed, closed calendar client.
+    assert arms == [False]
+    assert len(alpaca) == 1 and alpaca[0].closed
+    assert len(backfills) == 1
+    assert backfills[0]["calendar_source"] is alpaca[0]
+    assert backfills[0]["now"] == NOW
+    signal_session = _calendar_windows(FakeAlpacaCalendar(), NOW)[0][-1].session_date
+    assert rollups == [(signal_session, NOW)]
+
+    # The 30-second loop only reports until the upkeep interval has passed.
+    soon = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=5),
+    )
+    assert (soon.mode, soon.status, soon.reason_codes) == (
+        "PLAN_ONLY", WorkerCycleStatus.IDLE, ("PAPER_STRATEGY_FROZEN",),
+    )
+    assert len(alpaca) == 1 and len(backfills) == 1
+    later = NOW + timedelta(minutes=16)
+    assert run_worker_cycle(settings=_settings(), factory=factory, now=later).status == (
+        WorkerCycleStatus.IDLE
+    )
+    assert len(backfills) == 2 and rollups[-1] == (signal_session, later)
+    assert repository.runtime_state is None
+
+    # A rollback restores authority: planning resumes on the next cycle.
+    authority.error = None
+    resumed = run_worker_cycle(
+        settings=_settings(), factory=factory, now=later + timedelta(seconds=30),
+    )
+    assert resumed.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert workflow.run_count == 1
+
+
+def test_frozen_upkeep_calendar_failure_still_fails_closed_until_it_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from swing_trading_assistant.strategy.activation import PaperStrategyFrozen
+
+    factory, _, alpaca, _, workflow = _factory(
+        authority=_SwitchableAuthority(PaperStrategyFrozen("frozen")),
+    )
+    backfills, _ = _with_upkeep_spies(monkeypatch, factory)
+    monkeypatch.setattr(FakeAlpacaCalendar, "calendar", lambda self, start, end: [])
+
+    failed = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    assert failed.status == WorkerCycleStatus.FAILED_CLOSED
+    assert failed.reason_codes == ("WORKER_CYCLE_FAILED",)
+    assert alpaca[0].closed and backfills == []
+    latched = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=1),
+    )
+    assert (latched.mode, latched.status, latched.reason_codes) == (
+        "PLAN_ONLY", WorkerCycleStatus.FAILED_CLOSED, ("PLAN_ONLY_UNRESOLVED_FAILURE",),
+    )
+    monkeypatch.undo()
+    _with_upkeep_spies(monkeypatch, factory)
+    recovered = run_worker_cycle(
+        settings=_settings(), factory=factory, now=NOW + timedelta(minutes=16),
+    )
+    assert recovered.reason_codes == ("PAPER_STRATEGY_FROZEN",)
+    assert workflow.run_count == 0
+
+
+def test_other_authority_errors_still_fail_the_planner_closed() -> None:
+    repository = FakeRepository()
+    factory, massive, alpaca, _, workflow = _factory(
+        repository=repository,
+        authority=_SwitchableAuthority(
+            RuntimeError("Paper strategy authority identity is inconsistent.")),
+    )
+
+    report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.mode == "DISABLED"
+    assert report.status == WorkerCycleStatus.FAILED_CLOSED
+    assert report.reason_codes == ("WORKER_CYCLE_FAILED",)
+    assert workflow.run_count == 0 and massive == [] and alpaca == []
 
 
 def test_enabled_discovery_is_read_only_bounded_and_reported_separately() -> None:

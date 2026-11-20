@@ -100,6 +100,8 @@ PLANNER_DEGRADED_REASONS = {
 }
 # A first Shadow planning failure with a bounded retry pending: informational.
 PLANNER_INFORMATIONAL_REASONS = frozenset({"SHADOW_PLANNING_RETRY_PENDING"})
+# Planner idle because the Paper strategy is frozen (healthy; surfaced as info).
+PLANNER_FROZEN_REASON = "PAPER_STRATEGY_FROZEN"
 
 # This host parser intentionally has no application-package dependency. These
 # tokens are a versioned wire contract, not strings copied from provider errors.
@@ -377,7 +379,11 @@ def _runtime_report_healthy(role: str, report: Mapping[str, Any] | None) -> bool
                 or (report.get("status") == "IDLE"
                     and reason_codes == ["SIGNAL_SESSION_ALREADY_PROCESSED"])))
                  or (task == "PROGRESS" and report.get("status") == "IDLE"
-                     and reason_codes in ([], ["PLAN_ONLY_RETRY_DEFERRED"])))
+                     and reason_codes in ([], ["PLAN_ONLY_RETRY_DEFERRED"]))
+                 # Governor froze the strategy: no new plans, upkeep only (green,
+                 # like the governor's DEFERRED; the freeze was already mailed).
+                 or (task == "FROZEN" and report.get("status") == "IDLE"
+                     and reason_codes == [PLANNER_FROZEN_REASON]))
         )
     if _deferred_entry_with_exit_progress(report):
         return True
@@ -1369,6 +1375,7 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     worker_failures: list[dict[str, Any]] = []
     worker_failure_count = 0
     planner_coverage_status = "UNKNOWN"
+    planner_strategy_frozen = False
     governor_shadow_failure_reason: str | None = None
     notifier_auth_failed = False
     stale: dict[str, Any] | None = None
@@ -1449,6 +1456,9 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
                 if re.fullmatch(r"[A-Z0-9_]{1,64}", shadow["failure_reason"]) else "INVALID"
             )
         if role == "planner":
+            planner_strategy_frozen = (
+                latest is not None and latest.get("planner_task_status") == "FROZEN"
+            )
             if checks["planner_cycle_healthy"] or _planner_coverage_degraded(latest):
                 for key in _planner_degraded_checks(latest):
                     checks[key] = False
@@ -1465,6 +1475,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         "checks": checks,
         "failed": sorted(name for name, passed in checks.items() if not passed),
         "planner_coverage_status": planner_coverage_status,
+        # Informational only: never a condition (the governor already mailed it).
+        "planner_strategy_frozen": planner_strategy_frozen,
         "governor_shadow_failure_reason": governor_shadow_failure_reason,
         "execution_diagnostics": diagnostics,
         "worker_failure_reports": worker_failures,

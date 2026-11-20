@@ -65,7 +65,10 @@ from swing_trading_assistant.sector_classification import (
     holdings_url,
 )
 from swing_trading_assistant.signal_loss import SignalLossRollup
-from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
+from swing_trading_assistant.strategy.activation import (
+    PaperStrategyFrozen,
+    PostgresPaperStrategyAuthority,
+)
 from swing_trading_assistant.strategy.cancellation_study_runtime import CancellationStudyPlanner
 from swing_trading_assistant.strategy.release import StrategyRelease
 from swing_trading_assistant.universe_discovery import (
@@ -114,6 +117,9 @@ _FAILURE_RETRY_INTERVAL = timedelta(minutes=15)
 _NEXT_CUT_UNKNOWN_PROBE_INTERVAL = timedelta(minutes=15)
 NEXT_CUT_CALENDAR_UNKNOWN = "PLAN_ONLY_NEXT_CUT_CALENDAR_UNKNOWN"
 _PROGRESS_INTERVAL = timedelta(minutes=1)
+# While the strategy is frozen, release-independent upkeep (daily bars, signal
+# loss) runs at most this often; the 30-second loop in between only reports.
+_FROZEN_UPKEEP_INTERVAL = timedelta(minutes=15)
 # A failed post-publication step is retried on the shorter failure cadence at
 # most this many times per signal session; the session stays processed.
 _POST_PUBLICATION_RETRY_LIMIT = 4
@@ -169,6 +175,9 @@ class ProcessLocalPlanOnlyCadence:
         self._post_publication_key: tuple[str, str, str, date] | None = None
         self._post_publication_retries = 0
         self._shadow_session: _ShadowSessionState | None = None
+        # Strategy-frozen upkeep is release-independent, so it is not release-scoped.
+        self._frozen_not_before: datetime | None = None
+        self._frozen_failed = False
 
     def restore(self, state: PlanOnlyRuntimeState | None, *, release: StrategyRelease) -> None:
         if state is None:
@@ -259,6 +268,27 @@ class ProcessLocalPlanOnlyCadence:
             self._last_outcome = "FAILURE"
             self._not_before = now + self._failure_retry_interval
             return None
+
+    def frozen_upkeep_deferred(self, now: datetime) -> PlanOnlyCycleResult | None:
+        """Report-only frozen cycle until upkeep is due; else reserve the attempt."""
+        with self._lock:
+            if self._frozen_not_before is not None and now < self._frozen_not_before:
+                return PlanOnlyCycleResult(
+                    strategy_frozen=True, unresolved_failure=self._frozen_failed,
+                )
+            # Reserved as failed until it completes, like ``deferred`` above.
+            self._frozen_not_before = now + _FROZEN_UPKEEP_INTERVAL
+            self._frozen_failed = True
+            return None
+
+    def record_frozen_upkeep_success(self) -> None:
+        with self._lock:
+            self._frozen_failed = False
+
+    def clear_frozen_upkeep(self) -> None:
+        with self._lock:
+            self._frozen_not_before = None
+            self._frozen_failed = False
 
     def already_processed(self, signal_session: date, *, release: StrategyRelease) -> bool:
         with self._lock:
@@ -584,7 +614,13 @@ class ChampionPlanOnlyRunner:
         _require_aware(now)
         # Resolve authority before cadence shortcuts. A FROZEN event must stop
         # planning immediately even when the signal session was already processed.
-        release = self._authority.active_release()
+        try:
+            release = self._authority.active_release()
+        except PaperStrategyFrozen:
+            # Frozen stops NEW plans only; it is not a planner failure (the
+            # governor reports the same state as DEFERRED).
+            return self._run_frozen_cycle(now)
+        self._cadence.clear_frozen_upkeep()
         repository = self._repository_builder(self._settings, release=release)
         try:
             durable_state = repository.get_plan_only_runtime_state()
@@ -1006,6 +1042,40 @@ class ChampionPlanOnlyRunner:
                     finally:
                         if self._event_context is not None:
                             self._event_context.close()
+
+    def _run_frozen_cycle(self, now: datetime) -> PlanOnlyCycleResult:
+        """Strategy frozen: publish nothing, keep release-independent upkeep running.
+
+        History backfill (benchmark and traded-symbol forward bars included) and
+        the signal-loss rollup need no active release, so they run at most every
+        ``_FROZEN_UPKEEP_INTERVAL``. Champion, Shadow, discovery, the study and
+        event context need a release and are skipped. No release-keyed
+        planner_runtime_state is read or written, so no reservation can be left
+        behind. A calendar failure raises as it would unfrozen and stays reported
+        as unresolved until the next attempt succeeds.
+        """
+        deferred = self._cadence.frozen_upkeep_deferred(now)
+        if deferred is not None:
+            return deferred
+        assert self._settings.alpaca_paper_api_key
+        assert self._settings.alpaca_paper_api_secret
+        alpaca: ReadOnlyCalendarSource | None = None
+        try:
+            alpaca = self._alpaca_builder(
+                self._settings.alpaca_paper_api_key,
+                self._settings.alpaca_paper_api_secret,
+                self._settings.alpaca_trading_base_url,
+                order_submission_enabled=False,
+            )
+            history, _activation = _calendar_windows(alpaca, now)
+            self._run_history_backfill(alpaca, None, now)
+            self._run_signal_loss_rollup(history[-1].session_date, now)
+        finally:
+            if alpaca is not None:
+                alpaca.close()
+        self._cadence.record_frozen_upkeep_success()
+        _LOGGER.info("PAPER_STRATEGY_FROZEN no new plans; daily-bar upkeep ran.")
+        return PlanOnlyCycleResult(strategy_frozen=True)
 
     def _plan_shadow(
         self, repository: PlanOnlyRepository, *, release: StrategyRelease,

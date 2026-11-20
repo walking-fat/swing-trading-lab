@@ -213,6 +213,68 @@ def test_ps_074_governor_shadow_failure_is_degraded_and_heartbeat_stays_alive(mo
     assert "cycle:governor" in cloud_healthcheck.collect_health(now=_IN_SESSION)["warnings"]
 
 
+def _frozen_planner(**updates):
+    return {**_planner_report(task="FROZEN", status="IDLE",
+                              reasons=["PAPER_STRATEGY_FROZEN"]), **updates}
+
+
+def test_frozen_strategy_planner_idle_is_healthy_but_real_failures_are_not():
+    assert _runtime_report_healthy("planner", _frozen_planner())
+    assert cloud_healthcheck._heartbeat("planner", _frozen_planner())
+    for broken in (
+        _frozen_planner(status="FAILED_CLOSED"),
+        _frozen_planner(mode="DISABLED"),
+        _frozen_planner(reason_codes=["PAPER_STRATEGY_FROZEN", "OTHER"]),
+        _frozen_planner(reason_codes=[]),
+        _frozen_planner(planner_nomination_coverage_complete=False),
+        _frozen_planner(submission_attempted=True),
+        _planner_report(task="FROZEN", status="FAILED_CLOSED",
+                        reasons=["PLAN_ONLY_UNRESOLVED_FAILURE"]),
+    ):
+        assert not _runtime_report_healthy("planner", broken)
+    # Production 2026-11-20: the uncaught freeze produced this report.
+    incident = {"mode": "DISABLED", "status": "FAILED_CLOSED",
+                "submission_attempted": False, "reason_codes": ["WORKER_CYCLE_FAILED"]}
+    assert not cloud_healthcheck._heartbeat("planner", incident)
+    assert not _runtime_report_healthy("planner", incident)
+
+
+def test_frozen_strategy_keeps_planner_liveness_green_and_is_informational(monkeypatch):
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "healthy")
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: (
+        _runtime_report_healthy(role, value) if role in {"worker", "planner"} else True
+    ))
+    full_worker = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+                   "reason_codes": ["NO_PENDING_PLAN"]}
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", _route(
+        [full_worker], planner=[_frozen_planner()],
+    ))
+    report = cloud_healthcheck.collect_health(now=_IN_SESSION)
+    assert report["status"] == "healthy"
+    assert report["failed"] == []
+    assert report["checks"]["planner_heartbeat"] is True
+    assert report["checks"]["planner_cycle_healthy"] is True
+    assert report["planner_strategy_frozen"] is True
+    assert not [c for c in report["conditions"] if c["key"].endswith("planner")]
+
+    incident = {"mode": "DISABLED", "status": "FAILED_CLOSED",
+                "submission_attempted": False, "reason_codes": ["WORKER_CYCLE_FAILED"]}
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", _route(
+        [full_worker], planner=[incident],
+    ))
+    failed = cloud_healthcheck.collect_health(now=_IN_SESSION)
+    assert failed["status"] == "unhealthy"
+    assert failed["planner_strategy_frozen"] is False
+    assert "liveness:planner" in [
+        c["key"] for c in failed["conditions"] if c["severity"] == "critical"]
+
+
 def test_planner_completed_idle_and_progress_are_not_unresolved_failure():
     assert _runtime_report_healthy("planner", _planner_report())
     assert _runtime_report_healthy("planner", _planner_report(

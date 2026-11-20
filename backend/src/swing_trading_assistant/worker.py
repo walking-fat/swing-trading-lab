@@ -123,6 +123,8 @@ class PlanOnlyCycleResult:
     # Completed Champion output with a degraded post-publication part
     # (plan_only_state.PLANNER_DEGRADED_REASON_CODES), in canonical order.
     degraded_reason_codes: tuple[str, ...] = ()
+    # The Paper strategy authority is frozen: no new plans, upkeep only.
+    strategy_frozen: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -136,6 +138,7 @@ class PlanOnlyCycleResult:
         if (
             type(self.unresolved_failure) is not bool
             or type(self.nomination_coverage_complete) is not bool
+            or type(self.strategy_frozen) is not bool
         ):
             raise ValueError("Plan-only task health flags must be boolean.")
         if self.unresolved_failure and (
@@ -152,9 +155,13 @@ class PlanOnlyCycleResult:
             or self.discovery_nominated > self.discovery_source_count
         ):
             raise ValueError("Plan-only discovery counts are invalid.")
-        if self.already_processed and self.retry_deferred:
+        if self.already_processed + self.retry_deferred + self.strategy_frozen > 1:
             raise ValueError("Plan-only cycle cannot have two idle outcomes.")
-        if (self.already_processed or self.retry_deferred) and (
+        if self.strategy_frozen and (
+            self.degraded_reason_codes or not self.nomination_coverage_complete
+        ):
+            raise ValueError("A frozen plan-only cycle reports no planner output.")
+        if (self.already_processed or self.retry_deferred or self.strategy_frozen) and (
             self.evaluated
             or self.published
             or self.submission_attempted
@@ -932,6 +939,10 @@ def _run_plan_only(runner: PlanOnlyRunner, mode: WorkerMode, now: datetime) -> W
         status = WorkerCycleStatus.FAILED_CLOSED
         reasons = ("PLAN_ONLY_UNRESOLVED_FAILURE",)
         task_status = "FAILED"
+    elif result.strategy_frozen:
+        status = WorkerCycleStatus.IDLE
+        reasons = ("PAPER_STRATEGY_FROZEN",)
+        task_status = "FROZEN"
     elif result.already_processed:
         status = WorkerCycleStatus.IDLE
         reasons = ("SIGNAL_SESSION_ALREADY_PROCESSED",)
