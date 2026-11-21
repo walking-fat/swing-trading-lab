@@ -475,7 +475,13 @@ class PostgresNotificationRepository:
                                 WHERE previous.action IN ('PROMOTED', 'EXPERIMENTAL')
                                   AND previous.occurred_at < activation.occurred_at),
                                 '-infinity'::timestamptz)
-                           ) AS variants_tried_since_last_promotion
+                           ) AS variants_tried_since_last_promotion,
+                           (SELECT max(frozen.occurred_at)
+                            FROM paper_strategy_activation_events frozen
+                            WHERE frozen.strategy_version_id = activation.strategy_version_id
+                              AND frozen.action = 'FROZEN'
+                              AND frozen.occurred_at < activation.occurred_at
+                           ) AS last_frozen_at
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
                       ON strategy.id = activation.strategy_version_id
@@ -1448,6 +1454,8 @@ def render_paper_exit_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
 
 
 ACTIVATION_MAX_LINES = 8
+# Mirrors strategy.promotion.OWNER_REACTIVATION_REASON (W-28; pinned by a test).
+OWNER_REACTIVATION_REASON = "OWNER_REACTIVATED_FROZEN_PAPER_RELEASE"
 
 
 def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -1463,6 +1471,8 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes))
         else ""
     )
+    if action == "EXPERIMENTAL" and OWNER_REACTIVATION_REASON in reason_text.split(", "):
+        return _render_owner_reactivation_email(row, version=version)
     thesis = row.get("hypothesis_thesis")
     why = (
         " ".join(thesis.split())[:200] if isinstance(thesis, str) and thesis.strip()
@@ -1488,6 +1498,32 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         f"{SHORT_SUBJECT_PREFIX} Strategy {action}: {version}",
         "\n".join(lines[:ACTIVATION_MAX_LINES]),
         priority,
+    )
+
+
+def _render_owner_reactivation_email(
+    row: Mapping[str, Any], *, version: str
+) -> tuple[str, str, str]:
+    """W-28: the owner switched a frozen release back on; not new research."""
+    frozen_at = row.get("last_frozen_at")
+    freeze_day = (
+        frozen_at.astimezone(UTC).date().isoformat()
+        if isinstance(frozen_at, datetime) else "an earlier date"
+    )
+    lines = [
+        f"Paper strategy {version} was switched back on by the owner after the freeze "
+        f"of {freeze_day}.",
+        "Same strategy and settings as before the freeze; nothing was changed.",
+        "The automatic safety checks start over now: trades closed before this "
+        "point no longer count toward them.",
+        f"When: {row['occurred_at']}",
+        "Paper authority: " + ("ENABLED" if bool(row["paper_authority"]) else "FROZEN")
+        + "; real-account authority: DISABLED",
+    ]
+    return (
+        f"{SHORT_SUBJECT_PREFIX} Strategy switched back on: {version}",
+        "\n".join(lines[:ACTIVATION_MAX_LINES]),
+        "P2",
     )
 
 

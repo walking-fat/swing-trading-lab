@@ -57,6 +57,20 @@ RESEARCH_PARAMETERS = replace(BASELINE_RELEASE.parameters, pullback_depth_min=De
 # W-27 (owner-delegated, 2026-11-20): a FROZEN release is never rolled back
 # automatically; it stays FROZEN until an explicit owner re-activation.
 FROZEN_AWAITING_OWNER_REACTIVATION = "FROZEN_AWAITING_OWNER_REACTIVATION"
+# W-28: the owner's explicit re-activation of a frozen release (operator-only
+# tool, never called by the scheduler). Its activation row also opens the
+# runtime guard window of that strategy version.
+OWNER_REACTIVATION_REASON = "OWNER_REACTIVATED_FROZEN_PAPER_RELEASE"
+OWNER_RESEARCH_REASON = "OWNER_AUTHORIZED_UNPROVEN_PAPER_RESEARCH"
+REACTIVATION_NOT_OWNER_RESEARCH = "REACTIVATION_REQUIRES_OWNER_RESEARCH_RELEASE"
+REACTIVATION_NO_AUTHORITY = "REACTIVATION_REQUIRES_EXISTING_PAPER_AUTHORITY"
+REACTIVATION_NOT_FROZEN = "REACTIVATION_REQUIRES_FROZEN_RELEASE"
+REACTIVATION_HARD_FREEZE = "REACTIVATION_REFUSED_ACCOUNT_HARD_FREEZE"
+REACTIVATION_IDENTITY_MISMATCH = "REACTIVATION_RELEASE_IDENTITY_MISMATCH"
+REACTIVATION_CLOCK_BEFORE_FREEZE = "REACTIVATION_CLOCK_NOT_AFTER_FREEZE"
+REACTIVATION_DRAWDOWN_AT_HARD_FREEZE = "REACTIVATION_REFUSED_ACCOUNT_DRAWDOWN_AT_HARD_FREEZE_LEVEL"
+REACTIVATION_ALREADY_APPLIED = "OWNER_PAPER_REACTIVATION_ALREADY_APPLIED"
+REACTIVATION_PREFLIGHT_ONLY = "OWNER_PAPER_REACTIVATION_PREFLIGHT_ONLY"
 _EXIT_PURPOSES = frozenset(
     {
         "ENSURE_PROTECTIVE_STOP",
@@ -120,11 +134,7 @@ class PostgresPaperStrategyGovernor:
         A previously ended experiment cannot be silently restarted by retrying.
         """
         _require_aware(now)
-        if not approval_reference or len(approval_reference) > 128 or any(
-            not (character.isascii() and (character.isalnum() or character in "-_.:"))
-            for character in approval_reference
-        ):
-            raise ValueError("A bounded owner approval reference is required.")
+        _require_approval_reference(approval_reference)
         if (
             expected_base_version != BASELINE_RELEASE.version
             or expected_base_parameter_hash != BASELINE_RELEASE.parameter_hash
@@ -181,7 +191,7 @@ class PostgresPaperStrategyGovernor:
             result, activation_id = _activate_parameters(
                 session, active=active, parameters=RESEARCH_PARAMETERS,
                 hypothesis_id=None, source_trial_id=None, evidence_hash=evidence_hash,
-                reason_code="OWNER_AUTHORIZED_UNPROVEN_PAPER_RESEARCH",
+                reason_code=OWNER_RESEARCH_REASON,
                 now=occurred_at, assessment=None, version=RESEARCH_VERSION,
                 activation_action="EXPERIMENTAL",
             )
@@ -192,6 +202,113 @@ class PostgresPaperStrategyGovernor:
                 idempotency_key=f"owner-paper-research:{evidence_hash}", now=occurred_at,
             )
             return result
+
+    def reactivate_frozen_release(
+        self, *, now: datetime, approval_reference: str,
+        expected_version: str, expected_parameter_hash: str,
+        execute: bool = False,
+    ) -> StrategyActivationCycleResult:
+        """W-28: explicit owner re-activation of the same frozen Paper release.
+
+        Operator-only: the scheduler and the governor loop never invoke it.
+        Default preflight performs no writes. The appended EXPERIMENTAL row
+        keeps the frozen release's identity, so the runtime assessment runs
+        again, counting only trades closed from this row onward. A hard freeze
+        is never re-activated here, and one freeze event is re-activated once.
+        """
+        _require_aware(now)
+        _require_approval_reference(approval_reference)
+        occurred_at = now.astimezone(UTC)
+        with self._factory.begin() as session:
+            session.execute(text(
+                "SELECT pg_advisory_xact_lock(hashtextextended('paper-strategy-activation', 0))"
+            ))
+            session.execute(text(
+                "SELECT pg_advisory_xact_lock("
+                "hashtextextended('portfolio-entry-claim:CHAMPION_PAPER', 0))"
+            ))
+            active = _latest_activation(session)
+            if active is None:
+                return StrategyActivationCycleResult("REFUSED", (REACTIVATION_NO_AUTHORITY,))
+            _validate_active_identity(active)
+            version = str(active["version"])
+            trial_hash = _optional_string(active["trial_hash"])
+
+            def outcome(
+                status: str, reasons: tuple[str, ...], action: str = "FROZEN"
+            ) -> StrategyActivationCycleResult:
+                return StrategyActivationCycleResult(
+                    status, reasons, action=action, strategy_version=version,
+                    trial_hash=trial_hash,
+                )
+
+            matches = (
+                active["version"] == expected_version
+                and active["parameter_hash"] == expected_parameter_hash
+            )
+            if (
+                active["action"] == "EXPERIMENTAL"
+                and OWNER_REACTIVATION_REASON in (active.get("reason_codes") or ())
+                and matches
+            ):
+                return outcome("IDLE", (REACTIVATION_ALREADY_APPLIED,), "EXPERIMENTAL")
+            if active["action"] != "FROZEN":
+                return outcome("REFUSED", (REACTIVATION_NOT_FROZEN,), str(active["action"]))
+            freeze_reasons = tuple(str(code) for code in active.get("reason_codes") or ())
+            if paper_autopilot.HARD_FREEZE_REASON in freeze_reasons:
+                return outcome("REFUSED", (REACTIVATION_HARD_FREEZE,))
+            if not matches:
+                return outcome("REFUSED", (REACTIVATION_IDENTITY_MISMATCH,))
+            if active["trial_id"] is not None or active["prior_strategy_version_id"] is None:
+                # Migration 0029 admits an EXPERIMENTAL row only for an owner
+                # research release (no trial, a prior version). A frozen
+                # PROMOTED release cannot be re-activated by this tool.
+                return outcome("REFUSED", (REACTIVATION_NOT_OWNER_RESEARCH,))
+            frozen_at = active["occurred_at"].astimezone(UTC)
+            if occurred_at <= frozen_at:
+                # The new row must become the latest journal entry.
+                return outcome("REFUSED", (REACTIVATION_CLOCK_BEFORE_FREEZE,))
+            account_drawdown = _account_drawdown(session, since=None)
+            if account_drawdown is None:
+                return outcome("REFUSED", (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,))
+            if paper_autopilot.hard_freeze_required(account_drawdown):
+                return outcome("REFUSED", (REACTIVATION_DRAWDOWN_AT_HARD_FREEZE,))
+            safety_reasons = _switch_safety_reasons(session, now=occurred_at)
+            if safety_reasons:
+                return outcome("DEFERRED", safety_reasons)
+            if not execute:
+                return outcome("READY", (REACTIVATION_PREFLIGHT_ONLY,), "EXPERIMENTAL")
+            frozen_event_id = str(active["activation_event_id"])
+            activation_id = _append_activation(
+                session,
+                strategy_version_id=active["strategy_version_id"],
+                prior_strategy_version_id=active["prior_strategy_version_id"],
+                trial_id=active["trial_id"],
+                action="EXPERIMENTAL",
+                # The research code keeps the row inside the journal's
+                # EXPERIMENTAL check (0029); the release is still that research.
+                reason_codes=(OWNER_RESEARCH_REASON, OWNER_REACTIVATION_REASON),
+                paper_authority=True,
+                now=occurred_at,
+                identity_suffix=f"owner-reactivation:{frozen_event_id}",
+            )
+            _append_audit(
+                session, action="OWNER_PAPER_REACTIVATION_AUTHORIZED",
+                entity_type="paper_strategy_activation", entity_id=activation_id,
+                event_data={
+                    "approval_reference": approval_reference,
+                    "strategy_version": expected_version,
+                    "parameter_hash": expected_parameter_hash,
+                    "frozen_activation_event_id": frozen_event_id,
+                    "frozen_at": frozen_at.isoformat(),
+                    "freeze_reason_codes": list(freeze_reasons),
+                    "guard_window_start": occurred_at.isoformat(),
+                    "paper_authority": True, "live_authority": False,
+                },
+                idempotency_key=f"owner-paper-reactivation:{frozen_event_id}",
+                now=occurred_at,
+            )
+            return outcome("COMPLETE", (OWNER_REACTIVATION_REASON,), "EXPERIMENTAL")
 
     def reconcile(self, *, now: datetime) -> StrategyActivationCycleResult:
         _require_aware(now)
@@ -911,9 +1028,43 @@ def _validate_target_identity(target: Mapping[str, Any]) -> None:
         raise RuntimeError("Rollback target identity is inconsistent.")
 
 
+def _guard_window_start(session: Session, *, strategy_version_id: object) -> datetime | None:
+    """W-28: start of the runtime guard window, the latest owner re-activation.
+
+    None (no re-activation of this version in the journal) means no window:
+    every closed trade of the version counts, exactly as before W-28.
+    """
+    value = session.execute(
+        text(
+            """
+            SELECT max(occurred_at)
+            FROM paper_strategy_activation_events
+            WHERE strategy_version_id = :strategy_version_id
+              AND reason_codes @> CAST(:reason_codes AS jsonb)
+            """
+        ),
+        {
+            "strategy_version_id": strategy_version_id,
+            "reason_codes": _json([OWNER_REACTIVATION_REASON]),
+        },
+    ).scalar_one()
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise RuntimeError("Paper re-activation time is invalid.")
+    return value.astimezone(UTC)
+
+
 def _assess_promoted_release(
-    session: Session, *, active: Mapping[str, Any], now: datetime
+    session: Session, *, active: Mapping[str, Any], now: datetime,
+    guard_window: bool = True,
 ) -> RuntimeAssessment:
+    # W-28: an owner re-activation restarts the guards; earlier trades of the
+    # version (the streak that froze it) stay in every report but do not count.
+    window_start = (
+        _guard_window_start(session, strategy_version_id=active["strategy_version_id"])
+        if guard_window else None
+    )
     raw_rows = tuple(
         session.execute(
             text(
@@ -935,15 +1086,20 @@ def _assess_promoted_release(
                   ON fill.order_intent_id = intent.id
                 WHERE plan.portfolio = 'CHAMPION_PAPER'
                   AND signal.strategy_version_id = :strategy_version_id
+                  AND (CAST(:window_start AS timestamptz) IS NULL
+                       OR closed.closed_at >= CAST(:window_start AS timestamptz))
                 ORDER BY closed.closed_at, plan.id,
                          fill.executed_at NULLS LAST, fill.id NULLS LAST
                 """
             ),
-            {"strategy_version_id": active["strategy_version_id"]},
+            {
+                "strategy_version_id": active["strategy_version_id"],
+                "window_start": window_start,
+            },
         ).mappings()
     )
     rows: tuple[dict[str, Any], ...] = tuple(dict(row) for row in raw_rows)
-    evidence_value = {
+    evidence_value: dict[str, object] = {
         "activation_event_id": str(active["activation_event_id"]),
         "strategy_version_id": str(active["strategy_version_id"]),
         "fills": [
@@ -963,6 +1119,9 @@ def _assess_promoted_release(
             for row in rows
         ],
     }
+    if window_start is not None:
+        # Only when a window exists: without one the hash is unchanged.
+        evidence_value["guard_window_start"] = window_start.isoformat()
     evidence_hash = _hash_json(evidence_value)
     cutoff_candidates = [active["occurred_at"].astimezone(UTC)]
     cutoff_candidates.extend(
@@ -1033,6 +1192,8 @@ def _assess_promoted_release(
         "maximum_consecutive_losses": maximum_losing_streak,
         "incomplete_executed_trades": len(set(incomplete_codes)),
     }
+    if window_start is not None:
+        metrics["guard_window_start"] = window_start.isoformat()
     status, reasons = _classify_runtime_evidence(
         closed_trades=len(realized),
         average_r=average_r,
@@ -1389,6 +1550,15 @@ def _require_aware(value: datetime) -> None:
         raise ValueError("now must be timezone-aware.")
 
 
+def _require_approval_reference(value: str) -> None:
+    """Owner approval references are short, printable ASCII identifiers."""
+    if not value or len(value) > 128 or any(
+        not (character.isascii() and (character.isalnum() or character in "-_.:"))
+        for character in value
+    ):
+        raise ValueError("A bounded owner approval reference is required.")
+
+
 def _optional_string(value: object) -> str | None:
     return None if value is None else str(value)
 
@@ -1593,6 +1763,9 @@ def _apply_autopilot_rollback(
                 "occurred_at": active["occurred_at"],
             },
             now=now,
+            # The prior release is a benchmark, not a guarded release: its
+            # average keeps every closed trade, as before W-28.
+            guard_window=False,
         )
         raw = base.metrics.get("average_realized_r")
         base_average = None if raw is None else Decimal(str(raw))
