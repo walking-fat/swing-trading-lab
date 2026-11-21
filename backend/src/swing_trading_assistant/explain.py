@@ -514,6 +514,45 @@ LIMIT 3
 """
 
 
+# W-30: how a freeze is lifted, from strategy/promotion.py (W-27/W-28). The governor
+# never rolls a FROZEN release back or restarts it (``reconcile`` returns
+# FROZEN_AWAITING_OWNER_REACTIVATION, or the hard-freeze reason, every cycle); the
+# freeze retires unsubmitted plans, the plan-only worker publishes none while frozen,
+# the Paper worker starts no entry without Paper authority, and exits keep running.
+# Only the operator-run owner re-activation (W-28, scripts/reactivate_paper_release.py)
+# re-activates, and it refuses the account hard freeze.
+FROZEN_NOTE = (
+    "While the strategy is frozen, no new trade plans are published and no new entries "
+    "are started. Open positions keep their stops and planned exits. The system never "
+    "lifts a freeze or rolls back by itself: trading restarts only if the owner "
+    "explicitly re-activates the strategy. No restart date is set; it is the owner's "
+    "decision."
+)
+HARD_FREEZE_NOTE = (
+    "This is the account-level hard freeze (Paper account drawdown beyond the hard-freeze "
+    "limit). No new trade plans are published and no new entries are started; open "
+    "positions keep their stops and planned exits. The system never lifts it by itself, "
+    "and the owner re-activation tool refuses this kind of freeze. No restart date is "
+    "set; it is the owner's decision."
+)
+
+
+def _freeze_facts(latest: Mapping[str, Any] | None) -> dict[str, Any]:
+    """``frozen_note`` and the governor's standing reason, only when FROZEN."""
+    if latest is None or latest["action"] != "FROZEN":
+        return {}
+    from swing_trading_assistant.strategy import paper_autopilot, promotion
+
+    codes = latest["reason_codes"]
+    hard = isinstance(codes, list) and paper_autopilot.HARD_FREEZE_REASON in codes
+    return {
+        "frozen_note": HARD_FREEZE_NOTE if hard else FROZEN_NOTE,
+        "governor_reason_while_frozen": (
+            paper_autopilot.HARD_FREEZE_REASON if hard
+            else promotion.FROZEN_AWAITING_OWNER_REACTIVATION),
+    }
+
+
 def strategy_status(run: QueryRunner, args: Mapping[str, Any], ctx: ToolContext,
                     ) -> dict[str, Any]:
     del args, ctx
@@ -534,6 +573,7 @@ def strategy_status(run: QueryRunner, args: Mapping[str, Any], ctx: ToolContext,
     return {
         "current": latest,
         "frozen": None if latest is None else latest["action"] == "FROZEN",
+        **_freeze_facts(latest),
         "activation_history": activations,
         "latest_runtime_assessments": assessments,
         "runtime_guard_limits": {
@@ -837,6 +877,30 @@ def read_only_executor(factory: sessionmaker[Session]) -> Executor:
 MAX_CONSECUTIVE_QUERY_FAILURES = 2
 QUERY_FAILURE_STOP = ("Stopped: two database queries in a row failed, so the database looks "
                       "unavailable. Try again later.")
+QUERY_TIMEOUT_STOP = ("Stopped: two database queries in a row took too long and were "
+                      f"cancelled ({STATEMENT_TIMEOUT_MS // 1000}-second limit). The database "
+                      "is answering; asking again usually works.")
+QUERY_TIMED_OUT = "QUERY_TIMED_OUT"
+# PostgreSQL query_canceled: raised by ``statement_timeout`` (psycopg QueryCanceled,
+# wrapped by SQLAlchemy as OperationalError with the psycopg error as ``orig``).
+_QUERY_CANCELED_SQLSTATE = "57014"
+
+
+def is_statement_timeout(error: BaseException) -> bool:
+    """True when the failure (or the DBAPI error it wraps) is SQLSTATE 57014."""
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if getattr(current, "sqlstate", None) == _QUERY_CANCELED_SQLSTATE:
+            return True
+        orig = getattr(current, "orig", None)
+        pending.extend([orig if isinstance(orig, BaseException) else None,
+                        current.__cause__, current.__context__])
+    return False
 
 
 def _error(code: str, detail: str, record: dict[str, Any]) -> ToolOutcome:
@@ -850,21 +914,28 @@ def make_dispatcher(executor: Executor, ctx: ToolContext) -> Callable[[str, obje
     After ``MAX_CONSECUTIVE_QUERY_FAILURES`` query failures in a row (no
     successful query in between; rejected input does not count either way) the
     outcome asks the loop to stop, and later calls run nothing: a database outage
-    should not spend the remaining turns.
+    should not spend the remaining turns. A statement timeout (SQLSTATE 57014) is
+    reported as ``QUERY_TIMED_OUT``, and when every failure of the streak timed out
+    the stop message says the queries took too long instead of calling it an outage.
     """
     failures = 0
+    all_timeouts = True  # every failure of the current streak was a statement timeout
+
+    def stop_message() -> str:
+        return QUERY_TIMEOUT_STOP if all_timeouts else QUERY_FAILURE_STOP
 
     def dispatch(name: str, raw: object) -> ToolOutcome:
-        nonlocal failures
         if failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
-            return replace(_error("QUERY_SKIPPED", "Not run: the database is failing.",
+            detail = ("Not run: earlier queries took too long." if all_timeouts
+                      else "Not run: the database is failing.")
+            return replace(_error("QUERY_SKIPPED", detail,
                                   {"tool": re.sub(r"[^A-Za-z0-9_]", "?", name)[:40],
                                    "arguments": None}),
-                           stop_run=QUERY_FAILURE_STOP)
+                           stop_run=stop_message())
         return _dispatch(name, raw)
 
     def _dispatch(name: str, raw: object) -> ToolOutcome:
-        nonlocal failures
+        nonlocal failures, all_timeouts
         tool = TOOLS_BY_NAME.get(name)
         if tool is None:
             label = re.sub(r"[^A-Za-z0-9_]", "?", name)[:40]
@@ -878,13 +949,23 @@ def make_dispatcher(executor: Executor, ctx: ToolContext) -> Callable[[str, obje
         try:
             data = executor(lambda run: tool.run(run, args, ctx))
         except Exception as error:  # noqa: BLE001 - any failure becomes an error result
+            timed_out = is_statement_timeout(error)
+            all_timeouts = timed_out and (failures == 0 or all_timeouts)
             failures += 1
-            outcome = _error("QUERY_FAILED", f"The query failed ({type(error).__name__}).",
-                             record)
+            if timed_out:
+                outcome = _error(
+                    QUERY_TIMED_OUT,
+                    f"The query took longer than the {STATEMENT_TIMEOUT_MS // 1000}-second "
+                    "limit and was cancelled; the database is answering. Retrying once may work.",
+                    record)
+            else:
+                outcome = _error("QUERY_FAILED",
+                                 f"The query failed ({type(error).__name__}).", record)
             if failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
-                outcome = replace(outcome, stop_run=QUERY_FAILURE_STOP)
+                outcome = replace(outcome, stop_run=stop_message())
             return outcome
         failures = 0
+        all_timeouts = True
         payload = plain(data)
         record.update(result="OK", rows=payload.get("row_count"),
                       truncated=payload.get("truncated"))
@@ -916,7 +997,8 @@ sells what is left on holding day 10; conditional-hold-v1 is the same, except th
 10 it may keep a position that is still rising (at least +0.5 R and a rising five-day \
 average), at most to day 15; trailing-dead-money-v2 sells no half, trails a wider stop \
 after a +1 R close and exits by day 60. A FROZEN strategy opens no new trades; open \
-positions keep their stops and exits.
+positions keep their stops and exits. When strategy_status returns a frozen_note, use it \
+to say how the freeze is lifted.
 """
 
 

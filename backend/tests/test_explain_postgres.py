@@ -68,6 +68,37 @@ def test_every_tool_runs_against_the_real_schema(factory):
         assert json.loads(outcome.content)["truncated"] is False
 
 
+def test_statement_timeout_surfaces_as_sqlstate_57014_and_is_reported_as_timed_out(factory):
+    """W-30: how a statement timeout really arrives through SQLAlchemy and psycopg."""
+    from psycopg import errors as pg_errors
+    from sqlalchemy.exc import OperationalError
+
+    executor = ex.read_only_executor(factory)
+
+    def slow(run):
+        run("SELECT set_config('statement_timeout', '50', true)", {})
+        return {"rows": run("SELECT pg_sleep(2)", {})}
+
+    with pytest.raises(OperationalError) as caught:
+        executor(slow)
+    assert isinstance(caught.value.orig, pg_errors.QueryCanceled)
+    assert caught.value.orig.sqlstate == "57014"
+    assert ex.is_statement_timeout(caught.value)
+
+    def slow_executor(work):
+        return executor(lambda run: (slow(run), work(run))[1])
+
+    dispatch = ex.make_dispatcher(slow_executor, ex.ToolContext(now=NOW))
+    first, second = dispatch("system_status", {}), dispatch("open_positions", {})
+    assert json.loads(first.content)["error"] == "QUERY_TIMED_OUT"
+    assert second.stop_run == ex.QUERY_TIMEOUT_STOP
+    assert "SELECT" not in first.content + second.content
+    # A different database error is not mistaken for a timeout.
+    with pytest.raises(DBAPIError) as other:
+        executor(lambda run: {"rows": run("SELECT 1/0", {})})
+    assert not ex.is_statement_timeout(other.value)
+
+
 def test_plan_id_and_list_parameters_bind_on_postgres(factory):
     """The SQL that runs only when a symbol has plans, with array parameters."""
     scope = {"plan_ids": [str(uuid.uuid4())], "as_of": NOW}
