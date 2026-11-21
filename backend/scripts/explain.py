@@ -14,7 +14,8 @@ model-call gate) and DATABASE_URL; model and effort are the advisor's
 costs API credit. This explains the lab; it is not advice.
 
 Exit codes: 0 answered; 2 configuration error; 3 the model declined; 4 a limit
-stopped the run; 5 provider error; 6 the run ended without an answer.
+stopped the run; 5 provider error; 6 the run ended without an answer; 7 repeated
+database query failures stopped the run.
 """
 
 from __future__ import annotations
@@ -43,6 +44,7 @@ from swing_trading_assistant.llm.tool_loop import (
     LIMIT,
     PROVIDER_ERROR,
     REFUSED,
+    TOOLS_FAILED,
     LoopLimits,
     LoopResult,
     build_sdk_client,
@@ -50,7 +52,7 @@ from swing_trading_assistant.llm.tool_loop import (
 )
 
 MAX_QUESTION_CHARS = 1_000
-EXIT_CODES = {ANSWERED: 0, REFUSED: 3, LIMIT: 4, PROVIDER_ERROR: 5}
+EXIT_CODES = {ANSWERED: 0, REFUSED: 3, LIMIT: 4, PROVIDER_ERROR: 5, TOOLS_FAILED: 7}
 CONFIG_ERROR = 2
 INCOMPLETE_EXIT = 6
 
@@ -123,6 +125,8 @@ def render_json(result: LoopResult, requested_model: str) -> dict[str, Any]:
         "cost_usd": result.cost_usd,
         "cost_status": result.cost_status,
         "refusal_category": result.refusal_category,
+        "provider_error": (None if result.provider_error is None
+                           else dict(result.provider_error)),
     }
 
 

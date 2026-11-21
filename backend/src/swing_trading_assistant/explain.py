@@ -27,7 +27,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -834,15 +834,37 @@ def read_only_executor(factory: sessionmaker[Session]) -> Executor:
     return execute
 
 
+MAX_CONSECUTIVE_QUERY_FAILURES = 2
+QUERY_FAILURE_STOP = ("Stopped: two database queries in a row failed, so the database looks "
+                      "unavailable. Try again later.")
+
+
 def _error(code: str, detail: str, record: dict[str, Any]) -> ToolOutcome:
     return ToolOutcome(json.dumps({"error": code, "detail": detail}), True,
                        {**record, "result": code})
 
 
 def make_dispatcher(executor: Executor, ctx: ToolContext) -> Callable[[str, object], ToolOutcome]:
-    """Fixed name -> function map. An unknown name or invalid input runs nothing."""
+    """Fixed name -> function map. An unknown name or invalid input runs nothing.
+
+    After ``MAX_CONSECUTIVE_QUERY_FAILURES`` query failures in a row (no
+    successful query in between; rejected input does not count either way) the
+    outcome asks the loop to stop, and later calls run nothing: a database outage
+    should not spend the remaining turns.
+    """
+    failures = 0
 
     def dispatch(name: str, raw: object) -> ToolOutcome:
+        nonlocal failures
+        if failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
+            return replace(_error("QUERY_SKIPPED", "Not run: the database is failing.",
+                                  {"tool": re.sub(r"[^A-Za-z0-9_]", "?", name)[:40],
+                                   "arguments": None}),
+                           stop_run=QUERY_FAILURE_STOP)
+        return _dispatch(name, raw)
+
+    def _dispatch(name: str, raw: object) -> ToolOutcome:
+        nonlocal failures
         tool = TOOLS_BY_NAME.get(name)
         if tool is None:
             label = re.sub(r"[^A-Za-z0-9_]", "?", name)[:40]
@@ -856,7 +878,13 @@ def make_dispatcher(executor: Executor, ctx: ToolContext) -> Callable[[str, obje
         try:
             data = executor(lambda run: tool.run(run, args, ctx))
         except Exception as error:  # noqa: BLE001 - any failure becomes an error result
-            return _error("QUERY_FAILED", f"The query failed ({type(error).__name__}).", record)
+            failures += 1
+            outcome = _error("QUERY_FAILED", f"The query failed ({type(error).__name__}).",
+                             record)
+            if failures >= MAX_CONSECUTIVE_QUERY_FAILURES:
+                outcome = replace(outcome, stop_run=QUERY_FAILURE_STOP)
+            return outcome
+        failures = 0
         payload = plain(data)
         record.update(result="OK", rows=payload.get("row_count"),
                       truncated=payload.get("truncated"))

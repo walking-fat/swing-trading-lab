@@ -655,3 +655,118 @@ def test_read_only_executor_sets_read_only_first_and_rolls_back():
 def test_limits_must_be_consistent():
     with pytest.raises(ValueError):
         LoopLimits(max_tokens_per_turn=30_000)
+
+
+# --- review follow-up: provider error detail, fallback iterations, query-failure stop ---
+
+
+def _status_error(body: Any, *, request_id: str | None = "req_011CTest") -> Exception:
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages",
+                             headers={"x-api-key": SECRET})
+    headers = {} if request_id is None else {"request-id": request_id}
+    response = httpx2.Response(400, request=request, headers=headers)
+    return anthropic.BadRequestError("Error code: 400", response=response, body=body)
+
+
+def test_provider_400_shows_api_message_and_request_id_in_text_and_json():
+    body = {"type": "error", "error": {
+        "type": "invalid_request_error",
+        "message": "tools.0: strict is not supported " + "x" * 900}}
+    code, output, _sdk, _ = _run([_status_error(body)])
+    assert code == 5
+    first = output.splitlines()[0]
+    assert first.startswith("Provider error: Anthropic HTTP 400. API message: tools.0: strict")
+    assert first.endswith("(request id req_011CTest)")
+    assert SECRET not in output and "x-api-key" not in output
+    code, output, _sdk, _ = _run([_status_error(body)], argv=["--question", "x", "--json"])
+    detail = json.loads(output)["provider_error"]
+    assert detail["http_status"] == 400 and detail["request_id"] == "req_011CTest"
+    assert detail["error_type"] == "invalid_request_error"
+    assert len(detail["api_message"]) == 500 and detail["api_message"].endswith("...")
+    assert detail["error_class"] == "BadRequestError"
+    assert SECRET not in output
+
+
+def test_provider_error_without_body_or_request_id_still_prints_a_clear_line():
+    code, output, _sdk, _ = _run([_status_error(None, request_id=None)])
+    assert code == 5
+    assert output.splitlines()[0] == ("Provider error: Anthropic HTTP 400. "
+                                      "API message: Error code: 400")
+    request = httpx2.Request("POST", "https://api.anthropic.com/v1/messages")
+    code, output, _sdk, _ = _run([anthropic.APITimeoutError(request=request)],
+                                 argv=["--question", "x", "--json"])
+    document = json.loads(output)
+    assert code == 5
+    assert document["provider_error"]["http_status"] is None
+    assert document["provider_error"]["request_id"] is None
+    assert document["provider_error"]["api_message"].startswith("Request timed out")
+    assert document["message"].startswith("Provider error: Anthropic request timed out.")
+
+
+def _iteration(kind: str, model: str | None, input_tokens: int, output_tokens: int) -> Any:
+    return SimpleNamespace(type=kind, model=model, input_tokens=input_tokens,
+                           output_tokens=output_tokens, cache_read_input_tokens=0,
+                           cache_creation_input_tokens=0)
+
+
+def test_fallback_iterations_count_the_declined_attempt():
+    usage = SimpleNamespace(input_tokens=1000, output_tokens=200, cache_read_input_tokens=0,
+                            cache_creation_input_tokens=0, iterations=[
+                                _iteration("message", None, 1000, 50),
+                                _iteration("fallback_message", "claude-opus-5-5", 1000, 200)])
+    message = _message("end_turn", [SimpleNamespace(type="fallback"),
+                                    SimpleNamespace(type="text", text="Answer.")], usage=usage)
+    code, output, _sdk, _ = _run([message], argv=["--question", "x", "--json"])
+    document = json.loads(output)
+    assert code == 0
+    assert document["usage"]["input_tokens"] == 2000
+    assert document["usage"]["output_tokens"] == 250
+    assert Decimal(document["cost_usd"]) == Decimal("0.013")  # 2000 x $4/M + 250 x $20/M
+
+
+def test_iterations_without_a_fallback_keep_the_top_level_usage():
+    usage = SimpleNamespace(input_tokens=1000, output_tokens=200, cache_read_input_tokens=0,
+                            cache_creation_input_tokens=0,
+                            iterations=[_iteration("message", "claude-opus-5-5", 1000, 200)])
+    answer = _message("end_turn", [SimpleNamespace(type="text", text="A.")], usage=usage)
+    code, output, _sdk, _ = _run([answer], argv=["--question", "x", "--json"])
+    document = json.loads(output)
+    assert code == 0
+    assert document["usage"] == {"input_tokens": 1000, "output_tokens": 200,
+                                 "cache_read_input_tokens": 0}
+    assert Decimal(document["cost_usd"]) == Decimal("0.008")
+
+
+def test_two_query_failures_in_a_row_stop_the_run():
+    def boom(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        raise RuntimeError("down")
+
+    responses = [_message("tool_use", [_tool_use("system_status", {}, "t1")]),
+                 _message("tool_use", [_tool_use("strategy_status", {}, "t2"),
+                                       _tool_use("open_positions", {}, "t3")]),
+                 _answer()]
+    executor = FakeExecutor(boom)
+    code, output, sdk, _ = _run(responses, executor=executor)
+    assert code == 7
+    assert output.startswith("Stopped: two database queries in a row failed")
+    assert len(sdk.messages.calls) == 2  # no third turn
+    assert executor.runs == 2  # the third call ran nothing
+    assert "open_positions: QUERY_SKIPPED" in output
+
+
+def test_a_successful_query_resets_the_failure_count():
+    calls = {"n": 0}
+
+    def flaky(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("blip")
+        return []
+
+    dispatch = ex.make_dispatcher(FakeExecutor(flaky), CTX)
+    bars = {"symbol": "TMO", "start_date": "2026-11-02", "end_date": "2026-11-06"}
+    first, second = dispatch("daily_bars", bars), dispatch("daily_bars", bars)
+    assert first.is_error and first.stop_run is None
+    assert not second.is_error and second.stop_run is None
+    rejected = dispatch("daily_bars", {"symbol": "bad"})
+    assert rejected.is_error and rejected.stop_run is None

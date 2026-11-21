@@ -53,6 +53,9 @@ REFUSED = "REFUSED"
 LIMIT = "LIMIT"
 PROVIDER_ERROR = "PROVIDER_ERROR"
 INCOMPLETE = "INCOMPLETE"
+TOOLS_FAILED = "TOOLS_FAILED"  # the dispatcher asked to stop (e.g. the database is down)
+# Longest API error message carried into the explain output.
+MAX_PROVIDER_MESSAGE_CHARS = 500
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,6 +92,9 @@ class ToolOutcome:
     content: str  # JSON text
     is_error: bool
     record: Mapping[str, Any]
+    # Set by the dispatcher to end the run after this turn's tool results (for
+    # example repeated query failures); the text is the stop message.
+    stop_run: str | None = None
 
 
 Dispatch = Callable[[str, object], ToolOutcome]
@@ -96,7 +102,7 @@ Dispatch = Callable[[str, object], ToolOutcome]
 
 @dataclass(slots=True)
 class LoopResult:
-    status: str  # ANSWERED | REFUSED | LIMIT | PROVIDER_ERROR | INCOMPLETE
+    status: str  # ANSWERED | REFUSED | LIMIT | PROVIDER_ERROR | INCOMPLETE | TOOLS_FAILED
     answer: str | None
     message: str | None  # why the run stopped, when it did not answer
     partial_text: str  # model text gathered before a stop
@@ -109,6 +115,44 @@ class LoopResult:
     cost_usd: str | None = "0"
     cost_status: str = COST_KNOWN
     refusal_category: str | None = None
+    # PROVIDER_ERROR only: status, request id, error type and the API's own
+    # message (truncated). Never request parameters, headers or keys.
+    provider_error: Mapping[str, Any] | None = None
+
+
+def provider_error_detail(error: anthropic.APIError) -> dict[str, Any]:
+    """Diagnostic detail of a caught SDK error, for the explain output only.
+
+    Reads only the response status, the ``request-id`` header the SDK exposes and
+    the error object of the response body (or the SDK's own message when there is
+    no body, as for a connection error or a timeout).
+    """
+    status = getattr(error, "status_code", None)
+    request_id = getattr(error, "request_id", None)
+    body = getattr(error, "body", None)
+    error_type: object = getattr(error, "type", None)
+    api_message: object = None
+    if isinstance(body, Mapping):
+        inner = body.get("error")
+        if isinstance(inner, Mapping):
+            api_message = inner.get("message")
+            error_type = error_type or inner.get("type")
+        else:
+            api_message = body.get("message")
+    elif isinstance(body, str):
+        api_message = body
+    if not isinstance(api_message, str) or not api_message.strip():
+        api_message = getattr(error, "message", None) or type(error).__name__
+    text = " ".join(str(api_message).split())
+    if len(text) > MAX_PROVIDER_MESSAGE_CHARS:
+        text = text[:MAX_PROVIDER_MESSAGE_CHARS - 3] + "..."
+    return {
+        "http_status": status if isinstance(status, int) else None,
+        "request_id": request_id if isinstance(request_id, str) else None,
+        "error_type": error_type if isinstance(error_type, str) else None,
+        "api_message": text,
+        "error_class": type(error).__name__,
+    }
 
 
 def strict_tool(name: str, description: str, schema: Mapping[str, Any]) -> dict[str, Any]:
@@ -172,9 +216,41 @@ def _tool_input(raw: object) -> object:
     return raw
 
 
+_ATTEMPT_ITERATIONS = frozenset({"message", "fallback_message"})
+
+
+def _attempts(message: object, served: str, requested: str) -> list[tuple[str, object]]:
+    """(model, usage) per billed attempt of one response.
+
+    After a server-side refusal fallback, ``usage.iterations`` is the per-attempt
+    record and the top-level usage covers only the attempt that produced the
+    message, so a declined attempt would go uncounted. When the iterations carry
+    a ``fallback_message`` entry, every ``message`` / ``fallback_message`` entry is
+    counted at its own model (an entry without one ran on the requested model).
+    Otherwise the top-level usage is used, exactly as before.
+    """
+    usage = getattr(message, "usage", None)
+    iterations = getattr(usage, "iterations", None)
+    if isinstance(iterations, list) and any(
+            getattr(item, "type", None) == "fallback_message" for item in iterations):
+        attempts: list[tuple[str, object]] = []
+        for item in iterations:
+            kind = getattr(item, "type", None)
+            if kind not in _ATTEMPT_ITERATIONS:
+                continue
+            model = getattr(item, "model", None)
+            if not isinstance(model, str) or not model:
+                model = served if kind == "fallback_message" else requested
+            attempts.append((model, item))
+        return attempts
+    return [(served, usage)]
+
+
 class _Accounting:
-    def __init__(self, price_table: Mapping[str, ModelPrice] | None) -> None:
+    def __init__(self, price_table: Mapping[str, ModelPrice] | None,
+                 requested_model: str = "") -> None:
         self.price_table = price_table
+        self.requested_model = requested_model
         self.input: int | None = 0
         self.output: int | None = 0
         self.cache_read = 0
@@ -182,19 +258,21 @@ class _Accounting:
         self.models: list[str] = []
 
     def add(self, message: object) -> None:
-        usage = _usage(getattr(message, "usage", None))
         served = getattr(message, "model", None)
-        model = served if isinstance(served, str) else ""
-        if model and model not in self.models:
-            self.models.append(model)
-        for name in ("input", "output"):
-            value = usage.get(f"{name}_tokens")
-            current = getattr(self, name)
-            setattr(self, name, None if current is None or value is None else current + value)
-        self.cache_read += usage.get("cache_read_input_tokens") or 0
-        cost, status = priced_usage(model, usage, self.price_table)
-        self.cost = None if self.cost is None or status != COST_KNOWN or cost is None \
-            else self.cost + Decimal(cost)
+        served_model = served if isinstance(served, str) else ""
+        if served_model and served_model not in self.models:
+            self.models.append(served_model)
+        for model, raw in _attempts(message, served_model, self.requested_model):
+            usage = _usage(raw)
+            for name in ("input", "output"):
+                value = usage.get(f"{name}_tokens")
+                current = getattr(self, name)
+                setattr(self, name,
+                        None if current is None or value is None else current + value)
+            self.cache_read += usage.get("cache_read_input_tokens") or 0
+            cost, status = priced_usage(model, usage, self.price_table)
+            self.cost = None if self.cost is None or status != COST_KNOWN or cost is None \
+                else self.cost + Decimal(cost)
 
     def fill(self, result: LoopResult) -> LoopResult:
         result.input_tokens = self.input
@@ -214,17 +292,19 @@ def run_tool_loop(
     limits = limits or LoopLimits()
     timeout = request_timeout_seconds(limits.max_tokens_per_turn, timeout_seconds)
     messages: list[Any] = [{"role": "user", "content": user_message}]
-    accounting = _Accounting(price_table)
+    accounting = _Accounting(price_table, model)
     calls: list[Mapping[str, Any]] = []
     gathered: list[str] = []
     result_chars = 0
     turns = 0
 
     def finish(status: str, *, answer: str | None = None, message: str | None = None,
-               category: str | None = None) -> LoopResult:
+               category: str | None = None,
+               provider_error: Mapping[str, Any] | None = None) -> LoopResult:
         return accounting.fill(LoopResult(
             status=status, answer=answer, message=message, partial_text="\n\n".join(gathered),
             calls=calls, turns=turns, refusal_category=category,
+            provider_error=provider_error,
         ))
 
     while True:
@@ -242,7 +322,11 @@ def run_tool_loop(
             response = sdk.beta.messages.create(**params, timeout=timeout)
         except anthropic.APIError as error:
             mapped: LLMError = _sdk_error(error)
-            return finish(PROVIDER_ERROR, message=f"Provider error: {mapped.message}")
+            detail = provider_error_detail(error)
+            line = f"Provider error: {mapped.message} API message: {detail['api_message']}"
+            if detail["request_id"]:
+                line += f" (request id {detail['request_id']})"
+            return finish(PROVIDER_ERROR, message=line, provider_error=detail)
         turns += 1
         accounting.add(response)
         stop_reason = str(getattr(response, "stop_reason", None))
@@ -273,12 +357,14 @@ def run_tool_loop(
         if not uses:
             return finish(INCOMPLETE, message="Stopped: tool_use stop without a tool call.")
         results: list[dict[str, Any]] = []
+        stop_message: str | None = None
         for block in uses:
             outcome = dispatch(str(getattr(block, "name", "")),
                                _tool_input(getattr(block, "input", None)))
             text = outcome.content
             is_error = outcome.is_error
             record = dict(outcome.record)
+            stop_message = stop_message or outcome.stop_run
             if len(text) > limits.max_result_chars:
                 text = json.dumps({"error": "RESULT_TOO_LARGE",
                                    "detail": "Narrow the date range and ask again."})
@@ -291,6 +377,8 @@ def run_tool_loop(
             if is_error:
                 item["is_error"] = True
             results.append(item)
+        if stop_message is not None:
+            return finish(TOOLS_FAILED, message=stop_message)
         if result_chars > limits.max_result_chars_total:
             return finish(LIMIT, message="Stopped: the tool results of this run exceeded the "
                                          "per-run size limit.")
