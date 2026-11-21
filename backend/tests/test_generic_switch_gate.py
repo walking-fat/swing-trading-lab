@@ -56,6 +56,7 @@ def proof(monkeypatch):
         discrepancy_codes=(),
         last_observed_at=NOW - timedelta(days=2),
         previous_confirmed_stop=Decimal(90),
+        entry_client_order_id="entry",
     )
     commitment = NS(
         complete=True,
@@ -68,8 +69,14 @@ def proof(monkeypatch):
     cp_result.mappings.return_value.one.return_value = cp
     row_result = MagicMock()
     row_result.mappings.return_value.one.return_value = {"id": "p", "state": "ACTIVE"}
+    entry_rows = []
+    entry_result = MagicMock()
+    entry_result.mappings.return_value.all.return_value = entry_rows
+    session.entry_rows = entry_rows
     session.execute.side_effect = lambda q, *args: (
-        cp_result if "SELECT c.*" in str(q) else row_result
+        cp_result if "SELECT c.*" in str(q)
+        else entry_result if "paper_order_observations" in str(q)
+        else row_result
     )
     monkeypatch.setattr(mixed, "_portfolio_commitment_from_session", lambda *a, **k: commitment)
     monkeypatch.setattr(mixed, "_known_open_orders_from_session", lambda *a, **k: known)
@@ -107,7 +114,6 @@ def test_old_journal_anchor_with_fresh_protection_is_valid(proof):
         "missing_stop",
         "incomplete",
         "commitment",
-        "partial_entry",
         "exit_pending",
         "command",
         "unknown_policy",
@@ -138,8 +144,6 @@ def test_fail_closed_protection(proof, case):
         known.complete = False
     if case == "commitment":
         commitment.snapshot_hash = "changed"
-    if case == "partial_entry":
-        exit.frozen_entry_quantity = 9
     if case == "exit_pending":
         exit.phase.value = "FIRST_REDUCTION_PENDING"
     if case == "command":
@@ -155,6 +159,116 @@ def test_fail_closed_protection(proof, case):
         )
     if case == "discrepancy":
         exit.discrepancy_codes = ("EXIT_MISMATCH",)
+    assert mixed.protected_open_contracts(session, now=NOW) is None
+
+
+def _partial(proof, filled=5, planned=11, **row):
+    """Shape the proof as a 5-of-11 partial entry protected by one GTC stop for 5."""
+    session, cp, order, known, plan, exit, commitment = proof
+    plan.quantity = planned
+    exit.frozen_entry_quantity = filled
+    exit.last_broker_position_quantity = filled
+    order.quantity = Decimal(filled)
+    cp["actual_positions"] = cp["expected_positions"] = {"i": str(filled)}
+    commitment.positions = {"i": Decimal(filled)}
+    value = dict(
+        intent_state="CANCELED", status="CANCELED", side="BUY",
+        observation_quality="CURRENT", requested_quantity=planned,
+        cumulative_filled_quantity=filled,
+    )
+    value.update(row)
+    session.entry_rows[:] = [value]
+    return session
+
+
+@pytest.mark.parametrize("state", ["CANCELED", "EXPIRED"])
+def test_terminal_partial_entry_is_protected(proof, state):
+    session = _partial(proof, intent_state=state, status=state)
+    assert mixed.protected_open_contracts(session, now=NOW)[1] == frozenset({"plan"})
+
+
+def test_full_fill_needs_no_entry_evidence(proof):
+    # The full-fill path is unchanged: no entry intent query, no observation needed.
+    session = proof[0]
+    assert mixed.protected_open_contracts(session, now=NOW)[1] == frozenset({"plan"})
+    assert not any(
+        "paper_order_observations" in str(c.args[0]) for c in session.execute.call_args_list
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "working_partially_filled",
+        "working_cancel_pending",
+        "acknowledged",
+        "submitting",
+        "unknown",
+        "outboxed",
+        "quarantined",
+        "filled_intent",
+        "protected_intent",
+        "missing_intent_row",
+        "missing_intent_event",
+        "missing_observation",
+        "observation_still_working",
+        "observation_status_mismatch",
+        "observation_fill_mismatch",
+        "observation_requested_mismatch",
+        "observation_stale_quality",
+        "observation_sell_side",
+        "observation_tie_disagrees",
+        "frozen_above_plan",
+        "frozen_zero",
+        "stops_cover_plan_quantity",
+        "evidence_query_error",
+    ],
+)
+def test_partial_entry_fails_closed(proof, case):
+    intent_states = {
+        "working_partially_filled": "PARTIALLY_FILLED",
+        "working_cancel_pending": "CANCEL_PENDING",
+        "acknowledged": "ACKNOWLEDGED",
+        "submitting": "SUBMITTING",
+        "unknown": "UNKNOWN",
+        "outboxed": "OUTBOXED",
+        "quarantined": "QUARANTINED",
+        "filled_intent": "FILLED",
+        "protected_intent": "PROTECTED",
+        "missing_intent_event": None,
+    }
+    session = _partial(proof)
+    _, cp, order, known, plan, exit, commitment = proof
+    row = session.entry_rows[0]
+    if case in intent_states:
+        row["intent_state"] = intent_states[case]
+    if case == "missing_intent_row":
+        session.entry_rows.clear()
+    if case == "missing_observation":
+        row.update(status=None, side=None, observation_quality=None,
+                   requested_quantity=None, cumulative_filled_quantity=None)
+    if case == "observation_still_working":
+        row["status"] = "PARTIALLY_FILLED"
+    if case == "observation_status_mismatch":
+        row["status"] = "EXPIRED"
+    if case == "observation_fill_mismatch":
+        row["cumulative_filled_quantity"] = 6
+    if case == "observation_requested_mismatch":
+        row["requested_quantity"] = 12
+    if case == "observation_stale_quality":
+        row["observation_quality"] = "STALE"
+    if case == "observation_sell_side":
+        row["side"] = "SELL"
+    if case == "observation_tie_disagrees":
+        session.entry_rows.append({**row, "status": "PARTIALLY_FILLED"})
+    if case == "frozen_above_plan":
+        _partial(proof, filled=12, planned=11)
+    if case == "frozen_zero":
+        exit.frozen_entry_quantity = 0
+    if case == "stops_cover_plan_quantity":
+        order.quantity = Decimal(plan.quantity)
+    if case == "evidence_query_error":
+        row["requested_quantity"] = "not-a-number"
     assert mixed.protected_open_contracts(session, now=NOW) is None
 
 
@@ -284,7 +398,10 @@ def test_flat_book_still_switches_without_protection_proof(gate):
     assert gate["protected"] == frozenset()
 
 
-@pytest.mark.parametrize("state", ["PARTIALLY_FILLED", "UNKNOWN", "SUBMITTING", "FILLED"])
+@pytest.mark.parametrize(
+    "state",
+    ["PARTIALLY_FILLED", "CANCEL_PENDING", "ACKNOWLEDGED", "UNKNOWN", "SUBMITTING", "FILLED"],
+)
 def test_real_unresolved_query_logic_never_exempts_unsafe_entry(state):
     from swing_trading_assistant.strategy.switch_safety import unresolved_entries
 

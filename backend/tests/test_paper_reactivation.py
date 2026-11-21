@@ -749,3 +749,68 @@ def test_reactivation_pg_refuses_frozen_promotion_without_source_trial() -> None
             outer.rollback()
     finally:
         engine.dispose()
+
+
+@pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
+@pytest.mark.parametrize("first_entry", ["CANCELED", "PARTIALLY_FILLED"])
+def test_reactivation_pg_preflight_with_terminally_partial_filled_book(
+    monkeypatch: pytest.MonkeyPatch, first_entry: str,
+) -> None:
+    """W-29: a protected book of terminal partial fills no longer defers re-activation."""
+    from test_switch_partial_fill_postgres import PRODUCTION_SHAPE, seed_book
+
+    real_gate = promotion._switch_safety_reasons
+    engine = create_engine(os.environ["DATABASE_URL"])
+    t0 = datetime(2055, 2, 1, 16, tzinfo=UTC)
+    try:
+        with engine.connect() as connection, connection.begin() as outer:
+            for table in _TRADE_TABLES:
+                connection.execute(text(f"CREATE TEMP TABLE {table} ON COMMIT DROP AS "
+                                        f"SELECT * FROM public.{table} WITH NO DATA"))
+            # The book's journals reference the temp trade tables: same columns and
+            # unique keys (the writers rely on ON CONFLICT), no foreign keys.
+            for table in ("order_intent_events", "paper_order_observations"):
+                connection.execute(text(f"CREATE TEMP TABLE {table} "
+                                        f"(LIKE public.{table} INCLUDING ALL) ON COMMIT DROP"))
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            with factory.begin() as session:
+                base_id = _seed_baseline(session)
+            monkeypatch.setattr(promotion, "_switch_safety_reasons", lambda session, now: ())
+            governor = PostgresPaperStrategyGovernor(factory)
+            started = governor.activate_owner_research(now=t0, execute=True, **REQUEST)
+            assert started.status == "COMPLETE"
+            with factory() as session:
+                experiment = promotion._latest_activation(session)
+            assert experiment is not None
+            _seed_losses(connection, experiment["strategy_version_id"],
+                         [t0 + timedelta(hours=h) for h in range(1, 6)])
+            assert governor.reconcile(now=t0 + timedelta(hours=6)).action == "FROZEN"
+            at = t0 + timedelta(hours=8)
+            _observe_equity(connection, t0 + timedelta(hours=7, minutes=30))
+            request = {
+                "approval_reference": "owner-w29-integration",
+                "expected_version": RESEARCH_VERSION,
+                "expected_parameter_hash": RESEARCH_PARAMETERS.parameter_hash,
+            }
+            # The real gate, over a real journal of the production-shaped book.
+            monkeypatch.setattr(promotion, "_switch_safety_reasons", real_gate)
+            shapes = ((*PRODUCTION_SHAPE[0][:3], first_entry), *PRODUCTION_SHAPE[1:])
+            with factory.begin() as session:
+                seed_book(session, monkeypatch, at - timedelta(seconds=1), shapes=shapes,
+                          closed_quarantined=False, base_id=base_id)
+            events = "SELECT count(*) FROM paper_strategy_activation_events"
+            count = _count(connection, events)
+            dry_run = governor.reactivate_frozen_release(now=at, **request)
+            if first_entry == "CANCELED":
+                assert (dry_run.status, dry_run.reason_codes) == (
+                    "READY", ("OWNER_PAPER_REACTIVATION_PREFLIGHT_ONLY",))
+            else:
+                assert dry_run.status == "DEFERRED"
+                assert set(dry_run.reason_codes) == {
+                    "PAPER_STRATEGY_SWITCH_DEFERRED_UNPROTECTED_POSITIONS",
+                    "PAPER_STRATEGY_SWITCH_DEFERRED_NONTERMINAL_ENTRY",
+                }
+            assert _count(connection, events) == count
+            outer.rollback()
+    finally:
+        engine.dispose()

@@ -3,6 +3,14 @@
 Switches no longer require a flat book: open positions are allowed when each is
 a verified, protected immutable plan contract (see `protected_open_contracts`).
 
+A position may come from a partial entry fill: the exit journal froze
+``0 < frozen_entry_quantity <= plan.quantity``. A full fill needs nothing more.
+A partial fill is accepted only with positive evidence that the entry order is
+finished at the broker (latest intent event CANCELED/EXPIRED and matching
+terminal CURRENT broker observations, see `_entry_terminally_partial`); an
+entry that may still fill (PARTIALLY_FILLED, CANCEL_PENDING, ...) is never
+protected, and its stops must cover the filled, not the planned, quantity.
+
 An ENTRY fill remains an immutable order fact after its trade closes. Completion
 is derived from the exit journal, never written back over order/audit history.
 """
@@ -137,6 +145,76 @@ def unresolved_entries(
     """), {"protected": sorted(protected_plan_hashes)}).scalar_one())
 
 
+# Latest order_intent_events states proving a partially filled ENTRY order is
+# finished at the broker with no cancel pending. Reachable partial-fill endings:
+# PARTIALLY_FILLED/CANCEL_PENDING -> CANCELED (remainder canceled), and
+# ACKNOWLEDGED -> CANCELED/EXPIRED when the first observation of the DAY order is
+# already terminal with 0 < filled < requested. PARTIALLY_FILLED/CANCEL_PENDING
+# -> EXPIRED is not a permitted intent transition. FILLED means a full fill and
+# PROTECTED/CLOSED are never written for a partial entry, so neither is accepted.
+TERMINAL_PARTIAL_ENTRY_STATES = frozenset({"CANCELED", "EXPIRED"})
+
+_TERMINAL_PARTIAL_ENTRY_SQL = """
+SELECT latest.state AS intent_state, observation.status, observation.side,
+       observation.observation_quality, observation.requested_quantity,
+       observation.cumulative_filled_quantity
+FROM order_intents intent
+LEFT JOIN LATERAL (
+  SELECT event.state FROM order_intent_events event
+  WHERE event.order_intent_id = intent.id
+  ORDER BY event.event_version DESC LIMIT 1
+) latest ON true
+LEFT JOIN paper_order_observations observation
+  ON observation.order_intent_id = intent.id
+ AND observation.broker = 'ALPACA_PAPER'
+ AND observation.observed_at = (
+   SELECT max(candidate.observed_at) FROM paper_order_observations candidate
+   WHERE candidate.order_intent_id = intent.id AND candidate.broker = 'ALPACA_PAPER'
+ )
+WHERE intent.trade_plan_id = :plan_id AND intent.purpose = 'ENTRY'
+  AND intent.client_order_id = :client_order_id
+"""
+
+
+def _entry_terminally_partial(
+    session: Session,
+    *,
+    plan_id: Any,
+    client_order_id: str,
+    frozen_quantity: int,
+    plan_quantity: int,
+) -> bool:
+    """Positive journal evidence that a partially filled entry can fill no more.
+
+    Requires exactly one ENTRY intent of the plan with the exit journal's entry
+    client order id, whose latest intent event (never ``order_intents.state``)
+    is CANCELED or EXPIRED, and whose latest broker observations (every row at
+    the newest ``observed_at``) are CURRENT BUY rows with the same terminal
+    status, ``requested_quantity == plan.quantity`` and
+    ``cumulative_filled_quantity == frozen_entry_quantity``. Anything missing
+    or different fails closed.
+    """
+    try:
+        rows = session.execute(text(_TERMINAL_PARTIAL_ENTRY_SQL), {
+            "plan_id": plan_id, "client_order_id": client_order_id,
+        }).mappings().all()
+        if not rows:
+            return False
+        state = rows[0]["intent_state"]
+        return state in TERMINAL_PARTIAL_ENTRY_STATES and all(
+            row["intent_state"] == state
+            and row["status"] is not None
+            and str(row["status"]).upper() == state
+            and str(row["side"]).upper() == "BUY"
+            and row["observation_quality"] == "CURRENT"
+            and Decimal(str(row["requested_quantity"])) == Decimal(plan_quantity)
+            and Decimal(str(row["cumulative_filled_quantity"])) == Decimal(frozen_quantity)
+            for row in rows
+        )
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return False
+
+
 def protected_open_contracts(
     session: Session,
     *,
@@ -147,6 +225,10 @@ def protected_open_contracts(
     Generic over strategy version and exit policy: each open plan keeps the
     contract it was published under. Returns the (fresh) checkpoint and the
     protected plan hashes, or None when any position is not verifiably safe.
+
+    Frozen entry quantity must satisfy ``0 < frozen <= plan.quantity``; when it
+    is below the plan quantity the entry must be proven terminal by
+    `_entry_terminally_partial` (fails closed on missing or mismatched rows).
     """
     checkpoint = (
         session.execute(
@@ -224,7 +306,17 @@ def protected_open_contracts(
             plan.exit_lifecycle.exit_policy not in CHAMPION_ACTIVATABLE_EXIT_POLICIES
             or row["state"] != "ACTIVE"
             or exit.phase.value not in {"INITIAL_PROTECTION", "RUNNER"}
-            or exit.frozen_entry_quantity != plan.quantity
+            or not 0 < exit.frozen_entry_quantity <= plan.quantity
+            or (
+                exit.frozen_entry_quantity < plan.quantity
+                and not _entry_terminally_partial(
+                    session,
+                    plan_id=row["id"],
+                    client_order_id=exit.entry_client_order_id,
+                    frozen_quantity=exit.frozen_entry_quantity,
+                    plan_quantity=plan.quantity,
+                )
+            )
             or quantity <= 0
             or exit.last_broker_position_quantity != quantity
             or exit.pending_command_id is not None
