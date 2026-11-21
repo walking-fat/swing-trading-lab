@@ -63,6 +63,8 @@ FROZEN_AWAITING_OWNER_REACTIVATION = "FROZEN_AWAITING_OWNER_REACTIVATION"
 OWNER_REACTIVATION_REASON = "OWNER_REACTIVATED_FROZEN_PAPER_RELEASE"
 OWNER_RESEARCH_REASON = "OWNER_AUTHORIZED_UNPROVEN_PAPER_RESEARCH"
 REACTIVATION_NOT_OWNER_RESEARCH = "REACTIVATION_REQUIRES_OWNER_RESEARCH_RELEASE"
+REACTIVATION_NOT_EXPERIMENTAL = "REACTIVATION_REQUIRES_EXPERIMENTAL_RELEASE"
+REACTIVATION_REFERENCE_ALREADY_USED = "REACTIVATION_APPROVAL_REFERENCE_ALREADY_USED"
 REACTIVATION_NO_AUTHORITY = "REACTIVATION_REQUIRES_EXISTING_PAPER_AUTHORITY"
 REACTIVATION_NOT_FROZEN = "REACTIVATION_REQUIRES_FROZEN_RELEASE"
 REACTIVATION_HARD_FREEZE = "REACTIVATION_REFUSED_ACCOUNT_HARD_FREEZE"
@@ -264,6 +266,16 @@ class PostgresPaperStrategyGovernor:
                 # research release (no trial, a prior version). A frozen
                 # PROMOTED release cannot be re-activated by this tool.
                 return outcome("REFUSED", (REACTIVATION_NOT_OWNER_RESEARCH,))
+            if _last_authorizing_action(
+                session, strategy_version_id=active["strategy_version_id"]
+            ) != "EXPERIMENTAL":
+                # A Shadow generation promotion can have no source trial; the
+                # trial/prior check alone would relabel it as research.
+                return outcome("REFUSED", (REACTIVATION_NOT_EXPERIMENTAL,))
+            if _reactivation_reference_used(session, approval_reference=approval_reference):
+                # One owner decision re-activates one freeze: a re-run from
+                # shell history after a later freeze needs a new reference.
+                return outcome("REFUSED", (REACTIVATION_REFERENCE_ALREADY_USED,))
             frozen_at = active["occurred_at"].astimezone(UTC)
             if occurred_at <= frozen_at:
                 # The new row must become the latest journal entry.
@@ -1026,6 +1038,42 @@ def _validate_target_identity(target: Mapping[str, Any]) -> None:
         or target["parameter_hash"] != parameters.parameter_hash
     ):
         raise RuntimeError("Rollback target identity is inconsistent.")
+
+
+def _last_authorizing_action(session: Session, *, strategy_version_id: object) -> str | None:
+    """The version's latest non-FROZEN activation action (W-28 research check)."""
+    value = session.execute(
+        text(
+            """
+            SELECT action
+            FROM paper_strategy_activation_events
+            WHERE strategy_version_id = :strategy_version_id
+              AND action <> 'FROZEN'
+            ORDER BY occurred_at DESC, id DESC
+            LIMIT 1
+            """
+        ),
+        {"strategy_version_id": strategy_version_id},
+    ).scalar_one_or_none()
+    return None if value is None else str(value)
+
+
+def _reactivation_reference_used(session: Session, *, approval_reference: str) -> bool:
+    """True when an earlier re-activation already consumed this owner reference."""
+    return bool(
+        session.execute(
+            text(
+                """
+                SELECT EXISTS (
+                  SELECT 1 FROM audit_events
+                  WHERE action = 'OWNER_PAPER_REACTIVATION_AUTHORIZED'
+                    AND event_data->>'approval_reference' = :approval_reference
+                )
+                """
+            ),
+            {"approval_reference": approval_reference},
+        ).scalar_one()
+    )
 
 
 def _guard_window_start(session: Session, *, strategy_version_id: object) -> datetime | None:

@@ -70,6 +70,7 @@ class _Governor:
     def __init__(
         self, monkeypatch: pytest.MonkeyPatch, active: dict[str, Any] | None, *,
         drawdown: Decimal | None = Decimal("0.01"), safety: tuple[str, ...] = (),
+        last_action: str | None = "EXPERIMENTAL", reference_used: bool = False,
     ) -> None:
         self.factory = MagicMock()
         self.session = self.factory.begin.return_value.__enter__.return_value
@@ -83,6 +84,10 @@ class _Governor:
         monkeypatch.setattr(promotion, "_switch_safety_reasons", self.safety)
         monkeypatch.setattr(promotion, "_append_activation", self.append)
         monkeypatch.setattr(promotion, "_append_audit", self.audit)
+        self.last_action = MagicMock(return_value=last_action)
+        self.reference_used = MagicMock(return_value=reference_used)
+        monkeypatch.setattr(promotion, "_last_authorizing_action", self.last_action)
+        monkeypatch.setattr(promotion, "_reactivation_reference_used", self.reference_used)
         self.governor = PostgresPaperStrategyGovernor(self.factory)
 
     def run(self, **changes: object) -> StrategyActivationCycleResult:
@@ -169,6 +174,34 @@ def test_each_reactivation_precondition_refuses_without_writes(
     for execute in (False, True):
         result = harness.run(execute=execute, **changes)
         assert (result.status, result.reason_codes) == (status, (reason,))
+    harness.assert_no_writes()
+
+
+@pytest.mark.parametrize("last_action", ["PROMOTED", "ROLLED_BACK", "BASELINE", None])
+def test_frozen_release_last_authorized_other_than_experimental_is_refused(
+    monkeypatch: pytest.MonkeyPatch, last_action: str | None,
+) -> None:
+    """Trial NULL and a prior version (a Shadow generation promotion) is not enough."""
+    harness = _Governor(monkeypatch, _frozen(), last_action=last_action)
+    for execute in (False, True):
+        result = harness.run(execute=execute)
+        assert (result.status, result.reason_codes) == (
+            "REFUSED", (promotion.REACTIVATION_NOT_EXPERIMENTAL,))
+    harness.last_action.assert_called_with(
+        harness.session, strategy_version_id=uuid.UUID(int=7))
+    harness.assert_no_writes()
+
+
+def test_reused_approval_reference_is_refused_without_writes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    harness = _Governor(monkeypatch, _frozen(), reference_used=True)
+    for execute in (False, True):
+        result = harness.run(execute=execute)
+        assert (result.status, result.reason_codes) == (
+            "REFUSED", (promotion.REACTIVATION_REFERENCE_ALREADY_USED,))
+    harness.reference_used.assert_called_with(
+        harness.session, approval_reference=REACTIVATE["approval_reference"])
     harness.assert_no_writes()
 
 
@@ -378,7 +411,7 @@ def test_reactivation_mail_is_plain_and_not_a_research_start() -> None:
     lines = body.splitlines()
     assert lines[0] == (
         f"Paper strategy {VERSION} was switched back on by the owner after the freeze "
-        "of 2026-11-20."
+        "of 2026-11-20 (UTC)."
     )
     assert "Owner-approved Paper research" not in body
     assert "Bar:" not in body
@@ -647,8 +680,72 @@ def test_reactivation_pg_window_clears_old_streak_and_new_streak_refreezes(
             freeze_day = (t0 + timedelta(hours=6)).date().isoformat()
             assert any(
                 f"{RESEARCH_VERSION} was switched back on by the owner after the freeze "
-                f"of {freeze_day}." in body for body in bodies
+                f"of {freeze_day} (UTC)." in body for body in bodies
             )
+
+            # The same reference cannot re-activate the later freeze; a new one can.
+            again = at + timedelta(days=2, minutes=5)
+            reused = governor.reactivate_frozen_release(now=again, execute=True, **request)
+            assert reused.reason_codes == (promotion.REACTIVATION_REFERENCE_ALREADY_USED,)
+            assert _count(connection, events) == counts[0] + 2  # re-activation + re-freeze
+            fresh = governor.reactivate_frozen_release(
+                now=again, execute=True,
+                **{**request, "approval_reference": "owner-w28-integration-b"})
+            assert (fresh.status, fresh.action) == ("COMPLETE", "EXPERIMENTAL")
+            assert _count(connection, events) == counts[0] + 3
+            assert _count(connection, "SELECT count(*) FROM audit_events WHERE "
+                          "action='OWNER_PAPER_REACTIVATION_AUTHORIZED'") == 2
+            outer.rollback()
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.skipif(os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL")
+def test_reactivation_pg_refuses_frozen_promotion_without_source_trial() -> None:
+    """A frozen PROMOTED release with trial NULL and a prior version is not research."""
+    engine = create_engine(os.environ["DATABASE_URL"])
+    t0 = datetime(2055, 3, 1, 16, tzinfo=UTC)
+    try:
+        with engine.connect() as connection, connection.begin() as outer:
+            factory = sessionmaker(bind=connection, join_transaction_mode="create_savepoint")
+            with factory.begin() as session:
+                _seed_baseline(session)
+                baseline = promotion._latest_activation(session)
+                assert baseline is not None
+                _, promoted_id = promotion._activate_parameters(
+                    session, active=baseline, parameters=RESEARCH_PARAMETERS,
+                    hypothesis_id=None, source_trial_id=None, evidence_hash="e" * 64,
+                    reason_code="DETERMINISTIC_SHADOW_GENERATION_ELIGIBLE", now=t0,
+                    assessment=None, version="paper-w28-generation",
+                    activation_action="PROMOTED",
+                )
+                promoted = promotion._latest_activation(session)
+                assert promoted is not None and promoted["action"] == "PROMOTED"
+                assert promoted["trial_id"] is None
+                assert promoted["prior_strategy_version_id"] is not None
+                promotion._append_activation(
+                    session, strategy_version_id=promoted["strategy_version_id"],
+                    prior_strategy_version_id=promoted["prior_strategy_version_id"],
+                    trial_id=None, action="FROZEN",
+                    reason_codes=("PROMOTED_CONSECUTIVE_LOSS_LIMIT_BREACHED",),
+                    paper_authority=False, now=t0 + timedelta(hours=1),
+                    identity_suffix="w28-generation-freeze",
+                )
+            _observe_equity(connection, t0 + timedelta(hours=1, minutes=30))
+            events = "SELECT count(*) FROM paper_strategy_activation_events"
+            audits = "SELECT count(*) FROM audit_events"
+            counts = (_count(connection, events), _count(connection, audits))
+            governor = PostgresPaperStrategyGovernor(factory)
+            for execute in (False, True):
+                refused = governor.reactivate_frozen_release(
+                    now=t0 + timedelta(hours=2), execute=execute,
+                    approval_reference="owner-w28-generation",
+                    expected_version="paper-w28-generation",
+                    expected_parameter_hash=RESEARCH_PARAMETERS.parameter_hash,
+                )
+                assert (refused.status, refused.reason_codes) == (
+                    "REFUSED", (promotion.REACTIVATION_NOT_EXPERIMENTAL,))
+            assert (_count(connection, events), _count(connection, audits)) == counts
             outer.rollback()
     finally:
         engine.dispose()

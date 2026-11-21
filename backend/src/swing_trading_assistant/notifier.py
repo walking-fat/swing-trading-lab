@@ -1471,7 +1471,11 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes))
         else ""
     )
-    if action == "EXPERIMENTAL" and OWNER_REACTIVATION_REASON in reason_text.split(", "):
+    if (
+        action == "EXPERIMENTAL"
+        and isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes))
+        and OWNER_REACTIVATION_REASON in reasons
+    ):
         return _render_owner_reactivation_email(row, version=version)
     thesis = row.get("hypothesis_thesis")
     why = (
@@ -1507,7 +1511,7 @@ def _render_owner_reactivation_email(
     """W-28: the owner switched a frozen release back on; not new research."""
     frozen_at = row.get("last_frozen_at")
     freeze_day = (
-        frozen_at.astimezone(UTC).date().isoformat()
+        frozen_at.astimezone(UTC).date().isoformat() + " (UTC)"
         if isinstance(frozen_at, datetime) else "an earlier date"
     )
     lines = [
