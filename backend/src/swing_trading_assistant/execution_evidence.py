@@ -142,16 +142,23 @@ SELECT CAST(p.id AS text) AS plan_id, i.symbol, v.strategy_id,
        (SELECT min(e.occurred_at) FROM paper_exit_events e
         WHERE e.trade_plan_id = p.id AND e.phase = 'CLOSED'
           AND e.occurred_at <= CAST(:as_of AS timestamptz)) AS closed_at,
-       (SELECT min(a.occurred_at) FROM audit_events a
-        WHERE a.action = 'PAPER_ENTRY_PLAN_CLAIMED'
-          AND a.event_data->>'trade_plan_id' = CAST(p.id AS text)
-          AND a.occurred_at <= CAST(:as_of AS timestamptz)) AS claimed_at,
+       claim.claimed_at,
        term.action AS terminal_action, term.reason_codes AS terminal_reason_codes,
        term.occurred_at AS terminal_at
 FROM trade_plans p
 JOIN signals s ON s.id = p.signal_id
 JOIN instruments i ON i.id = s.instrument_id
 JOIN strategy_versions v ON v.id = s.strategy_version_id
+-- One pass over the claim events (W-30). The claim audit row is keyed by the order
+-- intent, so no index finds it by plan; a per-plan subquery scanned audit_events once
+-- per plan and hit the explain statement timeout on a cold cache.
+LEFT JOIN (
+  SELECT a.event_data->>'trade_plan_id' AS plan_id, min(a.occurred_at) AS claimed_at
+  FROM audit_events a
+  WHERE a.action = 'PAPER_ENTRY_PLAN_CLAIMED'
+    AND a.occurred_at <= CAST(:as_of AS timestamptz)
+  GROUP BY 1
+) claim ON claim.plan_id = CAST(p.id AS text)
 LEFT JOIN LATERAL (
   SELECT a.action, a.event_data->'reason_codes' AS reason_codes, a.occurred_at
   FROM audit_events a

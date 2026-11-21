@@ -14,8 +14,8 @@ model-call gate) and DATABASE_URL; model and effort are the advisor's
 costs API credit. This explains the lab; it is not advice.
 
 Exit codes: 0 answered; 2 configuration error; 3 the model declined; 4 a limit
-stopped the run; 5 provider error; 6 the run ended without an answer; 7 repeated
-database query failures stopped the run.
+stopped the run; 5 provider error; 6 the run ended without an answer; 7 two database
+queries in a row failed or timed out, which stopped the run.
 """
 
 from __future__ import annotations

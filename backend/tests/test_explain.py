@@ -770,3 +770,138 @@ def test_a_successful_query_resets_the_failure_count():
     assert not second.is_error and second.stop_run is None
     rejected = dispatch("daily_bars", {"symbol": "bad"})
     assert rejected.is_error and rejected.stop_run is None
+
+
+# --- W-30: statement timeouts are not an outage; how a freeze is lifted ---
+
+
+def _statement_timeout() -> Exception:
+    """What SQLAlchemy raises when PostgreSQL cancels on ``statement_timeout``."""
+    from psycopg import errors as pg_errors
+    from sqlalchemy.exc import OperationalError
+
+    cause = pg_errors.QueryCanceled("canceling statement due to statement timeout")
+    return OperationalError("SELECT secret_column FROM audit_events", {"x": DB_SECRET}, cause)
+
+
+def test_statement_timeout_is_detected_through_the_sqlalchemy_wrapper():
+    from psycopg import errors as pg_errors
+    from sqlalchemy.exc import OperationalError
+
+    error = _statement_timeout()
+    assert ex.is_statement_timeout(error)
+    chained = RuntimeError("outer")
+    chained.__cause__ = error
+    assert ex.is_statement_timeout(chained)
+    assert not ex.is_statement_timeout(RuntimeError("down"))
+    other = OperationalError("SELECT 1", {}, pg_errors.AdminShutdown("terminating"))
+    assert not ex.is_statement_timeout(other)
+
+
+def test_two_statement_timeouts_stop_with_took_too_long_not_unavailable():
+    def slow(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        raise _statement_timeout()
+
+    responses = [_message("tool_use", [_tool_use("trade_detail",
+                                                 {"symbol": "TMO", "lookback_days": 30}, "t1")]),
+                 _message("tool_use", [_tool_use("closed_trades",
+                                                 {"start_date": "2026-11-01",
+                                                  "end_date": "2026-11-20"}, "t2"),
+                                       _tool_use("open_positions", {}, "t3")]),
+                 _answer()]
+    executor = FakeExecutor(slow)
+    code, output, sdk, _ = _run(responses, executor=executor)
+    assert code == 7
+    assert output.startswith(ex.QUERY_TIMEOUT_STOP)
+    assert "took too long" in output and "asking again usually works" in output
+    assert "unavailable" not in output
+    first = sdk.messages.calls[1]["messages"][-1]["content"][0]
+    body = json.loads(first["content"])
+    assert first["is_error"] is True and body["error"] == "QUERY_TIMED_OUT"
+    assert "15-second" in body["detail"]
+    assert "trade_detail: QUERY_TIMED_OUT" in output
+    assert "open_positions: QUERY_SKIPPED" in output
+    assert executor.runs == 2
+    transcript = output + json.dumps(sdk.messages.calls[-1]["messages"], default=str)
+    for leaked in ("secret_column", "SELECT", "db-PASSWORD", "statement timeout"):
+        assert leaked not in transcript
+
+
+def test_a_non_timeout_failure_in_the_streak_keeps_the_unavailable_stop():
+    calls = {"n": 0}
+
+    def mixed(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise _statement_timeout()
+        raise RuntimeError("connection refused")
+
+    dispatch = ex.make_dispatcher(FakeExecutor(mixed), CTX)
+    first, second = dispatch("system_status", {}), dispatch("strategy_status", {})
+    assert json.loads(first.content)["error"] == "QUERY_TIMED_OUT" and first.stop_run is None
+    assert json.loads(second.content)["error"] == "QUERY_FAILED"
+    assert second.stop_run == ex.QUERY_FAILURE_STOP
+    skipped = dispatch("open_positions", {})
+    assert skipped.stop_run == ex.QUERY_FAILURE_STOP
+    assert json.loads(skipped.content)["detail"] == "Not run: the database is failing."
+
+
+def test_a_success_resets_the_streak_kind():
+    calls = {"n": 0}
+
+    def flaky(sql: str, params: Mapping[str, Any]) -> list[dict[str, Any]]:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("blip")
+        if calls["n"] in (3, 4):
+            raise _statement_timeout()
+        return []
+
+    dispatch = ex.make_dispatcher(FakeExecutor(flaky), CTX)
+    bars = {"symbol": "TMO", "start_date": "2026-11-02", "end_date": "2026-11-06"}
+    outcomes = [dispatch("daily_bars", bars) for _ in range(5)]
+    assert [json.loads(o.content).get("error") for o in outcomes] == [
+        "QUERY_FAILED", None, "QUERY_TIMED_OUT", "QUERY_TIMED_OUT", "QUERY_SKIPPED"]
+    assert [o.stop_run for o in outcomes] == [None, None, None, ex.QUERY_TIMEOUT_STOP,
+                                              ex.QUERY_TIMEOUT_STOP]
+    assert json.loads(outcomes[4].content)["detail"] == "Not run: earlier queries took too long."
+
+
+def _activation(action: str, reason_codes: Any) -> dict[str, Any]:
+    return {"action": action, "version": "research-conditional-hold-v1",
+            "strategy_id": "champion", "prior_version": "1.3.0",
+            "reason_codes": reason_codes, "paper_authority": action != "FROZEN",
+            "occurred_at": datetime(2026, 11, 20, 15, tzinfo=UTC)}
+
+
+def test_strategy_status_says_how_a_freeze_is_lifted_only_when_frozen():
+    from swing_trading_assistant.strategy import paper_autopilot, promotion
+
+    frozen = ex.strategy_status(_sql_runner({ex.ACTIVATIONS_SQL: [
+        _activation("FROZEN", '["PROMOTED_CONSECUTIVE_LOSS_LIMIT_BREACHED"]'),
+        _activation("EXPERIMENTAL", '["OWNER_AUTHORIZED_UNPROVEN_PAPER_RESEARCH"]')]}),
+        {}, CTX)
+    assert frozen["frozen"] is True
+    assert frozen["frozen_note"] == ex.FROZEN_NOTE
+    assert frozen["governor_reason_while_frozen"] == promotion.FROZEN_AWAITING_OWNER_REACTIVATION
+    assert "owner explicitly re-activates" in frozen["frozen_note"]
+    assert "No restart date is set" in frozen["frozen_note"]
+
+    hard = ex.strategy_status(_sql_runner({ex.ACTIVATIONS_SQL: [
+        _activation("FROZEN", json.dumps([paper_autopilot.HARD_FREEZE_REASON]))]}), {}, CTX)
+    assert hard["frozen_note"] == ex.HARD_FREEZE_NOTE
+    assert hard["governor_reason_while_frozen"] == paper_autopilot.HARD_FREEZE_REASON
+
+    for rows in ([_activation("EXPERIMENTAL", '["OWNER_REACTIVATED_FROZEN_PAPER_RELEASE"]'),
+                  _activation("FROZEN", '["X"]')], []):
+        data = ex.strategy_status(_sql_runner({ex.ACTIVATIONS_SQL: rows}), {}, CTX)
+        assert "frozen_note" not in data and "governor_reason_while_frozen" not in data
+
+
+def test_freeze_notes_promise_nothing_and_advise_nothing():
+    for note in (ex.FROZEN_NOTE, ex.HARD_FREEZE_NOTE):
+        lowered = note.lower()
+        assert not any(word in lowered for word in ("will be lifted", "soon", "buy", "sell",
+                                                    "should", "recommend"))
+        assert not any(char.isdigit() for char in note)
+    assert ex.SYSTEM_PROMPT.count("frozen_note") == 1
