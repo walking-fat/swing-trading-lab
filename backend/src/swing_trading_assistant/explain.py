@@ -799,14 +799,21 @@ TOOLS: tuple[ExplainTool, ...] = (
         _RANGE, _range_args, plans_in_range),
     ExplainTool(
         "trade_detail",
-        "Everything about one symbol's recent plans (newest five within lookback_days, at "
-        "most 90): plan levels, entry and exit fills, realised R and dollars, exit reason, "
-        "the exit commands (time exit, stop raises, half sale) and exit phase changes.",
+        "Everything about one symbol's recent plans (newest five published within "
+        "lookback_days, at most 90): plan levels, entry and exit fills, realised R and "
+        "dollars, exit reason, the exit commands (time exit, stop raises, half sale) and exit "
+        "phase changes. Plans are selected by the date they were published (after the close "
+        "of the session before entry), not by entry or exit date: to find a position entered "
+        "N days ago, use a lookback_days a few days larger than N.",
         {"type": "object",
          "properties": {"symbol": _SYMBOL,
                         "lookback_days": {"type": "integer", "minimum": 1,
                                           "maximum": MAX_RANGE_DAYS,
-                                          "description": "Days back from today to search."}},
+                                          "description": (
+                                              "Publication dates to search, in days back from "
+                                              "today including today (New York dates). Selects "
+                                              "plans by when they were published, not by entry "
+                                              "or exit date.")}},
          "required": ["symbol", "lookback_days"], "additionalProperties": False},
         _detail_args, trade_detail),
     ExplainTool(
