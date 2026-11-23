@@ -6,6 +6,10 @@ so ``ix_audit_events_entity`` cannot find it by plan). The W-30 text pre-aggrega
 the claim events in one pass. This test runs the old text (kept verbatim below) and
 the new one on the same rows and compares every row and column, then checks with
 EXPLAIN on the migrated schema that ``audit_events`` is no longer inside a SubPlan.
+
+W-31: the same EXPLAIN check guards the ``closed_at`` subquery, which must probe the
+0049 partial index ``ix_paper_exit_events_closed`` instead of reading every exit event
+of the plan through ``ix_paper_exit_events_recovery``.
 """
 
 from __future__ import annotations
@@ -248,4 +252,51 @@ def test_audit_events_is_not_scanned_per_plan_on_the_migrated_schema(engine) -> 
         new_scans = _audit_scans(_plan(connection, ee.PLANS_SQL))
         assert True in old_scans  # the guard does detect the W-15 per-plan subquery
         assert new_scans and True not in new_scans
+        transaction.rollback()
+
+
+CLOSED_INDEX = "ix_paper_exit_events_closed"
+
+
+def _exit_event_reads(node: dict[str, Any], indexes: frozenset[str],
+                      inside_subplan: bool = False) -> list[tuple[bool, str, str | None]]:
+    """Every paper_exit_events read in a JSON plan: (inside a SubPlan, node, index)."""
+    inside = inside_subplan or node.get("Parent Relationship") == "SubPlan"
+    found = []
+    if node.get("Relation Name") == "paper_exit_events" or node.get("Index Name") in indexes:
+        found.append((inside, node["Node Type"], node.get("Index Name")))
+    for child in node.get("Plans", []):
+        found += _exit_event_reads(child, indexes, inside)
+    return found
+
+
+def _bad_exit_event_reads(reads: list[tuple[bool, str, str | None]]) -> list[Any]:
+    """Reads that are not the partial index: a heap scan or any other index."""
+    bad = []
+    for read in reads:
+        _, node_type, index = read
+        if node_type == "Bitmap Heap Scan":
+            continue  # judged by its Bitmap Index Scan child
+        if index != CLOSED_INDEX:
+            bad.append(read)
+    return bad
+
+
+def test_closed_at_uses_the_partial_closed_index_on_the_migrated_schema(engine) -> None:
+    """W-31 regression guard: closed_at probes ix_paper_exit_events_closed per plan."""
+    with engine.connect() as connection, connection.begin() as transaction:
+        indexes = frozenset(connection.execute(text(
+            "SELECT indexname FROM pg_indexes WHERE tablename = 'paper_exit_events'")).scalars())
+        assert CLOSED_INDEX in indexes  # migration 0049
+        # No planner setting is changed: on the empty migrated tables the planner already
+        # prefers the partial index (checked with and without enable_seqscan = off).
+        reads = _exit_event_reads(_plan(connection, ee.PLANS_SQL), indexes)
+        assert reads and all(inside for inside, _, _ in reads)  # the per-plan subquery
+        assert any(index == CLOSED_INDEX for _, _, index in reads)
+        assert _bad_exit_event_reads(reads) == []
+        # The guard detects the pre-0049 shape: without the partial index the subquery
+        # reads the plan's exit events through another index. DDL here is rolled back.
+        connection.exec_driver_sql(f"DROP INDEX {CLOSED_INDEX}")
+        before = _exit_event_reads(_plan(connection, ee.PLANS_SQL), indexes)
+        assert before and _bad_exit_event_reads(before)
         transaction.rollback()

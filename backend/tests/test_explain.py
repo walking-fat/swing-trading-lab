@@ -419,6 +419,15 @@ def test_lookback_validation(days):
         ex._detail_args({"symbol": "TMO", "lookback_days": days})
 
 
+def test_trade_detail_lookback_is_described_as_publication_dates():
+    # W-31: on 2026-11-23 the model asked for 5 days about positions entered 11-10/11-11.
+    tool = ex.TOOLS_BY_NAME["trade_detail"]
+    lookback = tool.schema["properties"]["lookback_days"]["description"]
+    for text in (tool.description, lookback):
+        assert "published" in text
+        assert "not by entry or exit date" in text
+
+
 def test_bar_range_is_short():
     assert ex._bar_args({"symbol": "BRK.B", "start_date": "2026-10-21",
                          "end_date": "2026-11-20"})["symbol"] == "BRK.B"
