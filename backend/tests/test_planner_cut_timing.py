@@ -34,6 +34,7 @@ from swing_trading_assistant.plan_only_runtime import (
     DefaultWorkerRuntimeFactory,
     ProcessLocalPlanOnlyCadence,
 )
+from swing_trading_assistant.providers import MassiveFullMarketSnapshotResponse
 from swing_trading_assistant.workflows import ChampionRunSummary
 
 NEW_YORK = ZoneInfo("America/New_York")
@@ -153,6 +154,26 @@ class _CutTimesRepository(_DiscoveryRepository):
             self.cut = (signal_session, self.cut[1], max(finished_at, self.cut[1]))
 
 
+class _CutTimeMassive(FakeMassive):
+    """A live snapshot describes the session being cut (taken after its close)."""
+
+    def __init__(self, repository: FakeRepository) -> None:
+        super().__init__()
+        self._repository = repository
+
+    def full_market_snapshot(self) -> MassiveFullMarketSnapshotResponse:
+        now = getattr(self._repository, "now", None)
+        snapshot = super().full_market_snapshot()
+        if now is None:
+            return snapshot
+        updated = int(now.timestamp() * 1_000_000_000)
+        rows = tuple({**row, "updated": updated} for row in snapshot.results)
+        return MassiveFullMarketSnapshotResponse(
+            status="OK", results=rows,
+            raw_payload={"status": "OK", "count": len(rows), "tickers": list(rows)},
+        )
+
+
 @dataclass
 class _Planner:
     repository: FakeRepository
@@ -174,7 +195,7 @@ class _Planner:
         self.workflow.repository = self.repository
         factory = DefaultWorkerRuntimeFactory(
             env=VALID_ENV,
-            massive_builder=lambda api_key, base_url: FakeMassive(),
+            massive_builder=lambda api_key, base_url: _CutTimeMassive(self.repository),
             alpaca_builder=lambda *args, **kwargs: _Calendar(),
             repository_builder=lambda settings, *, release: self.repository,
             workflow_builder=lambda source, repository, *, release: self.workflow,

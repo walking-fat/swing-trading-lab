@@ -2342,6 +2342,47 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
             },
         )
 
+        # 2026-11-26 incident shape: a later complete core-only release (zero
+        # dynamic members) is not research replay evidence. Trials skip it and
+        # keep replaying the latest full-population release, not fail closed.
+        core_only = build_paper_research_universe(
+            signal_session=date(2045, 9, 11),
+            base_universe_version="trial-core-v1",
+            core_symbols=core_symbols,
+            core_buckets=tuple((symbol, dict(release.buckets)[symbol])
+                               for symbol in core_symbols),
+            dynamic_candidates=(),
+        )
+        core_only_snapshot = paper_research_universe_snapshot(
+            signal_session=core_only.signal_session,
+            base_universe_version=core_only.base_universe_version,
+            core_symbols=core_symbols,
+            selected=(),
+        )
+        connection.execute(
+            text(
+                """
+                INSERT INTO paper_universe_releases
+                  (id, policy_version, signal_session, base_universe_version,
+                   target_size, core_count, dynamic_count, decision_hash,
+                   selection_snapshot, paper_authority, live_authority,
+                   complete, created_at)
+                VALUES
+                  (:id, :policy_version, :signal_session, :base_universe_version,
+                   100, 54, 0, :decision_hash, CAST(:snapshot AS jsonb),
+                   true, false, true, :created_at)
+                """
+            ),
+            {
+                "id": uuid.uuid4(),
+                "policy_version": core_only.policy_version,
+                "signal_session": core_only.signal_session,
+                "base_universe_version": core_only.base_universe_version,
+                "decision_hash": core_only.decision_hash,
+                "snapshot": json.dumps(core_only_snapshot),
+                "created_at": now,
+            },
+        )
         source = repository.next_input(evaluator_version=EVALUATOR_VERSION)
         assert source is not None
         assert set(source.bars_by_symbol) == {"SPY", *release.symbols}
@@ -2652,6 +2693,16 @@ def test_ps_051_universe_discovery_is_idempotent_immutable_and_non_executable() 
     )
     try:
         assert summary.executable is False
+        # A run with no nominations can never be persisted as complete.
+        empty = replace(summary, signal_session=signal_session - timedelta(days=1),
+                        nominations=(), eligible_before_limit=0)
+        with pytest.raises(ValueError, match="without nominations"):
+            repository.persist_discovery(
+                summary=empty, provider_response=response, recorded_at=recorded_at,
+            )
+        assert not repository.has_processed_discovery(
+            signal_session=empty.signal_session, discovery_version=DISCOVERY_VERSION,
+        )
         assert repository.persist_discovery(
             summary=summary,
             provider_response=response,

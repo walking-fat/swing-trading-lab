@@ -790,6 +790,75 @@ def test_enabled_discovery_is_read_only_bounded_and_reported_separately() -> Non
     assert alpaca[0].closed is True
 
 
+def _unattested_snapshot(*, zeroed_day: bool) -> MassiveFullMarketSnapshotResponse:
+    # NOW (2026-09-02) is not a calendar session, so the signal session is 09-01.
+    # zeroed_day: the provider reset every day object (holiday / after the reset).
+    # Otherwise every row carries a valid day for a different (later) session.
+    updated = int(NOW.timestamp() * 1_000_000_000)
+    day = {"c": 0, "v": 0} if zeroed_day else {"c": 100, "v": 1_000_000}
+    rows = tuple(
+        {"ticker": f"D{index:04d}", "updated": updated, "day": dict(day)}
+        for index in range(12000)
+    )
+    return MassiveFullMarketSnapshotResponse(
+        status="OK", results=rows,
+        raw_payload={"status": "OK", "count": len(rows), "tickers": list(rows)},
+    )
+
+
+@pytest.mark.parametrize("zeroed_day", [True, False])
+def test_catch_up_snapshot_that_cannot_describe_the_session_releases_nothing(
+    monkeypatch: pytest.MonkeyPatch, zeroed_day: bool,
+) -> None:
+    class RecordingRepository(FakeRepository):
+        def __init__(self) -> None:
+            super().__init__()
+            self.discoveries: list[object] = []
+            self.universe_resolutions = 0
+
+        def persist_discovery(self, **values: object) -> bool:
+            self.discoveries.append(values["summary"])
+            return True
+
+        def resolve_paper_research_universe(self, **values: object):  # type: ignore[no-untyped-def]
+            self.universe_resolutions += 1
+            return super().resolve_paper_research_universe(**values)
+
+    repository = RecordingRepository()
+    factory, massive, _, _, workflow = _factory(repository=repository)
+    settings = replace(_settings(), universe_discovery_enabled=True)
+    normal_snapshot = FakeMassive.full_market_snapshot
+    monkeypatch.setattr(
+        FakeMassive, "full_market_snapshot",
+        lambda self: _unattested_snapshot(zeroed_day=zeroed_day),
+    )
+
+    failed = run_worker_cycle(settings=settings, factory=factory, now=NOW)
+
+    # Existing fail-closed path: no discovery run, no universe release, no plan.
+    assert failed.status == WorkerCycleStatus.FAILED_CLOSED
+    assert failed.reason_codes == ("WORKER_CYCLE_FAILED",)
+    assert repository.discoveries == [] and repository.universe_resolutions == 0
+    assert workflow.run_count == 0
+    assert repository.runtime_state is not None
+    assert repository.runtime_state.outcome == "FAILURE"
+    assert repository.runtime_state.retry_after == NOW + timedelta(minutes=15)
+    # Bounded: one snapshot per failure-retry interval, never a tight loop.
+    deferred = run_worker_cycle(
+        settings=settings, factory=factory, now=NOW + timedelta(minutes=1),
+    )
+    assert deferred.reason_codes == ("PLAN_ONLY_UNRESOLVED_FAILURE",)
+    assert len(massive) == 1
+    # Not wedged: once the provider describes the session, the cut completes.
+    monkeypatch.setattr(FakeMassive, "full_market_snapshot", normal_snapshot)
+    recovered = run_worker_cycle(
+        settings=settings, factory=factory, now=NOW + timedelta(minutes=15),
+    )
+    assert recovered.status == WorkerCycleStatus.PLAN_ONLY_COMPLETE
+    assert len(repository.discoveries) == 1 and repository.universe_resolutions == 1
+    assert workflow.run_count == 1
+
+
 def test_enabled_discovery_assesses_one_bounded_non_executable_batch() -> None:
     signal_session = NOW.date() - timedelta(days=1)
     work = UniverseEnrichmentWorkItem(uuid4(), "DISC1", signal_session)

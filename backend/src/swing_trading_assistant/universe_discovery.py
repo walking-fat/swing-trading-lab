@@ -88,6 +88,7 @@ def nominate_from_full_market_snapshot(
     normalized_counts = Counter(value.strip().upper() for value in raw_symbols)
     exclusions: Counter[str] = Counter()
     eligible: list[tuple[Decimal, str, Decimal, Decimal]] = []
+    session_attested = 0
 
     for item in response.results:
         symbol_value = item.get("ticker")
@@ -126,6 +127,7 @@ def nominate_from_full_market_snapshot(
         if observed_session != signal_session:
             exclusions["SESSION_MISMATCH"] += 1
             continue
+        session_attested += 1
         if close < MIN_DISCOVERY_PRICE:
             exclusions["PRICE_BELOW_MINIMUM"] += 1
             continue
@@ -135,6 +137,18 @@ def nominate_from_full_market_snapshot(
             continue
         eligible.append((dollar_volume, symbol, close, volume))
 
+    # A live snapshot only describes the latest session. When it cannot attest
+    # the requested signal session (a catch-up cut after a holiday or the
+    # provider's daily reset, or a stale/zeroed snapshot), the screen would
+    # silently find nothing. The same full-market bound that proves the source
+    # is a complete scan must also hold for rows that describe the session;
+    # otherwise no complete discovery run may be recorded.
+    if session_attested < minimum_source_count:
+        raise UniverseDiscoveryError(
+            "Full-market snapshot does not describe the signal session."
+        )
+    if not eligible:
+        raise UniverseDiscoveryError("Full-market snapshot has no eligible discovery rows.")
     eligible.sort(key=lambda row: (-row[0], row[1]))
     nominations = tuple(
         UniverseNomination(

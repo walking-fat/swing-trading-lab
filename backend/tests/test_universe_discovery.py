@@ -42,7 +42,7 @@ def test_discovery_is_bounded_ranked_and_explicitly_non_executable() -> None:
         response,
         signal_session=SESSION,
         core_symbols=("AAPL",),
-        minimum_source_count=5,
+        minimum_source_count=4,
         maximum_nominations=1,
     )
 
@@ -74,7 +74,7 @@ def test_discovery_excludes_missing_invalid_and_wrong_session_days() -> None:
         response,
         signal_session=SESSION,
         core_symbols=(),
-        minimum_source_count=5,
+        minimum_source_count=1,
     )
 
     assert [item.symbol for item in result.nominations] == ["VALID"]
@@ -113,8 +113,54 @@ def test_discovery_quarantines_case_collisions_without_merging_tickers() -> None
         ),
         signal_session=SESSION,
         core_symbols=(),
-        minimum_source_count=3,
+        minimum_source_count=1,
     )
 
     assert [item.symbol for item in result.nominations] == ["JPM"]
     assert result.exclusion_counts == {"AMBIGUOUS_NORMALIZED_SYMBOL": 2}
+
+
+def _full_market(rows: int, **day_overrides: object) -> MassiveFullMarketSnapshotResponse:
+    return _response(*(
+        {**_item(f"D{index:04d}", 100, 1_000_000), **day_overrides} for index in range(rows)
+    ))
+
+
+def test_holiday_zeroed_day_snapshot_cannot_complete_discovery() -> None:
+    # 2026-11-26 incident: a catch-up cut on Thanksgiving for 2026-11-25 saw an
+    # OK 12k-row snapshot whose per-ticker day objects were reset to zero.
+    holiday = int(datetime(2026, 9, 4, 22, tzinfo=UTC).timestamp() * 1_000_000_000)
+    response = _full_market(1200, updated=holiday, day={"c": 0, "v": 0})
+
+    with pytest.raises(UniverseDiscoveryError, match="does not describe the signal session"):
+        nominate_from_full_market_snapshot(response, signal_session=SESSION, core_symbols=())
+
+
+def test_snapshot_of_a_later_session_cannot_complete_an_earlier_discovery() -> None:
+    later = int(datetime(2026, 9, 4, 13, tzinfo=UTC).timestamp() * 1_000_000_000)
+    response = _full_market(1200, updated=later)
+
+    with pytest.raises(UniverseDiscoveryError, match="does not describe the signal session"):
+        nominate_from_full_market_snapshot(response, signal_session=SESSION, core_symbols=())
+
+
+def test_session_rows_below_full_market_bound_cannot_complete_discovery() -> None:
+    later = int(datetime(2026, 9, 4, 13, tzinfo=UTC).timestamp() * 1_000_000_000)
+    stale = [_item(f"S{index:04d}", 100, 1_000_000, timestamp=later) for index in range(1100)]
+    attested = [_item(f"A{index:04d}", 100, 1_000_000) for index in range(999)]
+    response = _response(*stale, *attested)
+
+    with pytest.raises(UniverseDiscoveryError, match="does not describe the signal session"):
+        nominate_from_full_market_snapshot(response, signal_session=SESSION, core_symbols=())
+
+    enough = _response(*stale, *attested, _item("A9999", 100, 1_000_000))
+    result = nominate_from_full_market_snapshot(enough, signal_session=SESSION, core_symbols=())
+    assert result.exclusion_counts == {"SESSION_MISMATCH": 1100}
+    assert len(result.nominations) == 100
+
+
+def test_session_snapshot_without_eligible_rows_cannot_complete_discovery() -> None:
+    response = _full_market(1000, day={"c": 5, "v": 1_000_000})
+
+    with pytest.raises(UniverseDiscoveryError, match="no eligible"):
+        nominate_from_full_market_snapshot(response, signal_session=SESSION, core_symbols=())

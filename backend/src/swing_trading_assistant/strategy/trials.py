@@ -1266,6 +1266,10 @@ def _load_replay_bars(
     ):
         raise RuntimeError("Active Paper strategy authority is unavailable.")
 
+    # Only a full research population is replay evidence. A complete release with
+    # fewer dynamic members (e.g. a core-only catch-up cut) is skipped in favour
+    # of the latest full one; the selected row is still validated fail-closed
+    # (hash, authority, coverage, core and member checks below).
     release = (
         session.execute(
             text(
@@ -1278,13 +1282,17 @@ def _load_replay_bars(
                 WHERE complete = true
                   AND paper_authority = true
                   AND live_authority = false
+                  AND dynamic_count = :dynamic_count
                   AND (CAST(:data_cutoff AS date) IS NULL
                        OR signal_session <= CAST(:data_cutoff AS date))
                 ORDER BY signal_session DESC, created_at DESC, id DESC
                 LIMIT 1
                 """
             ),
-            {"data_cutoff": data_cutoff},
+            {
+                "data_cutoff": data_cutoff,
+                "dynamic_count": PAPER_RESEARCH_UNIVERSE_SIZE - REVIEWED_CORE_UNIVERSE_SIZE,
+            },
         )
         .mappings()
         .one_or_none()

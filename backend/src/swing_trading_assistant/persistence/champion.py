@@ -636,6 +636,9 @@ class PostgresChampionRepository:
             raise ValueError("Universe discovery source identity is inconsistent.")
         if len(summary.nominations) > summary.eligible_before_limit:
             raise ValueError("Universe discovery counts are inconsistent.")
+        if not summary.nominations:
+            # A complete run with no nominations would release a core-only universe.
+            raise ValueError("Universe discovery without nominations cannot be complete.")
 
         now = recorded_at.astimezone(UTC)
         payload_envelope = {
