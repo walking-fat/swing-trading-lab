@@ -64,6 +64,7 @@ The permanent regression list is the [safety scenario catalog](../backend/docs/1
     - required exit blocked, or exit data missing, for over 15 min in regular session (T12)
   - Stale market data alone is not an incident; the worker skips the cycle and counts it.
   - A critical incident needs 3 consecutive checks, then sends one `[Swing] UNHEALTHY — <cause>` mail. There is no repeat, no degraded mail and no recovery mail.
+  - One degraded exception (owner decision 2026-11-30): a `cycle:<role>` incident (governor, planner, advisor or notifier failing every cycle) open 4 h sends the same mail once. Other degraded causes stay digest-only. It does not make the host unhealthy or pause the dead-man heartbeat.
   - State lives in `/var/lib/swing-trading-assistant/` (`health-alert-state.json`, `health-incidents.jsonl`). Never reset it.
 - **Dead-man heartbeat:** the alert script pings healthchecks.io hourly (`DEADMAN_PING_URL` in `.env.notification`; 1 h period, 2 h grace). This covers the case where the host cannot send its own mail.
 - **`swing-backup.timer`** runs 08:30 UTC daily (`backend/scripts/cloud_backup.py`). It writes a validated `pg_dump` and keeps 8 days.

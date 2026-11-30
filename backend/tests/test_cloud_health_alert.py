@@ -14,6 +14,7 @@ from test_cloud_healthcheck import _diagnostic
 
 from scripts.cloud_health_alert import (
     CLEAR_CHECKS,
+    CYCLE_PAGE_AFTER,
     DEBOUNCE_CHECKS,
     EMAIL_SUBJECT_PREFIX,
     AlertDecision,
@@ -422,3 +423,120 @@ def test_health_policy_override_cannot_defer_a_critical_page_and_log_is_mirrored
     assert mirror.stat().st_mode & 0o777 == 0o644
     assert mirror.parent.stat().st_mode & 0o777 == 0o755
     assert json.loads(mirror.read_text().splitlines()[0])["event"] == "INCIDENT_OPENED"
+
+
+# Owner decision 2026-11-30: a degraded cycle:<role> incident open 4 h pages once.
+
+def _notify(state: HealthAlertState, keys: tuple[str, ...]) -> HealthAlertState:
+    """What run() does after a delivered P1 mail."""
+    return replace(state, conditions={
+        key: replace(value, notified=True) if key in keys else value
+        for key, value in state.conditions.items()
+    })
+
+
+def _drive_notifying(reports, *, start=NOW, state=None, spacing=timedelta(minutes=1)):
+    state = state or HealthAlertState()
+    pages = []
+    for index, report in enumerate(reports):
+        state, _, page = step(report, state, now=start + spacing * index)
+        pages.append(page)
+        state = _notify(state, page)
+    return state, pages
+
+
+def test_degraded_cycle_incident_pages_once_after_four_hours() -> None:
+    assert timedelta(hours=4) == CYCLE_PAGE_AFTER
+    cycle = _report(_degraded("cycle:governor"))
+    # Opens at minute 2 (3-check debounce); 3h59m later it still has not paged.
+    state, pages = _drive_notifying([cycle] * (2 + 239 + 1))
+    assert state.conditions["cycle:governor"].opened_at == "2042-01-02T03:02:00Z"
+    assert all(page == () for page in pages)
+    assert state.status == "degraded"
+    state, pages = _drive_notifying([cycle], start=NOW + timedelta(minutes=242), state=state)
+    assert pages == [("cycle:governor",)]
+    decision = build_decision(cycle, state, pages[0], now=NOW + timedelta(minutes=242))
+    assert decision is not None
+    assert decision.subject == "[Swing] UNHEALTHY \u2014 cycle:governor"
+    assert "cycle:governor (role cycle failing every run for 4 hours or more)" in decision.body
+    # No repeat while it stays open; the host is still only degraded.
+    state, pages = _drive_notifying([cycle] * 600, start=NOW + timedelta(minutes=243),
+                                    state=state)
+    assert all(page == () for page in pages)
+    assert state.status == "degraded"
+
+
+def test_cycle_incident_reopened_after_resolution_pages_again_after_four_hours() -> None:
+    cycle = _report(_degraded("cycle:planner"))
+    state, pages = _drive_notifying([cycle] * 243)
+    assert pages.count(("cycle:planner",)) == 1
+    state, _, events = _drive([_report()] * CLEAR_CHECKS, start=NOW + timedelta(minutes=243),
+                              state=state)
+    assert [e["event"] for e in events] == ["INCIDENT_RESOLVED"]
+    assert state.conditions == {}
+    start = NOW + timedelta(minutes=243 + CLEAR_CHECKS)
+    state, pages = _drive_notifying([cycle] * 243, start=start, state=state)
+    assert pages[:242] == [()] * 242 and pages[242] == ("cycle:planner",)
+
+
+def test_other_degraded_causes_never_page_even_after_ten_hours() -> None:
+    reports = [_report(_degraded("worker_execution"), _degraded("benchmark_dividends_stale"),
+                       _degraded("worker_cycle_failed_closed"))] * 600
+    _, pages = _drive_notifying(reports)
+    assert all(page == () for page in pages)
+
+
+def test_critical_paging_is_unchanged_beside_a_cycle_incident() -> None:
+    both = _report(_critical(), _degraded("cycle:advisor"))
+    state, pages = _drive_notifying([both] * 10)
+    assert pages[2] == ("liveness:worker",)
+    assert all(page == () for index, page in enumerate(pages) if index != 2)
+    assert state.status == "unhealthy"
+
+
+def test_v2_state_with_an_old_open_cycle_incident_pages_once(tmp_path: Path) -> None:
+    """v2 opened degraded incidents as notified; the first v3 run pages once."""
+    state_file = tmp_path / "state" / "health.json"
+    state_file.parent.mkdir()
+    opened = "2042-01-01T07:00:00Z"  # 20 h before NOW.
+
+    def incident(severity: str, notified: bool) -> dict[str, object]:
+        return {"severity": severity, "first_seen_at": opened,
+                "last_seen_at": "2042-01-02T02:59:00Z", "consecutive": 1000, "absent": 0,
+                "incident_id": "11111111-1111-1111-1111-111111111111",
+                "opened_at": opened, "notified": notified, "detail": ""}
+
+    state_file.write_text(json.dumps({
+        "version": 2, "updated_at": "2042-01-02T02:59:00Z", "delivery_retry_after": None,
+        "stale_data": None, "deadman_pinged_at": None, "conditions": {
+            "cycle:notifier": incident("degraded", True),
+            "worker_execution": incident("degraded", True),
+        },
+    }))
+    loaded = load_state(state_file)
+    assert loaded.conditions["cycle:notifier"].notified is False
+    assert loaded.conditions["worker_execution"].notified is True
+    env_file = tmp_path / ".env.notification"
+    _env(env_file)
+    env_file.write_text(env_file.read_text() + "DEADMAN_PING_URL=https://hc-ping.com/xyz\n")
+    delivered: list[AlertDecision] = []
+    pings: list[str] = []
+    report = _report(_degraded("cycle:notifier"), _degraded("worker_execution"))
+    actions = []
+    for minute in range(3):
+        output, status = run(
+            env_file=env_file, state_file=state_file, event_file=tmp_path / "e.jsonl",
+            now=NOW + timedelta(minutes=minute), collect=lambda: report,
+            deliver=lambda _config, decision: delivered.append(decision), ping=pings.append,
+        )
+        actions.append(output["notification_action"])
+        # Degraded, not unhealthy: exit 0 and the dead-man heartbeat keeps running.
+        assert status == 0 and output["incident_status"] == "degraded"
+    assert actions == ["P1_EMAIL_SENT", "NONE", "NONE"]
+    assert [d.incident_keys for d in delivered] == [("cycle:notifier",)]
+    assert pings == ["https://hc-ping.com/xyz"]
+    saved = json.loads(state_file.read_text())
+    assert saved["version"] == 3
+    assert saved["conditions"]["cycle:notifier"]["notified"] is True
+    # The paged v3 state reloads as notified (no migration on v3).
+    assert load_state(state_file).conditions["cycle:notifier"].notified is True

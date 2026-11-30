@@ -2,10 +2,17 @@
 
 T2 policy (docs/18, owner decisions 2/3, 2026-09-27):
 
-* Only ``critical`` root causes from ``scripts.cloud_healthcheck.classify`` can
-  page. A root cause (not an exact failed-check set) must persist for
+* ``critical`` root causes from ``scripts.cloud_healthcheck.classify`` page. A
+  root cause (not an exact failed-check set) must persist for
   ``DEBOUNCE_CHECKS`` consecutive checks, and for its own sustain window, before
   it opens an incident.
+* The one degraded exception (owner decision 2026-11-30): a degraded
+  ``cycle:<role>`` incident (governor, planner, advisor or notifier failing
+  every cycle) that has stayed open ``CYCLE_PAGE_AFTER`` (4 h, from the
+  incident's ``opened_at``) pages once with the same P1 mail. Every other
+  degraded root cause stays digest-only. A paged cycle incident does not make
+  the host ``unhealthy``: status, exit code and the dead-man heartbeat still
+  follow critical incidents only.
 * One P1 email per incident. No hourly repeat, no P2 mail, no restored mail.
 * Every incident (critical or degraded) and its resolution is appended to the
   JSON-lines incident log under the health state dir for the weekly digest.
@@ -67,7 +74,12 @@ DEADMAN_TIMEOUT_SECONDS = 5
 HEALTH_ACTION_LINE = (
     "Open a new Claude Code session in the repo and run the swing-release skill (health)."
 )
-STATE_VERSION = 2
+STATE_VERSION = 3
+# Version 2 opened every degraded incident as already notified; version 3 keeps a
+# degraded cycle:<role> incident unnotified until its single 4 h page.
+MIGRATABLE_STATE_VERSIONS = frozenset({2, STATE_VERSION})
+CYCLE_PAGE_PREFIX = "cycle:"
+CYCLE_PAGE_AFTER = timedelta(hours=4)
 DEBOUNCE_CHECKS = 3
 CLEAR_CHECKS = 5
 MAX_CHECK_GAP = timedelta(minutes=3)
@@ -103,6 +115,7 @@ ROOT_CAUSE_TEXT = {
     ),
     "worker_cycle_failed": "worker cycles failing closed repeatedly in session (W-09a)",
     "healthcheck_runtime": "host health check itself failing for more than 10 minutes",
+    "cycle": "role cycle failing every run for 4 hours or more",
 }
 
 
@@ -174,6 +187,21 @@ def _conditions(report: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     return result
 
 
+def _pages_late(key: str, severity: str) -> bool:
+    """A degraded cycle:<role> incident pages only after ``CYCLE_PAGE_AFTER``."""
+    return severity == SEVERITY_DEGRADED and key.startswith(CYCLE_PAGE_PREFIX)
+
+
+def _pageable(key: str, state: ConditionState, moment: datetime) -> bool:
+    if not state.incident_id or state.notified or state.absent != 0:
+        return False
+    if state.severity == SEVERITY_CRITICAL:
+        return True
+    opened = _optional_timestamp(state.opened_at)
+    return (_pages_late(key, state.severity) and opened is not None
+            and moment - opened >= CYCLE_PAGE_AFTER)
+
+
 def _incident_event(
     event: str, key: str, state: ConditionState, *, now: datetime, **extra: Any,
 ) -> dict[str, Any]:
@@ -216,7 +244,8 @@ def step(
             and moment - first >= current["sustain"]
         ):
             state = replace(state, incident_id=str(uuid.uuid4()), opened_at=at,
-                            notified=state.severity != SEVERITY_CRITICAL)
+                            notified=state.severity != SEVERITY_CRITICAL
+                            and not _pages_late(key, state.severity))
             events.append(_incident_event("INCIDENT_OPENED", key, state, now=now))
         states[key] = state
     for key, before in previous.conditions.items():
@@ -232,11 +261,7 @@ def step(
             ))
             continue
         states[key] = replace(before, consecutive=0, absent=absent)
-    page = tuple(sorted(
-        key for key, state in states.items()
-        if state.incident_id and state.severity == SEVERITY_CRITICAL and not state.notified
-        and state.absent == 0
-    ))
+    page = tuple(sorted(key for key, state in states.items() if _pageable(key, state, moment)))
     return replace(previous, version=STATE_VERSION, updated_at=at, conditions=states), events, page
 
 
@@ -523,7 +548,8 @@ def load_state(path: Path) -> HealthAlertState:
     value = json.loads(path.read_text())
     if not isinstance(value, dict):
         raise ValueError("Health-alert state must be an object.")
-    if value.get("version") != STATE_VERSION:
+    version = value.get("version")
+    if version not in MIGRATABLE_STATE_VERSIONS:
         # Pre-T2 state (hourly-repeat machine): start clean; incidents re-debounce.
         return HealthAlertState()
     updated_at = value.get("updated_at")
@@ -551,6 +577,10 @@ def load_state(path: Path) -> HealthAlertState:
             raise ValueError("Stored health-alert condition is invalid.")
         for timestamp in (state.first_seen_at, state.last_seen_at, state.opened_at):
             _optional_timestamp(timestamp)
+        if version == 2 and state.incident_id and _pages_late(key, state.severity):
+            # v2 marked every degraded incident notified at open, though none was
+            # mailed; an open cycle incident gets its one 4 h page (once, then v3).
+            state = replace(state, notified=False)
         conditions[key] = state
     stale = value.get("stale_data")
     pinged = value.get("deadman_pinged_at")
