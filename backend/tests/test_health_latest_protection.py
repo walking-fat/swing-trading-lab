@@ -128,7 +128,7 @@ def test_ps_092_replay_without_evidence_classifies_as_before():
 
 
 def test_ps_092_alert_state_contract_is_unchanged(monkeypatch):
-    assert cloud_health_alert.STATE_VERSION == 2
+    assert cloud_health_alert.STATE_VERSION == 3  # W-33: cycle page migration
     report = _collect_worker_reports(monkeypatch, [PROTECTED_CYCLE, PENDING_CYCLE])
     for item in report["conditions"]:
         assert cloud_health_alert.SAFE_KEY.fullmatch(item["key"])

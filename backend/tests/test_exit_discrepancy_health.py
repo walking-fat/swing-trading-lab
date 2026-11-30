@@ -107,7 +107,7 @@ def test_ps_086_host_alert_pages_only_after_the_sustain_window(minutes, paged):
         assert decision is not None
         assert "exit journal" in decision.body
     # Host-script compatibility: unchanged state format, key passes SAFE_KEY.
-    assert cloud_health_alert.STATE_VERSION == 2
+    assert cloud_health_alert.STATE_VERSION == 3  # W-33: cycle page migration
     assert cloud_health_alert.SAFE_KEY.fullmatch("exit_discrepancy_not_recorded_closed")
 
 

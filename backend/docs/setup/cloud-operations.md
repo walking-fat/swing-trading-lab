@@ -168,7 +168,8 @@ the worker records `SKIPPED_STALE_DATA` and retries next cycle.
 `scripts.cloud_health_alert` pages only after a root cause persists for three
 consecutive checks (gaps over three minutes restart the count) and its sustain
 window. It sends one `[Swing] UNHEALTHY — <cause>` email per incident (`HEALTH_INCIDENT`
-is IMMEDIATE-only): no hourly repeat, no degraded, no restored mail. Incidents (critical and degraded) open and resolve (five clear checks) in the
+is IMMEDIATE-only): no hourly repeat, no degraded, no restored mail. The one degraded
+exception: a `cycle:<role>` incident open 4 h (`CYCLE_PAGE_AFTER`) sends the same mail once. Incidents (critical and degraded) open and resolve (five clear checks) in the
 append-only `health-incidents.jsonl`, which also receives one `STALE_DATA_DAILY`
 counter row per trading day. SMTP authentication failures and disconnects set a
 15-minute delivery cooldown; the incident stays unnotified until delivery succeeds.
