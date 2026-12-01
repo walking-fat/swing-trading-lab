@@ -12,7 +12,10 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from swing_trading_assistant.ingestion import MarketSession
-from swing_trading_assistant.paper_universe_coverage import research_release_complete
+from swing_trading_assistant.paper_universe_coverage import (
+    research_population_complete,
+    research_release_complete,
+)
 from swing_trading_assistant.planning import PortfolioSnapshot
 from swing_trading_assistant.portfolio_policy import (
     RESEARCH_SIZING_POLICY,
@@ -229,13 +232,14 @@ def _authoritative_population(
         or release["signal_session"].isoformat() != snapshot.get("signal_session")
         or release["base_universe_version"] != snapshot.get("base_universe_version")
         or release["target_size"] != snapshot.get("target_size")
-        or release["target_size"] != 100
         or release["core_count"] != len(core)
         or len(dynamic_symbols) != len(dynamic)
         or release["dynamic_count"] != len(dynamic_symbols)
-        or release["core_count"] + release["dynamic_count"] != 100
-        or len(members) != 100
-        or len(set(members)) != 100
+        or release["core_count"] + release["dynamic_count"] != len(members)
+        or len(set(members)) != len(members)
+        # Full population of the release's own policy (legacy: exactly 100;
+        # W-34 wide: its complete-release rule, which re-derives the tiers).
+        or not research_population_complete(release)
         or any(
             not isinstance(symbol, str) or symbol != symbol.strip().upper()
             for symbol in members
@@ -275,7 +279,7 @@ def _authoritative_population(
         .all()
     )
     expected_symbols = tuple(sorted(members))
-    if len(rows) != 100 or tuple(row["symbol"] for row in rows) != expected_symbols:
+    if len(rows) != len(members) or tuple(row["symbol"] for row in rows) != expected_symbols:
         raise ShadowEvidenceError("Authoritative strategy population is not exact.")
     buckets: dict[str, str] = {}
     originals: dict[str, ShadowSourceEvaluation] = {}

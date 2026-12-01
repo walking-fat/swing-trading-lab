@@ -9,35 +9,58 @@ from typing import Any
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
+from swing_trading_assistant.paper_universe_coverage import (
+    SUPPORTED_UNIVERSE_POLICIES_SQL,
+    WIDE_UNIVERSE_POLICY,
+)
+
 MIN_HISTORY_SYMBOLS = 50
 # Weekly research cycle (docs/18 T5): up to 3 hypothesis attempts per
 # America/New_York ISO week, independent of the Paper closed-trade count.
 RESEARCH_WEEKLY_ATTEMPTS = 3
 
 
-COHORT_COMPLETENESS_SQL = """
+# A session's population is complete when its release is a full research
+# population of its own policy (legacy: all 100 members; W-34 wide: the
+# snapshot's complete-release rule, so a short wide pool can count) and every
+# member was evaluated without quarantine.
+COHORT_COMPLETENESS_SQL = f"""
 release.id IS NOT NULL
                                  AND release.complete = true
-                                 AND (release.policy_version =
-                                      'paper-research-dynamic-100-v1'
-                                      OR (release.operational_usable = true
+                                 AND ((release.target_size = 100
+                                       AND release.core_count + release.dynamic_count =
+                                           release.target_size
+                                       AND (release.policy_version =
+                                            'paper-research-dynamic-100-v1'
+                                            OR (release.operational_usable = true
+                                                AND release.selection_snapshot->
+                                                  'nomination_coverage_complete' = 'true'::jsonb
+                                                AND release.selection_snapshot->
+                                                  'selection_processing_complete' = 'true'::jsonb
+                                                AND release.selection_snapshot->
+                                                  'unavailable_nominations' = '[]'::jsonb)))
+                                      OR (release.policy_version = '{WIDE_UNIVERSE_POLICY}'
+                                          AND release.target_size = 300
+                                          AND release.operational_usable = true
+                                          AND release.core_count + release.dynamic_count <=
+                                              release.target_size
                                           AND release.selection_snapshot->
-                                            'nomination_coverage_complete' = 'true'::jsonb
+                                            'research_population_complete' = 'true'::jsonb
                                           AND release.selection_snapshot->
-                                            'selection_processing_complete' = 'true'::jsonb
-                                          AND release.selection_snapshot->
-                                            'unavailable_nominations' = '[]'::jsonb))
+                                            'nomination_coverage_complete' = 'true'::jsonb))
                                  AND release.paper_authority = true
                                  AND release.live_authority = false
-                                 AND release.target_size = 100
-                                 AND release.core_count + release.dynamic_count =
-                                     release.target_size
-                                 AND coverage.member_count = release.target_size
-                                 AND coverage.unique_member_count = release.target_size
-                                 AND coverage.evaluation_count = release.target_size
+                                 AND coverage.member_count =
+                                     release.core_count + release.dynamic_count
+                                 AND coverage.unique_member_count =
+                                     release.core_count + release.dynamic_count
+                                 AND coverage.evaluation_count =
+                                     release.core_count + release.dynamic_count
                                  AND coverage.member_sets_match
                                  AND coverage.quarantined_evaluations = 0
 """
+# Every release policy a session may have been released under.
+RELEASE_POLICIES_SQL = SUPPORTED_UNIVERSE_POLICIES_SQL
 
 
 def collect_research_budget(
@@ -62,7 +85,7 @@ def collect_research_budget(
       LEFT JOIN LATERAL (
         SELECT * FROM paper_universe_releases r
         WHERE r.signal_session=recent.session_date AND r.created_at<=:evidence_as_of
-          AND r.policy_version IN ('paper-research-dynamic-100-v1','paper-research-dynamic-100-v2')
+          AND r.policy_version IN ({RELEASE_POLICIES_SQL})
         ORDER BY r.created_at DESC,r.id DESC LIMIT 1
       ) release ON true
       LEFT JOIN LATERAL (

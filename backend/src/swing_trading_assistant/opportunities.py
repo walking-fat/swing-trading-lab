@@ -15,6 +15,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.paper_universe import universe_policy_for_version
 from swing_trading_assistant.paper_universe_coverage import (
     operational_release_usable,
     research_release_complete,
@@ -139,6 +140,10 @@ def _members(release: Mapping[str, Any]) -> tuple[str, ...]:
     core = snapshot["core_symbols"]
     dynamic = [item["symbol"] for item in snapshot["dynamic_members"]]
     members = (*core, *dynamic)
+    try:
+        target_size = universe_policy_for_version(release["policy_version"]).target_size
+    except ValueError as error:
+        raise OpportunityError("Universe release policy is unknown.") from error
     if (
         not operational_release_usable(release)
         or release["paper_authority"] is not True or release["live_authority"] is not False
@@ -150,8 +155,8 @@ def _members(release: Mapping[str, Any]) -> tuple[str, ...]:
         or snapshot["policy_version"] != release["policy_version"]
         or snapshot["base_universe_version"] != release["base_universe_version"]
         or release["core_count"] != len(core) or release["dynamic_count"] != len(dynamic)
-        or snapshot["target_size"] != 100 or release["target_size"] != 100
-        or not 1 <= len(core) <= len(members) <= 100
+        or snapshot["target_size"] != target_size or release["target_size"] != target_size
+        or not 1 <= len(core) <= len(members) <= target_size
         or len(set(members)) != len(members)
     ):
         raise OpportunityError("Universe release is incomplete or inconsistent.")

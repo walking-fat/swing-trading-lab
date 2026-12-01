@@ -18,6 +18,7 @@ from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.learning_health import (
     COHORT_COMPLETENESS_SQL,
+    RELEASE_POLICIES_SQL,
     RESEARCH_WEEKLY_ATTEMPTS,
     assess_learning_health,
     collect_research_budget,
@@ -234,8 +235,7 @@ class PostgresHypothesisRepository:
                           SELECT * FROM paper_universe_releases
                           WHERE signal_session = recent.session_date
                             AND created_at <= report.as_of
-                            AND policy_version IN ('paper-research-dynamic-100-v1',
-                                                   'paper-research-dynamic-100-v2')
+                            AND policy_version IN (__RELEASE_POLICIES__)
                           ORDER BY created_at DESC, id DESC LIMIT 1
                         ) release ON true
                         LEFT JOIN LATERAL (
@@ -337,6 +337,7 @@ class PostgresHypothesisRepository:
                           AND event.event_data->>'prompt_version' = :prompt_version
                       )
                     """.replace("__COHORT_COMPLETENESS__", COHORT_COMPLETENESS_SQL)
+                    .replace("__RELEASE_POLICIES__", RELEASE_POLICIES_SQL)
                     ),
                     {
                         "prompt_version": prompt_version,

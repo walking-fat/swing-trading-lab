@@ -32,7 +32,7 @@ from swing_trading_assistant.ingestion import (
     NormalizedDailyBar,
     normalize_massive_daily_bars,
 )
-from swing_trading_assistant.paper_universe_coverage import research_release_complete
+from swing_trading_assistant.paper_universe_coverage import research_population_complete
 from swing_trading_assistant.persistence import PersistedOutcome
 from swing_trading_assistant.planning import PaperTradePlan, PortfolioSnapshot
 from swing_trading_assistant.portfolio_policy import (
@@ -696,7 +696,11 @@ def _minute_starts(started_at: datetime, ended_at: datetime) -> tuple[datetime, 
 
 
 class PostgresShadowSourceEvaluationReader:
-    """Resolve one exact 100-symbol production release into immutable sources."""
+    """Resolve one exact full-population production release into immutable sources.
+
+    100 members for a legacy release; a W-34 wide release under its complete-
+    release rule. Every program of a generation reads the same release.
+    """
 
     def __init__(self, factory: sessionmaker[Session]) -> None:
         self._factory = factory
@@ -711,7 +715,11 @@ class PostgresShadowSourceEvaluationReader:
         symbols: tuple[str, ...],
         universe_buckets: Mapping[str, str],
     ) -> Mapping[str, ShadowSourceEvaluation] | None:
-        if len(symbols) != 100 or len(set(symbols)) != 100 or set(universe_buckets) != set(symbols):
+        if (
+            not symbols
+            or len(set(symbols)) != len(symbols)
+            or set(universe_buckets) != set(symbols)
+        ):
             return None
         with self._factory.begin() as session:
             release_rows = tuple(
@@ -775,17 +783,18 @@ class PostgresShadowSourceEvaluationReader:
             for item in snapshot.get("dynamic_members", ())
             if isinstance(item, dict)
         )
+        # A full research population of the release's own policy: 100 members
+        # (legacy) or a wide release under its complete-release rule (W-34).
         if (
-            authority["target_size"] != 100
-            or authority["core_count"] + authority["dynamic_count"] != 100
-            or authority["paper_authority"] is not True
+            authority["paper_authority"] is not True
             or authority["live_authority"] is not False
-            or not research_release_complete(authority)
+            or not research_population_complete(authority)
+            or authority["core_count"] + authority["dynamic_count"] != len(members)
             or snapshot.get("signal_session") != signal_session.isoformat()
             or snapshot.get("base_universe_version") is None
             or set(members) != set(symbols)
             or len(members) != len(set(members))
-            or len(rows) != 100
+            or len(rows) != len(members)
         ):
             return None
         result: dict[str, ShadowSourceEvaluation] = {}

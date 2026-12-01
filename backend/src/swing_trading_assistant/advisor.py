@@ -59,9 +59,15 @@ from swing_trading_assistant.paper_performance import (
     PaperPerformanceFill,
     calculate_closed_paper_trade,
 )
+from swing_trading_assistant.paper_universe import (
+    PAPER_RESEARCH_UNIVERSE_POLICY,
+    universe_policy_for_version,
+)
 from swing_trading_assistant.paper_universe_coverage import (
+    SUPPORTED_UNIVERSE_POLICIES_SQL,
     operational_release_usable,
     release_coverage_facts,
+    research_population_complete,
 )
 from swing_trading_assistant.persistence.research_dispositions import (
     ADVISOR_REVIEWER,
@@ -801,8 +807,9 @@ class PostgresAdvisorRepository:
                            complete, operational_usable, policy_version
                     FROM paper_universe_releases
                     WHERE signal_session = :signal_session
-                      AND policy_version IN ('paper-research-dynamic-100-v1',
-                                             'paper-research-dynamic-100-v2')
+                      AND policy_version IN ("""
+                        + SUPPORTED_UNIVERSE_POLICIES_SQL
+                        + """)
                     ORDER BY created_at DESC, id DESC LIMIT 1
                     """
                     ),
@@ -1297,10 +1304,13 @@ class PostgresAdvisorRepository:
             strategy_id=str(latest["strategy_id"]),
             strategy_version=str(latest["strategy_version"]),
             as_of=snapshot_at,
+            # A full research population of the release's own policy (legacy:
+            # all 100; W-34 wide: its complete-release rule).
             population_complete=(
                 release["complete"] is True
                 and candidate_status_counts.get("QUARANTINED", 0) == 0
-                and len(candidates) == release["target_size"]
+                and research_population_complete(release)
+                and len(candidates) == release["core_count"] + release["dynamic_count"]
             ),
             sample_sufficient=activity["sample_sufficient_for_strategy_change"],
             incomplete_trades=int(performance["incomplete_executed_trade_count"]),
@@ -2888,11 +2898,18 @@ def _verified_release_symbols(
     core_count = release.get("core_count")
     dynamic_count = release.get("dynamic_count")
     snapshot = release.get("selection_snapshot")
+    try:
+        # The release's own policy bounds its size (legacy 100, W-34 wide 300).
+        policy_target = universe_policy_for_version(
+            release.get("policy_version", PAPER_RESEARCH_UNIVERSE_POLICY)
+        ).target_size
+    except ValueError:
+        return None
     if (
         type(target_size) is not int
         or type(core_count) is not int
         or type(dynamic_count) is not int
-        or not 1 <= target_size <= 100
+        or not 1 <= target_size <= policy_target
         or core_count <= 0
         or dynamic_count < 0
         or core_count + dynamic_count > target_size

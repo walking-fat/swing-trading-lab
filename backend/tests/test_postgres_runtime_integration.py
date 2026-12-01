@@ -31,6 +31,8 @@ from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.notification_policy import NotificationPolicy
 from swing_trading_assistant.notifier import PostgresNotificationRepository
 from swing_trading_assistant.paper_universe import (
+    LEGACY_PAPER_UNIVERSE_POLICY,
+    WIDE_PAPER_UNIVERSE_POLICY,
     EligibleDynamicCandidate,
     build_paper_research_universe,
     paper_research_universe_snapshot,
@@ -1913,7 +1915,11 @@ def test_signal_starvation_has_real_day_five_diagnostic_and_day_ten_authority(
     os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
     reason="requires the migrated local PostgreSQL integration service",
 )
-def test_strategy_trial_repository_replays_idempotently_and_append_only() -> None:
+@pytest.mark.parametrize("wide", [False, True])
+def test_strategy_trial_repository_replays_idempotently_and_append_only(wide: bool) -> None:
+    # W-34: the same governor trial replays a legacy 100-name release and a
+    # wide release whose pool is short (210 dynamic names, complete-release rule).
+    policy = WIDE_PAPER_UNIVERSE_POLICY if wide else LEGACY_PAPER_UNIVERSE_POLICY
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     connection = engine.connect()
     outer = connection.begin()
@@ -1954,9 +1960,10 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                 symbol=f"DYN{index:03d}",
                 liquidity_rank=index,
             )
-            for index in range(1, 47)
+            for index in range(1, 211 if wide else 47)
         )
         release = build_paper_research_universe(
+            policy=policy,
             signal_session=date(2045, 9, 10),
             base_universe_version="trial-core-v1",
             core_symbols=core_symbols,
@@ -2123,12 +2130,16 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                 "created_at": now,
             },
         )
-        release_snapshot = paper_research_universe_snapshot(
-            signal_session=release.signal_session,
-            base_universe_version=release.base_universe_version,
-            core_symbols=core_symbols,
-            selected=release.dynamic_candidates,
+        release_snapshot = (
+            dict(release.selection_snapshot) if wide else paper_research_universe_snapshot(
+                signal_session=release.signal_session,
+                base_universe_version=release.base_universe_version,
+                core_symbols=core_symbols,
+                selected=release.dynamic_candidates,
+            )
         )
+        assert release.research_population_complete
+        assert (release.core_count, release.dynamic_count) == ((54, 210) if wide else (54, 46))
         connection.execute(
             text(
                 """
@@ -2139,12 +2150,15 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                    complete, created_at)
                 VALUES
                   (:id, :policy_version, :signal_session, :base_universe_version,
-                   100, 54, 46, :decision_hash, CAST(:snapshot AS jsonb),
-                   true, false, true, :created_at)
+                   :target_size, :core_count, :dynamic_count, :decision_hash,
+                   CAST(:snapshot AS jsonb), true, false, true, :created_at)
                 """
             ),
             {
                 "id": uuid.uuid4(),
+                "target_size": release.target_size,
+                "core_count": release.core_count,
+                "dynamic_count": release.dynamic_count,
                 "policy_version": release.policy_version,
                 "signal_session": release.signal_session,
                 "base_universe_version": release.base_universe_version,
@@ -2346,6 +2360,7 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
         # dynamic members) is not research replay evidence. Trials skip it and
         # keep replaying the latest full-population release, not fail closed.
         core_only = build_paper_research_universe(
+            policy=policy,
             signal_session=date(2045, 9, 11),
             base_universe_version="trial-core-v1",
             core_symbols=core_symbols,
@@ -2353,12 +2368,15 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                                for symbol in core_symbols),
             dynamic_candidates=(),
         )
-        core_only_snapshot = paper_research_universe_snapshot(
-            signal_session=core_only.signal_session,
-            base_universe_version=core_only.base_universe_version,
-            core_symbols=core_symbols,
-            selected=(),
+        core_only_snapshot = (
+            dict(core_only.selection_snapshot) if wide else paper_research_universe_snapshot(
+                signal_session=core_only.signal_session,
+                base_universe_version=core_only.base_universe_version,
+                core_symbols=core_symbols,
+                selected=(),
+            )
         )
+        assert not core_only.research_population_complete
         connection.execute(
             text(
                 """
@@ -2369,12 +2387,13 @@ def test_strategy_trial_repository_replays_idempotently_and_append_only() -> Non
                    complete, created_at)
                 VALUES
                   (:id, :policy_version, :signal_session, :base_universe_version,
-                   100, 54, 0, :decision_hash, CAST(:snapshot AS jsonb),
+                   :target_size, 54, 0, :decision_hash, CAST(:snapshot AS jsonb),
                    true, false, true, :created_at)
                 """
             ),
             {
                 "id": uuid.uuid4(),
+                "target_size": core_only.target_size,
                 "policy_version": core_only.policy_version,
                 "signal_session": core_only.signal_session,
                 "base_universe_version": core_only.base_universe_version,

@@ -18,11 +18,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.database import build_session_factory
-from swing_trading_assistant.paper_universe import (
-    PAPER_RESEARCH_UNIVERSE_SIZE,
-)
+from swing_trading_assistant.paper_universe import universe_policy_for_version
 from swing_trading_assistant.paper_universe_coverage import (
     SUPPORTED_UNIVERSE_POLICIES,
+    research_population_complete,
+    research_population_sql,
     research_release_complete,
 )
 from swing_trading_assistant.persistence.research_dispositions import (
@@ -1266,33 +1266,31 @@ def _load_replay_bars(
     ):
         raise RuntimeError("Active Paper strategy authority is unavailable.")
 
-    # Only a full research population is replay evidence. A complete release with
-    # fewer dynamic members (e.g. a core-only catch-up cut) is skipped in favour
-    # of the latest full one; the selected row is still validated fail-closed
-    # (hash, authority, coverage, core and member checks below).
+    # Only a full research population is replay evidence: a legacy release with
+    # all 100 members, or a W-34 wide release under its complete-release rule
+    # (a short wide pool counts when the rule holds). A complete release with
+    # fewer members (e.g. a core-only catch-up cut) is skipped in favour of the
+    # latest full one; the selected row is still validated fail-closed (hash,
+    # authority, coverage, tiers, core and member checks below).
     release = (
         session.execute(
             text(
-                """
+                f"""
                 SELECT id, policy_version, signal_session,
                        base_universe_version, target_size, core_count,
                        dynamic_count, decision_hash, selection_snapshot,
                        paper_authority, live_authority, complete, operational_usable
-                FROM paper_universe_releases
-                WHERE complete = true
+                FROM paper_universe_releases release
+                WHERE {research_population_sql("release")}
                   AND paper_authority = true
                   AND live_authority = false
-                  AND dynamic_count = :dynamic_count
                   AND (CAST(:data_cutoff AS date) IS NULL
                        OR signal_session <= CAST(:data_cutoff AS date))
                 ORDER BY signal_session DESC, created_at DESC, id DESC
                 LIMIT 1
                 """
             ),
-            {
-                "data_cutoff": data_cutoff,
-                "dynamic_count": PAPER_RESEARCH_UNIVERSE_SIZE - REVIEWED_CORE_UNIVERSE_SIZE,
-            },
+            {"data_cutoff": data_cutoff},
         )
         .mappings()
         .one_or_none()
@@ -1301,15 +1299,19 @@ def _load_replay_bars(
         raise RuntimeError("A complete Paper universe release is unavailable.")
     release_session = release["signal_session"]
     release_snapshot = release["selection_snapshot"]
+    try:
+        target_size = universe_policy_for_version(release["policy_version"]).target_size
+    except ValueError as error:
+        raise RuntimeError("Paper universe release policy is unknown.") from error
     if (
         not isinstance(release_session, date)
         or release["policy_version"] not in SUPPORTED_UNIVERSE_POLICIES
-        or release["target_size"] != PAPER_RESEARCH_UNIVERSE_SIZE
+        or release["target_size"] != target_size
         or release["core_count"] != REVIEWED_CORE_UNIVERSE_SIZE
-        or release["dynamic_count"] != PAPER_RESEARCH_UNIVERSE_SIZE - REVIEWED_CORE_UNIVERSE_SIZE
         or release["paper_authority"] is not True
         or release["live_authority"] is not False
         or not research_release_complete(release)
+        or not research_population_complete(release)
         or not isinstance(release_snapshot, dict)
         or _hash_json(release_snapshot)
         != _digest(release["decision_hash"], "Paper universe decision hash")
@@ -1322,13 +1324,13 @@ def _load_replay_bars(
         or release_snapshot.get("policy_version") != release["policy_version"]
         or release_snapshot.get("signal_session") != release_session.isoformat()
         or release_snapshot.get("base_universe_version") != release["base_universe_version"]
-        or release_snapshot.get("target_size") != PAPER_RESEARCH_UNIVERSE_SIZE
+        or release_snapshot.get("target_size") != target_size
         or release_snapshot.get("paper_authority") is not True
         or release_snapshot.get("live_authority") is not False
         or not isinstance(core_symbols_raw, list)
         or len(core_symbols_raw) != REVIEWED_CORE_UNIVERSE_SIZE
         or not isinstance(dynamic_members_raw, list)
-        or len(dynamic_members_raw) != PAPER_RESEARCH_UNIVERSE_SIZE - REVIEWED_CORE_UNIVERSE_SIZE
+        or len(dynamic_members_raw) != release["dynamic_count"]
     ):
         raise RuntimeError("Paper universe release snapshot is incomplete or invalid.")
     core_symbols = tuple(str(symbol) for symbol in core_symbols_raw)
@@ -1355,9 +1357,10 @@ def _load_replay_bars(
         dynamic_identities.add(identity)
         dynamic_symbols.append(symbol)
     member_symbols = (*core_symbols, *dynamic_symbols)
+    member_count = release["core_count"] + release["dynamic_count"]
     if (
-        len(member_symbols) != PAPER_RESEARCH_UNIVERSE_SIZE
-        or len(set(member_symbols)) != PAPER_RESEARCH_UNIVERSE_SIZE
+        len(member_symbols) != member_count
+        or len(set(member_symbols)) != member_count
         or any(symbol != symbol.strip().upper() or not symbol for symbol in member_symbols)
         or not {"QQQ", "XLK"}.issubset(member_symbols)
         or "SPY" in member_symbols
@@ -1389,7 +1392,7 @@ def _load_replay_bars(
         .mappings()
         .all()
     )
-    if len(evaluation_rows) != PAPER_RESEARCH_UNIVERSE_SIZE:
+    if len(evaluation_rows) != member_count:
         raise RuntimeError("Paper universe evaluation evidence is incomplete.")
     observed_as_of = max(row["created_at"] for row in evaluation_rows)
     if (

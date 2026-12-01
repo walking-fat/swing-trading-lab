@@ -716,7 +716,9 @@ class PostgresShadowChallengerRepository:
                           WHERE complete = true AND paper_authority = true
                             AND live_authority = false
                             AND (policy_version = 'paper-research-dynamic-100-v1'
-                              OR (policy_version = 'paper-research-dynamic-100-v2'
+                              OR (policy_version IN ('paper-research-dynamic-100-v2',
+                                                     'paper-research-dynamic-300-v1',
+                                                     'paper-research-dynamic-300-v2')
                                   AND operational_usable = true
                                   AND selection_snapshot->'nomination_coverage_complete'
                                       = 'true'::jsonb
