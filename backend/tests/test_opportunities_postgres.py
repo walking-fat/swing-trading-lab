@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import uuid
 from dataclasses import replace
-from datetime import timedelta
+from datetime import date, timedelta
 from decimal import Decimal
 
 import pytest
@@ -41,8 +41,14 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.parametrize("unavailable_coverage", [False, True])
 @pytest.mark.parametrize("member_count", [74, 100])
 def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(
-    signal_status, unavailable_coverage, member_count,
+    signal_status, unavailable_coverage, member_count, monkeypatch,
 ):
+    # Synthetic sessions lie after the W-34 switch; this test covers the 100-name policy.
+    import swing_trading_assistant.paper_universe as paper_universe
+    import swing_trading_assistant.portfolio_policy as portfolio_policy
+
+    monkeypatch.setattr(paper_universe, "WIDE_UNIVERSE_EFFECTIVE_SESSION", date(2099, 1, 1))
+    monkeypatch.setattr(portfolio_policy, "SIZING_V4_EFFECTIVE_SESSION", date(2099, 1, 1))
     engine = create_engine(os.environ["DATABASE_URL"])
     with engine.connect() as connection, connection.begin() as outer:
         connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))

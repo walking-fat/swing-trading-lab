@@ -2779,7 +2779,15 @@ def test_ps_051_universe_discovery_is_idempotent_immutable_and_non_executable() 
     os.environ.get("RUN_POSTGRES_INTEGRATION") != "1",
     reason="requires the migrated local PostgreSQL integration service",
 )
-def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable() -> None:
+def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Synthetic 2045 sessions lie after the W-34 switch; this test covers the 100-name policy.
+    import swing_trading_assistant.paper_universe as paper_universe
+    import swing_trading_assistant.portfolio_policy as portfolio_policy
+
+    monkeypatch.setattr(paper_universe, "WIDE_UNIVERSE_EFFECTIVE_SESSION", date(2099, 1, 1))
+    monkeypatch.setattr(portfolio_policy, "SIZING_V4_EFFECTIVE_SESSION", date(2099, 1, 1))
     engine = create_engine(os.environ["DATABASE_URL"], pool_pre_ping=True)
     connection = engine.connect()
     outer = connection.begin()
