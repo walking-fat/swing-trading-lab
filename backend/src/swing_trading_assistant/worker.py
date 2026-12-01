@@ -675,6 +675,17 @@ class PaperExitObservationSource(Protocol):
     ): ...
 
 
+class PaperExitCycleBrokerReads(Protocol):
+    """Account-wide broker reads shared by the plans of one exit-supervision cycle.
+
+    Optional (W-35): a source exposing ``begin_exit_cycle()`` returns one of these;
+    ``_run_exit_supervision`` owns it for exactly one cycle and passes it to each
+    ``facts_for_exit`` call as ``cycle_reads``.
+    """
+
+    def invalidate(self) -> None: ...
+
+
 class PaperExitApplicationRunner(Protocol):
     def recover_action_evidence(
         self,
@@ -1621,6 +1632,30 @@ def _run_exit_supervision(
     batch = recovery.recoverable_exit_work(now=now)
     if not batch.work_items:
         return PaperExitSupervisorResult()
+    # W-35: one shared positions + clock read per cycle (re-read when too old for
+    # a later plan). Owned by this call only; dropped when the cycle ends.
+    cycle_reads = _begin_exit_cycle_reads(observations)
+
+    def observe(
+        work: PaperExitRecoveryWork, at: datetime,
+    ) -> (
+        PaperExitCycleFacts
+        | PaperExitClosedSessionFacts
+        | PaperExitRequiredBlockedFacts
+        | BrokerProtectionFacts
+        | None
+    ):
+        if cycle_reads is None:
+            return observations.facts_for_exit(plan=work.plan, exit=work.exit, now=at)
+        return observations.facts_for_exit(  # type: ignore[call-arg]
+            plan=work.plan, exit=work.exit, now=at, cycle_reads=cycle_reads,
+        )
+
+    def broker_may_have_changed() -> None:
+        # Conservative: after any exit command path could have reached the broker,
+        # later plans in this cycle never use the pre-command positions read.
+        if cycle_reads is not None:
+            cycle_reads.invalidate()
 
     states: list[str] = []
     statuses: list[str] = []
@@ -1657,6 +1692,7 @@ def _run_exit_supervision(
                 dispatches=work.dispatches,
                 gates=gates,
             )
+            broker_may_have_changed()
             broker_calls += recovered.broker_calls
             all_stable = False
             states[-1] = recovered.exit.phase.value
@@ -1669,11 +1705,7 @@ def _run_exit_supervision(
             and not work.dispatches
             and not work.transition.commands
         )
-        facts = observations.facts_for_exit(
-            plan=work.plan,
-            exit=work.exit,
-            now=now,
-        )
+        facts = observe(work, now)
         if facts is None:
             if clean_placeholder:
                 clean_placeholders.add(work.plan.decision_hash)
@@ -1769,9 +1801,7 @@ def _run_exit_supervision(
             ):
                 # One new, complete collection; never freshen old timestamps. A session
                 # change or failed refresh cannot enter the dynamic exit path this cycle.
-                refreshed = observations.facts_for_exit(
-                    plan=work.plan, exit=work.exit, now=clock(),
-                )
+                refreshed = observe(work, clock())
                 if isinstance(refreshed, PaperExitClosedSessionFacts):
                     facts = refreshed
                     closed_codes = _closed_local_assessment(
@@ -1840,6 +1870,7 @@ def _run_exit_supervision(
                 gates=gates,
                 now=observation_now,
             )
+            broker_may_have_changed()
             broker_calls += recovered.broker_calls
             if recovered.status is not ExitApplicationStatus.APPLIED:
                 all_stable = False
@@ -1861,6 +1892,7 @@ def _run_exit_supervision(
             restored = application.restore_after_terminal_full_exit(
                 plan=work.plan, exit=work.exit, gates=gates,
             )
+            broker_may_have_changed()
             broker_calls += restored.broker_calls
             all_stable = False
             states[-1] = restored.exit.phase.value
@@ -1893,6 +1925,8 @@ def _run_exit_supervision(
             gates=gates,
             now=observation_now,
         )
+        if applied.broker_calls or transition.commands:
+            broker_may_have_changed()
         broker_calls += applied.broker_calls
         states[-1] = applied.exit.phase.value
         statuses.append(applied.status.value)
@@ -1997,6 +2031,16 @@ def _run_exit_supervision(
             if _exit_owns_execution(work, state)
         ),
     )
+
+
+def _begin_exit_cycle_reads(
+    observations: PaperExitObservationSource,
+) -> PaperExitCycleBrokerReads | None:
+    begin = getattr(observations, "begin_exit_cycle", None)
+    if not callable(begin):
+        return None
+    reads = begin()
+    return reads if callable(getattr(reads, "invalidate", None)) else None
 
 
 def _clean_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:

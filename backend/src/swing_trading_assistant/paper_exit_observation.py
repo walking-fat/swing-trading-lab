@@ -9,7 +9,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from threading import Lock
 from time import monotonic
-from typing import Protocol
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
@@ -84,10 +84,103 @@ _EVENT_LOOKAHEAD_DAYS = 21
 _ORDER_LOOKBACK_PADDING = timedelta(days=1)
 _SLOW_FACT_MAX_AGE = timedelta(minutes=5)
 _SNAPSHOT_ASSEMBLY_MAX_SECONDS = 5.0
+# W-35: a later plan in the same exit-supervision cycle may reuse the cycle's
+# account-wide positions + broker clock read only while it is at most this old
+# at the point of use. The read's own start then also starts that plan's
+# collection window, so the full five-second assembly rule still covers it; the
+# remaining three seconds are left for the plan's own work after the read.
+SHARED_BROKER_READ_REUSE_MAX_SECONDS = 2.0
 
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+@dataclass(frozen=True)
+class SharedBrokerRead:
+    """One account-wide positions + clock read and the collection start it counts from."""
+
+    positions: tuple[AlpacaPaperPosition, ...]
+    clock_items: tuple[tuple[str, object], ...] | None
+    raw_clock: object
+    # The requesting plan's own collection start (taken before its first fact, so
+    # earlier than the read itself): a later plan sees the read as OLDER than it is.
+    started_at: datetime
+    started_monotonic: float
+
+
+class ExitCycleBrokerReads:
+    """Positions and broker clock shared by the plans of ONE exit-supervision cycle.
+
+    Created by the cycle owner (``worker._run_exit_supervision``) and dropped when
+    that cycle ends; it is never module-level and never outlives the cycle. A read
+    is reused only while it started at or after the requesting plan's ``now``, not
+    after that plan's own collection start, and at most
+    ``SHARED_BROKER_READ_REUSE_MAX_SECONDS`` (monotonic) before the point of use;
+    otherwise it is read again. A failed read is never stored, so an error affects
+    only the plan that needed it and the next plan reads again. ``invalidate``
+    forces a new read; the cycle owner calls it after any exit command could have
+    reached the broker. Reuse never relaxes a check: every plan's own window starts
+    at the earlier of its start and the read's start, in wall and monotonic time.
+    """
+
+    def __init__(self, broker: AlpacaPaperClient) -> None:
+        self.broker = broker
+        self._current: SharedBrokerRead | None = None
+        self.reads = 0
+
+    def invalidate(self) -> None:
+        self._current = None
+
+    @staticmethod
+    def clock_for_plan(read: SharedBrokerRead) -> dict[str, Any]:
+        """A private copy per plan, so no plan can alter what another plan sees."""
+        if read.clock_items is None:
+            return read.raw_clock  # type: ignore[return-value]  # rejected as today
+        return dict(read.clock_items)
+
+    def read_for(
+        self, *, now: datetime, collection_started_at: datetime,
+        collection_started_monotonic: float,
+    ) -> SharedBrokerRead:
+        current = self._current
+        if current is not None and self._reusable(
+            current, now, collection_started_at, collection_started_monotonic,
+        ):
+            return current
+        self._current = None
+        self.reads += 1
+        positions = tuple(self.broker.list_positions())
+        diagnostics.stage("clock")
+        clock = self.broker.clock()
+        read = SharedBrokerRead(
+            positions=positions,
+            clock_items=tuple(clock.items()) if isinstance(clock, dict) else None,
+            raw_clock=None if isinstance(clock, dict) else clock,
+            started_at=collection_started_at,
+            started_monotonic=collection_started_monotonic,
+        )
+        if read.clock_items is not None and _aware(now) and _aware(collection_started_at) \
+                and now <= collection_started_at:
+            # A read with unusable timing still serves the requesting plan (whose
+            # own checks reject it exactly as before) but is never reused.
+            self._current = read
+        return read
+
+    @staticmethod
+    def _reusable(
+        read: SharedBrokerRead, now: datetime, collection_started_at: datetime,
+        collection_started_monotonic: float,
+    ) -> bool:
+        if not (_aware(now) and _aware(collection_started_at)):
+            return False
+        age = monotonic() - read.started_monotonic
+        return (
+            now <= read.started_at <= collection_started_at
+            and read.started_monotonic <= collection_started_monotonic
+            and 0 <= age <= SHARED_BROKER_READ_REUSE_MAX_SECONDS
+        )
+
 
 EMERGENCY_EXIT_STATE_SQL = """
 SELECT event_version, state, reason_code, event_hash, evidence, occurred_at
@@ -287,9 +380,14 @@ class PostgresPaperExitObservationSource:
         except (ArithmeticError, KeyError, RuntimeError, TypeError, ValueError):
             return snapshot, None
 
+    def begin_exit_cycle(self) -> ExitCycleBrokerReads:
+        """Shared positions/clock reads for one exit-supervision cycle (W-35)."""
+        return ExitCycleBrokerReads(self._broker)
+
     @diagnostics.observed_collection
     def facts_for_exit(
-        self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime
+        self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime,
+        cycle_reads: ExitCycleBrokerReads | None = None,
     ) -> (
         PaperExitCycleFacts | PaperExitClosedSessionFacts | PaperExitRequiredBlockedFacts
         | BrokerProtectionFacts | None
@@ -346,12 +444,29 @@ class PostgresPaperExitObservationSource:
                 diagnostics.reject("FILL_HISTORY_INVALID")
                 return None
             diagnostics.stage("positions")
-            positions = self._broker.list_positions()
+            if cycle_reads is None:
+                positions = self._broker.list_positions()
+            else:
+                if cycle_reads.broker is not self._broker:
+                    raise ValueError("Cycle broker reads belong to another broker.")
+                shared = cycle_reads.read_for(
+                    now=now, collection_started_at=facts_started_at,
+                    collection_started_monotonic=started_at,
+                )
+                positions = shared.positions
+                clock = ExitCycleBrokerReads.clock_for_plan(shared)
+                # The shared read's own start opens this plan's collection window,
+                # so every age check below measures from the earlier of the two.
+                # It can only make the window longer (stricter), never shorter.
+                if _aware(facts_started_at) and _aware(shared.started_at):
+                    facts_started_at = min(facts_started_at, shared.started_at)
+                started_at = min(started_at, shared.started_monotonic)
             if len(orders) >= _ORDER_LIMIT:
                 diagnostics.reject("ORDER_LIMIT_REACHED")
                 return None
             diagnostics.stage("clock")
-            clock = self._broker.clock()
+            if cycle_reads is None:
+                clock = self._broker.clock()
             if not isinstance(clock.get("is_open"), bool):
                 diagnostics.reject("CLOCK_INVALID")
                 return None
