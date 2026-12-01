@@ -10,7 +10,7 @@ from typing import Any
 
 REPO = Path(__file__).resolve().parents[2]
 HOST = os.environ.get("SWING_HOST", "ubuntu@203.0.113.10")
-SSH_KEY = os.environ.get("SWING_SSH_KEY", str(Path.home() / ".ssh/swing-host-key-2026-11"))
+SSH_KEY = os.environ.get("SWING_SSH_KEY", str(Path.home() / ".ssh/swing-host-key-2026-12"))
 REMOTE_ROOT = "/opt/swing-trading-assistant"
 HEALTH_UNIT = "swing-healthcheck.service"
 
