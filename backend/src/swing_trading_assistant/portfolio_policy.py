@@ -158,7 +158,7 @@ SIZING_V3_EFFECTIVE_SESSION = date(2026, 11, 13)
 # main, before deploy; normally the same date as
 # paper_universe.WIDE_UNIVERSE_EFFECTIVE_SESSION). date(2099, 1, 1) = not
 # active; rollback = set it back to date(2099, 1, 1).
-SIZING_V4_EFFECTIVE_SESSION = date(2099, 1, 1)
+SIZING_V4_EFFECTIVE_SESSION = date(2026, 12, 2)
 
 
 def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:

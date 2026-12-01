@@ -40,7 +40,7 @@ WIDE_MINIMUM_RESEARCH_DYNAMIC_COUNT = 200
 # PLACEHOLDER: the coordinator sets the first signal session after the W-34
 # deploy (one line, on main, before deploy). date(2099, 1, 1) = not active;
 # rollback = set it back to date(2099, 1, 1).
-WIDE_UNIVERSE_EFFECTIVE_SESSION = date(2099, 1, 1)
+WIDE_UNIVERSE_EFFECTIVE_SESSION = date(2026, 12, 2)
 
 # Origin tiers frozen per member (wide releases only). ``dynamic_1_46`` is the
 # set of dynamic names the legacy 100 policy would have admitted that session
