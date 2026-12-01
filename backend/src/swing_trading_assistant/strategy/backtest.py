@@ -19,7 +19,6 @@ from swing_trading_assistant.portfolio_policy import (
     MAX_POSITIONS_PER_BUCKET,
     MAX_TECHNOLOGY_ETFS,
     RESEARCH_SIZING_POLICY,
-    YELLOW_REGIME_SIZING_MULTIPLIER,
     return_correlation,
 )
 from swing_trading_assistant.strategy.champion_v1 import (
@@ -640,10 +639,11 @@ def _select_portfolio_trades(
             settled_unreserved_cash = max(
                 Decimal(0), realized_equity - active_notional
             )
+            # Replay is pinned to the research policy (15-v2: YELLOW 0.50).
             multiplier = (
                 Decimal("1.00")
                 if opportunity.regime == "GREEN"
-                else YELLOW_REGIME_SIZING_MULTIPLIER
+                else RESEARCH_SIZING_POLICY.yellow_regime_multiplier
             )
             candidate = opportunity.candidate
             slippage = max(

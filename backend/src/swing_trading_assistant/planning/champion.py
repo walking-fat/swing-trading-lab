@@ -13,7 +13,6 @@ from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.portfolio_policy import (
     CHAMPION_PORTFOLIO_POLICY_VERSION,
     RESEARCH_SIZING_POLICY,
-    YELLOW_REGIME_SIZING_MULTIPLIER,
     PaperSizingPolicy,
 )
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
@@ -123,9 +122,9 @@ def size_paper_plan_values(
         raise ValueError("Sizing requires an entry-eligible regime.")
     if portfolio.equity <= 0 or portfolio.settled_unreserved_cash < 0:
         raise ValueError("Portfolio equity must be positive and settled cash non-negative.")
-    multiplier = (
-        Decimal("1.00") if regime is Regime.GREEN else YELLOW_REGIME_SIZING_MULTIPLIER
-    )
+    # The policy in force carries its YELLOW multiplier (0.50 up to 20-v3 and
+    # on every pinned research path; 1.00 for 40-v4).
+    multiplier = policy.regime_multiplier(regime.value)
     slippage = max(Decimal("0.01"), maximum_entry * Decimal("0.0010"))
     sizing_risk_per_share = maximum_entry - initial_stop + slippage
     risk_budget = portfolio.equity * policy.per_trade_risk_fraction * multiplier

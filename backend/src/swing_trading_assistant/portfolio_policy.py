@@ -43,10 +43,28 @@ class PaperSizingPolicy:
     single_plan_notional_fraction: Decimal
     active_or_pending_positions: int
     portfolio_planned_risk_fraction: Decimal
+    # Risk-budget and notional-cap multiplier in a YELLOW regime (GREEN: 1.00;
+    # RED blocks entries). 0.50 for 12-v1, 15-v2 and 20-v3 (and so for every
+    # research, replay, Shadow and B0 path through the pinned 15-v2); 1.00 for
+    # 40-v4 (W-34 amendment, two-model section 9, 2026-12-01).
+    yellow_regime_multiplier: Decimal = YELLOW_REGIME_SIZING_MULTIPLIER
+
+    def regime_multiplier(self, regime_value: str) -> Decimal:
+        """GREEN 1.00, YELLOW this policy's multiplier; anything else refuses."""
+        if regime_value == "GREEN":
+            return Decimal("1.00")
+        if regime_value == "YELLOW":
+            return self.yellow_regime_multiplier
+        raise ValueError("Sizing requires an entry-eligible regime.")
 
     def limits_snapshot(self) -> dict[str, object]:
-        """Exact `portfolio_selection.limits` evidence written at planning time."""
-        return {
+        """Exact `portfolio_selection.limits` evidence written at planning time.
+
+        The YELLOW multiplier key appears only for a policy whose multiplier is
+        not the historical 0.50, so earlier policies' evidence (and the worker's
+        equality check against it) is byte-identical.
+        """
+        snapshot: dict[str, object] = {
             "active_or_pending_positions": self.active_or_pending_positions,
             "portfolio_planned_risk_fraction": str(self.portfolio_planned_risk_fraction),
             "portfolio_gross_notional_fraction": str(MAX_PORTFOLIO_GROSS_NOTIONAL_FRACTION),
@@ -55,6 +73,9 @@ class PaperSizingPolicy:
             "correlation_lookback_returns": CORRELATION_LOOKBACK_RETURNS,
             "maximum_pairwise_correlation": str(MAX_PAIRWISE_CORRELATION),
         }
+        if self.yellow_regime_multiplier != YELLOW_REGIME_SIZING_MULTIPLIER:
+            snapshot["yellow_regime_multiplier"] = str(self.yellow_regime_multiplier)
+        return snapshot
 
 
 # Legacy contract: plans published before T5 keep it for their whole life.
@@ -83,6 +104,21 @@ PAPER_RESEARCH_20_SLOT_POLICY = PaperSizingPolicy(
     active_or_pending_positions=20,
     portfolio_planned_risk_fraction=Decimal("0.12"),
 )
+# W-34 Paper envelope for the wide (300-name) universe (two-model outcome
+# 2026-12-01, docs/reviews/2026-12-01-paper-evidence-rate.md sections 8 and 9):
+# 40 slots, 0.5 % risk per trade, 10 % single-plan notional cap, 12 % planned
+# risk, and a YELLOW multiplier of 1.00 (section 9: 0.5 % in YELLOW and GREEN
+# alike; RED still blocks). Gross cap, correlation, sector cap 5 and the
+# five-name unknown group unchanged. New Champion Paper plans only, from
+# SIZING_V4_EFFECTIVE_SESSION on; see docs/reviews/2026-12-w34-wide-universe.md.
+PAPER_RESEARCH_40_SLOT_POLICY = PaperSizingPolicy(
+    version="champion-paper-research-40-v4",
+    per_trade_risk_fraction=Decimal("0.005"),
+    single_plan_notional_fraction=Decimal("0.10"),
+    active_or_pending_positions=40,
+    portfolio_planned_risk_fraction=Decimal("0.12"),
+    yellow_regime_multiplier=Decimal("1.00"),
+)
 # Research, replay and Shadow sizing is pinned to 15-v2 (backtest constants and
 # replay evidence, Shadow program payload hashes, generation-1 B0 ledgers). It
 # never follows the Champion switch below.
@@ -96,6 +132,7 @@ SIZING_POLICIES: dict[str, PaperSizingPolicy] = {
         LEGACY_12_SLOT_POLICY,
         PAPER_DATA_VOLUME_15_SLOT_POLICY,
         PAPER_RESEARCH_20_SLOT_POLICY,
+        PAPER_RESEARCH_40_SLOT_POLICY,
     )
 }
 # Identity of the CHAMPION_PAPER `portfolios` row (set by migration 0038) and the
@@ -116,14 +153,23 @@ MAX_PORTFOLIO_PLANNED_RISK_FRACTION = RESEARCH_SIZING_POLICY.portfolio_planned_r
 # 15-v2. This is the single line to edit; rollback = set it back to
 # date(2099, 1, 1).
 SIZING_V3_EFFECTIVE_SESSION = date(2026, 11, 13)
+# First Champion signal session planned under 40-v4 (W-34). PLACEHOLDER: the
+# coordinator sets the first signal session after the W-34 deploy (one line, on
+# main, before deploy; normally the same date as
+# paper_universe.WIDE_UNIVERSE_EFFECTIVE_SESSION). date(2099, 1, 1) = not
+# active; rollback = set it back to date(2099, 1, 1).
+SIZING_V4_EFFECTIVE_SESSION = date(2099, 1, 1)
 
 
 def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:
     """The sizing/capacity policy a new Champion Paper plan is published under.
 
-    15-v2 before ``SIZING_V3_EFFECTIVE_SESSION``, 20-v3 from it. Published plans
-    keep the version recorded on them for life (``sizing_policy``).
+    15-v2 before ``SIZING_V3_EFFECTIVE_SESSION``, 20-v3 from it, 40-v4 from
+    ``SIZING_V4_EFFECTIVE_SESSION``. Published plans keep the version recorded
+    on them for life (``sizing_policy``).
     """
+    if signal_session >= SIZING_V4_EFFECTIVE_SESSION:
+        return PAPER_RESEARCH_40_SLOT_POLICY
     if signal_session >= SIZING_V3_EFFECTIVE_SESSION:
         return PAPER_RESEARCH_20_SLOT_POLICY
     return PAPER_DATA_VOLUME_15_SLOT_POLICY
@@ -135,12 +181,14 @@ def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:
 # Champion policy in force for the signal session it was published for, as
 # recorded on the plan; every committed plan counts at its own recorded size.
 # 15-v2 plans and legacy 12-v1 plans (claimed under 15-v2 limits since T5) map to
-# 15-v2; 20-v3 plans to 20-v3. An unknown version is already rejected by the
-# gate (PORTFOLIO_PLAN_POLICY_VERSION_UNACCEPTED) and gets the 15-v2 limits.
+# 15-v2; 20-v3 plans to 20-v3; 40-v4 plans (W-34) to 40-v4. An unknown version
+# is already rejected by the gate (PORTFOLIO_PLAN_POLICY_VERSION_UNACCEPTED) and
+# gets the 15-v2 limits.
 _CLAIM_LIMITS_BY_PLAN_VERSION: dict[str, PaperSizingPolicy] = {
     LEGACY_12_SLOT_POLICY.version: PAPER_DATA_VOLUME_15_SLOT_POLICY,
     PAPER_DATA_VOLUME_15_SLOT_POLICY.version: PAPER_DATA_VOLUME_15_SLOT_POLICY,
     PAPER_RESEARCH_20_SLOT_POLICY.version: PAPER_RESEARCH_20_SLOT_POLICY,
+    PAPER_RESEARCH_40_SLOT_POLICY.version: PAPER_RESEARCH_40_SLOT_POLICY,
 }
 # Most active plans any accepted envelope admits (commitment-ledger read bound).
 MAX_CHAMPION_ACTIVE_OR_PENDING_POSITIONS = max(

@@ -94,7 +94,10 @@ def test_v3_values_and_unchanged_portfolio_rules() -> None:
     assert {k for k in v3_limits if v3_limits[k] != v2_limits[k]} == {
         "active_or_pending_positions", "portfolio_planned_risk_fraction",
     }
-    assert {LEGACY_12_SLOT_POLICY.version, V2, V3} == ACCEPTED_PLAN_POLICY_VERSIONS
+    # W-34 adds 40-v4 (test_w34_sizing_v4.py); every recorded version stays accepted.
+    assert {
+        LEGACY_12_SLOT_POLICY.version, V2, V3, "champion-paper-research-40-v4",
+    } == ACCEPTED_PLAN_POLICY_VERSIONS
     with pytest.raises(FrozenInstanceError):
         policy.per_trade_risk_fraction = Decimal("1")  # type: ignore[misc]
 
@@ -402,7 +405,8 @@ def test_commitment_ledger_bound_follows_its_own_plans() -> None:
     assert _commitment_slot_bound(rows(V2, LEGACY_12_SLOT_POLICY.version)) == 15
     assert _commitment_slot_bound(rows(V2, V3)) == 20
     assert _commitment_slot_bound([{"decision_snapshot": None}]) == 15
-    assert MAX_CHAMPION_ACTIVE_OR_PENDING_POSITIONS == 20
+    # W-34: the largest accepted envelope is 40-v4 (40 slots).
+    assert MAX_CHAMPION_ACTIVE_OR_PENDING_POSITIONS == 40
 
 
 def test_v2_plan_published_before_the_switch_keeps_its_contract(
