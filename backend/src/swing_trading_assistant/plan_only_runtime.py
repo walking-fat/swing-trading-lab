@@ -37,6 +37,8 @@ from swing_trading_assistant.paper_universe import (
     CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS,
     PAPER_RESEARCH_UNIVERSE_SIZE,
     PaperResearchUniverse,
+    UniverseOrigins,
+    paper_universe_policy,
 )
 from swing_trading_assistant.persistence import PostgresChampionRepository
 from swing_trading_assistant.plan_only_state import (
@@ -78,7 +80,6 @@ from swing_trading_assistant.universe_discovery import (
 )
 from swing_trading_assistant.universe_enrichment import (
     ASSESSMENT_VERSION,
-    ENRICHMENT_BATCH_SIZE,
     UniverseEnrichmentWorkItem,
     UniverseNominationAssessment,
     UniverseNominationProfileUnavailable,
@@ -747,6 +748,9 @@ class ChampionPlanOnlyRunner:
             )
             evaluated = published = 0
             discovery_source_count = discovery_nominated = 0
+            # W-34: the session's universe policy sets the nomination list
+            # length and the assessment batch (legacy sessions: 100 and 10).
+            universe_policy = paper_universe_policy(signal_session)
             if not discovery_processed:
                 self._record_cut_started(repository, signal_session, now)
                 provider_snapshot = massive.full_market_snapshot()
@@ -754,6 +758,7 @@ class ChampionPlanOnlyRunner:
                     provider_snapshot,
                     signal_session=signal_session,
                     core_symbols=self._inputs.symbols,
+                    maximum_nominations=universe_policy.nomination_limit,
                 )
                 if not repository.persist_discovery(
                     summary=discovery,
@@ -768,7 +773,7 @@ class ChampionPlanOnlyRunner:
                     signal_session=signal_session,
                     discovery_version=DISCOVERY_VERSION,
                     assessment_version=ASSESSMENT_VERSION,
-                    limit=ENRICHMENT_BATCH_SIZE,
+                    limit=universe_policy.enrichment_batch_size,
                 )
                 if self._settings.universe_discovery_enabled
                 else ()
@@ -834,6 +839,7 @@ class ChampionPlanOnlyRunner:
                 )
 
             universe_release_hash: str | None = None
+            universe_origins: UniverseOrigins | None = None
             if self._settings.universe_discovery_enabled:
                 universe = repository.resolve_paper_research_universe(
                     signal_session=signal_session,
@@ -848,6 +854,8 @@ class ChampionPlanOnlyRunner:
                 target_buckets = dict(universe.buckets)
                 universe_version = f"{universe.policy_version}:{universe.decision_hash[:12]}"
                 universe_release_hash = universe.decision_hash
+                # W-34: tiers of a wide release (None for a legacy release).
+                universe_origins = universe.origins
             else:
                 target_symbols = self._inputs.symbols
                 target_buckets = dict(self._inputs.universe_buckets)
@@ -894,6 +902,9 @@ class ChampionPlanOnlyRunner:
                     {} if universe_sectors is None
                     else {"universe_sectors": universe_sectors}
                 )
+                if universe_origins is not None:
+                    # Wide releases only, so legacy workflow fakes stay valid.
+                    sector_arguments["universe_origins"] = universe_origins
                 summary = workflow.run(
                     symbols=target_symbols,
                     universe_version=universe_version,
@@ -966,12 +977,17 @@ class ChampionPlanOnlyRunner:
             # complete operational selection is usable, not a planner failure.
             shadow_code = None
             shadow_pending = False
-            if self._shadow_coordinator is not None and len(target_symbols) == (
-                PAPER_RESEARCH_UNIVERSE_SIZE
-            ) and (
-                not self._settings.universe_discovery_enabled
-                or universe.nomination_coverage_complete
-            ):
+            # W-34: a wide release is a full population under its complete-
+            # release rule (a short pool can qualify); a legacy one at 100.
+            research_population = (
+                universe.research_population_complete
+                if universe_origins is not None
+                else len(target_symbols) == PAPER_RESEARCH_UNIVERSE_SIZE and (
+                    not self._settings.universe_discovery_enabled
+                    or universe.nomination_coverage_complete
+                )
+            )
+            if self._shadow_coordinator is not None and research_population:
                 # Shadow is research-only: its failure fails closed for the Shadow
                 # session and never turns completed Champion output into a planner
                 # failure. A cycle that just computed Champion shares that exact

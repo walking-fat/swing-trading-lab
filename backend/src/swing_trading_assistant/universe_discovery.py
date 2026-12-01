@@ -18,7 +18,13 @@ from swing_trading_assistant.providers import MassiveFullMarketSnapshotResponse
 DISCOVERY_VERSION = "massive-full-market-liquidity-v1"
 MIN_DISCOVERY_PRICE = Decimal("10")
 MIN_DISCOVERY_DOLLAR_VOLUME = Decimal("50000000")
+# Legacy nomination cap and the default. A W-34 wide session passes its
+# policy's larger limit (paper_universe.WIDE_DISCOVERY_NOMINATIONS); the old
+# policy's nomination list is unchanged. Ranks are assigned in one deterministic
+# order, so a longer list's first 100 nominations are exactly the legacy list.
 MAX_DISCOVERY_NOMINATIONS = 100
+# Upper bound of any policy's nomination limit (database CHECK, migration 0050).
+DISCOVERY_NOMINATION_BOUND = 500
 MAX_FULL_MARKET_RECORDS = 20000
 _SYMBOL = re.compile(r"[A-Z][A-Z0-9.-]{0,14}\Z")
 _NEW_YORK = ZoneInfo("America/New_York")
@@ -65,7 +71,7 @@ def nominate_from_full_market_snapshot(
         raise UniverseDiscoveryError("Full-market snapshot status is not usable.")
     if not 1 <= minimum_source_count <= MAX_FULL_MARKET_RECORDS:
         raise ValueError("minimum_source_count is outside the supported bound.")
-    if not 1 <= maximum_nominations <= MAX_DISCOVERY_NOMINATIONS:
+    if not 1 <= maximum_nominations <= DISCOVERY_NOMINATION_BOUND:
         raise ValueError("maximum_nominations is outside the supported bound.")
     if not minimum_source_count <= len(response.results) <= MAX_FULL_MARKET_RECORDS:
         raise UniverseDiscoveryError("Full-market snapshot record count is incomplete.")

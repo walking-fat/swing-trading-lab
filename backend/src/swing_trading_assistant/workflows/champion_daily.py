@@ -18,6 +18,7 @@ from swing_trading_assistant.paper_universe import (
     CHAMPION_CANDIDATE_EXCLUSION_EFFECTIVE_SESSION,
     CHAMPION_CANDIDATE_EXCLUSION_POLICY,
     CHAMPION_EXCLUDED_SYMBOL_REASON,
+    UniverseOrigins,
     champion_candidate_excluded,
     classified_universe_members,
     sector_policy_effective,
@@ -177,6 +178,7 @@ class ChampionDailyWorkflow:
         held_symbols: frozenset[str] = frozenset(),
         holdings_policy: HoldingsPolicyGate | None = None,
         universe_sectors: Mapping[str, SectorClassification] | None = None,
+        universe_origins: UniverseOrigins | None = None,
     ) -> ChampionRunSummary:
         """Evaluate and publish plans; ``held_symbols`` already have an ACTIVE plan.
 
@@ -186,6 +188,10 @@ class ChampionDailyWorkflow:
         ENTRY claim would reject against the ACTIVE holdings; that decision (and
         the held set) is frozen once per signal session so a recompute after
         holdings changed reproduces identical evaluations.
+
+        ``universe_origins`` (W-34 wide releases only) freezes each member's
+        origin tier and the release identity into its evaluation snapshot
+        (``universe.origin``); without it every snapshot is unchanged.
         """
         if len(history_sessions) < MIN_LISTING_SESSIONS:
             raise ValueError(
@@ -210,6 +216,12 @@ class ChampionDailyWorkflow:
             for symbol, bucket in buckets.items()
         ):
             raise ValueError("Core Universe buckets must exactly cover normalized symbols.")
+        if universe_origins is not None and (
+            set(universe_origins.tiers) != set(normalized_symbols)
+            or universe_version
+            != f"{universe_origins.policy_version}:{universe_origins.decision_hash[:12]}"
+        ):
+            raise ValueError("Universe origin tiers must match the released universe.")
         # The session's frozen canonical sectors (N-05). Before the effective
         # session they only feed the dry-run delta; nothing else changes.
         sectors: dict[str, str | None] = {}
@@ -328,6 +340,10 @@ class ChampionDailyWorkflow:
                 # hashes are unchanged). Frozen per plan: the claim gate reads
                 # exactly this hash-bound record for the plan's whole life.
                 universe_snapshot["sector"] = universe_sectors[symbol].snapshot()
+            if universe_origins is not None:
+                # W-34 wide sessions only (earlier decision hashes unchanged):
+                # tier and release identity frozen with the plan's evaluation.
+                universe_snapshot["origin"] = universe_origins.member_snapshot(symbol)
             snapshot = {
                 **result.decision_snapshot,
                 "universe": universe_snapshot,

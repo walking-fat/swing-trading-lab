@@ -18,11 +18,10 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.paper_universe import (
-    PAPER_RESEARCH_UNIVERSE_SIZE,
     EligibleDynamicCandidate,
     PaperResearchUniverse,
     build_paper_research_universe,
-    paper_research_universe_snapshot,
+    paper_universe_policy,
 )
 from swing_trading_assistant.persistence.paper_execution import (
     PersistenceConflict,
@@ -954,14 +953,26 @@ class PostgresChampionRepository:
         core_buckets: tuple[tuple[str, str], ...],
         recorded_at: datetime,
     ) -> PaperResearchUniverse:
-        """Bind eligible daily discoveries to immutable Paper-only authority."""
+        """Bind eligible daily discoveries to immutable Paper-only authority.
+
+        The session's universe policy (``paper_universe_policy``) fixes the
+        target size and the nomination list read: nominations ranked within its
+        nomination limit (legacy: 100, which is every nomination of a legacy
+        discovery run, so legacy releases are unchanged).
+        """
         if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
             raise ValueError("recorded_at must be timezone-aware.")
+        policy = paper_universe_policy(signal_session)
         with self._factory.begin() as session:
             parameters = {
                 "signal_session": signal_session, "discovery_version": discovery_version,
                 "assessment_version": assessment_version,
+                "nomination_limit": policy.nomination_limit,
             }
+            if policy.origin_tiers:
+                _require_full_nomination_list(
+                    session, parameters, nomination_limit=policy.nomination_limit
+                )
             coverage = session.execute(text("""
                 SELECT count(*) AS nominated,
                        count(*) FILTER (WHERE a.id IS NULL AND u.id IS NULL) AS pending
@@ -973,6 +984,7 @@ class PostgresChampionRepository:
                   AND u.assessment_version = :assessment_version
                 WHERE d.signal_session = :signal_session
                   AND d.discovery_version = :discovery_version AND d.complete = true
+                  AND n.liquidity_rank <= :nomination_limit
             """), parameters).mappings().one()
             if coverage["pending"]:
                 raise ValueError("Paper universe processing still has pending nominations.")
@@ -985,6 +997,7 @@ class PostgresChampionRepository:
                 WHERE d.signal_session = :signal_session
                   AND d.discovery_version = :discovery_version
                   AND d.complete = true AND u.assessment_version = :assessment_version
+                  AND n.liquidity_rank <= :nomination_limit
                 ORDER BY n.liquidity_rank, n.symbol
             """), parameters).mappings().all()
             unavailable = tuple({
@@ -1011,15 +1024,12 @@ class PostgresChampionRepository:
                           AND assessment.eligible = true
                           AND assessment.status = 'ELIGIBLE_FOR_MANIFEST_REVIEW'
                           AND assessment.executable = false
+                          AND nomination.liquidity_rank <= :nomination_limit
                         ORDER BY nomination.liquidity_rank, nomination.symbol
-                        LIMIT 100
+                        LIMIT :nomination_limit
                         """
                     ),
-                    {
-                        "signal_session": signal_session,
-                        "discovery_version": discovery_version,
-                        "assessment_version": assessment_version,
-                    },
+                    parameters,
                 )
                 .mappings()
                 .all()
@@ -1041,16 +1051,9 @@ class PostgresChampionRepository:
                 dynamic_candidates=candidates,
                 unavailable_nominations=unavailable,
                 nomination_count=coverage["nominated"],
+                policy=policy,
             )
-            snapshot = paper_research_universe_snapshot(
-                signal_session=signal_session,
-                base_universe_version=base_universe_version,
-                core_symbols=core_symbols,
-                selected=universe.dynamic_candidates,
-                unavailable_nominations=unavailable,
-                nomination_count=coverage["nominated"],
-                qualified_dynamic_count=len(candidates),
-            )
+            snapshot = dict(universe.selection_snapshot)
             release_id = _id(
                 f"paper-universe:{universe.policy_version}:{signal_session.isoformat()}"
             )
@@ -1086,7 +1089,7 @@ class PostgresChampionRepository:
                     "policy_version": universe.policy_version,
                     "signal_session": signal_session,
                     "base_universe_version": base_universe_version,
-                    "target_size": PAPER_RESEARCH_UNIVERSE_SIZE,
+                    "target_size": universe.target_size,
                     "core_count": universe.core_count,
                     "dynamic_count": universe.dynamic_count,
                     "decision_hash": universe.decision_hash,
@@ -1118,7 +1121,7 @@ class PostgresChampionRepository:
             if (
                 stored["id"] != release_id
                 or stored["base_universe_version"] != base_universe_version
-                or stored["target_size"] != PAPER_RESEARCH_UNIVERSE_SIZE
+                or stored["target_size"] != universe.target_size
                 or stored["core_count"] != universe.core_count
                 or stored["dynamic_count"] != universe.dynamic_count
                 or stored["decision_hash"] != universe.decision_hash
@@ -1936,6 +1939,42 @@ class PostgresChampionRepository:
                             "recorded_at": now,
                         },
                     )
+                origin_record = (
+                    universe_snapshot.get("origin")
+                    if isinstance(universe_snapshot, dict)
+                    else None
+                )
+                if isinstance(origin_record, dict):
+                    # W-34: origin tier and universe release identity, frozen at
+                    # publication from the plan's hash-bound evaluation snapshot.
+                    session.execute(
+                        text(
+                            """
+                            INSERT INTO paper_plan_universe_origins
+                              (trade_plan_id, symbol, signal_session, origin_tier,
+                               tier_policy_version, universe_policy_version,
+                               universe_decision_hash, recorded_at)
+                            VALUES (:trade_plan_id, :symbol, :signal_session, :origin_tier,
+                                    :tier_policy_version, :universe_policy_version,
+                                    :universe_decision_hash, :recorded_at)
+                            ON CONFLICT (trade_plan_id) DO NOTHING
+                            """
+                        ),
+                        {
+                            "trade_plan_id": trade_plan_id,
+                            "symbol": symbol,
+                            "signal_session": bars[-1].bar.session,
+                            "origin_tier": origin_record.get("tier"),
+                            "tier_policy_version": origin_record.get("tier_policy_version"),
+                            "universe_policy_version": origin_record.get(
+                                "universe_policy_version"
+                            ),
+                            "universe_decision_hash": origin_record.get(
+                                "universe_decision_hash"
+                            ),
+                            "recorded_at": now,
+                        },
+                    )
                 _append_audit(
                     session,
                     action="PAPER_TRADE_PLAN_PUBLISHED",
@@ -2587,6 +2626,41 @@ def _holdings_policy_decision_from_record(
             if symbol in symbols and symbol not in held
         },
     )
+
+
+def _require_full_nomination_list(
+    session: Session, parameters: Mapping[str, object], *, nomination_limit: int
+) -> None:
+    """A wide release needs the session's discovery run at the wide limit.
+
+    The run must hold ``min(eligible_before_limit, nomination_limit)``
+    nominations ranked 1..n. A run recorded under the legacy limit (a cut that
+    started before the deploy) would silently release a short universe and
+    could not reproduce the origin tiers; it fails closed instead.
+    """
+    run = session.execute(text("""
+        SELECT d.nomination_count, d.eligible_before_limit,
+               count(n.id) AS persisted, min(n.liquidity_rank) AS first_rank,
+               max(n.liquidity_rank) AS last_rank,
+               count(DISTINCT n.liquidity_rank) AS distinct_ranks
+        FROM universe_discovery_runs d
+        LEFT JOIN universe_nominations n ON n.discovery_run_id = d.id
+        WHERE d.signal_session = :signal_session
+          AND d.discovery_version = :discovery_version AND d.complete = true
+        GROUP BY d.id, d.nomination_count, d.eligible_before_limit
+    """), dict(parameters)).mappings().all()
+    if len(run) != 1:
+        raise ValueError("Wide Paper universe requires exactly one complete discovery run.")
+    row = run[0]
+    expected = min(int(row["eligible_before_limit"]), nomination_limit)
+    if (
+        row["nomination_count"] != expected
+        or row["persisted"] != expected
+        or row["first_rank"] != 1
+        or row["last_rank"] != expected
+        or row["distinct_ranks"] != expected
+    ):
+        raise ValueError("Wide Paper universe requires the full wide nomination list.")
 
 
 def _append_audit(
