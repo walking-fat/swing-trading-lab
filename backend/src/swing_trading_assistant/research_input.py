@@ -10,10 +10,15 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, cast
 
 DAILY_BYTE_TARGET = 36_000
 WEEKLY_BYTE_TARGET = 23_000
+# W-35: above this many open Paper positions, only positions needing attention keep
+# full detail (at most this many); every other position becomes one compact line.
+POSITION_FULL_DETAIL_LIMIT = 12
+_ROUTINE_EXIT_PHASES = frozenset({"INITIAL_PROTECTION", "RUNNER"})
+_POSITION_IDENTITY_FIELDS = ("plan_id", "initial_stop", "exit_event_id", "quantity")
 _FEATURES = frozenset(
     {
         "history_count",
@@ -142,6 +147,8 @@ def compact_advisor_input(facts: Mapping[str, Any], *, weekly: bool) -> dict[str
     # Duplicate holding position snapshots are preserved only as a reference when
     # their complete values actually match; no inference from matching symbols.
     _remove_exact_duplicate_positions(packet)
+    # Many open positions: routine ones become one line each, stated in the notes.
+    _compact_positions(packet, notes)
     # Under pressure omit only historical narrative; current identities,
     # recommendations, essential numeric diagnostics and safety fields survive.
     if _size(packet) > target and isinstance(review, dict):
@@ -228,3 +235,109 @@ def _remove_exact_duplicate_positions(packet: dict[str, Any]) -> None:
                     "same_as": "open_internal_positions",
                     "index": positions.index(snapshot),
                 }
+
+
+def _compact_positions(packet: dict[str, Any], notes: dict[str, Any]) -> None:
+    """Prompt-only: full detail for positions needing attention, one line for the rest.
+
+    Applies only above POSITION_FULL_DETAIL_LIMIT open positions. Positions kept in
+    full are copied unchanged. Every compacted position keeps its symbol, quantity,
+    available quantity, stop, average entry, exit phase and recommendation in its
+    line, and its recommendation item keeps rank, symbol, action and evidence
+    status. The count of compacted positions is stated in the notes. Saved facts,
+    validation and the deterministic owner report are unchanged.
+    """
+    positions = packet.get("open_internal_positions")
+    if not isinstance(positions, list) or len(positions) <= POSITION_FULL_DETAIL_LIMIT:
+        return
+    artifact = packet.get("owner_recommendation_artifact")
+    raw_items = artifact.get("items") if isinstance(artifact, dict) else None
+    items: list[Any] = raw_items if isinstance(raw_items, list) else []
+    held: dict[str, list[int]] = {}
+    for index, item in enumerate(items):
+        if isinstance(item, dict) and item.get("holding_context") is not None:
+            held.setdefault(str(item.get("symbol")), []).append(index)
+    symbol_rows: dict[str, int] = {}
+    for row in positions:
+        if isinstance(row, dict):
+            symbol = str(row.get("symbol"))
+            symbol_rows[symbol] = symbol_rows.get(symbol, 0) + 1
+
+    def matched_item(row: dict[str, Any]) -> dict[str, Any] | None:
+        symbol = str(row.get("symbol"))
+        indexes = held.get(symbol, [])
+        if symbol_rows.get(symbol) != 1 or len(indexes) != 1:
+            return None
+        return cast(dict[str, Any], items[indexes[0]])
+
+    def needs_attention(row: object) -> bool:
+        if not isinstance(row, dict):
+            return True
+        item = matched_item(row)
+        return (
+            row.get("exit_phase") not in _ROUTINE_EXIT_PHASES
+            or bool(row.get("exit_discrepancy_codes"))
+            or any(row.get(key) is None for key in _POSITION_IDENTITY_FIELDS)
+            or item is None
+            or item.get("action") != "HOLD"
+            or item.get("evidence_status") != "VERIFIED"
+        )
+
+    attention = [needs_attention(row) for row in positions]
+    full = {index for index, flag in enumerate(attention) if flag}
+    full = set(sorted(full)[:POSITION_FULL_DETAIL_LIMIT])
+    compact_rows = [
+        (row, attention[index]) for index, row in enumerate(positions) if index not in full
+    ]
+    lines: list[str] = []
+    for row, _ in compact_rows:
+        item = matched_item(row) if isinstance(row, dict) else None
+        lines.append(_position_line(row, item))
+        if item is not None:
+            items[held[str(row.get("symbol"))][0]] = {
+                "rank": item.get("rank"),
+                "symbol": item.get("symbol"),
+                "action": item.get("action"),
+                "evidence_status": item.get("evidence_status"),
+                "detail": "COMPACTED; see open_internal_positions_compact",
+            }
+    total = len(positions)
+    packet["open_internal_positions"] = [positions[index] for index in sorted(full)]
+    packet["open_internal_positions_compact"] = lines
+    compacted_attention = sum(1 for _, flag in compact_rows if flag)
+    notes["position_compaction"] = {
+        "summary": (
+            f"{total} open Paper positions: {len(full)} in full detail in "
+            f"open_internal_positions, {len(lines)} compacted to one line each in "
+            f"open_internal_positions_compact ({compacted_attention} of them need attention)."
+        ),
+        "positions_total": total,
+        "positions_full_detail": len(full),
+        "positions_compacted": len(lines),
+        "compacted_positions_needing_attention": compacted_attention,
+        "full_detail_limit": POSITION_FULL_DETAIL_LIMIT,
+        "rule": (
+            "Above the limit, positions needing attention (exit phase other than "
+            "INITIAL_PROTECTION/RUNNER, a discrepancy, missing plan/stop/exit/quantity "
+            "evidence, or a recommendation other than VERIFIED HOLD) keep full detail, "
+            "first ones first, up to the limit; every other position is one line."
+        ),
+        "line_fields": "symbol qty avail stop entry phase rec(action/evidence) rank",
+        "omitted_for_compacted": (
+            "plan_id, exit_event_id, plan_state, valid_from, expires_at, holding_context "
+            "and recommendation constants; UNKNOWN here, saved facts and the owner "
+            "report are unchanged"
+        ),
+    }
+
+
+def _position_line(row: object, item: dict[str, Any] | None) -> str:
+    if not isinstance(row, dict):
+        return "UNKNOWN position row"
+    action = f"{item.get('action')}/{item.get('evidence_status')}" if item else "UNKNOWN"
+    rank = item.get("rank") if item else "UNKNOWN"
+    return (
+        f"{row.get('symbol')} qty={row.get('quantity')} avail={row.get('available_quantity')} "
+        f"stop={row.get('initial_stop')} entry={row.get('average_entry')} "
+        f"phase={row.get('exit_phase')} rec={action} rank={rank}"
+    )

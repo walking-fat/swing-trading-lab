@@ -123,9 +123,14 @@ CRITIQUE_MODEL_DEFAULTS: dict[str, str] = {"anthropic": "claude-fable-5-2"}
 # count. OpenAI keeps the pre-W-16 16k/10k; Anthropic's tokenizer and structured
 # output overhead count the same facts higher, so its advisor cap is doubled.
 # The Anthropic weekly critique cap is 64k (owner, 2026-11-16).
+# W-35: the daily-advisor input cap used when ADVISOR_MAX_INPUT_TOKENS is unset,
+# named so the cap in force does not depend on host env being unset. Anthropic is
+# the effective production value (32k); ADVISOR_MAX_INPUT_TOKENS still overrides.
+ADVISOR_DEFAULT_MAX_INPUT_TOKENS = 32_000
+OPENAI_ADVISOR_DEFAULT_MAX_INPUT_TOKENS = 16_000
 LLM_INPUT_CAP_DEFAULTS: dict[str, tuple[int, int]] = {
-    "openai": (16_000, 10_000),
-    "anthropic": (32_000, 64_000),
+    "openai": (OPENAI_ADVISOR_DEFAULT_MAX_INPUT_TOKENS, 10_000),
+    "anthropic": (ADVISOR_DEFAULT_MAX_INPUT_TOKENS, 64_000),
 }
 # Hard ceiling per path for *_MAX_INPUT_TOKENS (never above token_budget.MAX_INPUT_LIMIT).
 ROUTE_INPUT_CEILINGS: dict[str, int] = {"advisor": 32_000, "critique": MAX_INPUT_LIMIT}
