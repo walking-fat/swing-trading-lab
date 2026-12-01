@@ -7,6 +7,8 @@ services:
       PROVIDER_CONNECTIVITY_ENABLED: "false"
 
   worker:
+    # W-35 capacity check: 384m memory limit (OOM-kill + restart: unless-stopped).
+    mem_limit: 384m
     environment:
       CANCELLATION_STUDY_ENABLED: "true"
       ALPACA_MARKET_DATA_FEED: sip
@@ -20,6 +22,8 @@ services:
       PROVIDER_CONNECTIVITY_ENABLED: "true"
 
   planner:
+    # W-35 capacity check: 512m memory limit (OOM-kill + restart: unless-stopped).
+    mem_limit: 512m
     environment:
       EVENT_CONTEXT_ENABLED: "true"
       CANCELLATION_STUDY_ENABLED: "true"
@@ -37,6 +41,8 @@ services:
       CHAMPION_PAPER_SETTLED_CASH: "100000"
 
   advisor:
+    # W-35 capacity check: 384m memory limit (OOM-kill + restart: unless-stopped).
+    mem_limit: 384m
     environment:
       EVENT_CONTEXT_ENABLED: "true"
       ADVISOR_ANALYSIS_ENABLED: "true"
@@ -55,6 +61,8 @@ services:
       LIVE_EXECUTION_ENABLED: "false"
 
   governor:
+    # W-35 capacity check: 768m memory limit (OOM-kill + restart: unless-stopped).
+    mem_limit: 768m
     environment:
       STRATEGY_TRIAL_ENABLED: "true"
       STRATEGY_ACTIVATION_ENABLED: "true"

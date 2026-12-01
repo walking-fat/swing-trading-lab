@@ -201,3 +201,19 @@ def test_host_healthcheck_uses_independent_root_email_alert_wrapper() -> None:
     assert "Environment=PYTHONPATH=/opt/swing-trading-assistant/backend" in service
     assert "ExecStart=/usr/bin/python3 -m scripts.cloud_health_alert" in service
     assert "ReadWritePaths=/var/lib/swing-trading-assistant" in service
+
+
+def test_w35_cloud_roles_have_the_capacity_check_memory_limits() -> None:
+    """W-35: mem_limit (honoured by docker compose outside swarm); no CPU limits."""
+    override = (ROOT / "compose.cloud-paper.yaml").read_text()
+    expected = {"worker": "384m", "planner": "512m", "advisor": "384m", "governor": "768m",
+                "api": None, "notifier": None}
+    for service, limit in expected.items():
+        section = re.search(rf"^  {service}:\n(.*?)(?=^  \S|^\S|\Z)", override, re.M | re.S)
+        assert section is not None, service
+        limits = re.findall(r"^    mem_limit: (\S+)$", section.group(1), re.M)
+        assert limits == ([limit] if limit else []), service
+    for unwanted in ("cpus:", "cpu_quota", "cpu_shares", "deploy:", "memswap_limit"):
+        assert unwanted not in override
+    base = (ROOT / "compose.yaml").read_text()
+    assert "mem_limit" not in base  # postgres and the local stack stay unlimited
