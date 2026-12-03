@@ -513,6 +513,7 @@ def test_plan_and_evaluation_hashes_before_the_switch_are_byte_identical(
     # Both W-34 switches off (the placeholder); 2026-11-12/13 are real old sessions.
     monkeypatch.setattr(paper_universe, "WIDE_UNIVERSE_EFFECTIVE_SESSION", date(2099, 1, 1))
     monkeypatch.setattr(portfolio_policy, "SIZING_V4_EFFECTIVE_SESSION", date(2099, 1, 1))
+    monkeypatch.setattr(portfolio_policy, "SIZING_V5_EFFECTIVE_SESSION", date(2099, 1, 1))
     summary, repository, _ = _workflow_run(session)
     digest = hashlib.sha256(
         json.dumps(_snapshots(repository), sort_keys=True, default=str).encode()

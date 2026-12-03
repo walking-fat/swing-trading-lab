@@ -273,11 +273,11 @@ def test_sizing_policies_are_versioned_and_legacy_is_unchanged() -> None:
     assert legacy.single_plan_notional_fraction == Decimal("0.10")
     assert legacy.portfolio_planned_risk_fraction == Decimal("0.03")
     assert legacy.active_or_pending_positions == 12
-    # W-24 adds 20-v3, W-34 40-v4; every recorded version stays accepted for
-    # its plans' life.
+    # W-24 adds 20-v3, W-34 40-v4, W-36 40-v5; every recorded version stays
+    # accepted for its plans' life.
     assert {
         current.version, legacy.version, "champion-paper-research-20-v3",
-        "champion-paper-research-40-v4",
+        "champion-paper-research-40-v4", "champion-paper-research-40-v5",
     } == ACCEPTED_PLAN_POLICY_VERSIONS
     assert legacy.limits_snapshot()["active_or_pending_positions"] == 12
     with pytest.raises(ValueError):

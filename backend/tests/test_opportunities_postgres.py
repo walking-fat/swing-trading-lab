@@ -49,6 +49,7 @@ def test_signal_opportunity_is_real_sql_and_independent_of_account_execution(
 
     monkeypatch.setattr(paper_universe, "WIDE_UNIVERSE_EFFECTIVE_SESSION", date(2099, 1, 1))
     monkeypatch.setattr(portfolio_policy, "SIZING_V4_EFFECTIVE_SESSION", date(2099, 1, 1))
+    monkeypatch.setattr(portfolio_policy, "SIZING_V5_EFFECTIVE_SESSION", date(2099, 1, 1))
     engine = create_engine(os.environ["DATABASE_URL"])
     with engine.connect() as connection, connection.begin() as outer:
         connection.execute(text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ"))

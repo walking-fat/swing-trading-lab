@@ -135,8 +135,9 @@ def _wide_inputs(program: FrozenShadowProgram):  # type: ignore[no-untyped-def]
 
 @pytest.fixture
 def switches_on(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Both Champion switches in the past: Shadow must not follow either.
+    # Every Champion switch in the past (W-36 adds 40-v5): Shadow must not follow any.
     monkeypatch.setattr(portfolio_policy, "SIZING_V4_EFFECTIVE_SESSION", date(2000, 1, 1))
+    monkeypatch.setattr(portfolio_policy, "SIZING_V5_EFFECTIVE_SESSION", date(2000, 1, 1))
     monkeypatch.setattr(paper_universe, "WIDE_UNIVERSE_EFFECTIVE_SESSION", date(2000, 1, 1))
 
 

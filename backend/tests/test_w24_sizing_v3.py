@@ -94,9 +94,11 @@ def test_v3_values_and_unchanged_portfolio_rules() -> None:
     assert {k for k in v3_limits if v3_limits[k] != v2_limits[k]} == {
         "active_or_pending_positions", "portfolio_planned_risk_fraction",
     }
-    # W-34 adds 40-v4 (test_w34_sizing_v4.py); every recorded version stays accepted.
+    # W-34 adds 40-v4 (test_w34_sizing_v4.py), W-36 40-v5 (test_w36_sizing_v5.py);
+    # every recorded version stays accepted.
     assert {
         LEGACY_12_SLOT_POLICY.version, V2, V3, "champion-paper-research-40-v4",
+        "champion-paper-research-40-v5",
     } == ACCEPTED_PLAN_POLICY_VERSIONS
     with pytest.raises(FrozenInstanceError):
         policy.per_trade_risk_fraction = Decimal("1")  # type: ignore[misc]

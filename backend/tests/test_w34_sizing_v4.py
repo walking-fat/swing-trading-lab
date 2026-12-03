@@ -60,6 +60,13 @@ V4 = "champion-paper-research-40-v4"
 SIGNAL = date(2026, 12, 14)
 
 
+@pytest.fixture(autouse=True)
+def v5_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    # W-36: these tests cover 40-v4 at synthetic sessions; keep 40-v5 off
+    # whatever its release date (test_w36_sizing_v5.py covers 40-v5).
+    monkeypatch.setattr(portfolio_policy, "SIZING_V5_EFFECTIVE_SESSION", date(2099, 1, 1))
+
+
 @pytest.fixture
 def v4_from_signal(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(portfolio_policy, "SIZING_V4_EFFECTIVE_SESSION", SIGNAL)
