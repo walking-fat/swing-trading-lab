@@ -481,7 +481,18 @@ class PostgresNotificationRepository:
                             WHERE frozen.strategy_version_id = activation.strategy_version_id
                               AND frozen.action = 'FROZEN'
                               AND frozen.occurred_at < activation.occurred_at
-                           ) AS last_frozen_at
+                           ) AS last_frozen_at,
+                           -- W-36 B: trip or resume facts written with the row.
+                           (SELECT guard.event_data
+                            FROM audit_events guard
+                            WHERE guard.entity_id = activation.id
+                              AND guard.action IN (
+                                'PAPER_RUNTIME_GUARD_PAUSED',
+                                'PAPER_RUNTIME_GUARD_TRIP_FROZEN',
+                                'PAPER_RUNTIME_GUARD_RESUMED')
+                            ORDER BY guard.occurred_at DESC, guard.id DESC
+                            LIMIT 1
+                           ) AS runtime_guard_event
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
                       ON strategy.id = activation.strategy_version_id
@@ -1456,6 +1467,10 @@ def render_paper_exit_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
 ACTIVATION_MAX_LINES = 8
 # Mirrors strategy.promotion.OWNER_REACTIVATION_REASON (W-28; pinned by a test).
 OWNER_REACTIVATION_REASON = "OWNER_REACTIVATED_FROZEN_PAPER_RELEASE"
+# Mirror strategy.promotion's W-36 B codes (pinned by a test).
+RUNTIME_GUARD_TIMED_PAUSE = "PAPER_RUNTIME_GUARD_TIMED_PAUSE"
+RUNTIME_GUARD_THIRD_TRIP_FREEZE = "PAPER_RUNTIME_GUARD_THIRD_TRIP_AWAITING_OWNER"
+RUNTIME_GUARD_AUTOMATIC_RESUME = "PAPER_RUNTIME_GUARD_AUTOMATIC_RESUME"
 
 
 def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -1477,6 +1492,13 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
         and OWNER_REACTIVATION_REASON in reasons
     ):
         return _render_owner_reactivation_email(row, version=version)
+    if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes)):
+        if action == "FROZEN" and RUNTIME_GUARD_TIMED_PAUSE in reasons:
+            return _render_guard_pause_email(row, version=version)
+        if action == "FROZEN" and RUNTIME_GUARD_THIRD_TRIP_FREEZE in reasons:
+            return _render_guard_third_trip_email(row, version=version)
+        if action in {"EXPERIMENTAL", "PROMOTED"} and RUNTIME_GUARD_AUTOMATIC_RESUME in reasons:
+            return _render_guard_resume_email(row, version=version)
     thesis = row.get("hypothesis_thesis")
     why = (
         " ".join(thesis.split())[:200] if isinstance(thesis, str) and thesis.strip()
@@ -1526,6 +1548,109 @@ def _render_owner_reactivation_email(
     ]
     return (
         f"{SHORT_SUBJECT_PREFIX} Strategy switched back on: {version}",
+        "\n".join(lines[:ACTIVATION_MAX_LINES]),
+        "P2",
+    )
+
+
+def _guard_event(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    value = row.get("runtime_guard_event")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    return value if isinstance(value, Mapping) else {}
+
+
+def _guard_trip_text(event: Mapping[str, Any]) -> str:
+    metrics = event.get("metrics")
+    metrics = metrics if isinstance(metrics, Mapping) else {}
+    closed = metrics.get("closed_trades")
+    try:
+        average = f"{Decimal(str(metrics.get('average_realized_r'))):+.2f} R"
+    except (ArithmeticError, ValueError):
+        average = "n/a"
+    return (
+        f"Why: the guard window's {closed if isinstance(closed, int) else 'n/a'} closed "
+        f"plans averaged {average}, at or below -0.25 R (30 closed plans or more)."
+    )
+
+
+def _guard_trip_number(event: Mapping[str, Any]) -> str:
+    number = event.get("trip_number")
+    return str(number) if type(number) is int else "n/a"
+
+
+def _render_guard_pause_email(row: Mapping[str, Any], *, version: str) -> tuple[str, str, str]:
+    """W-36 B: a timed pause, not a freeze that waits for the owner."""
+    event = _guard_event(row)
+    sessions = event.get("paused_signal_sessions")
+    paused = (
+        f"{sessions[0]} to {sessions[-1]}"
+        if isinstance(sessions, Sequence) and not isinstance(sessions, (str, bytes)) and sessions
+        else "the next five (calendar not known yet)"
+    )
+    first = event.get("first_resume_signal_session") or "not known yet"
+    trip = _guard_trip_number(event)
+    lines = [
+        f"Paper strategy {version} is on a timed pause by its runtime guard "
+        f"(trip {trip}; the automatic resume covers trips 1 and 2 only).",
+        _guard_trip_text(event),
+        f"No new plans for five scheduled signal sessions: {paused}. Open positions "
+        "keep their stops and planned exits.",
+        f"First signal session it can resume: {first}, only if identity, account "
+        "drawdown, protection and reconciliation checks pass; otherwise it stays paused.",
+        "This is not a freeze that waits for the owner; the owner can still re-activate.",
+        f"When: {row['occurred_at']}",
+        "Paper authority: PAUSED; real-account authority: DISABLED",
+    ]
+    return (
+        f"{SHORT_SUBJECT_PREFIX} Strategy paused (timed, trip {trip}): {version}",
+        "\n".join(lines[:ACTIVATION_MAX_LINES]),
+        "P1",
+    )
+
+
+def _render_guard_third_trip_email(
+    row: Mapping[str, Any], *, version: str
+) -> tuple[str, str, str]:
+    """W-36 B: the third performance trip freezes until the owner acts."""
+    event = _guard_event(row)
+    lines = [
+        f"Paper strategy {version} is frozen by its runtime guard: trip "
+        f"{_guard_trip_number(event)}, past the two trips that resume automatically.",
+        _guard_trip_text(event),
+        "No automatic resume: new plans stay stopped until the owner re-activates it.",
+        "Open positions keep their stops and planned exits.",
+        f"When: {row['occurred_at']}",
+        "Paper authority: FROZEN; real-account authority: DISABLED",
+    ]
+    return (
+        f"{SHORT_SUBJECT_PREFIX} Strategy FROZEN (third guard trip): {version}",
+        "\n".join(lines[:ACTIVATION_MAX_LINES]),
+        "P1",
+    )
+
+
+def _render_guard_resume_email(
+    row: Mapping[str, Any], *, version: str
+) -> tuple[str, str, str]:
+    """W-36 B: the governor resumed the same version after a timed pause."""
+    event = _guard_event(row)
+    resume_session = event.get("resume_signal_session") or "n/a"
+    lines = [
+        f"Paper strategy {version} resumed by itself after the timed pause "
+        f"(trip {_guard_trip_number(event)}); every resume check passed.",
+        "Same strategy and settings as before the pause; nothing was changed.",
+        f"New guard window: plans signalled on or after {resume_session}. Plans from "
+        "before the pause count in the cumulative record only.",
+        f"When: {row['occurred_at']}",
+        "Paper authority: " + ("ENABLED" if bool(row["paper_authority"]) else "FROZEN")
+        + "; real-account authority: DISABLED",
+    ]
+    return (
+        f"{SHORT_SUBJECT_PREFIX} Strategy resumed after timed pause: {version}",
         "\n".join(lines[:ACTIVATION_MAX_LINES]),
         "P2",
     )
