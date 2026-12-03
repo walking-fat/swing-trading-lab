@@ -41,6 +41,10 @@ _RUNTIME_METRIC_FIELDS = (
 _AUTOPILOT_METRIC_FIELDS = ("autopilot_policy_version", "base_average_realized_r")
 _MAX_REASON_CODES = 12
 _MAX_REASON_CODE_LENGTH = 128
+# Optional W-28 guard window start (strategy/promotion.py `_assess_promoted_release`),
+# present after an owner re-activation: the window the runtime numbers cover.
+_GUARD_WINDOW_METRIC_FIELD = "guard_window_start"
+_MAX_GUARD_WINDOW_START_LENGTH = 64
 _SUPPRESSED_RECOMMENDATION_SUMMARY = (
     "Recommendation evidence is stale or unverified. No current BUY, HOLD, or SELL "
     "action is available; review WATCH items and wait for fresh reconciliation."
@@ -231,10 +235,16 @@ def _runtime_assessment(row: Mapping[str, Any]) -> dict[str, object]:
     if not isinstance(metrics, dict) or set(metrics) not in (
         set(_RUNTIME_METRIC_FIELDS),
         set(_RUNTIME_METRIC_FIELDS) | set(_AUTOPILOT_METRIC_FIELDS),
+        set(_RUNTIME_METRIC_FIELDS) | {_GUARD_WINDOW_METRIC_FIELD},
+        set(_RUNTIME_METRIC_FIELDS)
+        | set(_AUTOPILOT_METRIC_FIELDS)
+        | {_GUARD_WINDOW_METRIC_FIELD},
     ):
         raise StrategyReviewError("Strategy runtime metrics are unavailable.")
     bounded_metrics: dict[str, object] = {}
-    for field in (*_RUNTIME_METRIC_FIELDS, *_AUTOPILOT_METRIC_FIELDS):
+    for field in (
+        *_RUNTIME_METRIC_FIELDS, _GUARD_WINDOW_METRIC_FIELD, *_AUTOPILOT_METRIC_FIELDS
+    ):
         if field in metrics:
             bounded_metrics[field] = _metric_value(field, metrics[field])
     reasons, reasons_truncated = _bounded_reason_codes(
@@ -346,6 +356,8 @@ def _nonnegative_integer(row: Mapping[str, Any], key: str) -> int:
 
 
 def _metric_value(field: str, value: object) -> object:
+    if field == _GUARD_WINDOW_METRIC_FIELD:
+        return _guard_window_start(value)
     if field in {"policy_version", "autopilot_policy_version"}:
         if isinstance(value, str) and 0 < len(value) <= 64:
             return value
@@ -369,6 +381,18 @@ def _metric_value(field: str, value: object) -> object:
         if numeric.is_finite():
             return value
     raise StrategyReviewError("Strategy runtime decimal metric is invalid.")
+
+
+def _guard_window_start(value: object) -> str:
+    if not isinstance(value, str) or not 0 < len(value) <= _MAX_GUARD_WINDOW_START_LENGTH:
+        raise StrategyReviewError("Strategy runtime guard window start is invalid.")
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as error:
+        raise StrategyReviewError("Strategy runtime guard window start is invalid.") from error
+    if "T" not in value or parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise StrategyReviewError("Strategy runtime guard window start is invalid.")
+    return _utc_timestamp(parsed)
 
 
 def _bounded_reason_codes(value: object) -> tuple[tuple[str, ...], bool]:

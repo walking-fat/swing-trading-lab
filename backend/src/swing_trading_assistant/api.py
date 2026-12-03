@@ -39,6 +39,10 @@ class RuntimeMetricsView(_StrictView):
     maximum_drawdown_r: str
     maximum_consecutive_losses: int
     incomplete_executed_trades: int
+    # Optional; review.py passes each through only when the assessment has it.
+    guard_window_start: str | None = None
+    autopilot_policy_version: str | None = None
+    base_average_realized_r: str | None = None
 
 
 class RuntimeAssessmentView(_StrictView):
@@ -175,7 +179,14 @@ def advisor_latest() -> JSONResponse:
     return JSONResponse({"status": "available", "advisor_report": report})
 
 
-@app.get("/review/strategy", response_model=StrategyReviewResponse)
+# exclude_unset: an optional metric the assessment does not carry stays absent,
+# not null, so the body is exactly the bounded review (absent != null for
+# base_average_realized_r).
+@app.get(
+    "/review/strategy",
+    response_model=StrategyReviewResponse,
+    response_model_exclude_unset=True,
+)
 def strategy_review(response: Response) -> StrategyReviewResponse:
     """Return bounded Paper strategy evidence; never an execution capability."""
 
