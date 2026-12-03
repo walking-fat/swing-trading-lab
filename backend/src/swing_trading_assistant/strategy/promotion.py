@@ -113,6 +113,13 @@ GUARD_PAUSED_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_PAUSED"
 GUARD_TRIP_FROZEN_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_TRIP_FROZEN"
 GUARD_RESUMED_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_RESUMED"
 GUARD_RESUME_DEFERRED_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_RESUME_DEFERRED"
+# W-36 B addendum (section 14): E2 (account drawdown above 8 % since the latest
+# owner-side authorization) ends a pause as an owner freeze; an unknown E2
+# measurement defers the resume. E1 is a reported number under v2.
+RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE = "PAPER_RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE"
+RESUME_EQUITY_DRAWDOWN_UNKNOWN = "PAPER_RUNTIME_GUARD_RESUME_EQUITY_DRAWDOWN_UNKNOWN"
+GUARD_PAUSE_OWNER_FREEZE_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_PAUSE_OWNER_FREEZE"
+E1_REPORT_ONLY_MARKER = "REPORT_ONLY_UNDER_PAPER_RUNTIME_PAUSE_V2"
 _NEW_YORK = ZoneInfo("America/New_York")
 _EXIT_PURPOSES = frozenset(
     {
@@ -1677,11 +1684,27 @@ def _paused_release_cycle(
             action="FROZEN", strategy_version=version, trial_hash=trial_hash,
         )
 
+    # Section 14 item 2: E2 is checked on every cycle of a pause, before the
+    # "not yet time" hold. The measure is the worst drawdown since the anchor, so
+    # a recovery of equity does not clear a breach.
+    anchor, equity_drawdown = _equity_drawdown_since_authorization(
+        session, strategy_version_id=active["strategy_version_id"]
+    )
+    if (
+        equity_drawdown is not None
+        and equity_drawdown > paper_autopilot.ROLLBACK_EQUITY_DRAWDOWN
+        and now > paused_at
+    ):
+        return _end_pause_with_owner_freeze(
+            session, active=active, now=now, anchor=anchor, drawdown=equity_drawdown,
+        )
     schedule = _pause_schedule(session, paused_at=paused_at)
     current = _current_signal_session(session, now=now)
     if schedule is not None and now < schedule.resume_not_before:
         return held(())
     reasons: list[str] = []
+    if equity_drawdown is None:
+        reasons.append(RESUME_EQUITY_DRAWDOWN_UNKNOWN)
     if schedule is None or current is None or current < schedule.resume_session:
         reasons.append(RESUME_CALENDAR_UNKNOWN)
     if _performance_trips_since_authorization(
@@ -1768,6 +1791,61 @@ def _paused_release_cycle(
     return StrategyActivationCycleResult(
         "COMPLETE", resume_codes, action=action, strategy_version=version,
         trial_hash=trial_hash,
+    )
+
+
+def _end_pause_with_owner_freeze(
+    session: Session, *, active: Mapping[str, Any], now: datetime,
+    anchor: datetime | None, drawdown: Decimal,
+) -> StrategyActivationCycleResult:
+    """E2 breached during a pause: a FROZEN row without the pause code (owner acts).
+
+    Idempotent per pause (identity from the pause row); it becomes the latest
+    row, so later cycles answer FROZEN_AWAITING_OWNER_REACTIVATION.
+    """
+    pause_id = active["activation_event_id"]
+    codes = (paper_autopilot.ROLLBACK_EQUITY_REASON, RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE)
+    _retire_unsubmitted_plans(
+        session,
+        strategy_version_id=active["strategy_version_id"],
+        action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_FREEZE",
+        reason_codes=codes,
+        now=now,
+    )
+    frozen_id = _append_activation(
+        session,
+        strategy_version_id=active["strategy_version_id"],
+        prior_strategy_version_id=active["prior_strategy_version_id"],
+        trial_id=active["trial_id"],
+        action="FROZEN",
+        reason_codes=codes,
+        paper_authority=False,
+        now=now,
+        identity_suffix=f"runtime-guard-pause-owner-freeze:{pause_id}",
+    )
+    record = _pause_record(session, frozen_event_id=pause_id)
+    _append_audit(
+        session,
+        action=GUARD_PAUSE_OWNER_FREEZE_AUDIT_ACTION,
+        entity_type="paper_strategy_activation",
+        entity_id=frozen_id,
+        event_data={
+            "policy_version": RUNTIME_GUARD_PAUSE_POLICY_VERSION,
+            "pause_activation_event_id": str(pause_id),
+            "trip_number": None if record is None else record.get("trip_number"),
+            "equity_drawdown_anchor": None if anchor is None else anchor.isoformat(),
+            "equity_drawdown_since_anchor": str(drawdown),
+            "equity_drawdown_limit": str(paper_autopilot.ROLLBACK_EQUITY_DRAWDOWN),
+            "paper_authority": False,
+            "live_authority": False,
+        },
+        idempotency_key=f"paper-runtime-guard-pause-owner-freeze:{pause_id}",
+        now=now,
+    )
+    return StrategyActivationCycleResult(
+        "COMPLETE", codes, action="FROZEN", strategy_version=str(active["version"]),
+        trial_hash=_optional_string(active["trial_hash"]),
+        assessment_status="ACCOUNT_DRAWDOWN",
     )
 
 
@@ -2312,6 +2390,8 @@ def _apply_autopilot_rollback(
     now: datetime,
 ) -> RuntimeAssessment:
     """Add the envelope rollback rules (docs/18 T5) on top of the runtime gates."""
+    if assessment.metrics.get("policy_version") == RUNTIME_GUARD_PAUSE_POLICY_VERSION:
+        return _apply_envelope_v2(session, active=active, assessment=assessment, now=now)
     if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
         return assessment
     base_average: Decimal | None = None
@@ -2353,6 +2433,126 @@ def _apply_autopilot_rollback(
         reason_codes=reasons,
         evidence_hash=_hash_json(
             {"runtime": assessment.evidence_hash, "autopilot": list(reasons), "metrics": metrics}
+        ),
+        metrics=metrics,
+    )
+
+
+def _owner_authorization_time(session: Session, *, strategy_version_id: object) -> datetime | None:
+    """W-36 B: the version's latest owner-side authorization (the E2 anchor).
+
+    Its latest PROMOTED or EXPERIMENTAL row that is not an automatic resume: an
+    activation or an owner re-activation. A pause and resume never move it.
+    """
+    value = session.execute(
+        text(
+            """
+            SELECT max(authorized.occurred_at)
+            FROM paper_strategy_activation_events authorized
+            WHERE authorized.strategy_version_id = :strategy_version_id
+              AND authorized.action IN ('PROMOTED', 'EXPERIMENTAL')
+              AND NOT authorized.reason_codes @> CAST(:resume AS jsonb)
+            """
+        ),
+        {
+            "strategy_version_id": strategy_version_id,
+            "resume": _json([RUNTIME_GUARD_AUTOMATIC_RESUME]),
+        },
+    ).scalar_one()
+    if value is None:
+        return None
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        raise RuntimeError("Paper owner authorization time is invalid.")
+    return value.astimezone(UTC)
+
+
+def _equity_drawdown_since_authorization(
+    session: Session, *, strategy_version_id: object
+) -> tuple[datetime | None, Decimal | None]:
+    """(anchor, maximum account drawdown since it); None where unknown."""
+    anchor = _owner_authorization_time(session, strategy_version_id=strategy_version_id)
+    return anchor, None if anchor is None else _account_drawdown(session, since=anchor)
+
+
+def _apply_envelope_v2(
+    session: Session,
+    *,
+    active: Mapping[str, Any],
+    assessment: RuntimeAssessment,
+    now: datetime,
+) -> RuntimeAssessment:
+    """W-36 B addendum: E1 is reported only; E2 is evaluated first and freezes.
+
+    E2 is measured from the owner-side authorization, never from an automatic
+    resume, and is evaluated even when the runtime status is already DEGRADED
+    from the performance trigger: a breach then is an owner freeze (the E2 code
+    comes first, so `_is_performance_trip` is false). INVARIANT_FAILED returns
+    unchanged, as in v1.
+    """
+    if assessment.status == "INVARIANT_FAILED":
+        return assessment
+    base_average: Decimal | None = None
+    base_closed: int | None = None
+    if active["prior_strategy_version_id"] is not None:
+        base = _assess_promoted_release(
+            session,
+            active={
+                "activation_event_id": active["activation_event_id"],
+                "strategy_version_id": active["prior_strategy_version_id"],
+                "occurred_at": active["occurred_at"],
+            },
+            now=now,
+            guard_window=False,
+        )
+        raw = base.metrics.get("average_realized_r")
+        base_average = None if raw is None else Decimal(str(raw))
+        raw_closed = base.metrics.get("closed_trades")
+        base_closed = raw_closed if isinstance(raw_closed, int) else None
+    raw_average = assessment.metrics.get("average_realized_r")
+    average = None if raw_average is None else Decimal(str(raw_average))
+    closed_value = assessment.metrics.get("closed_trades")
+    closed = closed_value if isinstance(closed_value, int) else 0
+    anchor, drawdown = _equity_drawdown_since_authorization(
+        session, strategy_version_id=active["strategy_version_id"]
+    )
+    reasons = paper_autopilot.rollback_reasons(
+        closed_trades=closed,
+        average_r=average,
+        base_average_r=base_average,
+        equity_drawdown_since_promotion=drawdown,
+        average_rule_enforced=False,
+    )
+    gap = None if average is None or base_average is None else average - base_average
+    metrics = {
+        **assessment.metrics,
+        "autopilot_policy_version": paper_autopilot.AUTOPILOT_POLICY_VERSION,
+        "base_average_realized_r": None if base_average is None else str(base_average),
+        # E1 (average below base) is a reported number under this policy.
+        "average_below_base_rule": E1_REPORT_ONLY_MARKER,
+        "base_closed_trades": base_closed,
+        "window_closed_trades": closed,
+        "average_r_gap_to_base": None if gap is None else str(gap),
+        "average_below_base_level_reached": bool(
+            closed >= paper_autopilot.ROLLBACK_MINIMUM_TRADES
+            and gap is not None
+            and gap < -paper_autopilot.ROLLBACK_AVERAGE_R_MARGIN
+        ),
+        "equity_drawdown_anchor": None if anchor is None else anchor.isoformat(),
+        "equity_drawdown_since_anchor": None if drawdown is None else str(drawdown),
+        "equity_drawdown_limit": str(paper_autopilot.ROLLBACK_EQUITY_DRAWDOWN),
+    }
+    if not reasons:
+        return replace(assessment, metrics=metrics)
+    codes = (
+        *reasons,
+        *(assessment.reason_codes if assessment.status == "DEGRADED" else ()),
+    )
+    return replace(
+        assessment,
+        status="DEGRADED",
+        reason_codes=codes,
+        evidence_hash=_hash_json(
+            {"runtime": assessment.evidence_hash, "autopilot": list(codes), "metrics": metrics}
         ),
         metrics=metrics,
     )
