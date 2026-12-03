@@ -119,8 +119,9 @@ PAPER_RESEARCH_40_SLOT_POLICY = PaperSizingPolicy(
     portfolio_planned_risk_fraction=Decimal("0.12"),
     yellow_regime_multiplier=Decimal("1.00"),
 )
-# W-36 Paper envelope (PROPOSED, needs N-07 two-model concurrence and the
-# owner's line): 40-v4 with ONE change, the single-plan notional cap 10 % ->
+# W-36 Paper envelope (two-model concurrence 2026-12-02, section 12 of
+# docs/reviews/2026-12-01-paper-evidence-rate.md; owner approved 2026-12-02,
+# owner-decisions "Accounts and roadmap"): 40-v4 with ONE change, the single-plan notional cap 10 % ->
 # 2.5 %, so 40 slots and the 100 % gross cap are reached together (40 x 2.5 %).
 # Everything else is 40-v4's (0.5 % risk per trade, 40 slots, 12 % planned
 # risk, YELLOW multiplier 1.00, gross cap, correlation, sector cap 5). New
@@ -172,12 +173,12 @@ SIZING_V3_EFFECTIVE_SESSION = date(2026, 11, 13)
 # paper_universe.WIDE_UNIVERSE_EFFECTIVE_SESSION). date(2099, 1, 1) = not
 # active; rollback = set it back to date(2099, 1, 1).
 SIZING_V4_EFFECTIVE_SESSION = date(2026, 12, 2)
-# First Champion signal session planned under 40-v5 (W-36). PLACEHOLDER: the
-# coordinator sets the first signal session whose planner cut starts after the
-# W-36 deploy (one line, on main, before deploy). Must be after
+# First Champion signal session planned under 40-v5 (W-36): the first signal
+# session whose planner cut starts after the W-36 deploy (deploy 2026-12-03
+# after that session's cut). Must be after
 # SIZING_V4_EFFECTIVE_SESSION. date(2099, 1, 1) = not active; rollback = set it
 # back to date(2099, 1, 1).
-SIZING_V5_EFFECTIVE_SESSION = date(2099, 1, 1)
+SIZING_V5_EFFECTIVE_SESSION = date(2026, 12, 4)
 
 
 def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:
