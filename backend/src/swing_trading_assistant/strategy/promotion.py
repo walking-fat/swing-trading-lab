@@ -8,9 +8,10 @@ import uuid
 from collections import defaultdict
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Protocol
+from zoneinfo import ZoneInfo
 
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
@@ -73,6 +74,46 @@ REACTIVATION_CLOCK_BEFORE_FREEZE = "REACTIVATION_CLOCK_NOT_AFTER_FREEZE"
 REACTIVATION_DRAWDOWN_AT_HARD_FREEZE = "REACTIVATION_REFUSED_ACCOUNT_DRAWDOWN_AT_HARD_FREEZE_LEVEL"
 REACTIVATION_ALREADY_APPLIED = "OWNER_PAPER_REACTIVATION_ALREADY_APPLIED"
 REACTIVATION_PREFLIGHT_ONLY = "OWNER_PAPER_REACTIVATION_PREFLIGHT_ONLY"
+
+# W-36 amendment B (PROPOSED, not approved by the owner; build note
+# docs/reviews/2026-12-w36b-guard-pause.md). From this New York calendar date of
+# the governor's clock, the runtime guard of the version under assessment is
+# `paper-runtime-pause-v2`: a performance trip (>= 30 distinct closed plans in the
+# window, equally weighted mean realized R <= -0.25) is a timed pause of five
+# scheduled signal sessions with an automatic resume for the first two trips; the
+# third trip freezes until the owner acts. 2099-01-01 is the placeholder (off):
+# before the date every path is `paper-runtime-rollback-v1`, exactly as before.
+RUNTIME_GUARD_PAUSE_EFFECTIVE_SESSION = date(2099, 1, 1)
+RUNTIME_GUARD_V1_POLICY_VERSION = "paper-runtime-rollback-v1"
+RUNTIME_GUARD_PAUSE_POLICY_VERSION = "paper-runtime-pause-v2"
+PAUSE_MINIMUM_CLOSED_PLANS = 30
+PAUSE_MAXIMUM_ACCEPTABLE_AVERAGE_R = Decimal("-0.25")
+PAUSE_SIGNAL_SESSIONS = 5
+AUTOMATIC_RESUME_TRIP_LIMIT = 2
+# The scheduled planning cut of signal session S starts at S's close plus this
+# delay (plan_only_runtime._BAR_CLOSE_DELAY; equality is pinned by a test).
+PLANNING_CUT_DELAY = timedelta(minutes=20)
+# Largest gap between consecutive stored sessions the pause schedule accepts
+# (a weekend plus a holiday is four days); a larger gap means a missing row.
+_MAXIMUM_SESSION_GAP = timedelta(days=5)
+PAUSE_TRIGGER_REASON = "PROMOTED_WINDOW_AVERAGE_R_PAUSE_TRIGGER"
+RUNTIME_GUARD_TIMED_PAUSE = "PAPER_RUNTIME_GUARD_TIMED_PAUSE"
+RUNTIME_GUARD_THIRD_TRIP_FREEZE = "PAPER_RUNTIME_GUARD_THIRD_TRIP_AWAITING_OWNER"
+RUNTIME_GUARD_AUTOMATIC_RESUME = "PAPER_RUNTIME_GUARD_AUTOMATIC_RESUME"
+RUNTIME_GUARD_PAUSED_AWAITING_RESUME = "PAPER_RUNTIME_GUARD_PAUSED_AWAITING_RESUME"
+RESUME_CALENDAR_UNKNOWN = "PAPER_RUNTIME_GUARD_RESUME_CALENDAR_UNKNOWN"
+RESUME_IDENTITY_MISMATCH = "PAPER_RUNTIME_GUARD_RESUME_IDENTITY_MISMATCH"
+RESUME_PAUSE_RECORD_INVALID = "PAPER_RUNTIME_GUARD_RESUME_PAUSE_RECORD_INVALID"
+RESUME_TRIP_LIMIT_REACHED = "PAPER_RUNTIME_GUARD_RESUME_TRIP_LIMIT_REACHED"
+RESUME_CLOCK_NOT_AFTER_PAUSE = "PAPER_RUNTIME_GUARD_RESUME_CLOCK_NOT_AFTER_PAUSE"
+RESUME_DRAWDOWN_AT_HARD_FREEZE = (
+    "PAPER_RUNTIME_GUARD_RESUME_REFUSED_ACCOUNT_DRAWDOWN_AT_HARD_FREEZE_LEVEL"
+)
+GUARD_PAUSED_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_PAUSED"
+GUARD_TRIP_FROZEN_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_TRIP_FROZEN"
+GUARD_RESUMED_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_RESUMED"
+GUARD_RESUME_DEFERRED_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_RESUME_DEFERRED"
+_NEW_YORK = ZoneInfo("America/New_York")
 _EXIT_PURPOSES = frozenset(
     {
         "ENSURE_PROTECTIVE_STOP",
@@ -367,6 +408,15 @@ class PostgresPaperStrategyGovernor:
                     assessment_status="ACCOUNT_DRAWDOWN",
                 )
             if active["action"] == "FROZEN":
+                # W-36 B: a timed performance pause (switch on) resumes the same
+                # version by itself once its five sessions passed and every
+                # check holds; any other freeze waits for the owner as before.
+                paused = _paused_release_cycle(
+                    session, active=active, now=occurred_at,
+                    account_drawdown=account_drawdown,
+                )
+                if paused is not None:
+                    return paused
                 # W-27: never roll back automatically; new entries stay stopped
                 # until the owner re-activates. Open positions keep their exits.
                 # DEFERRED keeps host health green; the freeze already mailed.
@@ -386,27 +436,47 @@ class PostgresPaperStrategyGovernor:
                 )
                 _persist_assessment(session, active=active, assessment=assessment, now=occurred_at)
                 if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
+                    freeze_codes = assessment.reason_codes
+                    trip_number: int | None = None
+                    if _is_performance_trip(assessment):
+                        # W-36 B: the trip number comes from the append-only
+                        # journal, so it survives resumes and restarts.
+                        trip_number = 1 + _performance_trips_since_authorization(
+                            session, strategy_version_id=active["strategy_version_id"],
+                        )
+                        freeze_codes = (
+                            RUNTIME_GUARD_TIMED_PAUSE
+                            if trip_number <= AUTOMATIC_RESUME_TRIP_LIMIT
+                            else RUNTIME_GUARD_THIRD_TRIP_FREEZE,
+                            *assessment.reason_codes,
+                        )
                     _retire_unsubmitted_plans(
                         session,
                         strategy_version_id=active["strategy_version_id"],
                         action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_FREEZE",
-                        reason_codes=assessment.reason_codes,
+                        reason_codes=freeze_codes,
                         now=occurred_at,
                     )
-                    _append_activation(
+                    frozen_id = _append_activation(
                         session,
                         strategy_version_id=active["strategy_version_id"],
                         prior_strategy_version_id=active["prior_strategy_version_id"],
                         trial_id=active["trial_id"],
                         action="FROZEN",
-                        reason_codes=assessment.reason_codes,
+                        reason_codes=freeze_codes,
                         paper_authority=False,
                         now=occurred_at,
                         identity_suffix=assessment.evidence_hash,
                     )
+                    if trip_number is not None:
+                        _record_performance_trip(
+                            session, active=active, assessment=assessment,
+                            frozen_event_id=frozen_id, trip_number=trip_number,
+                            now=occurred_at,
+                        )
                     return StrategyActivationCycleResult(
                         "COMPLETE",
-                        assessment.reason_codes,
+                        freeze_codes,
                         action="FROZEN",
                         strategy_version=str(active["version"]),
                         trial_hash=_optional_string(active["trial_hash"]),
@@ -1113,6 +1183,28 @@ def _assess_promoted_release(
         _guard_window_start(session, strategy_version_id=active["strategy_version_id"])
         if guard_window else None
     )
+    # W-36 B: with the switch on, an automatic resume later than the latest owner
+    # re-activation opens a window by SIGNAL session (plans signalled on or after
+    # the resume session); the owner re-activation window stays by close time.
+    pause_rule = guard_window and runtime_guard_pause_active(now)
+    window_session: date | None = None
+    if pause_rule:
+        resume = _latest_guard_resume(
+            session, strategy_version_id=active["strategy_version_id"]
+        )
+        if resume is not None and (window_start is None or resume[0] > window_start):
+            window_start, window_session = None, resume[1]
+    parameters: dict[str, object] = {
+        "strategy_version_id": active["strategy_version_id"],
+        "window_start": window_start,
+    }
+    session_filter = ""
+    if window_session is not None:
+        session_filter = (
+            "\n                  AND signal.signal_session >= "
+            "CAST(:window_session AS date)"
+        )
+        parameters["window_session"] = window_session
     raw_rows = tuple(
         session.execute(
             text(
@@ -1135,15 +1227,14 @@ def _assess_promoted_release(
                 WHERE plan.portfolio = 'CHAMPION_PAPER'
                   AND signal.strategy_version_id = :strategy_version_id
                   AND (CAST(:window_start AS timestamptz) IS NULL
-                       OR closed.closed_at >= CAST(:window_start AS timestamptz))
+                       OR closed.closed_at >= CAST(:window_start AS timestamptz))"""
+                + session_filter
+                + """
                 ORDER BY closed.closed_at, plan.id,
                          fill.executed_at NULLS LAST, fill.id NULLS LAST
                 """
             ),
-            {
-                "strategy_version_id": active["strategy_version_id"],
-                "window_start": window_start,
-            },
+            parameters,
         ).mappings()
     )
     rows: tuple[dict[str, Any], ...] = tuple(dict(row) for row in raw_rows)
@@ -1170,6 +1261,12 @@ def _assess_promoted_release(
     if window_start is not None:
         # Only when a window exists: without one the hash is unchanged.
         evidence_value["guard_window_start"] = window_start.isoformat()
+    if pause_rule:
+        # Only under the v2 rule: the v1 hash is unchanged, and a v2 verdict on
+        # the same fills is a distinct persisted assessment.
+        evidence_value["runtime_guard_policy"] = RUNTIME_GUARD_PAUSE_POLICY_VERSION
+    if window_session is not None:
+        evidence_value["guard_window_signal_session"] = window_session.isoformat()
     evidence_hash = _hash_json(evidence_value)
     cutoff_candidates = [active["occurred_at"].astimezone(UTC)]
     cutoff_candidates.extend(
@@ -1232,8 +1329,13 @@ def _assess_promoted_release(
         losing_streak = losing_streak + 1 if value < 0 else 0
         maximum_losing_streak = max(maximum_losing_streak, losing_streak)
     metrics: dict[str, object] = {
-        "policy_version": "paper-runtime-rollback-v1",
-        "minimum_closed_trades": MINIMUM_RUNTIME_CLOSED_TRADES,
+        "policy_version": (
+            RUNTIME_GUARD_PAUSE_POLICY_VERSION if pause_rule
+            else RUNTIME_GUARD_V1_POLICY_VERSION
+        ),
+        "minimum_closed_trades": (
+            PAUSE_MINIMUM_CLOSED_PLANS if pause_rule else MINIMUM_RUNTIME_CLOSED_TRADES
+        ),
         "closed_trades": len(realized),
         "average_realized_r": None if average_r is None else str(average_r),
         "maximum_drawdown_r": str(maximum_drawdown),
@@ -1242,13 +1344,22 @@ def _assess_promoted_release(
     }
     if window_start is not None:
         metrics["guard_window_start"] = window_start.isoformat()
-    status, reasons = _classify_runtime_evidence(
-        closed_trades=len(realized),
-        average_r=average_r,
-        maximum_drawdown=maximum_drawdown,
-        maximum_losing_streak=maximum_losing_streak,
-        incomplete_codes=incomplete_codes,
-    )
+    if window_session is not None:
+        metrics["guard_window_signal_session"] = window_session.isoformat()
+    if pause_rule:
+        status, reasons = _classify_runtime_evidence_v2(
+            closed_trades=len(realized),
+            average_r=average_r,
+            incomplete_codes=incomplete_codes,
+        )
+    else:
+        status, reasons = _classify_runtime_evidence(
+            closed_trades=len(realized),
+            average_r=average_r,
+            maximum_drawdown=maximum_drawdown,
+            maximum_losing_streak=maximum_losing_streak,
+            incomplete_codes=incomplete_codes,
+        )
     return RuntimeAssessment(
         status=status,
         reason_codes=tuple(reasons),
@@ -1281,6 +1392,408 @@ def _classify_runtime_evidence(
     if reasons:
         return "DEGRADED", tuple(reasons)
     return "HEALTHY", ("PROMOTED_RUNTIME_EVIDENCE_HEALTHY",)
+
+
+def _classify_runtime_evidence_v2(
+    *,
+    closed_trades: int,
+    average_r: Decimal | None,
+    incomplete_codes: list[str],
+) -> tuple[str, tuple[str, ...]]:
+    """W-36 B: one trigger, the window's equally weighted mean R per closed plan.
+
+    The losing streak and the cumulative-R drawdown stay in the metrics and are
+    not triggers. Incomplete executed trades still fail the invariant first.
+    """
+    if incomplete_codes:
+        return "INVARIANT_FAILED", tuple(sorted(set(incomplete_codes)))
+    if closed_trades < PAUSE_MINIMUM_CLOSED_PLANS:
+        return "INSUFFICIENT", ("PROMOTED_RUNTIME_SAMPLE_INSUFFICIENT",)
+    if average_r is not None and average_r <= PAUSE_MAXIMUM_ACCEPTABLE_AVERAGE_R:
+        return "DEGRADED", (PAUSE_TRIGGER_REASON,)
+    return "HEALTHY", ("PROMOTED_RUNTIME_EVIDENCE_HEALTHY",)
+
+
+def runtime_guard_pause_active(now: datetime) -> bool:
+    """W-36 B switch, keyed on the New York calendar date of the governor clock."""
+    _require_aware(now)
+    return now.astimezone(_NEW_YORK).date() >= RUNTIME_GUARD_PAUSE_EFFECTIVE_SESSION
+
+
+def _is_performance_trip(assessment: RuntimeAssessment) -> bool:
+    """Only the v2 mean-R trigger pauses; invariant and envelope reasons freeze."""
+    return (
+        assessment.status == "DEGRADED"
+        and assessment.metrics.get("policy_version") == RUNTIME_GUARD_PAUSE_POLICY_VERSION
+        and assessment.reason_codes == (PAUSE_TRIGGER_REASON,)
+    )
+
+
+def _performance_trips_since_authorization(
+    session: Session, *, strategy_version_id: object
+) -> int:
+    """Performance trips of the version since its latest owner-side authorization.
+
+    Derived from the append-only journal: the FROZEN rows carrying a pause or a
+    third-trip code after the version's latest PROMOTED or EXPERIMENTAL row that
+    is not an automatic resume (an activation or an owner re-activation, which
+    starts a new count).
+    """
+    return int(
+        session.execute(
+            text(
+                """
+                SELECT count(*)
+                FROM paper_strategy_activation_events trip
+                WHERE trip.strategy_version_id = :strategy_version_id
+                  AND trip.action = 'FROZEN'
+                  AND (trip.reason_codes @> CAST(:pause AS jsonb)
+                       OR trip.reason_codes @> CAST(:third AS jsonb))
+                  AND trip.occurred_at > COALESCE((
+                    SELECT max(authorized.occurred_at)
+                    FROM paper_strategy_activation_events authorized
+                    WHERE authorized.strategy_version_id = :strategy_version_id
+                      AND authorized.action IN ('PROMOTED', 'EXPERIMENTAL')
+                      AND NOT authorized.reason_codes @> CAST(:resume AS jsonb)
+                  ), '-infinity'::timestamptz)
+                """
+            ),
+            {
+                "strategy_version_id": strategy_version_id,
+                "pause": _json([RUNTIME_GUARD_TIMED_PAUSE]),
+                "third": _json([RUNTIME_GUARD_THIRD_TRIP_FREEZE]),
+                "resume": _json([RUNTIME_GUARD_AUTOMATIC_RESUME]),
+            },
+        ).scalar_one()
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class PauseSchedule:
+    """The five paused signal sessions and the session the version may resume on."""
+
+    paused_sessions: tuple[date, ...]
+    resume_session: date
+    resume_not_before: datetime
+
+
+def _pause_schedule(session: Session, *, paused_at: datetime) -> PauseSchedule | None:
+    """W-36 B rule (a): the next five sessions whose planning cut starts after the trip.
+
+    Reads the provider calendar the planner stores (`market_sessions`, holidays
+    absent, early closes in `close_at`), so scheduled sessions count, not the
+    sessions on which the planner ran. None when the calendar is incomplete.
+    """
+    rows = tuple(
+        session.execute(
+            text(
+                """
+                SELECT session_date, close_at
+                FROM market_sessions
+                WHERE close_at > :threshold
+                ORDER BY session_date
+                LIMIT :limit
+                """
+            ),
+            {
+                "threshold": paused_at.astimezone(UTC) - PLANNING_CUT_DELAY,
+                "limit": PAUSE_SIGNAL_SESSIONS + 1,
+            },
+        ).mappings()
+    )
+    if len(rows) != PAUSE_SIGNAL_SESSIONS + 1:
+        return None
+    dates = [row["session_date"] for row in rows]
+    closes = [row["close_at"] for row in rows]
+    if (
+        any(not isinstance(value, date) for value in dates)
+        or any(not isinstance(value, datetime) or value.tzinfo is None for value in closes)
+        or closes[0] - paused_at > _MAXIMUM_SESSION_GAP + timedelta(days=1)
+        or any(
+            later - earlier > _MAXIMUM_SESSION_GAP or later <= earlier
+            for earlier, later in zip(dates, dates[1:], strict=False)
+        )
+    ):
+        return None
+    return PauseSchedule(
+        paused_sessions=tuple(dates[:PAUSE_SIGNAL_SESSIONS]),
+        resume_session=dates[PAUSE_SIGNAL_SESSIONS],
+        resume_not_before=closes[PAUSE_SIGNAL_SESSIONS].astimezone(UTC) + PLANNING_CUT_DELAY,
+    )
+
+
+def _current_signal_session(session: Session, *, now: datetime) -> date | None:
+    """The latest stored session whose planning cut has started by ``now``."""
+    value = session.execute(
+        text(
+            """
+            SELECT max(session_date) FROM market_sessions
+            WHERE close_at <= :threshold
+            """
+        ),
+        {"threshold": now.astimezone(UTC) - PLANNING_CUT_DELAY},
+    ).scalar_one()
+    return value if isinstance(value, date) else None
+
+
+def _latest_guard_resume(
+    session: Session, *, strategy_version_id: object
+) -> tuple[datetime, date] | None:
+    """The version's latest automatic resume: (time, resume signal session)."""
+    row = session.execute(
+        text(
+            """
+            SELECT activation.occurred_at,
+                   audit.event_data->>'resume_signal_session' AS resume_signal_session
+            FROM paper_strategy_activation_events activation
+            LEFT JOIN audit_events audit
+              ON audit.entity_id = activation.id
+             AND audit.action = :audit_action
+            WHERE activation.strategy_version_id = :strategy_version_id
+              AND activation.reason_codes @> CAST(:resume AS jsonb)
+            ORDER BY activation.occurred_at DESC, activation.id DESC
+            LIMIT 1
+            """
+        ),
+        {
+            "strategy_version_id": strategy_version_id,
+            "resume": _json([RUNTIME_GUARD_AUTOMATIC_RESUME]),
+            "audit_action": GUARD_RESUMED_AUDIT_ACTION,
+        },
+    ).mappings().one_or_none()
+    if row is None:
+        return None
+    occurred_at = row["occurred_at"]
+    raw_session = row["resume_signal_session"]
+    if not isinstance(occurred_at, datetime) or occurred_at.tzinfo is None:
+        raise RuntimeError("Paper runtime guard resume time is invalid.")
+    try:
+        resume_session = date.fromisoformat(str(raw_session))
+    except ValueError as error:
+        raise RuntimeError("Paper runtime guard resume session is missing.") from error
+    return occurred_at.astimezone(UTC), resume_session
+
+
+def _record_performance_trip(
+    session: Session, *, active: Mapping[str, Any], assessment: RuntimeAssessment,
+    frozen_event_id: uuid.UUID, trip_number: int, now: datetime,
+) -> None:
+    """Facts of one performance trip for the owner mail, explain and the resume."""
+    schedule = _pause_schedule(session, paused_at=now)
+    automatic = trip_number <= AUTOMATIC_RESUME_TRIP_LIMIT
+    _append_audit(
+        session,
+        action=GUARD_PAUSED_AUDIT_ACTION if automatic else GUARD_TRIP_FROZEN_AUDIT_ACTION,
+        entity_type="paper_strategy_activation",
+        entity_id=frozen_event_id,
+        event_data={
+            "policy_version": RUNTIME_GUARD_PAUSE_POLICY_VERSION,
+            "trip_number": trip_number,
+            "automatic_resume_trip_limit": AUTOMATIC_RESUME_TRIP_LIMIT,
+            "automatic_resume_possible": automatic,
+            "strategy_version": str(active["version"]),
+            "parameter_hash": str(active["parameter_hash"]),
+            "paused_signal_sessions": (
+                None if schedule is None
+                else [value.isoformat() for value in schedule.paused_sessions]
+            ),
+            "first_resume_signal_session": (
+                None if schedule is None or not automatic
+                else schedule.resume_session.isoformat()
+            ),
+            "resume_not_before": (
+                None if schedule is None or not automatic
+                else schedule.resume_not_before.isoformat()
+            ),
+            "evidence_hash": assessment.evidence_hash,
+            "metrics": dict(assessment.metrics),
+            "paper_authority": False,
+            "live_authority": False,
+        },
+        idempotency_key=f"paper-runtime-guard-trip:{frozen_event_id}",
+        now=now,
+    )
+
+
+def _last_authorizing_row(session: Session) -> dict[str, Any] | None:
+    """The journal's latest non-FROZEN row (any version)."""
+    row = session.execute(
+        text(
+            """
+            SELECT id, action, strategy_version_id, prior_strategy_version_id,
+                   trial_id, reason_codes, occurred_at
+            FROM paper_strategy_activation_events
+            WHERE action <> 'FROZEN'
+            ORDER BY occurred_at DESC, id DESC
+            LIMIT 1
+            """
+        )
+    ).mappings().one_or_none()
+    return None if row is None else dict(row)
+
+
+def _pause_record(session: Session, *, frozen_event_id: object) -> dict[str, Any] | None:
+    value = session.execute(
+        text(
+            """
+            SELECT event_data FROM audit_events
+            WHERE action = :action AND entity_id = :entity_id
+            """
+        ),
+        {"action": GUARD_PAUSED_AUDIT_ACTION, "entity_id": frozen_event_id},
+    ).scalar_one_or_none()
+    if isinstance(value, str):
+        value = json.loads(value)
+    return value if isinstance(value, dict) else None
+
+
+def _paused_release_cycle(
+    session: Session, *, active: Mapping[str, Any], now: datetime,
+    account_drawdown: Decimal | None,
+) -> StrategyActivationCycleResult | None:
+    """W-36 B: hold, or automatically resume, a timed performance pause.
+
+    None means "not a timed pause under the active rule": the caller keeps the
+    standing freeze that waits for the owner (W-27). Runs inside the governor's
+    two advisory locks, so one resume row is appended at most once; its
+    idempotency key is the pause row, so a second writer fails and rolls back.
+    """
+    codes = tuple(str(code) for code in active.get("reason_codes") or ())
+    if (
+        RUNTIME_GUARD_TIMED_PAUSE not in codes
+        or RUNTIME_GUARD_THIRD_TRIP_FREEZE in codes
+        or paper_autopilot.HARD_FREEZE_REASON in codes
+        or not runtime_guard_pause_active(now)
+    ):
+        return None
+    version = str(active["version"])
+    trial_hash = _optional_string(active["trial_hash"])
+    pause_id = active["activation_event_id"]
+    paused_at = active["occurred_at"].astimezone(UTC)
+
+    def held(reasons: tuple[str, ...]) -> StrategyActivationCycleResult:
+        return StrategyActivationCycleResult(
+            "DEFERRED", (RUNTIME_GUARD_PAUSED_AWAITING_RESUME, *reasons),
+            action="FROZEN", strategy_version=version, trial_hash=trial_hash,
+        )
+
+    schedule = _pause_schedule(session, paused_at=paused_at)
+    current = _current_signal_session(session, now=now)
+    if schedule is not None and now < schedule.resume_not_before:
+        return held(())
+    reasons: list[str] = []
+    if schedule is None or current is None or current < schedule.resume_session:
+        reasons.append(RESUME_CALENDAR_UNKNOWN)
+    if _performance_trips_since_authorization(
+        session, strategy_version_id=active["strategy_version_id"]
+    ) > AUTOMATIC_RESUME_TRIP_LIMIT:
+        reasons.append(RESUME_TRIP_LIMIT_REACHED)
+    record = _pause_record(session, frozen_event_id=pause_id)
+    trip_number = None if record is None else record.get("trip_number")
+    if (
+        record is None
+        or type(trip_number) is not int
+        or not 1 <= trip_number <= AUTOMATIC_RESUME_TRIP_LIMIT
+        or record.get("automatic_resume_possible") is not True
+    ):
+        reasons.append(RESUME_PAUSE_RECORD_INVALID)
+    authorizing = _last_authorizing_row(session)
+    if (
+        record is None
+        or record.get("strategy_version") != version
+        or record.get("parameter_hash") != active["parameter_hash"]
+        or authorizing is None
+        or authorizing["strategy_version_id"] != active["strategy_version_id"]
+        or authorizing["action"] not in {"PROMOTED", "EXPERIMENTAL"}
+        or authorizing["prior_strategy_version_id"] != active["prior_strategy_version_id"]
+        or authorizing["trial_id"] != active["trial_id"]
+        or authorizing["occurred_at"].astimezone(UTC) >= paused_at
+    ):
+        reasons.append(RESUME_IDENTITY_MISMATCH)
+    if now <= paused_at:
+        reasons.append(RESUME_CLOCK_NOT_AFTER_PAUSE)
+    if account_drawdown is None:
+        reasons.append(paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON)
+    elif paper_autopilot.hard_freeze_required(account_drawdown):
+        reasons.append(RESUME_DRAWDOWN_AT_HARD_FREEZE)
+    reasons.extend(_switch_safety_reasons(session, now=now))
+    if reasons:
+        _record_resume_deferral(
+            session, pause_id=pause_id, current=current, reasons=tuple(reasons), now=now,
+        )
+        return held(tuple(reasons))
+    assert authorizing is not None and schedule is not None and current is not None
+    action = str(authorizing["action"])
+    # Migration 0029 admits an EXPERIMENTAL row only with the owner-research code;
+    # the release under assessment is still that owner research.
+    resume_codes = (
+        (OWNER_RESEARCH_REASON, RUNTIME_GUARD_AUTOMATIC_RESUME)
+        if action == "EXPERIMENTAL" else (RUNTIME_GUARD_AUTOMATIC_RESUME,)
+    )
+    resume_id = _append_activation(
+        session,
+        strategy_version_id=active["strategy_version_id"],
+        prior_strategy_version_id=active["prior_strategy_version_id"],
+        trial_id=active["trial_id"],
+        action=action,
+        reason_codes=resume_codes,
+        paper_authority=True,
+        now=now,
+        identity_suffix=f"runtime-guard-resume:{pause_id}",
+    )
+    _append_audit(
+        session,
+        action=GUARD_RESUMED_AUDIT_ACTION,
+        entity_type="paper_strategy_activation",
+        entity_id=resume_id,
+        event_data={
+            "policy_version": RUNTIME_GUARD_PAUSE_POLICY_VERSION,
+            "pause_activation_event_id": str(pause_id),
+            "paused_at": paused_at.isoformat(),
+            "trip_number": trip_number,
+            "paused_signal_sessions": [
+                value.isoformat() for value in schedule.paused_sessions
+            ],
+            "first_resume_signal_session": schedule.resume_session.isoformat(),
+            "resume_signal_session": current.isoformat(),
+            "strategy_version": version,
+            "parameter_hash": str(active["parameter_hash"]),
+            "account_drawdown": str(account_drawdown),
+            "paper_authority": True,
+            "live_authority": False,
+        },
+        idempotency_key=f"paper-runtime-guard-resume:{pause_id}",
+        now=now,
+    )
+    return StrategyActivationCycleResult(
+        "COMPLETE", resume_codes, action=action, strategy_version=version,
+        trial_hash=trial_hash,
+    )
+
+
+def _record_resume_deferral(
+    session: Session, *, pause_id: object, current: date | None,
+    reasons: tuple[str, ...], now: datetime,
+) -> None:
+    """Why a due resume waits: one audit row per pause, signal session and reasons."""
+    digest = _hash_json(sorted(reasons))[:16]
+    _append_audit(
+        session,
+        action=GUARD_RESUME_DEFERRED_AUDIT_ACTION,
+        entity_type="paper_strategy_activation",
+        entity_id=pause_id,
+        event_data={
+            "reason_codes": list(reasons),
+            "signal_session": None if current is None else current.isoformat(),
+            "paper_authority": False,
+            "live_authority": False,
+        },
+        idempotency_key=(
+            f"paper-runtime-guard-resume-deferred:{pause_id}:"
+            f"{'unknown' if current is None else current.isoformat()}:{digest}"
+        ),
+        now=now,
+    )
 
 
 def _persist_assessment(
