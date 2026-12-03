@@ -123,7 +123,7 @@ def size_paper_plan_values(
     if portfolio.equity <= 0 or portfolio.settled_unreserved_cash < 0:
         raise ValueError("Portfolio equity must be positive and settled cash non-negative.")
     # The policy in force carries its YELLOW multiplier (0.50 up to 20-v3 and
-    # on every pinned research path; 1.00 for 40-v4).
+    # on every pinned research path; 1.00 for 40-v4 and 40-v5).
     multiplier = policy.regime_multiplier(regime.value)
     slippage = max(Decimal("0.01"), maximum_entry * Decimal("0.0010"))
     sizing_risk_per_share = maximum_entry - initial_stop + slippage

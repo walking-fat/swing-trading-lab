@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from decimal import Decimal
 
@@ -46,7 +46,7 @@ class PaperSizingPolicy:
     # Risk-budget and notional-cap multiplier in a YELLOW regime (GREEN: 1.00;
     # RED blocks entries). 0.50 for 12-v1, 15-v2 and 20-v3 (and so for every
     # research, replay, Shadow and B0 path through the pinned 15-v2); 1.00 for
-    # 40-v4 (W-34 amendment, two-model section 9, 2026-12-01).
+    # 40-v4 (W-34 amendment, two-model section 9, 2026-12-01) and 40-v5 (W-36).
     yellow_regime_multiplier: Decimal = YELLOW_REGIME_SIZING_MULTIPLIER
 
     def regime_multiplier(self, regime_value: str) -> Decimal:
@@ -119,6 +119,18 @@ PAPER_RESEARCH_40_SLOT_POLICY = PaperSizingPolicy(
     portfolio_planned_risk_fraction=Decimal("0.12"),
     yellow_regime_multiplier=Decimal("1.00"),
 )
+# W-36 Paper envelope (PROPOSED, needs N-07 two-model concurrence and the
+# owner's line): 40-v4 with ONE change, the single-plan notional cap 10 % ->
+# 2.5 %, so 40 slots and the 100 % gross cap are reached together (40 x 2.5 %).
+# Everything else is 40-v4's (0.5 % risk per trade, 40 slots, 12 % planned
+# risk, YELLOW multiplier 1.00, gross cap, correlation, sector cap 5). New
+# Champion Paper plans only, from SIZING_V5_EFFECTIVE_SESSION on; see
+# docs/reviews/2026-12-w36-sizing-v5.md. The cap value is the one line below.
+PAPER_RESEARCH_40_SLOT_V5_POLICY = replace(
+    PAPER_RESEARCH_40_SLOT_POLICY,
+    version="champion-paper-research-40-v5",
+    single_plan_notional_fraction=Decimal("0.025"),
+)
 # Research, replay and Shadow sizing is pinned to 15-v2 (backtest constants and
 # replay evidence, Shadow program payload hashes, generation-1 B0 ledgers). It
 # never follows the Champion switch below.
@@ -133,6 +145,7 @@ SIZING_POLICIES: dict[str, PaperSizingPolicy] = {
         PAPER_DATA_VOLUME_15_SLOT_POLICY,
         PAPER_RESEARCH_20_SLOT_POLICY,
         PAPER_RESEARCH_40_SLOT_POLICY,
+        PAPER_RESEARCH_40_SLOT_V5_POLICY,
     )
 }
 # Identity of the CHAMPION_PAPER `portfolios` row (set by migration 0038) and the
@@ -159,15 +172,24 @@ SIZING_V3_EFFECTIVE_SESSION = date(2026, 11, 13)
 # paper_universe.WIDE_UNIVERSE_EFFECTIVE_SESSION). date(2099, 1, 1) = not
 # active; rollback = set it back to date(2099, 1, 1).
 SIZING_V4_EFFECTIVE_SESSION = date(2026, 12, 2)
+# First Champion signal session planned under 40-v5 (W-36). PLACEHOLDER: the
+# coordinator sets the first signal session whose planner cut starts after the
+# W-36 deploy (one line, on main, before deploy). Must be after
+# SIZING_V4_EFFECTIVE_SESSION. date(2099, 1, 1) = not active; rollback = set it
+# back to date(2099, 1, 1).
+SIZING_V5_EFFECTIVE_SESSION = date(2099, 1, 1)
 
 
 def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:
     """The sizing/capacity policy a new Champion Paper plan is published under.
 
     15-v2 before ``SIZING_V3_EFFECTIVE_SESSION``, 20-v3 from it, 40-v4 from
-    ``SIZING_V4_EFFECTIVE_SESSION``. Published plans keep the version recorded
-    on them for life (``sizing_policy``).
+    ``SIZING_V4_EFFECTIVE_SESSION``, 40-v5 from ``SIZING_V5_EFFECTIVE_SESSION``.
+    Published plans keep the version recorded on them for life
+    (``sizing_policy``).
     """
+    if signal_session >= SIZING_V5_EFFECTIVE_SESSION:
+        return PAPER_RESEARCH_40_SLOT_V5_POLICY
     if signal_session >= SIZING_V4_EFFECTIVE_SESSION:
         return PAPER_RESEARCH_40_SLOT_POLICY
     if signal_session >= SIZING_V3_EFFECTIVE_SESSION:
@@ -181,14 +203,18 @@ def champion_sizing_policy(signal_session: date) -> PaperSizingPolicy:
 # Champion policy in force for the signal session it was published for, as
 # recorded on the plan; every committed plan counts at its own recorded size.
 # 15-v2 plans and legacy 12-v1 plans (claimed under 15-v2 limits since T5) map to
-# 15-v2; 20-v3 plans to 20-v3; 40-v4 plans (W-34) to 40-v4. An unknown version
-# is already rejected by the gate (PORTFOLIO_PLAN_POLICY_VERSION_UNACCEPTED) and
+# 15-v2; 20-v3 plans to 20-v3; 40-v4 plans (W-34) to 40-v4; 40-v5 plans (W-36)
+# to 40-v5. 40-v4 and 40-v5 share every portfolio limit (slots, planned risk,
+# gross cap); they differ only in the single-plan notional cap, which sizes a
+# new plan and is never re-applied to a committed one. An unknown version is
+# already rejected by the gate (PORTFOLIO_PLAN_POLICY_VERSION_UNACCEPTED) and
 # gets the 15-v2 limits.
 _CLAIM_LIMITS_BY_PLAN_VERSION: dict[str, PaperSizingPolicy] = {
     LEGACY_12_SLOT_POLICY.version: PAPER_DATA_VOLUME_15_SLOT_POLICY,
     PAPER_DATA_VOLUME_15_SLOT_POLICY.version: PAPER_DATA_VOLUME_15_SLOT_POLICY,
     PAPER_RESEARCH_20_SLOT_POLICY.version: PAPER_RESEARCH_20_SLOT_POLICY,
     PAPER_RESEARCH_40_SLOT_POLICY.version: PAPER_RESEARCH_40_SLOT_POLICY,
+    PAPER_RESEARCH_40_SLOT_V5_POLICY.version: PAPER_RESEARCH_40_SLOT_V5_POLICY,
 }
 # Most active plans any accepted envelope admits (commitment-ledger read bound).
 MAX_CHAMPION_ACTIVE_OR_PENDING_POSITIONS = max(
