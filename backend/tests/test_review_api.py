@@ -91,6 +91,23 @@ def _row() -> dict[str, object]:
     }
 
 
+def _autopilot_row(*, guard_window_start: str | None = None) -> dict[str, object]:
+    """A row shaped like `_assess_promoted_release` plus `_apply_autopilot_rollback`.
+
+    With `guard_window_start`, it is the shape after an owner re-activation
+    (W-28): the window start is `datetime.astimezone(UTC).isoformat()`.
+    """
+    row = _row()
+    row["action"] = "EXPERIMENTAL"
+    metrics = row["assessment_metrics"]
+    assert isinstance(metrics, dict)
+    if guard_window_start is not None:
+        metrics["guard_window_start"] = guard_window_start
+    metrics["autopilot_policy_version"] = "paper-auto-promotion-v2"
+    metrics["base_average_realized_r"] = "0.12"
+    return row
+
+
 def _recommendation_row() -> dict[str, object]:
     return {
         "signal_session": NOW.date(),
@@ -267,6 +284,129 @@ def test_strategy_review_api_has_sanitized_available_empty_and_invalid_states() 
         "reason": "strategy_state_unavailable",
     }
     assert "secret" not in unavailable.text
+
+
+def test_strategy_review_api_accepts_autopilot_metrics() -> None:
+    # Cause 2: the response view must accept the two autopilot fields the
+    # review passes through for every non-degraded PROMOTED/EXPERIMENTAL row.
+    row = _autopilot_row()
+    metrics = row["assessment_metrics"]
+    assert isinstance(metrics, dict)
+    metrics["base_average_realized_r"] = None
+    strategy_value = PostgresStrategyReviewRepository(
+        _Factory(_Session(row))  # type: ignore[arg-type]
+    ).latest()
+    assert strategy_value is not None
+    with patch(
+        "swing_trading_assistant.api.latest_strategy_review",
+        return_value=strategy_value,
+    ):
+        response = TestClient(app).get("/review/strategy")
+    assert response.status_code == 200
+    body_metrics = response.json()["paper_strategy"]["runtime_assessment"]["metrics"]
+    assert body_metrics["autopilot_policy_version"] == "paper-auto-promotion-v2"
+    assert body_metrics["base_average_realized_r"] is None
+    assert "guard_window_start" not in body_metrics
+
+
+def test_strategy_review_api_reads_metrics_after_owner_reactivation() -> None:
+    # Cause 1: since W-28 an assessment after an owner re-activation also
+    # carries `guard_window_start`; the review must read it, not answer 503.
+    row = _autopilot_row(guard_window_start="2026-11-26T17:05:03.123456+00:00")
+    strategy_value = PostgresStrategyReviewRepository(
+        _Factory(_Session(row))  # type: ignore[arg-type]
+    ).latest()
+    assert strategy_value is not None
+    assessment = strategy_value["runtime_assessment"]
+    assert isinstance(assessment, dict)
+    assert assessment["metrics"] == {
+        "policy_version": "paper-runtime-rollback-v1",
+        "minimum_closed_trades": 8,
+        "closed_trades": 2,
+        "average_realized_r": "0.40",
+        "maximum_drawdown_r": "0.25",
+        "maximum_consecutive_losses": 1,
+        "incomplete_executed_trades": 0,
+        "guard_window_start": "2026-11-26T17:05:03.123456Z",
+        "autopilot_policy_version": "paper-auto-promotion-v2",
+        "base_average_realized_r": "0.12",
+    }
+    with patch(
+        "swing_trading_assistant.api.latest_strategy_review",
+        return_value=strategy_value,
+    ):
+        response = TestClient(app).get("/review/strategy")
+    assert response.status_code == 200
+    assert response.json()["paper_strategy"]["runtime_assessment"]["metrics"][
+        "guard_window_start"
+    ] == "2026-11-26T17:05:03.123456Z"
+
+    # A window without the autopilot fields (DEGRADED/INVARIANT_FAILED rows skip
+    # the autopilot step) is read too.
+    degraded = _row()
+    degraded["assessment_status"] = "DEGRADED"
+    degraded["assessment_paper_authority"] = False
+    degraded_metrics = degraded["assessment_metrics"]
+    assert isinstance(degraded_metrics, dict)
+    degraded_metrics["guard_window_start"] = "2026-11-26T17:05:03+00:00"
+    degraded_value = PostgresStrategyReviewRepository(
+        _Factory(_Session(degraded))  # type: ignore[arg-type]
+    ).latest()
+    assert degraded_value is not None
+    with patch(
+        "swing_trading_assistant.api.latest_strategy_review",
+        return_value=degraded_value,
+    ):
+        degraded_response = TestClient(app).get("/review/strategy")
+    assert degraded_response.status_code == 200
+    assert degraded_response.json()["paper_strategy"]["runtime_assessment"]["metrics"][
+        "guard_window_start"
+    ] == "2026-11-26T17:05:03Z"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        None,
+        "",
+        1_764_176_703,
+        "2026-11-26T17:05:03",  # naive: no timezone
+        "2026-11-26",  # a date is not a timestamp
+        "not-a-timestamp",
+        "2026-11-26T17:05:03+00:00" + " " * 64,  # unbounded
+        ["2026-11-26T17:05:03+00:00"],
+    ],
+)
+def test_strategy_review_rejects_invalid_guard_window_start(value: object) -> None:
+    row = _autopilot_row(guard_window_start="2026-11-26T17:05:03+00:00")
+    metrics = row["assessment_metrics"]
+    assert isinstance(metrics, dict)
+    metrics["guard_window_start"] = value
+    with pytest.raises(StrategyReviewError, match="window"):
+        PostgresStrategyReviewRepository(_Factory(_Session(row))).latest()  # type: ignore[arg-type]
+
+
+def test_strategy_review_still_rejects_unknown_metric_keys_with_window() -> None:
+    for build in (
+        lambda: _autopilot_row(guard_window_start="2026-11-26T17:05:03+00:00"),
+        _autopilot_row,
+        _row,
+    ):
+        row = build()
+        metrics = row["assessment_metrics"]
+        assert isinstance(metrics, dict)
+        metrics["guard_window_signal_session"] = "2026-11-27"
+        with pytest.raises(StrategyReviewError, match="metrics"):
+            PostgresStrategyReviewRepository(
+                _Factory(_Session(row))  # type: ignore[arg-type]
+            ).latest()
+    # Half the autopilot pair is not an accepted shape either.
+    partial = _autopilot_row(guard_window_start="2026-11-26T17:05:03+00:00")
+    partial_metrics = partial["assessment_metrics"]
+    assert isinstance(partial_metrics, dict)
+    partial_metrics.pop("base_average_realized_r")
+    with pytest.raises(StrategyReviewError, match="metrics"):
+        PostgresStrategyReviewRepository(_Factory(_Session(partial))).latest()  # type: ignore[arg-type]
 
 
 def test_recommendation_review_is_bounded_persisted_and_advice_only() -> None:

@@ -20,10 +20,12 @@ from test_paper_research_activation import REQUEST, _seed_baseline
 
 from scripts import reactivate_paper_release as tool
 from swing_trading_assistant import notifier
+from swing_trading_assistant.api import StrategyReviewAvailable
 from swing_trading_assistant.notifier import (
     PostgresNotificationRepository,
     render_strategy_activation_email,
 )
+from swing_trading_assistant.review import PostgresStrategyReviewRepository
 from swing_trading_assistant.strategy import paper_autopilot, promotion
 from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
 from swing_trading_assistant.strategy.promotion import (
@@ -660,6 +662,27 @@ def test_reactivation_pg_window_clears_old_streak_and_new_streak_refreezes(
             ), {"id": reactivated["activation_event_id"]}).scalar_one()
             assert metrics["guard_window_start"] == at.isoformat()
             assert metrics["closed_trades"] == 0
+            # The persisted shape after a re-activation: runtime, window, autopilot.
+            assert set(metrics) == {
+                "policy_version", "minimum_closed_trades", "closed_trades",
+                "average_realized_r", "maximum_drawdown_r", "maximum_consecutive_losses",
+                "incomplete_executed_trades", "guard_window_start",
+                "autopilot_policy_version", "base_average_realized_r",
+            }
+            # /review/strategy reads it (it answered 503 for this shape before) and
+            # the strict response view accepts it.
+            review = PostgresStrategyReviewRepository(factory).latest()
+            assert review is not None
+            runtime = review["runtime_assessment"]
+            assert isinstance(runtime, dict)
+            assert runtime["status"] == "INSUFFICIENT"
+            runtime_metrics = runtime["metrics"]
+            assert isinstance(runtime_metrics, dict)
+            assert set(runtime_metrics) == set(metrics)
+            assert runtime_metrics["guard_window_start"] == (
+                at.isoformat().replace("+00:00", "Z"))
+            StrategyReviewAvailable.model_validate(
+                {"status": "available", "paper_strategy": review})
 
             # A new five-loss streak after the window start freezes it again.
             _seed_losses(connection, version_id,
