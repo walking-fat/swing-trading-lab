@@ -9,7 +9,7 @@ import uuid
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -480,7 +480,35 @@ def test_strategy_review_accepts_v2_metrics_and_keeps_its_bounded_output() -> No
         "equity_drawdown_since_anchor": "0.0032", "equity_drawdown_limit": "0.08",
     }
     bounded = review._runtime_assessment(_review_row(v2))["metrics"]
-    assert isinstance(bounded, dict) and set(bounded) == set(_V1_METRICS)
+    # guard_window_start has one path under every policy (W-37): validated and in
+    # UTC with a Z suffix. The other v2 window and envelope keys stay out.
+    assert bounded == {
+        **{key: value for key, value in v2.items() if key in _V1_METRICS},
+        "guard_window_start": "2026-11-26T22:45:32Z",
+    }
+    # The same v2 row validates through the API view and the route.
+    from fastapi.testclient import TestClient
+    from test_review_api import _autopilot_row, _Factory, _Session
+
+    from swing_trading_assistant.api import StrategyReviewAvailable, app
+
+    row = _autopilot_row()
+    row["assessment_metrics"] = dict(v2)
+    strategy_value = review.PostgresStrategyReviewRepository(
+        _Factory(_Session(row))  # type: ignore[arg-type]
+    ).latest()
+    assert strategy_value is not None
+    StrategyReviewAvailable.model_validate(
+        {"status": "available", "paper_strategy": strategy_value})
+    with patch("swing_trading_assistant.api.latest_strategy_review",
+               return_value=strategy_value):
+        response = TestClient(app).get("/review/strategy")
+    assert response.status_code == 200
+    body = response.json()["paper_strategy"]["runtime_assessment"]["metrics"]
+    assert body["policy_version"] == "paper-runtime-pause-v2"
+    assert body["guard_window_start"] == "2026-11-26T22:45:32Z"
+    assert not {"guard_window_signal_session", "equity_drawdown_anchor",
+                "average_below_base_rule", "window_closed_trades"} & set(body)
     # v1 keeps its exact key contract.
     v1 = review._runtime_assessment(_review_row(_V1_METRICS))["metrics"]
     assert isinstance(v1, dict) and set(v1) == set(_V1_METRICS)

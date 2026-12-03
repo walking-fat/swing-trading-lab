@@ -40,10 +40,10 @@ _RUNTIME_METRIC_FIELDS = (
 # Optional Paper autopilot rollback context (strategy/paper_autopilot.py).
 _AUTOPILOT_METRIC_FIELDS = ("autopilot_policy_version", "base_average_realized_r")
 # W-36 B (`paper-runtime-pause-v2` only): window and envelope facts an assessment
-# may carry in addition. The review accepts them and keeps its bounded output.
+# may carry in addition. The review accepts them and does not expose them.
+# `guard_window_start` is not listed: it has its own path (W-37) under every policy.
 _PAUSE_V2_POLICY_VERSION = "paper-runtime-pause-v2"
 _PAUSE_V2_OPTIONAL_METRIC_FIELDS = frozenset({
-    "guard_window_start",
     "guard_window_signal_session",
     "average_below_base_rule",
     "base_closed_trades",
