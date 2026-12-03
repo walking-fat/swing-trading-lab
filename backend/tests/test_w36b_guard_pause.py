@@ -488,10 +488,15 @@ class _ResumeHarness:
         self, monkeypatch: pytest.MonkeyPatch, *, trips: int = 1,
         record: dict[str, Any] | None = None, authorizing: dict[str, Any] | None = None,
         safety: tuple[str, ...] = (),
+        equity_drawdown: Decimal | None = Decimal("0.01"),
     ) -> None:
         self.session = _CalendarSession()
         self.append = MagicMock(return_value=uuid.UUID(int=0xABC))
         self.audit = MagicMock()
+        self.retire = MagicMock()
+        self.equity = MagicMock(return_value=(PAUSED_AT - timedelta(days=8), equity_drawdown))
+        monkeypatch.setattr(promotion, "_equity_drawdown_since_authorization", self.equity)
+        monkeypatch.setattr(promotion, "_retire_unsubmitted_plans", self.retire)
         monkeypatch.setattr(promotion, "_performance_trips_since_authorization",
                             MagicMock(return_value=trips))
         monkeypatch.setattr(promotion, "_pause_record",
@@ -707,8 +712,9 @@ def test_first_two_trips_pause_and_the_third_freezes(
     ("status", "reasons"),
     [
         ("INVARIANT_FAILED", ("PAPER_PERFORMANCE_NO_EXIT_FILLS",)),
-        ("DEGRADED", (paper_autopilot.ROLLBACK_AVERAGE_R_REASON,)),
         ("DEGRADED", (paper_autopilot.ROLLBACK_EQUITY_REASON,)),
+        # E2 together with the performance trigger: owner freeze, not a trip.
+        ("DEGRADED", (paper_autopilot.ROLLBACK_EQUITY_REASON, promotion.PAUSE_TRIGGER_REASON)),
     ],
 )
 def test_invariant_and_envelope_freezes_are_not_pauses(
