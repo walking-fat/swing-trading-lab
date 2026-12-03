@@ -489,7 +489,8 @@ class PostgresNotificationRepository:
                               AND guard.action IN (
                                 'PAPER_RUNTIME_GUARD_PAUSED',
                                 'PAPER_RUNTIME_GUARD_TRIP_FROZEN',
-                                'PAPER_RUNTIME_GUARD_RESUMED')
+                                'PAPER_RUNTIME_GUARD_RESUMED',
+                                'PAPER_RUNTIME_GUARD_PAUSE_OWNER_FREEZE')
                             ORDER BY guard.occurred_at DESC, guard.id DESC
                             LIMIT 1
                            ) AS runtime_guard_event
@@ -1471,6 +1472,7 @@ OWNER_REACTIVATION_REASON = "OWNER_REACTIVATED_FROZEN_PAPER_RELEASE"
 RUNTIME_GUARD_TIMED_PAUSE = "PAPER_RUNTIME_GUARD_TIMED_PAUSE"
 RUNTIME_GUARD_THIRD_TRIP_FREEZE = "PAPER_RUNTIME_GUARD_THIRD_TRIP_AWAITING_OWNER"
 RUNTIME_GUARD_AUTOMATIC_RESUME = "PAPER_RUNTIME_GUARD_AUTOMATIC_RESUME"
+RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE = "PAPER_RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE"
 
 
 def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -1495,6 +1497,8 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
     if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes)):
         if action == "FROZEN" and RUNTIME_GUARD_TIMED_PAUSE in reasons:
             return _render_guard_pause_email(row, version=version)
+        if action == "FROZEN" and RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE in reasons:
+            return _render_guard_pause_owner_freeze_email(row, version=version)
         if action == "FROZEN" and RUNTIME_GUARD_THIRD_TRIP_FREEZE in reasons:
             return _render_guard_third_trip_email(row, version=version)
         if action in {"EXPERIMENTAL", "PROMOTED"} and RUNTIME_GUARD_AUTOMATIC_RESUME in reasons:
@@ -1628,6 +1632,33 @@ def _render_guard_third_trip_email(
     ]
     return (
         f"{SHORT_SUBJECT_PREFIX} Strategy FROZEN (third guard trip): {version}",
+        "\n".join(lines[:ACTIVATION_MAX_LINES]),
+        "P1",
+    )
+
+
+def _render_guard_pause_owner_freeze_email(
+    row: Mapping[str, Any], *, version: str
+) -> tuple[str, str, str]:
+    """W-36 B addendum: E2 breached during a timed pause; the pause no longer applies."""
+    event = _guard_event(row)
+    try:
+        drawdown = f"{Decimal(str(event.get('equity_drawdown_since_anchor'))) * 100:.2f} %"
+    except (ArithmeticError, ValueError):
+        drawdown = "n/a"
+    anchor = event.get("equity_drawdown_anchor") or "the latest owner authorization"
+    lines = [
+        f"Paper strategy {version} is frozen until the owner acts. Its timed pause "
+        "has ended without an automatic resume.",
+        f"Why: account drawdown {drawdown} since {anchor}, above the 8 % limit. "
+        "A later recovery of equity does not lift this freeze.",
+        "No new plans until the owner re-activates it. Open positions keep their "
+        "stops and planned exits.",
+        f"When: {row['occurred_at']}",
+        "Paper authority: FROZEN; real-account authority: DISABLED",
+    ]
+    return (
+        f"{SHORT_SUBJECT_PREFIX} Strategy FROZEN (account drawdown during pause): {version}",
         "\n".join(lines[:ACTIVATION_MAX_LINES]),
         "P1",
     )

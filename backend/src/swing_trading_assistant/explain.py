@@ -548,7 +548,9 @@ TIMED_PAUSE_NOTE = (
     "After those sessions the system checks the strategy identity, the account "
     "drawdown, protection and reconciliation, and resumes the same strategy by itself "
     "only if every check passes; otherwise it stays paused and checks again before each "
-    "later planning cut. The owner can also re-activate it at any time."
+    "later planning cut. If the account loss since the owner's last authorization "
+    "passes the owner-freeze limit during the pause, the pause ends and the strategy "
+    "waits for the owner instead. The owner can also re-activate it at any time."
 )
 
 
@@ -588,7 +590,7 @@ def strategy_status(run: QueryRunner, args: Mapping[str, Any], ctx: ToolContext,
                     ) -> dict[str, Any]:
     del args
     ctx_now = ctx.now
-    from swing_trading_assistant.strategy import promotion
+    from swing_trading_assistant.strategy import paper_autopilot, promotion
 
     activations = [{
         "action": row["action"], "version": row["version"], "strategy_id": row["strategy_id"],
@@ -618,6 +620,11 @@ def strategy_status(run: QueryRunner, args: Mapping[str, Any], ctx: ToolContext,
                 "paused_signal_sessions": promotion.PAUSE_SIGNAL_SESSIONS,
                 "automatic_resume_for_first_trips":
                     promotion.AUTOMATIC_RESUME_TRIP_LIMIT,
+                # Section 14: E1 is reported only; E2 freezes until the owner
+                # acts, measured from the latest owner-side authorization.
+                "average_below_prior_version_rule": "reported only, not a trigger",
+                "owner_freeze_if_account_drawdown_since_authorization_above":
+                    paper_autopilot.ROLLBACK_EQUITY_DRAWDOWN,
             }
             if promotion.runtime_guard_pause_active(ctx_now) else {
                 "minimum_closed_trades": promotion.MINIMUM_RUNTIME_CLOSED_TRADES,
