@@ -290,10 +290,17 @@ def rollback_reasons(
     average_r: Decimal | None,
     base_average_r: Decimal | None,
     equity_drawdown_since_promotion: Decimal | None,
+    average_rule_enforced: bool = True,
 ) -> tuple[str, ...]:
+    """Envelope rollback reasons (E1 average below base, E2 equity drawdown).
+
+    ``average_rule_enforced=False`` (W-36 B, `paper-runtime-pause-v2`): E1 is a
+    reported number, never a reason; E2 is unchanged.
+    """
     reasons: list[str] = []
     if (
-        closed_trades >= ROLLBACK_MINIMUM_TRADES
+        average_rule_enforced
+        and closed_trades >= ROLLBACK_MINIMUM_TRADES
         and average_r is not None
         and base_average_r is not None
         and average_r < base_average_r - ROLLBACK_AVERAGE_R_MARGIN

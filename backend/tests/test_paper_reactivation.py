@@ -7,7 +7,7 @@ import json
 import os
 import uuid
 from collections.abc import Iterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -46,6 +46,16 @@ REACTIVATE = {
     "expected_version": VERSION,
     "expected_parameter_hash": PARAMETER_HASH,
 }
+
+
+@pytest.fixture(autouse=True)
+def _runtime_guard_v1(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These W-28 tests use synthetic 2055-2056 dates and test the v1 guard.
+
+    Pin the W-36 B switch off so they hold for any effective date; the v2 rule
+    has its own tests (test_w36b_guard_pause*.py).
+    """
+    monkeypatch.setattr(promotion, "RUNTIME_GUARD_PAUSE_EFFECTIVE_SESSION", date.max)
 
 
 def _frozen(**changes: object) -> dict[str, Any]:

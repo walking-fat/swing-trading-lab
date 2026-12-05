@@ -39,6 +39,21 @@ _RUNTIME_METRIC_FIELDS = (
 )
 # Optional Paper autopilot rollback context (strategy/paper_autopilot.py).
 _AUTOPILOT_METRIC_FIELDS = ("autopilot_policy_version", "base_average_realized_r")
+# W-36 B (`paper-runtime-pause-v2` only): window and envelope facts an assessment
+# may carry in addition. The review accepts them and does not expose them.
+# `guard_window_start` is not listed: it has its own path (W-37) under every policy.
+_PAUSE_V2_POLICY_VERSION = "paper-runtime-pause-v2"
+_PAUSE_V2_OPTIONAL_METRIC_FIELDS = frozenset({
+    "guard_window_signal_session",
+    "average_below_base_rule",
+    "base_closed_trades",
+    "window_closed_trades",
+    "average_r_gap_to_base",
+    "average_below_base_level_reached",
+    "equity_drawdown_anchor",
+    "equity_drawdown_since_anchor",
+    "equity_drawdown_limit",
+})
 _MAX_REASON_CODES = 12
 _MAX_REASON_CODE_LENGTH = 128
 # Optional W-28 guard window start (strategy/promotion.py `_assess_promoted_release`),
@@ -232,7 +247,10 @@ def _runtime_assessment(row: Mapping[str, Any]) -> dict[str, object]:
     if assessment_paper_authority != expected_paper_authority:
         raise StrategyReviewError("Strategy runtime assessment authority is inconsistent.")
     metrics = row.get("assessment_metrics")
-    if not isinstance(metrics, dict) or set(metrics) not in (
+    keys = set(metrics) if isinstance(metrics, dict) else set()
+    if isinstance(metrics, dict) and metrics.get("policy_version") == _PAUSE_V2_POLICY_VERSION:
+        keys -= _PAUSE_V2_OPTIONAL_METRIC_FIELDS
+    if not isinstance(metrics, dict) or keys not in (
         set(_RUNTIME_METRIC_FIELDS),
         set(_RUNTIME_METRIC_FIELDS) | set(_AUTOPILOT_METRIC_FIELDS),
         set(_RUNTIME_METRIC_FIELDS) | {_GUARD_WINDOW_METRIC_FIELD},

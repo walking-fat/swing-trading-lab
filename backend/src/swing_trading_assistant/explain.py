@@ -537,14 +537,47 @@ HARD_FREEZE_NOTE = (
 )
 
 
-def _freeze_facts(latest: Mapping[str, Any] | None) -> dict[str, Any]:
-    """``frozen_note`` and the governor's standing reason, only when FROZEN."""
+# W-36 B (switch-dated, PROPOSED): a performance trip of the runtime guard is a timed
+# pause. The governor resumes the same strategy by itself after five scheduled signal
+# sessions, for the first two trips only, and only when its checks pass; the third
+# trip waits for the owner (FROZEN_NOTE). No digits: the session counts are words.
+TIMED_PAUSE_NOTE = (
+    "This is a timed pause of the strategy's runtime guard, not a freeze that waits for "
+    "the owner. No new trade plans are published and no new entries are started for "
+    "five scheduled signal sessions. Open positions keep their stops and planned exits. "
+    "After those sessions the system checks the strategy identity, the account "
+    "drawdown, protection and reconciliation, and resumes the same strategy by itself "
+    "only if every check passes; otherwise it stays paused and checks again before each "
+    "later planning cut. If the account loss since the owner's last authorization "
+    "passes the owner-freeze limit during the pause, the pause ends and the strategy "
+    "waits for the owner instead. The owner can also re-activate it at any time."
+)
+
+
+def _freeze_facts(
+    latest: Mapping[str, Any] | None, *, now: datetime | None = None
+) -> dict[str, Any]:
+    """``frozen_note`` and the governor's standing reason, only when FROZEN.
+
+    A timed pause reads as one only while the W-36 B rule is on at ``now``; with
+    the rule off the governor treats it as a freeze that waits for the owner.
+    """
     if latest is None or latest["action"] != "FROZEN":
         return {}
     from swing_trading_assistant.strategy import paper_autopilot, promotion
 
     codes = latest["reason_codes"]
     hard = isinstance(codes, list) and paper_autopilot.HARD_FREEZE_REASON in codes
+    if (
+        not hard and isinstance(codes, list)
+        and promotion.RUNTIME_GUARD_TIMED_PAUSE in codes
+        and now is not None and promotion.runtime_guard_pause_active(now)
+    ):
+        return {
+            "frozen_note": TIMED_PAUSE_NOTE,
+            "timed_pause": True,
+            "governor_reason_while_frozen": promotion.RUNTIME_GUARD_PAUSED_AWAITING_RESUME,
+        }
     return {
         "frozen_note": HARD_FREEZE_NOTE if hard else FROZEN_NOTE,
         "governor_reason_while_frozen": (
@@ -555,8 +588,9 @@ def _freeze_facts(latest: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def strategy_status(run: QueryRunner, args: Mapping[str, Any], ctx: ToolContext,
                     ) -> dict[str, Any]:
-    del args, ctx
-    from swing_trading_assistant.strategy import promotion
+    del args
+    ctx_now = ctx.now
+    from swing_trading_assistant.strategy import paper_autopilot, promotion
 
     activations = [{
         "action": row["action"], "version": row["version"], "strategy_id": row["strategy_id"],
@@ -573,15 +607,32 @@ def strategy_status(run: QueryRunner, args: Mapping[str, Any], ctx: ToolContext,
     return {
         "current": latest,
         "frozen": None if latest is None else latest["action"] == "FROZEN",
-        **_freeze_facts(latest),
+        **_freeze_facts(latest, now=ctx_now),
         "activation_history": activations,
         "latest_runtime_assessments": assessments,
-        "runtime_guard_limits": {
-            "minimum_closed_trades": promotion.MINIMUM_RUNTIME_CLOSED_TRADES,
-            "freeze_if_average_r_at_or_below": promotion.MAXIMUM_ACCEPTABLE_AVERAGE_R,
-            "freeze_if_drawdown_r_at_or_above": promotion.MAXIMUM_ACCEPTABLE_DRAWDOWN_R,
-            "freeze_after_consecutive_losses": promotion.MAXIMUM_CONSECUTIVE_LOSSES,
-        },
+        "runtime_guard_limits": (
+            {
+                # W-36 B: one trigger; streak and R drawdown are reported only.
+                "policy_version": promotion.RUNTIME_GUARD_PAUSE_POLICY_VERSION,
+                "minimum_closed_plans": promotion.PAUSE_MINIMUM_CLOSED_PLANS,
+                "pause_if_average_r_at_or_below":
+                    promotion.PAUSE_MAXIMUM_ACCEPTABLE_AVERAGE_R,
+                "paused_signal_sessions": promotion.PAUSE_SIGNAL_SESSIONS,
+                "automatic_resume_for_first_trips":
+                    promotion.AUTOMATIC_RESUME_TRIP_LIMIT,
+                # Section 14: E1 is reported only; E2 freezes until the owner
+                # acts, measured from the latest owner-side authorization.
+                "average_below_prior_version_rule": "reported only, not a trigger",
+                "owner_freeze_if_account_drawdown_since_authorization_above":
+                    paper_autopilot.ROLLBACK_EQUITY_DRAWDOWN,
+            }
+            if promotion.runtime_guard_pause_active(ctx_now) else {
+                "minimum_closed_trades": promotion.MINIMUM_RUNTIME_CLOSED_TRADES,
+                "freeze_if_average_r_at_or_below": promotion.MAXIMUM_ACCEPTABLE_AVERAGE_R,
+                "freeze_if_drawdown_r_at_or_above": promotion.MAXIMUM_ACCEPTABLE_DRAWDOWN_R,
+                "freeze_after_consecutive_losses": promotion.MAXIMUM_CONSECUTIVE_LOSSES,
+            }
+        ),
         "row_count": len(activations) + len(assessments), "truncated": False,
         "note": "Newest first. FROZEN means no new entries; open positions keep their exits.",
     }
