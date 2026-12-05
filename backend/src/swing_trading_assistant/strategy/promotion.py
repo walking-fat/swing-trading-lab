@@ -75,15 +75,16 @@ REACTIVATION_DRAWDOWN_AT_HARD_FREEZE = "REACTIVATION_REFUSED_ACCOUNT_DRAWDOWN_AT
 REACTIVATION_ALREADY_APPLIED = "OWNER_PAPER_REACTIVATION_ALREADY_APPLIED"
 REACTIVATION_PREFLIGHT_ONLY = "OWNER_PAPER_REACTIVATION_PREFLIGHT_ONLY"
 
-# W-36 amendment B (PROPOSED, not approved by the owner; build note
-# docs/reviews/2026-12-w36b-guard-pause.md). From this New York calendar date of
+# W-36 amendment B (two-model concurrence 2026-12-03, sections 12 and 14 of
+# docs/reviews/2026-12-01-paper-evidence-rate.md; owner approved 2026-12-03;
+# build note docs/reviews/2026-12-w36b-guard-pause.md). From this New York calendar date of
 # the governor's clock, the runtime guard of the version under assessment is
 # `paper-runtime-pause-v2`: a performance trip (>= 30 distinct closed plans in the
 # window, equally weighted mean realized R <= -0.25) is a timed pause of five
 # scheduled signal sessions with an automatic resume for the first two trips; the
-# third trip freezes until the owner acts. 2099-01-01 is the placeholder (off):
-# before the date every path is `paper-runtime-rollback-v1`, exactly as before.
-RUNTIME_GUARD_PAUSE_EFFECTIVE_SESSION = date(2099, 1, 1)
+# third trip freezes until the owner acts. Before the date every path is
+# `paper-runtime-rollback-v1`, exactly as before.
+RUNTIME_GUARD_PAUSE_EFFECTIVE_SESSION = date(2026, 12, 7)
 RUNTIME_GUARD_V1_POLICY_VERSION = "paper-runtime-rollback-v1"
 RUNTIME_GUARD_PAUSE_POLICY_VERSION = "paper-runtime-pause-v2"
 PAUSE_MINIMUM_CLOSED_PLANS = 30
