@@ -45,7 +45,7 @@ from swing_trading_assistant.ingestion import (
     normalize_market_calendar,
     normalize_massive_daily_bars,
 )
-from swing_trading_assistant.ingestion.daily_bars import NEW_YORK
+from swing_trading_assistant.ingestion.daily_bars import massive_bar_stamp
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.trials import MAXIMUM_REPLAY_SESSIONS
 
@@ -210,11 +210,8 @@ def contiguous_tail(
     present: set[date] = set()
     for raw in response.results:
         try:
-            present.add(
-                datetime.fromtimestamp(int(raw["t"]) / 1000, tz=UTC)
-                .astimezone(NEW_YORK)
-                .date()
-            )
+            # Same session rule as normalize_massive_daily_bars.
+            present.add(massive_bar_stamp(raw["t"]).session_date)
         except (KeyError, TypeError, ValueError, OverflowError):
             continue
     index = len(expected)

@@ -150,6 +150,7 @@ REASONS = frozenset(
         "DEGRADATION_TIME_INVALID",
         "DEGRADATION_BOUNDARY_INVALID",
         "DEGRADATION_EXPIRED",
+        "BAR_STAMP_TOLERANCE_MAPPED",
     }
 )
 METRICS = frozenset(

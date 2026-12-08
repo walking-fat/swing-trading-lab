@@ -967,6 +967,47 @@ def test_plan_only_failure_is_sanitized_and_closes_both_clients() -> None:
     assert alpaca[0].closed is True
 
 
+def test_bar_ingestion_failure_detail_is_logged_and_still_fails_closed(
+    caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import logging
+
+    from swing_trading_assistant.ingestion import BarIngestionError
+
+    class BarFailingWorkflow(FakeWorkflow):
+        def run(self, **values: object) -> ChampionRunSummary:
+            raise BarIngestionError(
+                "Missing 1 complete session bars; first missing session: 2026-12-07"
+            )
+
+    name = "swing_trading_assistant.plan_only_runtime"
+    # Alembic's fileConfig in migration tests disables existing loggers.
+    monkeypatch.setattr(logging.getLogger(name), "disabled", False)
+    factory, *_ = _factory(workflow=BarFailingWorkflow())
+    with caplog.at_level(logging.ERROR, logger=name):
+        report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert report.status == WorkerCycleStatus.FAILED_CLOSED
+    assert report.reason_codes == ("WORKER_CYCLE_FAILED",)
+    assert any(
+        "PLAN_ONLY_BAR_INGESTION_FAILED detail=Missing 1 complete session bars; "
+        "first missing session: 2026-12-07" in record.getMessage()
+        for record in caplog.records
+    )
+
+
+def test_other_planner_failures_do_not_log_their_message(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    factory, *_ = _factory(workflow=FakeWorkflow(fail=True))
+    with caplog.at_level(logging.DEBUG):
+        run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+
+    assert "provider detail that must remain sanitized" not in caplog.text
+
+
 @pytest.mark.parametrize("size, coverage_complete, expected_shadow_calls", [
     (2, True, 0), (99, True, 0), (100, True, 1), (100, False, 0),
 ])
