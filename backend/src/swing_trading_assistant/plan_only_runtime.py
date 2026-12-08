@@ -32,7 +32,11 @@ from swing_trading_assistant.history_backfill import (
     HistoryBackfillRunner,
     PostgresHistoryBackfillRepository,
 )
-from swing_trading_assistant.ingestion import MarketSession, normalize_market_calendar
+from swing_trading_assistant.ingestion import (
+    BarIngestionError,
+    MarketSession,
+    normalize_market_calendar,
+)
 from swing_trading_assistant.paper_universe import (
     CHAMPION_EXCLUDED_CANDIDATE_SYMBOLS,
     PAPER_RESEARCH_UNIVERSE_SIZE,
@@ -1038,7 +1042,11 @@ class ChampionPlanOnlyRunner:
                 discovery_pending=enrichment_pending,
                 degraded_reason_codes=degraded,
             )
-        except Exception:
+        except Exception as error:
+            if isinstance(error, BarIngestionError):
+                # Every BarIngestionError message is fixed text plus ISO session
+                # dates (ingestion/daily_bars.py): no provider values or secrets.
+                _LOGGER.error("PLAN_ONLY_BAR_INGESTION_FAILED detail=%s", str(error)[:200])
             self._cadence.record_failure(now, release=release)
             repository.persist_plan_only_runtime_state(state=PlanOnlyRuntimeState(
                 outcome="FAILURE", updated_at=now, retry_after=now + _FAILURE_RETRY_INTERVAL,

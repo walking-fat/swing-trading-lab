@@ -4,16 +4,77 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from swing_trading_assistant import execution_diagnostics as diagnostics
 from swing_trading_assistant.providers.massive import MassiveDailyBarsResponse
 from swing_trading_assistant.strategy.champion_v1 import DailyBar
 
 NEW_YORK = ZoneInfo("America/New_York")
+_LOGGER = logging.getLogger(__name__)
+
+# Massive stamps a daily bar at New York midnight of its session. On 2026-12-07
+# it stamped that session 02:00Z (21:00 ET the evening before) instead of
+# 05:00Z. A stamp within this window of a New York midnight maps to that
+# midnight's date. Six hours never reaches a prior session's close (16:00 ET at
+# the latest) or a session's own open (09:30 ET at the earliest).
+MASSIVE_BAR_STAMP_TOLERANCE = timedelta(hours=6)
+_LOGGED_TOLERANCE_KEYS: set[tuple[str, int]] = set()
+
+
+@dataclass(frozen=True, slots=True)
+class MassiveBarStamp:
+    provider_timestamp: datetime
+    session_date: date
+    tolerance_mapped: bool
+    offset: timedelta
+
+
+def massive_bar_stamp(raw_timestamp: object) -> MassiveBarStamp:
+    """Map a Massive daily-bar ``t`` (epoch milliseconds) to its session date.
+
+    The one shared rule for turning a Massive daily-bar stamp into a New York
+    session date. An exact New York midnight keeps its date. A stamp within
+    ``MASSIVE_BAR_STAMP_TOLERANCE`` of the nearest New York midnight maps to
+    that midnight's date and is marked ``tolerance_mapped``; callers must still
+    require the date to be an expected session. Any other stamp keeps the
+    legacy rule (its New York calendar date). ``provider_timestamp`` is always
+    the raw provider time. Raises ``TypeError``, ``ValueError`` or
+    ``OverflowError`` for an unreadable stamp.
+    """
+    if isinstance(raw_timestamp, bool) or not isinstance(raw_timestamp, (int, float, str)):
+        raise TypeError("Massive bar timestamp must be numeric.")
+    provider_timestamp = datetime.fromtimestamp(int(raw_timestamp) / 1000, tz=UTC)
+    local_date = provider_timestamp.astimezone(NEW_YORK).date()
+    for candidate in (local_date, local_date + timedelta(days=1)):
+        midnight = datetime.combine(candidate, time(0), NEW_YORK).astimezone(UTC)
+        offset = provider_timestamp - midnight
+        if offset == timedelta(0):
+            return MassiveBarStamp(provider_timestamp, candidate, False, offset)
+        if abs(offset) <= MASSIVE_BAR_STAMP_TOLERANCE:
+            return MassiveBarStamp(provider_timestamp, candidate, True, offset)
+    return MassiveBarStamp(provider_timestamp, local_date, False, timedelta(0))
+
+
+def _report_tolerance_mapped(sessions: list[date], max_offset: timedelta) -> None:
+    """Symbol-free record that non-midnight Massive stamps were accepted."""
+    diagnostics.event("BAR_STAMP_TOLERANCE_MAPPED", provider="massive")
+    minutes = int(max_offset.total_seconds() // 60)
+    key = (max(sessions).isoformat(), minutes)
+    if key in _LOGGED_TOLERANCE_KEYS:
+        return
+    if len(_LOGGED_TOLERANCE_KEYS) < 256:
+        _LOGGED_TOLERANCE_KEYS.add(key)
+    _LOGGER.warning(
+        "MASSIVE_BAR_STAMP_TOLERANCE_MAPPED bars=%d latest_session=%s max_offset_minutes=%d; "
+        "non-midnight provider stamps mapped to the nearest New York midnight session.",
+        len(sessions), key[0], minutes,
+    )
 
 
 class BarIngestionError(ValueError):
@@ -83,19 +144,22 @@ def normalize_massive_daily_bars(
         raise BarIngestionError("Expected market sessions must be strictly ordered.")
 
     normalized_by_date: dict[date, NormalizedDailyBar] = {}
+    tolerance_sessions: list[date] = []
+    max_offset = timedelta(0)
     for raw in response.results:
         try:
-            provider_timestamp = datetime.fromtimestamp(
-                int(raw["t"]) / 1000,
-                tz=UTC,
-            )
-            session_date = provider_timestamp.astimezone(NEW_YORK).date()
+            stamp = massive_bar_stamp(raw["t"])
             values = {
                 key: Decimal(str(raw[key])) for key in ("o", "h", "l", "c", "v")
             }
-        except (KeyError, TypeError, ValueError, InvalidOperation) as error:
+        except (KeyError, TypeError, ValueError, OverflowError, InvalidOperation) as error:
             raise BarIngestionError("Invalid Massive daily bar.") from error
+        provider_timestamp = stamp.provider_timestamp
+        session_date = stamp.session_date
         if session_date not in expected_by_date:
+            continue
+        if stamp.tolerance_mapped and provider_timestamp >= expected_by_date[session_date].open_at:
+            # Defensive: a tolerated stamp must precede its own session's open.
             continue
         if session_date in normalized_by_date:
             raise BarIngestionError(f"Duplicate Massive bar: {session_date.isoformat()}")
@@ -124,7 +188,12 @@ def normalize_massive_daily_bars(
             ingested_at=ingested_at.astimezone(UTC),
             raw_content_hash=hashlib.sha256(canonical_raw.encode()).hexdigest(),
         )
+        if stamp.tolerance_mapped:
+            tolerance_sessions.append(session_date)
+            max_offset = max(max_offset, abs(stamp.offset))
 
+    if tolerance_sessions:
+        _report_tolerance_mapped(tolerance_sessions, max_offset)
     missing = [
         session.session_date.isoformat()
         for session in expected_sessions
