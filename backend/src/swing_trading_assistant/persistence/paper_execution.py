@@ -34,6 +34,7 @@ from swing_trading_assistant.execution import (
     ExecutionCommand,
     PaperExecution,
     PaperExecutionState,
+    PaperExit,
     new_paper_execution,
     new_paper_exit,
 )
@@ -3407,6 +3408,23 @@ class UnsentEntryReservation:
     evidence_hash: str
 
 
+def observed_pristine_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
+    """PS-107: a pre-entry exit placeholder that only recorded zero-exposure observations.
+
+    Exit supervision observes every placeholder each cycle. Observing zero
+    exposure advances only observation bookkeeping: the observation time, the
+    zero broker position, and the evidence format version (with its trade
+    evidence time). Any other difference from a new placeholder is real state.
+    """
+    return exit.last_broker_position_quantity in (None, 0) and replace(
+        exit,
+        last_observed_at=None,
+        last_broker_position_quantity=None,
+        observation_evidence_version=0,
+        last_full_trade_observed_at=None,
+    ) == new_paper_exit(plan)
+
+
 def verified_unsent_entry_reservation(
     session: Session, *, portfolio_id: uuid.UUID, decision_hash: str,
     observed_through: datetime,
@@ -3563,9 +3581,7 @@ def _unsent_entry_reservation(
         for event in exit_events:
             exit = _hydrate_exit(event["exit_snapshot"], str(event["exit_hash"]), plan)
             if (event["command_hashes"] or event["action_hashes"] or event["discrepancy_codes"]
-                    or exit.last_broker_position_quantity not in (None, 0)
-                    or replace(exit, last_observed_at=None, last_broker_position_quantity=None)
-                    != new_paper_exit(plan)):
+                    or not observed_pristine_entry_placeholder(exit, plan)):
                 return None
     except (PersistenceConflict, ValueError, TypeError, KeyError):
         return None

@@ -1289,7 +1289,10 @@ def _close_unsent_entry_exit_placeholder(
     pair). The reservation check already proved the placeholder holds no
     command, action, discrepancy, fill or nonzero position.
     """
-    from swing_trading_assistant.execution import PaperExitPhase, new_paper_exit
+    from swing_trading_assistant.execution import PaperExitPhase
+    from swing_trading_assistant.persistence.paper_execution import (
+        observed_pristine_entry_placeholder,
+    )
     from swing_trading_assistant.persistence.paper_exit import (
         _exit_snapshot,
         _hydrate_exit,
@@ -1305,9 +1308,7 @@ def _close_unsent_entry_exit_placeholder(
     if (
         previous.phase is not PaperExitPhase.AWAITING_ENTRY_TERMINAL
         or latest["command_hashes"] or latest["action_hashes"] or latest["discrepancy_codes"]
-        or previous.last_broker_position_quantity not in (None, 0)
-        or replace(previous, last_observed_at=None, last_broker_position_quantity=None)
-        != new_paper_exit(plan)
+        or not observed_pristine_entry_placeholder(previous, plan)
     ):
         raise PersistenceConflict("Exit placeholder is not pristine; entry cannot be abandoned.")
     closed_at = observed_at
