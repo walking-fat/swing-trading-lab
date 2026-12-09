@@ -174,6 +174,13 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
             database_factory, claimable.paper_trade_plan, portfolio_id, now,
         )
         reservation_rollback.rollback()
+    from test_unsent_entry_abandonment import assert_postgres_ps107_unsent_entry_abandonment
+
+    with connection.begin_nested() as ps107_rollback:
+        assert_postgres_ps107_unsent_entry_abandonment(
+            database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        ps107_rollback.rollback()
     from test_entry_fill_protection import (
         assert_postgres_pre_exit_protection_known_through_cycle_start,
     )

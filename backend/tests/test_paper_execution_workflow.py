@@ -10,6 +10,7 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperAmbiguousSubmission,
     AlpacaPaperError,
     AlpacaPaperOrder,
+    AlpacaPaperOrderNotFound,
     AlpacaPaperPosition,
     PaperOrderRequest,
     PaperOrderSide,
@@ -174,6 +175,8 @@ class FakeJournal:
         self.recovery_attempts: list[ExecutionCommand] = []
         self.blocked_codes: list[str] = []
         self.outcomes: list[dict[str, object]] = []
+        self.abandoned: list[dict[str, object]] = []
+        self.abandon_result = True
         self._sequence = 0
 
     def _prepared(
@@ -224,6 +227,11 @@ class FakeJournal:
     def mark_dispatch_sent(self, **values: object) -> bool:
         self.events.append(f"journal:sent:{values['dispatch_id']}")
         return self.sent_boundary_result
+
+    def abandon_unsent_entry_dispatch(self, **values: object) -> bool:
+        self.abandoned.append(dict(values))
+        self.events.append(f"journal:abandon:{values['reason_code']}")
+        return self.abandon_result
 
     def prepare_protection_recovery(self, **values: object) -> JournaledDispatch | None:
         execution = values["execution"]
@@ -345,7 +353,8 @@ class FakeBroker:
             raise AlpacaPaperError("lookup unavailable")
         if client_order_id in self.client_orders:
             return self.client_orders[client_order_id]
-        assert self.lookup_order is not None
+        if self.lookup_order is None:
+            raise AlpacaPaperOrderNotFound("not found")
         return self.lookup_order
 
 
@@ -1055,7 +1064,9 @@ def test_protection_rejection_quarantines_but_still_cancels_entry_remainder() ->
 @pytest.mark.parametrize('at,closed,expected', [
     ('2025-03-10T19:50:00+00:00', False, PaperExecutionState.SUBMISSION_PENDING),
     ('2025-03-11T13:35:00+00:00', False, PaperExecutionState.SUBMISSION_PENDING),
-    ('2025-03-11T19:45:00+00:00', False, PaperExecutionState.QUARANTINED),
+    # PS-107: an expired plan's never-SENT reservation is abandoned (after a
+    # not-found lookup), not quarantined and never sent.
+    ('2025-03-11T19:45:00+00:00', False, PaperExecutionState.REJECTED),
     ('2025-03-10T17:00:00+00:00', True, PaperExecutionState.SUBMISSION_PENDING),
 ])
 def test_ps_065_never_sent_recovery_rechecks_daily_window_expiry_and_exchange_close(
@@ -1071,7 +1082,7 @@ def test_ps_065_never_sent_recovery_rechecks_daily_window_expiry_and_exchange_cl
     )
     dispatch = JournaledDispatch('pending', command, True, True, True, True)
     events = []
-    workflow, _, broker = _workflow(events)
+    workflow, journal, broker = _workflow(events)
     result = workflow.recover_entry_dispatches(
         plan=plan, execution=execution, dispatches=(dispatch,), gates=_open_gates(),
         approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
@@ -1080,7 +1091,11 @@ def test_ps_065_never_sent_recovery_rechecks_daily_window_expiry_and_exchange_cl
     assert not broker.submissions
     assert not any(event.startswith('journal:sent:') for event in events)
     assert result.execution.state is expected
-    if expected is PaperExecutionState.QUARANTINED:
+    if expected is PaperExecutionState.REJECTED:
+        assert journal.abandoned[0]["reason_code"] == "PLAN_EXPIRED"
+        assert events.index(f"broker:lookup:{execution.client_order_id}") < events.index(
+            "journal:abandon:PLAN_EXPIRED"
+        )
         # A later price/time reversal cannot resurrect a consumed invalid intent.
         monkeypatch.setitem(globals(), 'NOW', datetime(2025, 3, 11, 14, tzinfo=UTC))
         workflow.recover_entry_dispatches(
@@ -1123,10 +1138,18 @@ def test_dispatch_revalidates_after_database_work_without_future_health(
     )
     assert not broker.submissions
     assert not result.entry_submission_attempted
+    # PS-107: a quote that aged past five seconds before SENT is re-read once;
+    # when even the fresh read is not eligible the reservation is abandoned.
     assert result.execution.state is (
-        PaperExecutionState.QUARANTINED
-        if stage == 'sent' else PaperExecutionState.SUBMISSION_PENDING
+        PaperExecutionState.QUARANTINED if stage == 'sent'
+        else PaperExecutionState.REJECTED if boundary == 'freshness'
+        else PaperExecutionState.SUBMISSION_PENDING
     )
+    if stage == 'prepared' and boundary == 'freshness':
+        assert [item['reason_code'] for item in journal.abandoned] == [
+            'DISPATCH_OBSERVATION_STALE'
+        ]
+        assert events.count('quote:TEST') == 2
 
 
 @pytest.mark.parametrize('delay', [0, 2])
@@ -1211,3 +1234,206 @@ def test_ps_069_protected_exit_deadline_survives_prepared_and_sent_delays(
             assert result.execution.state is PaperExecutionState.QUARANTINED
         else:
             assert not any(event.startswith('journal:sent:') for event in events)
+
+
+# --- PS-107: never-SENT entry reservations are refreshed, abandoned or sent once.
+
+
+class _AgedQuoteSource:
+    """Quote source whose snapshot time the test controls."""
+
+    def __init__(self, events: list[str], quote_at: datetime) -> None:
+        self.events = events
+        self.quote_at = quote_at
+
+    def activation_snapshot(self, symbol: str) -> AlpacaActivationSnapshot:
+        self.events.append(f"quote:{symbol}")
+        return AlpacaActivationSnapshot(
+            symbol=symbol, feed="iex", bid=Decimal("99.45"), ask=Decimal("99.55"),
+            last_trade=Decimal("99.50"), quote_at=self.quote_at, trade_at=self.quote_at,
+            quote_conditions=("R",), trade_conditions=("@",),
+        )
+
+
+def _claim_observation_aged(age: float):
+    return activation_observation_from_alpaca(
+        _AgedQuoteSource([], NOW - timedelta(seconds=age)).activation_snapshot("TEST"),
+        observed_at=NOW, regular_session_open=True,
+    )
+
+
+def _ps107_workflow(events, *, refreshed_quote_at):
+    workflow, journal, broker = _workflow(events)
+    workflow._quote_source = _AgedQuoteSource(events, refreshed_quote_at)
+    workflow._clock = lambda: NOW + timedelta(seconds=0.3)
+    return workflow, journal, broker
+
+
+def test_ps_107_quote_aged_between_claim_and_dispatch_is_refreshed_and_sent_once() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, journal, broker = _ps107_workflow(
+        events, refreshed_quote_at=NOW + timedelta(seconds=0.2),
+    )
+    broker.entry_order = _alpaca_order(execution)
+    result = workflow.activate(
+        plan=plan, execution=execution, gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True, activation_observation=_claim_observation_aged(4.9),
+    )
+    # 4.9 s at claim is eligible; +0.3 s at dispatch is not, so one fresh read.
+    assert events.count("quote:TEST") == 1
+    assert events.index("quote:TEST") < events.index("journal:sent:dispatch-1")
+    assert events.index("journal:sent:dispatch-1") < events.index("broker:submit:buy")
+    assert len(broker.submissions) == 1
+    assert not journal.abandoned
+    assert result.entry_submission_attempted
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+
+
+def test_ps_107_still_stale_after_refresh_abandons_instead_of_leaving_pending() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, journal, broker = _ps107_workflow(
+        events, refreshed_quote_at=NOW - timedelta(seconds=10),
+    )
+    result = workflow.activate(
+        plan=plan, execution=execution, gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True, activation_observation=_claim_observation_aged(4.9),
+    )
+    assert not broker.submissions
+    assert not any(event.startswith("journal:sent:") for event in events)
+    assert events.index(f"broker:lookup:{execution.client_order_id}") < events.index(
+        "journal:abandon:DISPATCH_OBSERVATION_STALE"
+    )
+    assert [item["dispatch_id"] for item in journal.abandoned] == ["dispatch-1"]
+    assert result.execution.state is PaperExecutionState.REJECTED
+    assert not result.entry_submission_attempted
+    assert result.eligibility.reasons == ("STALE_OR_FUTURE_OBSERVATION",)
+
+
+def test_ps_107_found_order_takes_the_ack_path_and_is_never_abandoned() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, journal, broker = _ps107_workflow(
+        events, refreshed_quote_at=NOW - timedelta(seconds=10),
+    )
+    broker.lookup_order = _alpaca_order(execution)
+    result = workflow.activate(
+        plan=plan, execution=execution, gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True, activation_observation=_claim_observation_aged(4.9),
+    )
+    assert not broker.submissions and not journal.abandoned
+    assert "journal:outcome:ACKNOWLEDGED" in events
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+
+
+def test_ps_107_failed_absence_lookup_changes_nothing() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, journal, broker = _ps107_workflow(
+        events, refreshed_quote_at=NOW - timedelta(seconds=10),
+    )
+    broker.lookup_error = True
+    result = workflow.activate(
+        plan=plan, execution=execution, gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True, activation_observation=_claim_observation_aged(4.9),
+    )
+    assert not broker.submissions and not journal.abandoned and not journal.outcomes
+    # Left for recovery, which abandons it once stale and never sends it late.
+    assert result.execution.state is PaperExecutionState.SUBMISSION_PENDING
+
+
+def test_ps_107_dispatch_time_cancel_abandons_else_quarantines(monkeypatch) -> None:
+    plan = _plan()
+    at = plan.expires_at - timedelta(seconds=0.5)
+    monkeypatch.setitem(globals(), "NOW", at)
+    for lookup_error, expected in (
+        (False, PaperExecutionState.REJECTED), (True, PaperExecutionState.QUARANTINED),
+    ):
+        events: list[str] = []
+        workflow, journal, broker = _workflow(events)
+        workflow._clock = lambda: plan.expires_at + timedelta(seconds=0.1)
+        broker.lookup_error = lookup_error
+        result = workflow.activate(
+            plan=plan, execution=new_paper_execution(plan), gates=_open_gates(),
+            approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=at,
+            regular_session_open=True,
+        )
+        assert not broker.submissions
+        assert result.eligibility.reasons == ("PLAN_EXPIRED",)
+        assert result.execution.state is expected
+        assert [item["reason_code"] for item in journal.abandoned] == (
+            [] if lookup_error else ["DISPATCH_REVALIDATION_CANCELED"]
+        )
+
+
+def _pending_entry(plan: PaperTradePlan, prepared_at: datetime | None):
+    execution = replace(
+        new_paper_execution(plan), state=PaperExecutionState.SUBMISSION_PENDING,
+        submission_requested=True,
+    )
+    command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY, f"paper-entry:{plan.decision_hash}", plan.quantity,
+        maximum_limit_price=plan.maximum_entry, order_type="LIMIT", time_in_force="DAY",
+    )
+    return execution, JournaledDispatch(
+        "reserved", command, True, True, True, True, prepared_at=prepared_at,
+    )
+
+
+@pytest.mark.parametrize("gates", [
+    # The CTAS shape: recovery context unavailable (kill switch on, no data).
+    PaperExecutionGates(provider_connectivity_enabled=True,
+                        paper_order_submission_enabled=True, kill_switch_engaged=True),
+    _open_gates(),
+])
+def test_ps_107_stale_reservation_is_abandoned_before_the_gate_and_never_sent(gates) -> None:
+    plan = _plan()
+    execution, dispatch = _pending_entry(plan, NOW - timedelta(minutes=5, seconds=1))
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+    result = workflow.recover_entry_dispatches(
+        plan=plan, execution=execution, dispatches=(dispatch,), gates=gates,
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+    )
+    assert not broker.submissions
+    assert not any(event.startswith(("quote:", "journal:sent:")) for event in events)
+    assert [item["reason_code"] for item in journal.abandoned] == ["UNSENT_RESERVATION_STALE"]
+    assert result.execution.state is PaperExecutionState.REJECTED
+    assert not result.entry_submission_attempted
+
+
+def test_ps_107_young_reservation_still_recovers_and_sends_once() -> None:
+    plan = _plan()
+    execution, dispatch = _pending_entry(plan, NOW - timedelta(minutes=4))
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    broker.entry_order = _alpaca_order(execution)
+    result = workflow.recover_entry_dispatches(
+        plan=plan, execution=execution, dispatches=(dispatch,), gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+    )
+    assert len(broker.submissions) == 1 and not journal.abandoned
+    assert result.execution.state is PaperExecutionState.SUBMITTED
+
+
+def test_ps_107_abandon_reason_vocabulary_matches_the_terminal_verifier() -> None:
+    from swing_trading_assistant.persistence.paper_execution import (
+        ENTRY_UNSENT_ABANDON_REASONS,
+    )
+    from swing_trading_assistant.workflows.paper_execution import (
+        UNSENT_ENTRY_ABANDON_REASONS,
+    )
+
+    assert UNSENT_ENTRY_ABANDON_REASONS == ENTRY_UNSENT_ABANDON_REASONS

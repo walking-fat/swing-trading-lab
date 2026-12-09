@@ -1715,6 +1715,7 @@ class PostgresPaperRecoveryAdapter:
                         outbox_persisted=True,
                         attempt_persisted=True,
                         requires_lookup=dispatch.requires_lookup,
+                        prepared_at=dispatch.prepared_at,
                     )
                 )
                 if dispatch.requires_lookup:
@@ -1811,8 +1812,18 @@ class PostgresPaperPreflightAdapter:
             return PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CLOCK_INVALID",))
         now = collected_at
         inputs = self._recovery_context.inputs_for_candidate(plan=plan, now=now)
-        if inputs is None or inputs.candidate_plan != plan or not inputs.complete:
-            return PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",))
+        # PS-107: name the sub-cause beside the generic code (reporting only).
+        detail = (
+            "ENTRY_RECOVERY_INPUTS_MISSING" if inputs is None
+            else "ENTRY_RECOVERY_CANDIDATE_MISMATCH" if inputs.candidate_plan != plan
+            else "ENTRY_RECOVERY_INPUTS_INCOMPLETE" if not inputs.complete
+            else None
+        )
+        if detail is not None:
+            return PaperCyclePreflight(
+                reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE", detail),
+            )
+        assert inputs is not None
         return self._preflight_from_inputs(inputs, now=now, record_cycle_evidence=False)
 
     def _preflight_from_inputs(

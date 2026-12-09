@@ -1985,6 +1985,66 @@ def test_unsent_recovery_waits_for_other_exit_protection(condition, lookup_only)
             assert "OTHER_EXIT_REQUIRES_ATTENTION" in report.reason_codes
 
 
+@pytest.mark.parametrize("failure", ["exception", "incomplete"])
+def test_ps_107_recovery_context_sub_cause_is_visible_without_message(failure):
+    """The cause of ENTRY_RECOVERY_CONTEXT_UNAVAILABLE was swallowed silently."""
+    events = []
+    plan = _plan()
+    pristine = new_paper_exit(plan)
+    own = PaperExitRecoveryWork(plan, pristine, PaperExitTransition(pristine))
+    pending = replace(new_paper_execution(plan), state=PaperExecutionState.SUBMISSION_PENDING,
+                      submission_requested=True)
+    dispatch = JournaledDispatch(
+        "persisted-entry", ExecutionCommand(
+            CommandKind.SUBMIT_ENTRY, f"paper-entry:{plan.decision_hash}", plan.quantity,
+            maximum_limit_price=plan.maximum_entry, order_type="LIMIT", time_in_force="DAY",
+        ), True, True, True, True,
+    )
+    runtime, _ = _runtime(
+        events, preflight=_preflight(candidate_plan=None),
+        recovery_batch=PaperRecoveryBatch(
+            work_items=(PaperExecutionWork(plan, pending, recovery_dispatches=(dispatch,)),),
+            outstanding_dispatch_count=1, pending_dispatch_count=1,
+        ), exit_batch=PaperExitRecoveryBatch((own,)),
+    )
+
+    class RecoveryPreflight:
+        def run_recovery_preflight(self, *, plan, now):
+            if failure == "exception":
+                raise RuntimeError("private-provider-detail")
+            return PaperCyclePreflight(reason_codes=(
+                "ENTRY_RECOVERY_CONTEXT_UNAVAILABLE", "ENTRY_RECOVERY_INPUTS_INCOMPLETE",
+            ))
+
+    class Observations:
+        def facts_for_exit(self, **kwargs):
+            return None
+
+    class Execution:
+        def recover_entry_dispatches(self, **values):
+            return _workflow_result(pending)
+
+    runtime = replace(runtime, entry_recovery_preflight=RecoveryPreflight(),
+                      exit_observations=Observations(), execution_workflow=Execution())
+    lines: list[str] = []
+    with worker_module.diagnostics.cycle(lines.append):
+        report = run_worker_cycle(settings=_settings(provider=True, paper=True),
+                                  factory=FakeFactory(paper=runtime), now=NOW)
+    detail = (
+        "ENTRY_RECOVERY_CONTEXT_EXCEPTION" if failure == "exception"
+        else "ENTRY_RECOVERY_INPUTS_INCOMPLETE"
+    )
+    assert {"ENTRY_RECOVERY_CONTEXT_UNAVAILABLE", detail} <= set(report.reason_codes)
+    exceptions = [
+        record for line in lines
+        if (record := json.loads(line)).get("event_type") == "worker_cycle_exception"
+    ]
+    assert len(exceptions) == (1 if failure == "exception" else 0)
+    if exceptions:
+        assert "RuntimeError" in exceptions[0]["exception_type"]
+    assert "private-provider-detail" not in "".join(lines)
+
+
 @pytest.mark.parametrize("failure,reason", [
     ("plan", "CLOSED_PLAN_MISMATCH"),
     ("entry", "CLOSED_ENTRY_MISMATCH"),

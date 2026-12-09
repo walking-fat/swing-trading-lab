@@ -595,6 +595,7 @@ SELECT dispatch.id AS dispatch_id, dispatch.order_intent_id, intent.purpose,
        dispatch.command_kind, dispatch.idempotency_key, dispatch.command_hash,
        dispatch.command_snapshot, dispatch.attempt_id, attempt.attempt_number,
        attempt.client_order_id AS attempt_client_order_id,
+       attempt.prepared_at AS attempt_prepared_at,
        outbox.state AS outbox_state,
        latest_event.event_type AS latest_attempt_event
 FROM paper_dispatches dispatch
@@ -1018,6 +1019,8 @@ class OutstandingDispatch:
     outbox_state: str
     should_dispatch: bool
     requires_lookup: bool
+    # PS-107: when the durable attempt was prepared (bounds unsent recovery).
+    prepared_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2971,7 +2974,14 @@ def _outstanding_dispatch(row: RowMapping) -> OutstandingDispatch:
         outbox_state=outbox_state,
         should_dispatch=should_dispatch,
         requires_lookup=requires_lookup,
+        prepared_at=_aware_or_none(row.get("attempt_prepared_at")),
     )
+
+
+def _aware_or_none(value: object) -> datetime | None:
+    if isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None:
+        return value
+    return None
 
 
 def _strict_bool(value: object) -> bool:
@@ -3691,6 +3701,7 @@ def _known_terminal_recent_orders_from_rows(
         if quarantine_evidence is None and (
             _verified_exit_without_broker_order(row)
             or _verified_entry_stop_without_broker_order(row)
+            or _verified_entry_without_broker_order(row)
             or (replace_not_applied and row["broker_order_id"] is None)
         ):
             # Commit the absence proof without inventing a broker identity.
@@ -4292,6 +4303,65 @@ def _verified_exit_without_broker_order(row: RowMapping) -> bool:
     return bool(isinstance(request, dict) and _recent_order_request_semantics_match(
         row, request, row["client_order_id"],
     ))
+
+
+# PS-107: why a never-SENT entry reservation was abandoned (workflow vocabulary).
+ENTRY_UNSENT_ABANDON_REASONS = frozenset({
+    "PLAN_EXPIRED",
+    "UNSENT_RESERVATION_STALE",
+    "DISPATCH_OBSERVATION_STALE",
+    "DISPATCH_REVALIDATION_CANCELED",
+})
+
+
+def _verified_entry_without_broker_order(row: RowMapping) -> bool:
+    """PS-107: an ENTRY reservation abandoned before any broker HTTP.
+
+    Exactly one shape: purpose ``ENTRY``, intent ``REJECTED`` by
+    ``ENTRY_UNSENT_ABANDONED`` whose data equals the attempt's single event,
+    ``ABANDONED`` with boundary ``ABANDONED_BEFORE_BROKER_HTTP``, a supported
+    reason and a client-order-id lookup that returned not-found for this
+    order; no broker order id and no broker observation; and an attempt
+    request that is the plan's bounded DAY limit BUY. Only the absence codes
+    are tolerated; every lineage and hash check still applies. The caller
+    commits the evidence hash only, never a broker identity.
+    """
+    data = row["latest_attempt_data"]
+    if (
+        row["purpose"] != "ENTRY"
+        or row["latest_intent_state"] != "REJECTED"
+        or row["latest_intent_reason"] != "ENTRY_UNSENT_ABANDONED"
+        or row["latest_attempt_event"] != "ABANDONED"
+        or row["latest_attempt_sequence"] != 1
+        or row["attempt_event_count"] != 1
+        or row["broker_order_id"] is not None
+        or row["raw_snapshot"] is not None
+        or not isinstance(data, dict)
+        or row["latest_intent_data"] != data
+    ):
+        return False
+    lookup = data.get("broker_lookup")
+    if (
+        set(data) != {"dispatch_id", "reason", "boundary", "broker_lookup"}
+        or data.get("boundary") != "ABANDONED_BEFORE_BROKER_HTTP"
+        or data.get("reason") not in ENTRY_UNSENT_ABANDON_REASONS
+        or not isinstance(lookup, dict)
+        or lookup != {"client_order_id": row["client_order_id"], "result": "NOT_FOUND"}
+    ):
+        return False
+    expected_absences = {
+        "RECENT_ORDER_BROKER_OUTCOME_UNVERIFIED", "RECENT_ORDER_BROKER_OBSERVATION_CORRUPT",
+        "RECENT_ORDER_REQUEST_SEMANTIC_MISMATCH", "RECENT_ORDER_ATTEMPT_OUTCOME_IDENTITY_MISMATCH",
+        "RECENT_ORDER_BROKER_STATUS_NOT_TERMINAL",
+    }
+    if set(_known_terminal_order_codes(row)) - expected_absences:
+        return False
+    # The order the attempt asked for, checked against the plan's entry rules.
+    intended = {
+        "quantity": row["plan_quantity"], "side": "BUY", "order_type": "limit",
+        "time_in_force": "day", "limit_price": row["plan_maximum_entry"], "stop_price": None,
+    }
+    return _recent_order_request_semantics_match(row, intended, row["client_order_id"])
 
 
 def _verified_entry_stop_without_broker_order(row: RowMapping) -> bool:

@@ -1112,13 +1112,25 @@ def _run_paper_cycle(
                         plan=work.plan,
                         now=now,
                     )
-                except Exception:
+                except Exception as error:
+                    # PS-107: the cause was swallowed silently. Record only the
+                    # exception class chain and code locations (no message,
+                    # payload or provider text), and name the sub-reason.
+                    diagnostics.worker_cycle_exception(error)
                     recovery_preflight = PaperCyclePreflight(
-                        reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",),
+                        reason_codes=(
+                            "ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",
+                            "ENTRY_RECOVERY_CONTEXT_EXCEPTION",
+                        ),
                     )
             if recovery_preflight.candidate_plan != work.plan:
+                # Keep the preflight's own (bounded, validated) reason codes so
+                # the sub-cause stays visible in the cycle report.
                 recovery_preflight = PaperCyclePreflight(
-                    reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",),
+                    reason_codes=tuple(dict.fromkeys((
+                        "ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",
+                        *recovery_preflight.reason_codes,
+                    ))),
                 )
             if not exit_result.stable and (
                 not exit_result.unstable_plan_decision_hashes

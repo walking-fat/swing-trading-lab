@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from collections.abc import Mapping
 from dataclasses import asdict, is_dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import cast
 
@@ -35,6 +35,7 @@ from swing_trading_assistant.execution import (
     PaperExecutionState,
     ReconciliationReport,
     Transition,
+    mark_submission_rejected,
     protection_recovery_idempotency_key,
     reconcile_execution,
 )
@@ -50,9 +51,11 @@ from swing_trading_assistant.persistence.paper_execution import (
     record_terminal_broker_fact_while_quarantined,
     stable_id,
     validate_intent_transition,
+    verified_unsent_entry_reservation,
 )
 from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.workflows.paper_execution import (
+    UNSENT_ENTRY_ABANDON_REASONS,
     DispatchOutcome,
     JournaledDispatch,
     RejectedProtectiveStop,
@@ -124,6 +127,14 @@ WHERE portfolio.portfolio_key = 'CHAMPION_PAPER'
 
 
 _REJECTION_FIELDS = frozenset({"http_status", "broker_error_code", "broker_error_message"})
+
+# PS-107: the intent reason and attempt boundary of an abandoned never-SENT entry.
+ENTRY_UNSENT_ABANDONED_REASON = "ENTRY_UNSENT_ABANDONED"
+ABANDONED_BEFORE_BROKER_HTTP = "ABANDONED_BEFORE_BROKER_HTTP"
+
+
+class UnsentEntryDispatchAbandoned(PersistenceConflict):
+    """PS-107: the entry dispatch was abandoned before SENT; it can never be sent."""
 
 # PS-102: an entry-side protective stop the broker refused whose intent never
 # left SUBMITTING (written before PS-102). Exactly one attempt with exactly
@@ -604,6 +615,11 @@ class PostgresPaperExecutionJournal:
                 ),
                 {"attempt_id": row["attempt_id"]},
             ).scalar_one_or_none()
+            if latest == "ABANDONED":
+                # PS-107: abandonment and SENT are exclusive under this lock.
+                raise UnsentEntryDispatchAbandoned(
+                    "Dispatch was abandoned before broker HTTP; it cannot be sent."
+                )
             if latest is not None:
                 return False
             _append_attempt_event(
@@ -625,6 +641,143 @@ class PostgresPaperExecutionJournal:
             )
             return True
 
+    def abandon_unsent_entry_dispatch(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch_id: str,
+        observed_at: datetime,
+        reason_code: str,
+    ) -> bool:
+        """PS-107: retire a verified entry reservation that never crossed SENT.
+
+        The caller has already confirmed by client-order-id lookup that Alpaca
+        has no such order. Under the same attempt lock that ``mark_dispatch_sent``
+        takes, the attempt must have no event at all: SENT (committed before the
+        only entry POST) or any later event refuses (false). Then, atomically:
+        attempt ABANDONED (boundary ABANDONED_BEFORE_BROKER_HTTP), intent
+        SUBMITTING -> REJECTED, outbox ABANDONED, execution REJECTED, the plan
+        released as an unfilled terminal (CLOSED), and the pristine exit
+        placeholder, if any, CLOSED. Only the complete verified-reservation
+        lineage (PS-067) qualifies; anything else raises.
+        """
+        _aware(observed_at, "observed_at")
+        if reason_code not in UNSENT_ENTRY_ABANDON_REASONS:
+            raise ValueError("Unsupported unsent entry abandonment reason.")
+        if execution.plan_decision_hash != plan.decision_hash:
+            raise PersistenceConflict("Execution belongs to a different Trade Plan.")
+        key = entry_intent_idempotency_key(plan.decision_hash)
+        try:
+            parsed_dispatch_id = uuid.UUID(dispatch_id)
+        except ValueError as error:
+            raise PersistenceConflict("dispatch_id is not a valid durable identifier.") from error
+        with self._factory.begin() as session:
+            # Same lock order as the exit journal (portfolio, then exit).
+            _lock(session, "portfolio-entry-claim:CHAMPION_PAPER")
+            row = (
+                session.execute(text(DISPATCH_BY_ID_SQL), {"dispatch_id": parsed_dispatch_id})
+                .mappings()
+                .one()
+            )
+            if (
+                row["command_kind"] != CommandKind.SUBMIT_ENTRY.value
+                or row["idempotency_key"] != key
+                or execution.client_order_id != client_order_id_for(key)
+            ):
+                raise PersistenceConflict("Dispatch is not this Trade Plan's entry.")
+            attempt_id = row["attempt_id"]
+            _lock(session, f"attempt:{attempt_id}")
+            latest = session.execute(
+                text(
+                    "SELECT event_type FROM paper_order_attempt_events "
+                    "WHERE attempt_id = :attempt_id "
+                    "ORDER BY event_sequence DESC LIMIT 1"
+                ),
+                {"attempt_id": attempt_id},
+            ).scalar_one_or_none()
+            if latest == "ABANDONED":
+                return True
+            if latest is not None:
+                return False
+            plan_id = _verified_plan_id(session, plan)
+            if row["trade_plan_id"] != plan_id:
+                raise PersistenceConflict("Dispatch belongs to a different Trade Plan.")
+            portfolio_id = session.execute(
+                text("SELECT id FROM portfolios WHERE portfolio_key = 'CHAMPION_PAPER'")
+            ).scalar_one()
+            reservation = verified_unsent_entry_reservation(
+                session, portfolio_id=portfolio_id, decision_hash=plan.decision_hash,
+                observed_through=datetime.max.replace(tzinfo=UTC),
+            )
+            if reservation is None or reservation.client_order_id != execution.client_order_id:
+                raise PersistenceConflict("Entry is not a verified unsent reservation.")
+            rejected = mark_submission_rejected(execution).execution
+            if (
+                execution.state is not PaperExecutionState.SUBMISSION_PENDING
+                or rejected.state is not PaperExecutionState.REJECTED
+                or rejected.filled_quantity != 0
+            ):
+                raise PersistenceConflict("Only a pending unfilled entry may be abandoned.")
+            intent_id = row["order_intent_id"]
+            current, version = _latest_intent_state(session, intent_id)
+            if current != "SUBMITTING":
+                raise PersistenceConflict("Unsent entry intent is not prepared.")
+            validate_intent_transition(current, "REJECTED")
+            data: dict[str, object] = {
+                "dispatch_id": str(parsed_dispatch_id),
+                "reason": reason_code,
+                "boundary": ABANDONED_BEFORE_BROKER_HTTP,
+                "broker_lookup": {
+                    "client_order_id": execution.client_order_id,
+                    "result": "NOT_FOUND",
+                },
+            }
+            _append_attempt_event(
+                session,
+                attempt_id=attempt_id,
+                event_type="ABANDONED",
+                event_data=data,
+                key=f"paper-entry-abandoned:{parsed_dispatch_id}",
+                observed_at=observed_at,
+            )
+            _insert_intent_event(
+                session,
+                intent_id=intent_id,
+                version=version + 1,
+                state="REJECTED",
+                reason=ENTRY_UNSENT_ABANDONED_REASON,
+                data=data,
+                key=f"paper-entry-intent-abandoned:{parsed_dispatch_id}",
+                occurred_at=observed_at,
+            )
+            outbox = session.execute(
+                text(
+                    "UPDATE outbox_actions SET state = 'ABANDONED', updated_at = :now "
+                    "WHERE id = :id AND state = 'PENDING'"
+                ),
+                {"id": row["outbox_action_id"], "now": observed_at.astimezone(UTC)},
+            )
+            if outbox.rowcount != 1:  # type: ignore[attr-defined]
+                raise PersistenceConflict("Unsent entry outbox is not pending.")
+            _append_execution_event(session, intent_id, rejected, observed_at)
+            _release_unfilled_terminal_plan(session, plan_id, rejected, observed_at)
+            _close_unsent_entry_exit_placeholder(session, plan, plan_id, observed_at)
+            _audit(
+                session,
+                action="PAPER_ENTRY_UNSENT_DISPATCH_ABANDONED",
+                entity_type="paper_dispatch",
+                entity_id=parsed_dispatch_id,
+                key=f"paper-entry-unsent-abandoned:{parsed_dispatch_id}",
+                data={
+                    "reason": reason_code,
+                    "boundary": ABANDONED_BEFORE_BROKER_HTTP,
+                    "reservation_evidence_hash": reservation.evidence_hash,
+                },
+                occurred_at=observed_at,
+            )
+            return True
+
     def reconciliation_report(
         self, *, plan: PaperTradePlan, execution: PaperExecution
     ) -> ReconciliationReport:
@@ -632,7 +785,13 @@ class PostgresPaperExecutionJournal:
             raise PersistenceConflict("Execution belongs to a different Trade Plan.")
         recorded_at = datetime.now(UTC)
         with self._factory.begin() as session:
-            _verified_plan_id(session, plan)
+            _verified_plan_id(
+                session, plan,
+                allow_terminal_unfilled=execution.filled_quantity == 0 and execution.state in {
+                    PaperExecutionState.REJECTED, PaperExecutionState.CANCELED,
+                    PaperExecutionState.EXPIRED, PaperExecutionState.KILLED,
+                },
+            )
             observation_row = (
                 session.execute(
                     text(LATEST_ENTRY_OBSERVATION_SQL),
@@ -725,7 +884,9 @@ def _validate_entry_command(
         raise PersistenceConflict("Entry command exceeds or differs from the immutable Trade Plan.")
 
 
-def _verified_plan_id(session: Session, plan: PaperTradePlan) -> uuid.UUID:
+def _verified_plan_id(
+    session: Session, plan: PaperTradePlan, *, allow_terminal_unfilled: bool = False,
+) -> uuid.UUID:
     row = (
         session.execute(text(PLAN_BY_HASH_SQL), {"decision_hash": plan.decision_hash})
         .mappings()
@@ -743,7 +904,12 @@ def _verified_plan_id(session: Session, plan: PaperTradePlan) -> uuid.UUID:
     for field, value in expected.items():
         if row[field] != value:
             raise PersistenceConflict(f"Stored Trade Plan {field} does not match the command.")
-    if row["state"] not in {"PUBLISHED_NO_SUBMISSION", "ACTIVE"}:
+    allowed = {"PUBLISHED_NO_SUBMISSION", "ACTIVE"}
+    if allow_terminal_unfilled:
+        # Read-only reconciliation of an entry that just ended unfilled (its
+        # plan was released by ``_release_unfilled_terminal_plan``).
+        allowed |= {"CLOSED", "EXPIRED"}
+    if row["state"] not in allowed:
         raise PersistenceConflict("Stored Trade Plan is not in an executable lifecycle state.")
     return cast(uuid.UUID, row["id"])
 
@@ -1114,6 +1280,54 @@ def _ensure_dispatch(
     )
 
 
+def _close_unsent_entry_exit_placeholder(
+    session: Session, plan: PaperTradePlan, plan_id: uuid.UUID, observed_at: datetime,
+) -> None:
+    """PS-107: close the pristine pre-entry exit placeholder with its abandoned entry.
+
+    A CLOSED plan must not keep a nonterminal exit (exit recovery refuses that
+    pair). The reservation check already proved the placeholder holds no
+    command, action, discrepancy, fill or nonzero position.
+    """
+    from swing_trading_assistant.execution import PaperExitPhase, new_paper_exit
+    from swing_trading_assistant.persistence.paper_exit import (
+        _exit_snapshot,
+        _hydrate_exit,
+        _insert_exit_event,
+        _latest_exit_event,
+    )
+
+    _lock(session, f"paper-exit:{plan_id}")
+    latest = _latest_exit_event(session, plan_id)
+    if latest is None:
+        return
+    previous = _hydrate_exit(latest["exit_snapshot"], str(latest["exit_hash"]), plan)
+    if (
+        previous.phase is not PaperExitPhase.AWAITING_ENTRY_TERMINAL
+        or latest["command_hashes"] or latest["action_hashes"] or latest["discrepancy_codes"]
+        or previous.last_broker_position_quantity not in (None, 0)
+        or replace(previous, last_observed_at=None, last_broker_position_quantity=None)
+        != new_paper_exit(plan)
+    ):
+        raise PersistenceConflict("Exit placeholder is not pristine; entry cannot be abandoned.")
+    closed_at = observed_at
+    if previous.last_observed_at is not None and closed_at <= previous.last_observed_at:
+        # Exit observations advance strictly; keep the order without going back.
+        closed_at = previous.last_observed_at + timedelta(microseconds=1)
+    closed = replace(previous, phase=PaperExitPhase.CLOSED, last_observed_at=closed_at)
+    _insert_exit_event(
+        session,
+        plan_id=plan_id,
+        exit=closed,
+        previous_exit_hash=canonical_hash(_exit_snapshot(previous)),
+        commands=(),
+        actions=(),
+        discrepancy_codes=(),
+        version=int(latest["event_version"]) + 1,
+        occurred_at=observed_at,
+    )
+
+
 def _dispatch_recovery_flags(latest_attempt_event: object | None) -> tuple[bool, bool]:
     if latest_attempt_event is None:
         return True, False
@@ -1125,6 +1339,8 @@ def _dispatch_recovery_flags(latest_attempt_event: object | None) -> tuple[bool,
         "REJECTED",
         "LOOKUP_CONFIRMED_ORDER",
         "LOOKUP_CONFIRMED_ABSENT",
+        # PS-107: abandoned before broker HTTP; terminal, never sent or looked up.
+        "ABANDONED",
     }:
         return False, False
     raise PersistenceConflict("Stored dispatch has an unsupported attempt event.")

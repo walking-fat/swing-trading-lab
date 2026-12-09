@@ -75,6 +75,19 @@ PROTECTION_RECOVERABLE_QUARANTINE_CODES = frozenset({
 })
 _OPEN_ORDER_READ_LIMIT = 500
 
+# PS-107: a prepared entry reservation that never crossed SENT is dispatched by
+# recovery only while it is young (a crash between prepare and SENT). Older
+# reservations, or those whose plan expired or whose dispatch-time recheck
+# failed, are abandoned before any broker HTTP (absence confirmed by a
+# client-order-id lookup) instead of being submitted late or left pending.
+UNSENT_ENTRY_RESERVATION_MAX_AGE = timedelta(minutes=5)
+UNSENT_ENTRY_ABANDON_REASONS = frozenset({
+    "PLAN_EXPIRED",
+    "UNSENT_RESERVATION_STALE",
+    "DISPATCH_OBSERVATION_STALE",
+    "DISPATCH_REVALIDATION_CANCELED",
+})
+
 
 class BrokerOrderMappingError(ValueError):
     """A broker observation cannot safely enter the execution domain."""
@@ -100,6 +113,8 @@ class JournaledDispatch:
     outbox_persisted: bool
     attempt_persisted: bool
     requires_lookup: bool = False
+    # When the durable attempt was prepared (recovery only); None if unknown.
+    prepared_at: datetime | None = None
 
     def __post_init__(self) -> None:
         if not self.dispatch_id:
@@ -232,6 +247,22 @@ class PaperExecutionJournal(Protocol):
 
     def mark_dispatch_sent(self, *, dispatch_id: str, sent_at: datetime) -> bool:
         """Commit the no-replay boundary before a broker-mutating HTTP call."""
+        ...
+
+    def abandon_unsent_entry_dispatch(
+        self,
+        *,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch_id: str,
+        observed_at: datetime,
+        reason_code: str,
+    ) -> bool:
+        """PS-107: terminally retire a verified entry reservation that never crossed SENT.
+
+        True when abandoned (or already abandoned); false when an attempt event
+        exists (SENT or later), in which case the dispatch stays lookup-only.
+        """
         ...
 
     def reconciliation_report(
@@ -426,6 +457,20 @@ def _entry_recovery_dispatch_matches(
     return False
 
 
+def _unsent_entry_abandon_reason(
+    plan: PaperTradePlan, dispatch: JournaledDispatch, now: datetime,
+) -> str | None:
+    """PS-107: why a never-SENT entry reservation may no longer be dispatched."""
+    if dispatch.command.kind is not CommandKind.SUBMIT_ENTRY or not dispatch.should_dispatch:
+        return None
+    if now >= plan.expires_at:
+        return "PLAN_EXPIRED"
+    prepared_at = dispatch.prepared_at
+    if prepared_at is not None and now - prepared_at > UNSENT_ENTRY_RESERVATION_MAX_AGE:
+        return "UNSENT_RESERVATION_STALE"
+    return None
+
+
 def _recovery_submission_allowed(gates: PaperExecutionGates) -> bool:
     return all(
         (
@@ -551,6 +596,7 @@ class PaperExecutionWorkflow:
                     gates=gates, approval=approval,
                     observation=observation, regular_session_close_at=regular_session_close_at,
                     portfolio_entry_valid_until=portfolio_entry_valid_until,
+                    regular_session_open=regular_session_open,
                 )
             elif prepared.requires_lookup:
                 execution, broker_calls = self._lookup_entry_after_sent(
@@ -691,6 +737,15 @@ class PaperExecutionWorkflow:
                 execution, broker_calls = self._lookup_entry_after_sent(
                     plan, execution, dispatch, now
                 )
+            elif dispatch.should_dispatch and (
+                abandon_reason := _unsent_entry_abandon_reason(plan, dispatch, self._clock())
+            ) is not None:
+                # PS-107: decided before the submission gate, so an unavailable
+                # recovery context cannot keep a stale reservation pending, and a
+                # stale reservation is never submitted late.
+                execution, broker_calls, _ = self._abandon_unsent_entry(
+                    plan, execution, dispatch, abandon_reason,
+                )
             elif dispatch.should_dispatch and _recovery_submission_allowed(gates):
                 snapshot = self._quote_source.activation_snapshot(plan.symbol)
                 received_at = self._clock()
@@ -709,6 +764,7 @@ class PaperExecutionWorkflow:
                     gates=gates, approval=approval,
                     observation=observation, regular_session_close_at=regular_session_close_at,
                     portfolio_entry_valid_until=portfolio_entry_valid_until,
+                    regular_session_open=regular_session_open,
                 )
             else:
                 broker_calls = 0
@@ -760,6 +816,7 @@ class PaperExecutionWorkflow:
         observation: ActivationObservation | None,
         regular_session_close_at: datetime | None,
         portfolio_entry_valid_until: datetime | None = None,
+        regular_session_open: bool = False,
     ) -> tuple[PaperExecution, int, bool, EligibilityReview]:
         context_at = now
         dispatch_at = self._clock()
@@ -767,10 +824,38 @@ class PaperExecutionWorkflow:
             plan, gates, approval, observation, now, dispatch_at, regular_session_close_at,
             portfolio_entry_valid_until,
         )
+        if (
+            eligibility.outcome is EligibilityOutcome.WAIT
+            and eligibility.reasons == ("STALE_OR_FUTURE_OBSERVATION",)
+        ):
+            # PS-107: the claim-time quote aged past five seconds during the
+            # journal writes. Read one fresh snapshot and recheck everything,
+            # still bounded by the original dispatch context age.
+            snapshot = self._quote_source.activation_snapshot(plan.symbol)
+            dispatch_at = self._clock()
+            observation = activation_observation_from_alpaca(
+                snapshot, observed_at=dispatch_at, regular_session_open=regular_session_open,
+            )
+            eligibility = self._unsent_entry_review(
+                plan, gates, approval, observation, context_at, dispatch_at,
+                regular_session_close_at, portfolio_entry_valid_until,
+            )
+            if eligibility.outcome not in {
+                EligibilityOutcome.ELIGIBLE, EligibilityOutcome.CANCEL_PERMANENTLY,
+            }:
+                execution, calls, _ = self._abandon_unsent_entry(
+                    plan, execution, prepared, "DISPATCH_OBSERVATION_STALE",
+                )
+                return execution, calls, False, eligibility
         if eligibility.outcome is not EligibilityOutcome.ELIGIBLE:
+            calls = 0
             if eligibility.outcome is EligibilityOutcome.CANCEL_PERMANENTLY:
-                execution = self._quarantine_unsent_entry(plan, execution, dispatch_at)
-            return execution, 0, False, eligibility
+                execution, calls, abandoned = self._abandon_unsent_entry(
+                    plan, execution, prepared, "DISPATCH_REVALIDATION_CANCELED",
+                )
+                if not abandoned and execution.state is PaperExecutionState.SUBMISSION_PENDING:
+                    execution = self._quarantine_unsent_entry(plan, execution, dispatch_at)
+            return execution, calls, False, eligibility
         now = dispatch_at
         command = prepared.command
         request = PaperOrderRequest(
@@ -930,6 +1015,45 @@ class PaperExecutionWorkflow:
             break
         return execution, calls
 
+    def _abandon_unsent_entry(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        reason: str,
+    ) -> tuple[PaperExecution, int, bool]:
+        """PS-107: retire a never-SENT entry reservation after a broker absence check.
+
+        The client-order-id lookup runs first. A found order takes the ordinary
+        lookup/ACK path (never abandoned); a failed lookup changes nothing. Only
+        a definitive not-found reaches the journal, which abandons under the
+        attempt lock and refuses if SENT (or any attempt event) exists.
+        Returns (execution, broker calls, abandoned).
+        """
+        if reason not in UNSENT_ENTRY_ABANDON_REASONS:
+            raise ValueError("Unsupported unsent entry abandonment reason.")
+        try:
+            order = self._broker.get_order_by_client_order_id(execution.client_order_id)
+        except AlpacaPaperOrderNotFound:
+            order = None
+        except AlpacaPaperError:
+            return execution, 1, False
+        observed_at = self._clock()
+        if order is not None:
+            updated, calls = self._journal_entry_lookup_order(
+                plan, execution, dispatch, order, observed_at
+            )
+            return updated, 1 + calls, False
+        if not self._journal.abandon_unsent_entry_dispatch(
+            plan=plan,
+            execution=execution,
+            dispatch_id=dispatch.dispatch_id,
+            observed_at=observed_at,
+            reason_code=reason,
+        ):
+            return execution, 1, False
+        return mark_submission_rejected(execution).execution, 1, True
+
     def _quarantine_unsent_entry(
         self, plan: PaperTradePlan, execution: PaperExecution, now: datetime,
     ) -> PaperExecution:
@@ -998,6 +1122,18 @@ class PaperExecutionWorkflow:
                 now=now,
             )
             return updated, 1 + calls
+        updated, calls = self._journal_entry_lookup_order(plan, execution, dispatch, order, now)
+        return updated, 1 + calls
+
+    def _journal_entry_lookup_order(
+        self,
+        plan: PaperTradePlan,
+        execution: PaperExecution,
+        dispatch: JournaledDispatch,
+        order: AlpacaPaperOrder,
+        now: datetime,
+    ) -> tuple[PaperExecution, int]:
+        """Journal a broker order found by client ID, then its follow-ups."""
         self._journal.record_dispatch_outcome(
             dispatch_id=dispatch.dispatch_id,
             outcome=DispatchOutcome.ACKNOWLEDGED,
@@ -1011,13 +1147,12 @@ class PaperExecutionWorkflow:
             broker_order=order,
             recorded_at=now,
         )
-        updated, calls = self._dispatch_followups(
+        return self._dispatch_followups(
             plan=plan,
             execution=transition.execution,
             dispatches=followups,
             now=now,
         )
-        return updated, 1 + calls
 
     def _dispatch_followups(
         self,
