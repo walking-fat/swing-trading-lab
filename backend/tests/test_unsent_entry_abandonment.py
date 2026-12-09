@@ -309,9 +309,43 @@ def _assert_checkpoint_clear(factory, repository, at: datetime) -> None:
 
 
 def _observed(exit, at: datetime):  # type: ignore[no-untyped-def]
+    # As live exit supervision records it (2026-12-09 CTAS rows): zero position
+    # and evidence format version 1 on every observation after the first.
     from dataclasses import replace
 
-    return replace(exit, last_broker_position_quantity=0, last_observed_at=at)
+    return replace(
+        exit, last_broker_position_quantity=0, last_observed_at=at,
+        observation_evidence_version=1,
+    )
+
+
+def test_observed_placeholder_rule_ignores_only_zero_exposure_bookkeeping() -> None:
+    from dataclasses import replace
+
+    from test_paper_exit import _plan
+
+    from swing_trading_assistant.execution import new_paper_exit
+    from swing_trading_assistant.persistence.paper_execution import (
+        observed_pristine_entry_placeholder,
+    )
+
+    plan = _plan()
+    pristine = new_paper_exit(plan)
+    at = datetime(2026, 12, 9, 16, 0, tzinfo=UTC)
+    assert observed_pristine_entry_placeholder(pristine, plan)
+    assert observed_pristine_entry_placeholder(_observed(pristine, at), plan)
+    assert observed_pristine_entry_placeholder(
+        replace(_observed(pristine, at), last_full_trade_observed_at=at), plan,
+    )
+    for changes in (
+        {"last_broker_position_quantity": 1},
+        {"pending_command_id": "cmd"},
+        {"discrepancy_codes": ("X",)},
+        {"refused_stop_replaces": ("cmd",)},
+    ):
+        assert not observed_pristine_entry_placeholder(
+            replace(_observed(pristine, at), **changes), plan,
+        ), changes
 
 
 def _order(plan, client_id: str, now: datetime) -> AlpacaPaperOrder:  # type: ignore[no-untyped-def]
