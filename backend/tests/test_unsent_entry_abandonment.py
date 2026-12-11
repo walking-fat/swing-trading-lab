@@ -324,16 +324,23 @@ def test_observed_placeholder_rule_ignores_only_zero_exposure_bookkeeping() -> N
 
     from test_paper_exit import _plan
 
-    from swing_trading_assistant.execution import new_paper_exit
-    from swing_trading_assistant.persistence.paper_execution import (
+    from swing_trading_assistant.execution import (
+        new_paper_exit,
         observed_pristine_entry_placeholder,
     )
+    from swing_trading_assistant.worker import _clean_entry_placeholder
 
     plan = _plan()
     pristine = new_paper_exit(plan)
     at = datetime(2026, 12, 9, 16, 0, tzinfo=UTC)
     assert observed_pristine_entry_placeholder(pristine, plan)
     assert observed_pristine_entry_placeholder(_observed(pristine, at), plan)
+    # W-40: the worker's recovery carve-out uses the same rule (it ignored the
+    # evidence version before, so every observed placeholder looked unclean).
+    assert _clean_entry_placeholder(_observed(pristine, at), plan)
+    assert not _clean_entry_placeholder(
+        replace(_observed(pristine, at), last_broker_position_quantity=1), plan,
+    )
     assert observed_pristine_entry_placeholder(
         replace(_observed(pristine, at), last_full_trade_observed_at=at), plan,
     )

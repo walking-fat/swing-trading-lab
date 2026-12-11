@@ -34,9 +34,8 @@ from swing_trading_assistant.execution import (
     ExecutionCommand,
     PaperExecution,
     PaperExecutionState,
-    PaperExit,
     new_paper_execution,
-    new_paper_exit,
+    observed_pristine_entry_placeholder,
 )
 from swing_trading_assistant.planning import ExitLifecycle, PaperTradePlan
 from swing_trading_assistant.portfolio_policy import (
@@ -3406,23 +3405,6 @@ class UnsentEntryReservation:
     plan_decision_hash: str
     client_order_id: str
     evidence_hash: str
-
-
-def observed_pristine_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
-    """PS-107: a pre-entry exit placeholder that only recorded zero-exposure observations.
-
-    Exit supervision observes every placeholder each cycle. Observing zero
-    exposure advances only observation bookkeeping: the observation time, the
-    zero broker position, and the evidence format version (with its trade
-    evidence time). Any other difference from a new placeholder is real state.
-    """
-    return exit.last_broker_position_quantity in (None, 0) and replace(
-        exit,
-        last_observed_at=None,
-        last_broker_position_quantity=None,
-        observation_evidence_version=0,
-        last_full_trade_observed_at=None,
-    ) == new_paper_exit(plan)
 
 
 def verified_unsent_entry_reservation(

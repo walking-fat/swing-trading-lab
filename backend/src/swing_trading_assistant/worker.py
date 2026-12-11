@@ -38,6 +38,7 @@ from swing_trading_assistant.execution import (
     PaperExitTransition,
     apply_exit_observation,
     new_paper_exit,
+    observed_pristine_entry_placeholder,
 )
 from swing_trading_assistant.execution.paper_exit import (
     _entry_metrics,
@@ -2056,12 +2057,9 @@ def _begin_exit_cycle_reads(
 
 
 def _clean_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
-    # Observing zero exposure may advance these two fields without creating risk.
-    return exit.last_broker_position_quantity in (None, 0) and replace(
-        exit,
-        last_observed_at=None,
-        last_broker_position_quantity=None,
-    ) == new_paper_exit(plan)
+    # Observing zero exposure advances only observation bookkeeping (time, zero
+    # position, evidence format version); the same rule PS-107 abandonment uses.
+    return observed_pristine_entry_placeholder(exit, plan)
 
 
 def _limited_capability_report(
