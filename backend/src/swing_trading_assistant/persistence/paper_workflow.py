@@ -1289,8 +1289,8 @@ def _close_unsent_entry_exit_placeholder(
     pair). The reservation check already proved the placeholder holds no
     command, action, discrepancy, fill or nonzero position.
     """
-    from swing_trading_assistant.execution import PaperExitPhase
-    from swing_trading_assistant.persistence.paper_execution import (
+    from swing_trading_assistant.execution import (
+        PaperExitPhase,
         observed_pristine_entry_placeholder,
     )
     from swing_trading_assistant.persistence.paper_exit import (

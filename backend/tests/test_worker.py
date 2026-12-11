@@ -1909,15 +1909,21 @@ def test_naive_cycle_timestamp_fails_closed_without_constructing_runtime() -> No
     assert factory.create_paper_calls == 0
 
 
+@pytest.mark.parametrize("own_observed", [False, True])
 @pytest.mark.parametrize("lookup_only", [False, True])
 @pytest.mark.parametrize("condition", ["stable", "unavailable", "stale", "pending", "advanced",
                                        "own_quarantine", "own_dispatch"])
-def test_unsent_recovery_waits_for_other_exit_protection(condition, lookup_only):
+def test_unsent_recovery_waits_for_other_exit_protection(condition, lookup_only, own_observed):
     from swing_trading_assistant.workflows.paper_execution import _recovery_submission_allowed
 
     events = []
     plan = _plan()
     pristine = new_paper_exit(plan)
+    if own_observed:
+        # W-40: as live exit supervision leaves the placeholder (2026-12-09 CTAS).
+        pristine = replace(pristine, last_broker_position_quantity=0,
+                           last_observed_at=NOW - timedelta(seconds=30),
+                           observation_evidence_version=1)
     own = PaperExitRecoveryWork(plan, pristine, PaperExitTransition(pristine))
     if condition == "own_quarantine":
         quarantined = replace(pristine, phase=PaperExitPhase.QUARANTINED,

@@ -355,6 +355,23 @@ def new_paper_exit(plan: PaperTradePlan) -> PaperExit:
     )
 
 
+def observed_pristine_entry_placeholder(exit: PaperExit, plan: PaperTradePlan) -> bool:
+    """PS-107: a pre-entry exit placeholder that only recorded zero-exposure observations.
+
+    Exit supervision observes every placeholder each cycle. Observing zero
+    exposure advances only observation bookkeeping: the observation time, the
+    zero broker position, and the evidence format version (with its trade
+    evidence time). Any other difference from a new placeholder is real state.
+    """
+    return exit.last_broker_position_quantity in (None, 0) and replace(
+        exit,
+        last_observed_at=None,
+        last_broker_position_quantity=None,
+        observation_evidence_version=0,
+        last_full_trade_observed_at=None,
+    ) == new_paper_exit(plan)
+
+
 def apply_exit_observation(
     exit: PaperExit, plan: PaperTradePlan, observation: ExitObservation,
 ) -> PaperExitTransition:

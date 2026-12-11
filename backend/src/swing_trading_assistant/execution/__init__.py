@@ -43,6 +43,7 @@ from swing_trading_assistant.execution.paper_exit import (
     PaperExitTransition,
     apply_exit_observation,
     new_paper_exit,
+    observed_pristine_entry_placeholder,
 )
 
 __all__ = [
@@ -82,6 +83,7 @@ __all__ = [
     "new_paper_execution",
     "protection_recovery_idempotency_key",
     "new_paper_exit",
+    "observed_pristine_entry_placeholder",
     "quarantine_execution",
     "reconcile_execution",
     "request_cancel",
