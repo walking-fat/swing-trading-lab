@@ -1991,6 +1991,148 @@ def test_unsent_recovery_waits_for_other_exit_protection(condition, lookup_only,
             assert "OTHER_EXIT_REQUIRES_ATTENTION" in report.reason_codes
 
 
+def _observed_placeholder_work(plan: PaperTradePlan) -> PaperExitRecoveryWork:
+    """W-40: a pre-entry placeholder as live exit supervision leaves it."""
+    observed = replace(new_paper_exit(plan), last_broker_position_quantity=0,
+                       last_observed_at=NOW - timedelta(seconds=30),
+                       observation_evidence_version=1)
+    return PaperExitRecoveryWork(plan, observed, PaperExitTransition(observed))
+
+
+def _zero_exposure_facts(work: PaperExitRecoveryWork) -> PaperExitCycleFacts:
+    """Complete, current facts for a never-sent entry: no fill, no position, no orders."""
+    facts = _exit_facts(work)
+    return replace(
+        facts,
+        observation=replace(
+            facts.observation, entry_intent_status=EntryIntentStatus.WORKING, entry_fills=(),
+            broker_position_quantity=0, broker_available_long_quantity=0,
+            aggregate_open_sell_quantity=0, confirmed_protective_quantity=0,
+            confirmed_stop=None, holding_day=0,
+        ),
+        broker_snapshot=replace(facts.broker_snapshot, position_quantity=0,
+                                available_long_quantity=0, aggregate_open_sell_quantity=0),
+    )
+
+
+def _unsent_entry_work(plan: PaperTradePlan) -> PaperExecutionWork:
+    pending = replace(new_paper_execution(plan), state=PaperExecutionState.SUBMISSION_PENDING,
+                      submission_requested=True)
+    dispatch = JournaledDispatch(
+        f"persisted-entry-{plan.decision_hash[:8]}", ExecutionCommand(
+            CommandKind.SUBMIT_ENTRY, f"paper-entry:{plan.decision_hash}", plan.quantity,
+            maximum_limit_price=plan.maximum_entry, order_type="LIMIT", time_in_force="DAY",
+        ), True, True, True, True,
+    )
+    return PaperExecutionWork(plan, pending, recovery_dispatches=(dispatch,))
+
+
+def _run_unsent_recovery_cycle(monkeypatch, *, exits, facts_by_plan, entries):
+    """One PAPER cycle; returns (report, exit supervision result, recovery calls)."""
+    from swing_trading_assistant.workflows.paper_execution import _recovery_submission_allowed
+
+    events: list[str] = []
+    runtime, _ = _runtime(
+        events, preflight=_preflight(candidate_plan=None),
+        recovery_batch=PaperRecoveryBatch(
+            work_items=tuple(entries), outstanding_dispatch_count=len(entries),
+            pending_dispatch_count=len(entries), requires_lookup_count=0,
+        ), exit_batch=PaperExitRecoveryBatch(tuple(exits)),
+    )
+
+    class Observations:
+        def facts_for_exit(self, *, plan, **kwargs):
+            return facts_by_plan.get(plan.decision_hash)
+
+    class RecoveryPreflight:
+        def run_recovery_preflight(self, *, plan, now):
+            return _preflight(candidate_plan=plan)
+
+    class Execution:
+        def __init__(self) -> None:
+            self.calls: list[dict[str, object]] = []
+
+        def recover_entry_dispatches(self, **values):
+            self.calls.append(values)
+            allowed = _recovery_submission_allowed(values["gates"])
+            return _workflow_result(values["execution"], entry_submission_attempted=allowed)
+
+    supervised = []
+    original = worker_module._run_exit_supervision
+
+    def spy(**values):
+        result = original(**values)
+        supervised.append(result)
+        return result
+
+    monkeypatch.setattr(worker_module, "_run_exit_supervision", spy)
+    execution = Execution()
+    runtime = replace(runtime, entry_recovery_preflight=RecoveryPreflight(),
+                      exit_observations=Observations(), execution_workflow=execution)
+    report = run_worker_cycle(settings=_settings(provider=True, paper=True),
+                              factory=FakeFactory(paper=runtime), now=NOW)
+    assert len(supervised) == 1
+    return report, supervised[0], execution.calls
+
+
+@pytest.mark.parametrize("other_condition", ["stable", "advanced"])
+def test_w41_observed_placeholder_with_exit_facts_is_clean_after_apply(
+    monkeypatch, other_condition,
+):
+    """W-40 post-apply branch: the plan's own observed placeholder has facts."""
+    plan = _plan()
+    own = _observed_placeholder_work(plan)
+    other_plan = replace(plan, decision_hash="b" * 64, symbol="XOM", setup_key="other-position")
+    other = (_stable_exit_work(other_plan) if other_condition == "stable"
+             else _pending_exit_work(other_plan))
+    report, supervised, calls = _run_unsent_recovery_cycle(
+        monkeypatch, exits=(own, other),
+        facts_by_plan={plan.decision_hash: _zero_exposure_facts(own),
+                       other_plan.decision_hash: _exit_facts(other)},
+        entries=(_unsent_entry_work(plan),),
+    )
+
+    assert supervised.clean_entry_placeholder_hashes == (plan.decision_hash,)
+    assert len(calls) == 1
+    assert calls[0]["gates"].exposure_eligible is (other_condition == "stable")
+    if other_condition == "stable":
+        # Only the plan's own clean placeholder is unstable (it awaits its
+        # entry), so recovery may submit: the W-40 clean-placeholder rule.
+        assert supervised.stable is False
+        assert supervised.unstable_plan_decision_hashes == (plan.decision_hash,)
+        assert supervised.application_statuses == ("APPLIED", "APPLIED")
+        assert report.submission_attempted is True
+        assert "OTHER_EXIT_REQUIRES_ATTENTION" not in report.reason_codes
+    else:
+        assert report.submission_attempted is False
+        assert "OTHER_EXIT_REQUIRES_ATTENTION" in report.reason_codes
+
+
+def test_w41_two_concurrent_unsent_plans_block_each_other(monkeypatch):
+    """Each unsent plan's placeholder is another plan's unstable exit."""
+    plan = _plan()
+    second = replace(plan, decision_hash="b" * 64, symbol="XOM", setup_key="second-entry")
+    first_exit, second_exit = _observed_placeholder_work(plan), _observed_placeholder_work(second)
+    report, supervised, calls = _run_unsent_recovery_cycle(
+        monkeypatch, exits=(first_exit, second_exit),
+        facts_by_plan={plan.decision_hash: _zero_exposure_facts(first_exit),
+                       second.decision_hash: _zero_exposure_facts(second_exit)},
+        entries=(_unsent_entry_work(plan), _unsent_entry_work(second)),
+    )
+
+    assert set(supervised.clean_entry_placeholder_hashes) == {
+        plan.decision_hash, second.decision_hash,
+    }
+    assert supervised.stable is False
+    assert set(supervised.unstable_plan_decision_hashes) == {
+        plan.decision_hash, second.decision_hash,
+    }
+    assert len(calls) == 2
+    assert all(call["gates"].exposure_eligible is False for call in calls)
+    assert report.submission_attempted is False
+    assert "OTHER_EXIT_REQUIRES_ATTENTION" in report.reason_codes
+
+
 @pytest.mark.parametrize("failure", ["exception", "incomplete"])
 def test_ps_107_recovery_context_sub_cause_is_visible_without_message(failure):
     """The cause of ENTRY_RECOVERY_CONTEXT_UNAVAILABLE was swallowed silently."""
