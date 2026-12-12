@@ -1109,6 +1109,11 @@ class PaperExitApplicationWorkflow:
             or command.command_id != exit.pending_command_id
             or command.compensation is None
             or command.compensation.original_command_id != command.command_id
+            or (
+                # W-42: the restore is the last confirmed stop, never another price.
+                exit.previous_confirmed_stop is not None
+                and command.compensation.stop_price != exit.previous_confirmed_stop
+            )
             or command.action_evidence is None
             or not dispatches
             or any(item.should_dispatch or item.requires_lookup for item in dispatches)

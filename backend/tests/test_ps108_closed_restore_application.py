@@ -728,3 +728,23 @@ def test_closed_action_check_refuses_any_other_derived_action_in_apply(monkeypat
         assert broker.submissions == []
         assert not any(e.startswith(("sent:", "submit:")) for e in journal.events)
         assert all(e == "journal:0" for e in journal.events if e.startswith("journal"))
+
+
+def test_restore_is_only_ever_at_the_last_confirmed_stop_price() -> None:
+    plan, clock, journal, broker, live, workflow, command, latest = _executed(
+        PaperExitCommandKind.TIME_EXIT
+    )
+    sent = len(broker.submissions)
+    _close(clock, live, status="expired", filled=0)
+    moved = replace(latest, previous_confirmed_stop=Decimal("91"))
+    result = workflow.restore_after_terminal_exit_sell(
+        plan=plan, exit=moved, gates=GATES, closed=True,
+    )
+    assert result.discrepancy_codes == (FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE,)
+    assert len(broker.submissions) == sent
+    confirmed = replace(latest, previous_confirmed_stop=Decimal("90"))
+    result = workflow.restore_after_terminal_exit_sell(
+        plan=plan, exit=confirmed, gates=GATES, closed=True,
+    )
+    assert result.status is ExitApplicationStatus.APPLIED, result.discrepancy_codes
+    assert broker.submissions[sent].stop_price == Decimal("90")
