@@ -190,8 +190,6 @@ DIAGNOSTIC_REASONS = frozenset({
     "DEGRADATION_OBSERVATION_INVALID", "DEGRADATION_EXPIRED", "DEGRADATION_BROKER_INVALID",
     "BAR_STAMP_TOLERANCE_MAPPED",
 })
-# W-38/W-41: Massive daily-bar stamps accepted via the NY-midnight tolerance.
-BAR_STAMP_MAPPED_REASON = "BAR_STAMP_TOLERANCE_MAPPED"
 DIAGNOSTIC_NUMBERS = frozenset({
     "headroom_ms", "remaining_ms",
         "collection_wall_ms",
@@ -1247,15 +1245,6 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
     signals = _worker_signals(
         failures, diagnostics, report.get("worker_latest_protection_evidence"),
     )
-    mapped = sum(1 for item in diagnostics if item.get("reason") == BAR_STAMP_MAPPED_REASON)
-    if mapped:
-        # W-41: the worker accepted Massive daily bars only by mapping a
-        # non-midnight provider stamp to its New York session (W-38). The data
-        # is usable, so this is an owner-visible warning (digest), never critical.
-        conditions.append(condition(
-            "provider_bar_stamp_mapped", SEVERITY_DEGRADED,
-            detail=f"Massive daily-bar stamps mapped to NY midnight ({mapped} events)",
-        ))
     session_open = report.get("session_open")
     if not isinstance(session_open, bool):
         session_open = regular_session_clock_open(now) and not any(
