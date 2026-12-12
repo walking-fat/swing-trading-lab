@@ -75,6 +75,10 @@ HEALTHY_WORKER_STATUS_REASONS = {
             # notional): a normal trading state. Healthy only as the sole code;
             # with any data/context failure the report stays unhealthy.
             ("EXPOSURE_INELIGIBLE",),
+            # W-41: the Champion earnings/event gate blocks new entries only
+            # (it never gates exits or protection). Healthy only as the sole
+            # code, like the capacity gate above.
+            ("EVENT_INELIGIBLE",),
         }
     ),
     "IDLE": frozenset({("NO_TRIGGERED_PLAN",)}),
@@ -626,6 +630,18 @@ CHECKPOINT_MISMATCH_REASONS = frozenset({
     "KNOWN_RECENT_ORDER_SNAPSHOT_MISMATCH", "UNKNOWN_RECENT_ORDERS_PRESENT",
 })
 
+# W-41: PS-107/W-39 entry-recovery codes the worker reports (worker.py and
+# paper_worker_runtime.run_recovery_preflight). Named in incident evidence only:
+# each stays an abnormal (degraded) code, and none counts as proof that a cycle
+# covered entry recovery (latest_protection_evidence), exactly as when it was
+# reported as "UNKNOWN".
+ENTRY_RECOVERY_REASONS = frozenset({
+    "ENTRY_RECOVERY_CONTEXT_UNAVAILABLE", "ENTRY_RECOVERY_CLOCK_INVALID",
+    "ENTRY_RECOVERY_INPUTS_MISSING", "ENTRY_RECOVERY_CANDIDATE_MISMATCH",
+    "ENTRY_RECOVERY_INPUTS_INCOMPLETE", "ENTRY_RECOVERY_CONTEXT_EXCEPTION",
+    "ENTRY_RECOVERY_JOURNAL_REFUSED", "OTHER_EXIT_REQUIRES_ATTENTION",
+})
+
 # Persist only known execution vocabulary; never arbitrary exception/provider text.
 FAILURE_SUMMARY_REASONS = frozenset({
     "CLOSED_SESSION_FACTS_INVALID", "CLOSED_SESSION_LOCAL_STATE_CHANGED",
@@ -673,6 +689,9 @@ FAILURE_SUMMARY_REASONS = frozenset({
     # UNPROTECTED_POSITION, which stays critical).
     "EXIT_IN_PROGRESS", "FULL_EXIT_TERMINAL_PROTECTION_RESTORED",
     "FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE",
+    # W-41: PS-107/W-39 entry-recovery codes (formerly "UNKNOWN"); see
+    # ENTRY_RECOVERY_REASONS. The event gate is a benign entry-only BLOCKED code.
+    *ENTRY_RECOVERY_REASONS, "EVENT_INELIGIBLE",
 })
 
 
@@ -820,6 +839,9 @@ TRANSIENT_PROTECTION_REASONS = frozenset({
 BENIGN_WORKER_REASONS = frozenset({
     "MARKET_SESSION_CLOSED", "NO_PENDING_PLAN", "NO_TRIGGERED_PLAN",
     "EXISTING_INTENTS_RECOVERED",
+    # W-41: the event (earnings) gate blocks new entries only; never an
+    # exposure or protection signal. Any other code in the cycle stays abnormal.
+    "EVENT_INELIGIBLE",
 })
 AUTH_PROVIDERS = frozenset({"alpaca_paper", "alpaca_market_data", "massive", "alphavantage"})
 SEVERITY_CRITICAL = "critical"
@@ -910,7 +932,9 @@ def latest_protection_evidence(
                 "IDLE", "BLOCKED", "PAPER_CYCLE_COMPLETE", "RECOVERY_COMPLETE",
             }
             and isinstance(raw, list) and len(raw) <= 20
-            and not codes & (EXIT_DATA_REASONS | {ENTRY_DEFERRAL_REASON, "UNKNOWN"})
+            and not codes & (
+                EXIT_DATA_REASONS | ENTRY_RECOVERY_REASONS | {ENTRY_DEFERRAL_REASON, "UNKNOWN"}
+            )
             and isinstance(statuses, list) and type(exits) is int and len(statuses) == exits
         )
     return {"covering": covering, "reason_codes": sorted(codes & TRANSIENT_PROTECTION_REASONS)}

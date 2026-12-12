@@ -1493,3 +1493,90 @@ def test_w09a_the_0930_shape_under_claimgate_never_pages(monkeypatch):
     assert report["worker_cycle_failed_consecutive"] == 0
     assert not {c["key"] for c in report["conditions"]} & {
         "worker_cycle_failed", "worker_cycle_failed_closed"}
+
+
+# W-41: PS-107/W-39 entry-recovery codes are named in incident evidence, and
+# naming them changes no health outcome (they classify exactly like "UNKNOWN").
+_ENTRY_RECOVERY_CODES = (
+    "ENTRY_RECOVERY_JOURNAL_REFUSED", "ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",
+    "ENTRY_RECOVERY_CLOCK_INVALID", "ENTRY_RECOVERY_INPUTS_MISSING",
+    "ENTRY_RECOVERY_CANDIDATE_MISMATCH", "ENTRY_RECOVERY_INPUTS_INCOMPLETE",
+    "ENTRY_RECOVERY_CONTEXT_EXCEPTION", "OTHER_EXIT_REQUIRES_ATTENTION",
+)
+
+
+def test_w41_entry_recovery_codes_match_the_worker_vocabulary():
+    from pathlib import Path
+
+    source = Path(__file__).resolve().parents[1] / "src" / "swing_trading_assistant"
+    text = "".join(
+        (source / name).read_text() for name in ("worker.py", "paper_worker_runtime.py")
+    )
+    for code in _ENTRY_RECOVERY_CODES:
+        assert f'"{code}"' in text, code
+    assert set(_ENTRY_RECOVERY_CODES) == cloud_healthcheck.ENTRY_RECOVERY_REASONS
+    assert cloud_healthcheck.ENTRY_RECOVERY_REASONS <= cloud_healthcheck.FAILURE_SUMMARY_REASONS
+    assert not cloud_healthcheck.ENTRY_RECOVERY_REASONS & cloud_healthcheck.BENIGN_WORKER_REASONS
+
+
+@pytest.mark.parametrize("code", _ENTRY_RECOVERY_CODES)
+@pytest.mark.parametrize("companion", [
+    [], ["EXISTING_INTENT_REQUIRES_ATTENTION"], ["RECONCILIATION_NOT_CLEAR"],
+])
+def test_w41_entry_recovery_codes_are_labels_only(monkeypatch, code, companion):
+    def cycle(reason):
+        return {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False,
+                "reason_codes": [*companion, reason], "recovered_exits": 0,
+                "exit_states": [], "exit_application_statuses": []}
+
+    named = _collect_worker_reports(monkeypatch, [cycle(code)])
+    unnamed = _collect_worker_reports(monkeypatch, [cycle("W41_NOT_IN_VOCABULARY")])
+    assert named["worker_failure_reports"][-1]["reason_codes"] == [*companion, code]
+    assert unnamed["worker_failure_reports"][-1]["reason_codes"] == [*companion, "UNKNOWN"]
+    for key in ("status", "warnings", "conditions", "checks",
+                "worker_latest_protection_evidence"):
+        assert named[key] == unnamed[key], key
+    assert named["worker_latest_protection_evidence"]["covering"] is False
+
+
+def test_w41_event_gate_is_benign_only_as_sole_entry_block(monkeypatch):
+    base = {"mode": "PAPER", "status": "BLOCKED", "submission_attempted": False}
+    assert "EVENT_INELIGIBLE" in cloud_healthcheck.BENIGN_WORKER_REASONS
+    assert _runtime_report_healthy("worker", {**base, "reason_codes": ["EVENT_INELIGIBLE"]})
+    for combined in (
+        ["EVENT_INELIGIBLE", "DATA_INELIGIBLE"],
+        ["EVENT_INELIGIBLE", "PREFLIGHT_SNAPSHOT_NOT_FRESH"],
+        ["EVENT_INELIGIBLE", "PROTECTED_EXIT_TRADE_STALE"],
+        ["EVENT_INELIGIBLE", "KILL_SWITCH_ENGAGED"],
+    ):
+        assert not _runtime_report_healthy("worker", {**base, "reason_codes": combined})
+    assert not _runtime_report_healthy(
+        "worker", {**base, "status": "IDLE", "reason_codes": ["EVENT_INELIGIBLE"]}
+    )
+    # An exit/protection problem in the same cycle is never hidden.
+    assert not _runtime_report_healthy("worker", {
+        **base, "reason_codes": ["EVENT_INELIGIBLE"], "exit_application_statuses": ["BLOCKED"],
+    })
+
+    gated = {**base, "reason_codes": ["EVENT_INELIGIBLE"], "recovered_exits": 1,
+             "exit_states": ["RUNNER"], "exit_application_statuses": ["APPLIED"]}
+    report = _collect_worker_reports(monkeypatch, [gated] * 4)
+    assert report["status"] == "healthy"
+    assert report["checks"]["worker_execution_health"] is True
+    assert report["warnings"] == []
+
+    # Beside a real problem the problem still classifies as before.
+    for reason, key in (("UNPROTECTED_POSITION", "unprotected_position"),
+                        ("RECONCILIATION_NOT_CLEAR", "reconciliation_mismatch")):
+        report = _collect_worker_reports(monkeypatch, [
+            {**gated, "reason_codes": ["EVENT_INELIGIBLE", reason]},
+        ])
+        assert key in {c["key"] for c in report["conditions"] if c["severity"] == "critical"}
+        assert report["worker_failure_reports"][-1]["reason_codes"] == [
+            "EVENT_INELIGIBLE", reason,
+        ]
+    report = _collect_worker_reports(monkeypatch, [
+        {**gated, "reason_codes": ["EVENT_INELIGIBLE", "DATA_INELIGIBLE"]},
+    ])
+    assert report["status"] == "degraded"
+    assert "worker_execution" in report["warnings"]
