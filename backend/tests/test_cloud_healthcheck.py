@@ -1580,3 +1580,37 @@ def test_w41_event_gate_is_benign_only_as_sole_entry_block(monkeypatch):
     ])
     assert report["status"] == "degraded"
     assert "worker_execution" in report["warnings"]
+
+
+def test_w41_bar_stamp_tolerance_mapping_is_a_visible_warning_not_unhealthy(monkeypatch):
+    """W-38's provider stamp mapping reaches the owner as a degraded warning."""
+    from datetime import date
+
+    from swing_trading_assistant import execution_diagnostics
+    from swing_trading_assistant.ingestion import daily_bars
+
+    lines = []
+    with execution_diagnostics.cycle(lines.append), execution_diagnostics.collection("XOM"):
+        execution_diagnostics.stage("market_snapshot")
+        daily_bars._report_tolerance_mapped([date(2042, 1, 2)], timedelta(hours=3))
+    monkeypatch.setattr(cloud_healthcheck, "_run", lambda *args: "\n".join(lines))
+    diagnostics = []
+    assert cloud_healthcheck._recent_reports("worker", diagnostics=diagnostics) == ()
+    assert "BAR_STAMP_TOLERANCE_MAPPED" in [record["reason"] for record in diagnostics]
+
+    conditions = cloud_healthcheck.classify(
+        {"checks": {}, "failed": [], "execution_diagnostics": diagnostics}, now=_IN_SESSION,
+    )
+    found = {c["key"]: c for c in conditions}
+    assert found["provider_bar_stamp_mapped"]["severity"] == "degraded"
+    assert "1 events" in found["provider_bar_stamp_mapped"]["detail"]
+    assert cloud_healthcheck.health_status(conditions) == "degraded"
+    assert cloud_healthcheck.health_warnings(conditions) == ["provider_bar_stamp_mapped"]
+
+    quiet = cloud_healthcheck.classify(
+        {"checks": {}, "failed": [], "execution_diagnostics": [
+            record for record in diagnostics
+            if record["reason"] != "BAR_STAMP_TOLERANCE_MAPPED"
+        ]}, now=_IN_SESSION,
+    )
+    assert "provider_bar_stamp_mapped" not in {c["key"] for c in quiet}
