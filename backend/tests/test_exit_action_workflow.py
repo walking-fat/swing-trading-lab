@@ -264,8 +264,15 @@ def test_restart_compensation_uses_fresh_broker_not_expired_strategy_context(ses
         dispatches=dispatches,
         gates=PaperExitApplicationGates(True, True),
     )
-    assert (result.status is ExitApplicationStatus.APPLIED) is session_open
-    assert len(broker.submissions) == int(session_open)
+    # PS-108 (amends PS-064, W-42 E): the compensation restore of a confirmed
+    # cancel whose sell was never sent runs in or out of the regular session.
+    # Either way the only order sent is the GTC stop at the released price;
+    # a closed read never sends the abandoned market sell.
+    assert result.status is ExitApplicationStatus.APPLIED, result.discrepancy_codes
+    assert result.exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
+    assert [
+        (r.order_type, r.time_in_force.value, r.stop_price) for r in broker.submissions
+    ] == [(PaperOrderType.STOP, "gtc", Decimal("90"))]
     assert len(broker.cancel_calls) == 1
 
 

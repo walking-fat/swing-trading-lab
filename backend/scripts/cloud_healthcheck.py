@@ -642,6 +642,11 @@ ENTRY_RECOVERY_REASONS = frozenset({
     "ENTRY_RECOVERY_JOURNAL_REFUSED", "OTHER_EXIT_REQUIRES_ATTENTION",
 })
 
+# PS-108 (W-42): closed-session restore outcomes that are warnings, not pages.
+CLOSED_SESSION_RESTORE_WARNINGS = frozenset({
+    "CLOSED_SESSION_PROTECTION_RESTORED", "CLOSED_SESSION_RESTORED_STOP_WORKING",
+})
+
 # Persist only known execution vocabulary; never arbitrary exception/provider text.
 FAILURE_SUMMARY_REASONS = frozenset({
     "CLOSED_SESSION_FACTS_INVALID", "CLOSED_SESSION_LOCAL_STATE_CHANGED",
@@ -689,6 +694,15 @@ FAILURE_SUMMARY_REASONS = frozenset({
     # UNPROTECTED_POSITION, which stays critical).
     "EXIT_IN_PROGRESS", "FULL_EXIT_TERMINAL_PROTECTION_RESTORED",
     "FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE",
+    # PS-108 (W-42): a closed-session cycle restored the released stop for shares
+    # an ended exit sell left uncovered, or that restored stop is working over the
+    # whole position overnight. Degraded warnings, never quarantine or
+    # unprotected; a closed restore that fails is reported together with
+    # UNPROTECTED_POSITION (critical). A protected partial mandatory exit stays
+    # visible as a warning (owner Q3). A closed snapshot refusing any other
+    # action is named here too (it also quarantines, which pages).
+    *CLOSED_SESSION_RESTORE_WARNINGS, "MANDATORY_PARTIAL_REVIEW_REQUIRED",
+    "EXIT_CLOSED_SESSION_ACTION_REFUSED",
     # W-41: PS-107/W-39 entry-recovery codes (formerly "UNKNOWN"); see
     # ENTRY_RECOVERY_REASONS. The event gate is a benign entry-only BLOCKED code.
     *ENTRY_RECOVERY_REASONS, "EVENT_INELIGIBLE",

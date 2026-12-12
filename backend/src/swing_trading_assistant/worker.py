@@ -20,7 +20,13 @@ from uuid import UUID
 
 from swing_trading_assistant import execution_diagnostics as diagnostics
 from swing_trading_assistant import stale_data
-from swing_trading_assistant.brokers import AlpacaPaperAccount, client_order_id_for
+from swing_trading_assistant.brokers import (
+    AlpacaOrderStatusClass,
+    AlpacaPaperAccount,
+    PaperOrderSide,
+    classify_order_status,
+    client_order_id_for,
+)
 from swing_trading_assistant.config import Settings
 from swing_trading_assistant.execution import (
     ActivationObservation,
@@ -34,6 +40,7 @@ from swing_trading_assistant.execution import (
     PaperExecutionGates,
     PaperExecutionState,
     PaperExit,
+    PaperExitCommandKind,
     PaperExitPhase,
     PaperExitTransition,
     apply_exit_observation,
@@ -44,6 +51,8 @@ from swing_trading_assistant.execution.paper_exit import (
     _entry_metrics,
     _observation_codes,
     _time_exit_due,
+    first_reduction_protection_restore_required,
+    first_reduction_sell_covers_unprotected,
     full_exit_protection_restore_required,
     full_exit_sell_covers_position,
     initial_protection_pending,
@@ -73,6 +82,7 @@ from swing_trading_assistant.workflows.paper_execution import (
     RejectedProtectiveStopResolution,
 )
 from swing_trading_assistant.workflows.paper_exit_application import (
+    CLOSED_SESSION_PROTECTION_RESTORED,
     EXIT_IN_PROGRESS,
     ExitApplicationStatus,
     JournaledExitDispatch,
@@ -88,6 +98,20 @@ MAX_EXIT_FACT_AGE = timedelta(seconds=5)
 # Entry preflight could not verify broker truth in a cycle whose exit chain had
 # just made broker calls: a benign, fail-closed skip (BLOCKED), retried next cycle.
 ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS = "ENTRY_PREFLIGHT_DEFERRED_EXIT_ACTIONS"
+# W-42 (D): while closed, the journaled restore stop works and covers exactly the
+# position. A degraded warning, never a quarantine page.
+CLOSED_SESSION_RESTORED_STOP_WORKING = "CLOSED_SESSION_RESTORED_STOP_WORKING"
+# Owner Q3: a protected partial mandatory exit stays visible as a warning.
+MANDATORY_PARTIAL_REVIEW_REQUIRED = "MANDATORY_PARTIAL_REVIEW_REQUIRED"
+CLOSED_SESSION_WARNING_CODES = frozenset(
+    {CLOSED_SESSION_RESTORED_STOP_WORKING, MANDATORY_PARTIAL_REVIEW_REQUIRED}
+)
+# Owner Q2: only these end an exit sell for a closed-session restore.
+# done_for_day (and anything still working) is not terminal.
+_CLOSED_RESTORE_SELL_STATUSES = frozenset({"canceled", "expired", "rejected"})
+_EXIT_SELL_PHASES = frozenset(
+    {PaperExitPhase.FULL_EXIT_PENDING, PaperExitPhase.FIRST_REDUCTION_PENDING}
+)
 # PS-106: one plan's entry recovery raised (its transaction rolled back); the
 # cycle still completes for the other plans and reports BLOCKED with this code.
 ENTRY_RECOVERY_JOURNAL_REFUSED = "ENTRY_RECOVERY_JOURNAL_REFUSED"
@@ -733,6 +757,15 @@ class PaperExitApplicationRunner(Protocol):
         plan: PaperTradePlan,
         exit: PaperExit,
         gates: PaperExitApplicationGates,
+    ) -> PaperExitApplicationResult: ...
+
+    def restore_after_terminal_exit_sell(
+        self,
+        *,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        gates: PaperExitApplicationGates,
+        closed: bool = False,
     ) -> PaperExitApplicationResult: ...
 
 
@@ -1820,7 +1853,44 @@ def _run_exit_supervision(
                     closed_codes = _closed_local_assessment(
                         work, facts, recovery, observations, clock,
                     )
-            if not closed_codes:
+            if (
+                closed_codes
+                and "CLOSED_SESSION_FACTS_INVALID" not in closed_codes
+                and closed_exit_sell_protection_restore_required(work, facts)
+                and _closed_restore_inputs_current(work, facts, recovery, clock)
+            ):
+                # W-42 / PS-108: the exit sell ended (canceled, expired, rejected)
+                # with shares no stop covers. The one closed-session order: the
+                # journaled GTC stop at the last confirmed price for exactly those
+                # shares. Runs even with the emergency flag set (owner Q4).
+                journal_codes = application.record_broker_observations(
+                    broker_snapshot=facts.broker_snapshot,
+                    observed_at=facts.broker_snapshot.observed_at,
+                )
+                all_stable = False
+                if journal_codes:
+                    statuses.append(ExitApplicationStatus.BLOCKED.value)
+                    codes.extend((*journal_codes, "UNPROTECTED_POSITION"))
+                    continue
+                restored = application.restore_after_terminal_exit_sell(
+                    plan=work.plan, exit=work.exit, gates=gates, closed=True,
+                )
+                broker_may_have_changed()
+                broker_calls += restored.broker_calls
+                states[-1] = restored.exit.phase.value
+                statuses.append(restored.status.value)
+                if (
+                    restored.status is ExitApplicationStatus.APPLIED
+                    and restored.exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
+                ):
+                    codes.append(CLOSED_SESSION_PROTECTION_RESTORED)
+                else:
+                    # Failure names the real cause: unprotected_position pages.
+                    # A rejected restore spends its key: no retry (owner Q6).
+                    codes.extend((*restored.discrepancy_codes, "UNPROTECTED_POSITION"))
+                continue
+            if not closed_codes or set(closed_codes) <= CLOSED_SESSION_WARNING_CODES:
+                # A clean or warning-only assessment journals the broker facts.
                 closed_codes = application.record_broker_observations(
                     broker_snapshot=facts.broker_snapshot,
                     observed_at=facts.broker_snapshot.observed_at,
@@ -1833,6 +1903,13 @@ def _run_exit_supervision(
                         stage="closed_post_journal",
                     )
             if closed_codes:
+                if "CLOSED_SESSION_FACTS_INVALID" not in closed_codes and (
+                    _closed_position_uncovered(work, facts)
+                ):
+                    # Owner Q2: while the exit sell is not yet terminal (for
+                    # example done_for_day) or the restore failed, the shares have
+                    # no stop: say so, so health pages unprotected_position.
+                    closed_codes = (*closed_codes, "UNPROTECTED_POSITION")
                 all_stable = False
                 statuses.append(ExitApplicationStatus.BLOCKED.value)
                 codes.extend(closed_codes)
@@ -1903,6 +1980,26 @@ def _run_exit_supervision(
             # once per command); if that fails nothing is sent and the position
             # is reported unprotected, which pages.
             restored = application.restore_after_terminal_full_exit(
+                plan=work.plan, exit=work.exit, gates=gates,
+            )
+            broker_may_have_changed()
+            broker_calls += restored.broker_calls
+            all_stable = False
+            states[-1] = restored.exit.phase.value
+            statuses.append(restored.status.value)
+            codes.extend(restored.discrepancy_codes)
+            if (
+                restored.status is not ExitApplicationStatus.APPLIED
+                or restored.exit.phase is not PaperExitPhase.PROTECTION_RESTORE_PENDING
+            ):
+                codes.append("UNPROTECTED_POSITION")
+            continue
+
+        if first_reduction_protection_restore_required(work.exit, work.plan, facts.observation):
+            # W-42 (B): the reduction's half-sell ended with shares its residual
+            # stop does not cover. Restore the released stop for exactly those
+            # shares (journal-first, once per command); a failure pages.
+            restored = application.restore_after_terminal_exit_sell(
                 plan=work.plan, exit=work.exit, gates=gates,
             )
             broker_may_have_changed()
@@ -1998,11 +2095,21 @@ def _run_exit_supervision(
             if (
                 not applied.discrepancy_codes
                 and applied.status is ExitApplicationStatus.APPLIED
-                and applied.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
-                and full_exit_sell_covers_position(applied.exit, facts.observation)
+                and (
+                    (
+                        applied.exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+                        and full_exit_sell_covers_position(applied.exit, facts.observation)
+                    )
+                    or (
+                        applied.exit.phase is PaperExitPhase.FIRST_REDUCTION_PENDING
+                        and first_reduction_sell_covers_unprotected(
+                            applied.exit, facts.observation
+                        )
+                    )
+                )
             ):
-                # PS-104: the journaled full-exit sell is working inside its
-                # window; the position is exiting, not unprotected.
+                # PS-104 / W-42 (A): the journaled full-exit or reduction sell is
+                # working inside its window; those shares are exiting, not unprotected.
                 codes.append(EXIT_IN_PROGRESS)
             elif not applied.discrepancy_codes:
                 codes.append("EXISTING_EXIT_REQUIRES_ATTENTION")
@@ -2327,6 +2434,29 @@ def _degraded_exit_assessment_impl(
     return deadline, ()
 
 
+def _closed_work_unchanged(
+    work: PaperExitRecoveryWork,
+    recovery: PaperExitRecoverySource,
+    clock: Callable[[], datetime],
+) -> bool:
+    current_lookup = getattr(recovery, "current_exit_work", None)
+    if callable(current_lookup):
+        return bool(
+            current_lookup(
+                decision_hash=work.plan.decision_hash,
+                now=clock(),
+            )
+            == work
+        )
+    current = recovery.recoverable_exit_work(now=clock())
+    matches = tuple(
+        item
+        for item in current.work_items
+        if item.plan.decision_hash == work.plan.decision_hash
+    )
+    return len(matches) == 1 and matches[0] == work
+
+
 def _closed_local_assessment(
     work: PaperExitRecoveryWork,
     facts: PaperExitClosedSessionFacts,
@@ -2335,23 +2465,7 @@ def _closed_local_assessment(
     clock: Callable[[], datetime],
 ) -> tuple[str, ...]:
     # Recovery and emergency state can change while provider facts are collected.
-    current_lookup = getattr(recovery, "current_exit_work", None)
-    if callable(current_lookup):
-        unchanged = (
-            current_lookup(
-                decision_hash=work.plan.decision_hash,
-                now=clock(),
-            )
-            == work
-        )
-    else:
-        current = recovery.recoverable_exit_work(now=clock())
-        matches = tuple(
-            item
-            for item in current.work_items
-            if item.plan.decision_hash == work.plan.decision_hash
-        )
-        unchanged = len(matches) == 1 and matches[0] == work
+    unchanged = _closed_work_unchanged(work, recovery, clock)
     recheck = getattr(observations, "closed_emergency_clear", None)
     emergency_clear = callable(recheck) and recheck(plan=work.plan, now=clock()) is True
     closed_codes = _closed_exit_assessment_codes(work, facts, clock())
@@ -2365,6 +2479,207 @@ def _closed_local_assessment(
             )
         closed_codes = ("CLOSED_SESSION_LOCAL_STATE_CHANGED",)
     return closed_codes
+
+
+def _closed_restore_inputs_current(
+    work: PaperExitRecoveryWork,
+    facts: PaperExitClosedSessionFacts,
+    recovery: PaperExitRecoverySource,
+    clock: Callable[[], datetime],
+) -> bool:
+    """PS-108: fresh, well-formed closed facts for the unchanged journaled exit.
+
+    The emergency flag is deliberately not consulted: a protective stop never
+    adds risk (owner Q4). The application re-reads the broker before sending.
+    """
+    return bool(
+        _closed_work_unchanged(work, recovery, clock)
+        and _closed_exit_assessment_codes(work, facts, clock())
+        != ("CLOSED_SESSION_FACTS_INVALID",)
+    )
+
+
+def _order_whole(value: object, *, allow_zero: bool = False) -> int | None:
+    if not isinstance(value, Decimal) or not value.is_finite() or value != value.to_integral():
+        return None
+    result = int(value)
+    return result if result > 0 or (allow_zero and result == 0) else None
+
+
+def _sell_order_working(status: str) -> bool:
+    try:
+        status_class = classify_order_status(status)
+    except ValueError:
+        return True  # Unknown: never treated as ended.
+    return status_class not in {
+        AlpacaOrderStatusClass.FILLED,
+        AlpacaOrderStatusClass.TERMINAL_UNFILLED,
+        AlpacaOrderStatusClass.REPLACED,
+    }
+
+
+def closed_exit_sell_protection_restore_required(
+    work: PaperExitRecoveryWork, facts: PaperExitClosedSessionFacts
+) -> bool:
+    """W-42 (C) / PS-108: a closed snapshot shows this exit's own sell ended with shares.
+
+    Built from the closed broker snapshot only. Every condition must hold:
+    a full exit or FIRST_REDUCTION is pending with no discrepancy and no
+    actionable dispatch; exactly one broker order carries the pending command's
+    client ID, is this exit's MARKET DAY sell of the journaled quantity, and is
+    canceled, expired or rejected with part of it unfilled (``done_for_day`` or
+    any working status never qualifies, owner Q2); no market sell works; every
+    open stop is at the last confirmed price; the shares no stop covers are free
+    (available > 0, available + open sells == position); the entry fills are
+    unchanged. The restore itself re-reads and re-verifies the broker.
+    """
+    exit = work.exit
+    snapshot = facts.broker_snapshot
+    stop = exit.previous_confirmed_stop
+    if (
+        exit.phase not in _EXIT_SELL_PHASES
+        or exit.discrepancy_codes
+        or exit.pending_command_id is None
+        or stop is None
+        or not exit.frozen_entry_fills
+        or facts.entry_fills != exit.frozen_entry_fills
+        or any(
+            item.should_dispatch or item.requires_lookup or item.compensation_required
+            for item in work.dispatches
+        )
+        or not snapshot.complete
+        or snapshot.regular_session_open is not False
+    ):
+        return False
+    own = [o for o in snapshot.recent_orders if o.client_order_id == exit.pending_command_id]
+    if len(own) != 1:
+        return False
+    sell = own[0]
+    quantity = _order_whole(sell.quantity)
+    filled = _order_whole(sell.filled_quantity, allow_zero=True)
+    if (
+        quantity is None
+        or filled is None
+        or sell.symbol != work.plan.symbol
+        or sell.side is not PaperOrderSide.SELL
+        or sell.order_type != "market"
+        or sell.time_in_force != "day"
+        or sell.status.strip().lower() not in _CLOSED_RESTORE_SELL_STATUSES
+        or not 0 <= filled < quantity
+        or sell in snapshot.protective_orders
+    ):
+        return False
+    if any(
+        o.side is PaperOrderSide.SELL and o.order_type == "market" and _sell_order_working(o.status)
+        for o in snapshot.recent_orders
+    ):
+        return False
+    if any(o.stop_price != stop for o in snapshot.protective_orders):
+        return False
+    position = snapshot.position_quantity
+    available = snapshot.available_long_quantity
+    open_sells = snapshot.aggregate_open_sell_quantity
+    protective = facts.confirmed_protective_quantity
+    if (
+        any(
+            isinstance(value, bool) or not isinstance(value, int)
+            for value in (position, available, open_sells, protective)
+        )
+        or available <= 0
+        or available + open_sells != position
+        or open_sells != protective
+    ):
+        return False
+    if exit.phase is PaperExitPhase.FULL_EXIT_PENDING:
+        return bool(
+            quantity == exit.pending_full_exit_quantity
+            and protective == 0
+            and facts.confirmed_stop is None
+            and position == quantity - filled
+        )
+    reduction = exit.first_reduction_quantity
+    return bool(
+        reduction is not None
+        and quantity == reduction
+        and protective > 0
+        and facts.confirmed_stop == stop
+        and position == exit.frozen_entry_quantity - filled
+        and available == reduction - filled
+    )
+
+
+def _closed_position_uncovered(
+    work: PaperExitRecoveryWork, facts: PaperExitClosedSessionFacts
+) -> bool:
+    """Owner Q2: an exit-sell or restore phase whose position no stop fully covers."""
+    snapshot = facts.broker_snapshot
+    return bool(
+        work.exit.phase in {*_EXIT_SELL_PHASES, PaperExitPhase.PROTECTION_RESTORE_PENDING}
+        and isinstance(snapshot.position_quantity, int)
+        and snapshot.position_quantity > 0
+        and (
+            facts.confirmed_stop is None
+            or facts.confirmed_protective_quantity < snapshot.position_quantity
+        )
+    )
+
+
+def _closed_restored_stop_codes(
+    work: PaperExitRecoveryWork, facts: PaperExitClosedSessionFacts
+) -> tuple[str, ...] | None:
+    """W-42 (D): a restore stop already working over exactly the position, while closed.
+
+    The journaled restore stop (client ID = the pending command) works at the
+    restored price, it and any residual stop at that price cover exactly the
+    unchanged position and nothing is free. A warning, not a quarantine page
+    (owner Q3): a protected partial mandatory exit adds
+    MANDATORY_PARTIAL_REVIEW_REQUIRED. Confirmation stays at the open.
+    """
+    exit = work.exit
+    snapshot = facts.broker_snapshot
+    context = exit.restore_context
+    if (
+        exit.phase is not PaperExitPhase.PROTECTION_RESTORE_PENDING
+        or exit.discrepancy_codes
+        or exit.pending_command_id is None
+        or exit.pending_runner_stop is None
+        or context is None
+        or facts.emergency_exit_required
+        or any(item.should_dispatch or item.requires_lookup for item in work.dispatches)
+        or facts.entry_fills != exit.frozen_entry_fills
+    ):
+        return None
+    restore_orders = [
+        o for o in snapshot.protective_orders if o.client_order_id == exit.pending_command_id
+    ]
+    position = snapshot.position_quantity
+    if (
+        len(restore_orders) != 1
+        or restore_orders[0].stop_price != exit.pending_runner_stop
+        or _sell_order_working(restore_orders[0].status) is False
+        or not isinstance(position, int)
+        or position <= 0
+        or position != exit.last_broker_position_quantity
+        or snapshot.available_long_quantity != 0
+        or snapshot.aggregate_open_sell_quantity != position
+        or facts.confirmed_protective_quantity != position
+        or facts.confirmed_stop != exit.pending_runner_stop
+    ):
+        return None
+    partial_mandatory = (
+        context.original_kind
+        in {
+            PaperExitCommandKind.TIME_EXIT.value,
+            PaperExitCommandKind.EVENT_EXIT.value,
+            PaperExitCommandKind.EMERGENCY_EXIT.value,
+        }
+        and position < context.total_quantity
+    )
+    return (
+        (CLOSED_SESSION_RESTORED_STOP_WORKING, MANDATORY_PARTIAL_REVIEW_REQUIRED)
+        if partial_mandatory
+        else (CLOSED_SESSION_RESTORED_STOP_WORKING,)
+    )
 
 
 def _closed_refresh_due(
@@ -2443,6 +2758,9 @@ def _closed_exit_assessment_codes_with_diagnostics(
         if not passed:
             diagnostics.event(reason)
             return ("CLOSED_SESSION_FACTS_INVALID",)
+    restored = _closed_restored_stop_codes(work, facts)
+    if restored is not None:
+        return restored
     if (
         work.exit.phase not in {PaperExitPhase.INITIAL_PROTECTION, PaperExitPhase.RUNNER}
         or work.exit.discrepancy_codes
