@@ -69,7 +69,9 @@ GATES = PaperExitApplicationGates(True, True)
 # NOW is 14:00 EDT; the regular session closed at 16:00 EDT.
 AFTER_CLOSE = NOW + timedelta(hours=2, minutes=5)  # 16:05 ET
 NON_RESTORE_KINDS = tuple(
-    kind for kind in PaperExitCommandKind if kind is not PaperExitCommandKind.RESTORE_PRIOR_PROTECTION
+    kind
+    for kind in PaperExitCommandKind
+    if kind is not PaperExitCommandKind.RESTORE_PRIOR_PROTECTION
 )
 SELL_KINDS = (
     PaperExitCommandKind.FIRST_REDUCTION,

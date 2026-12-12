@@ -830,7 +830,11 @@ def _non_bool_ints(*values: object) -> bool:
 
 
 def _aware_time(value: object) -> bool:
-    return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
+    return (
+        isinstance(value, datetime)
+        and value.tzinfo is not None
+        and value.utcoffset() is not None
+    )
 
 
 def first_reduction_sell_covers_unprotected(exit: PaperExit, observation: ExitObservation) -> bool:
