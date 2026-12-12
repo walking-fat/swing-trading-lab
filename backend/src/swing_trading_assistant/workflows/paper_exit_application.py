@@ -76,6 +76,12 @@ EXIT_IN_PROGRESS = "EXIT_IN_PROGRESS"
 FULL_EXIT_TERMINAL_PROTECTION_RESTORED = "FULL_EXIT_TERMINAL_PROTECTION_RESTORED"
 # PS-104: ... and it could not be restored (journal chain unusable): fail closed.
 FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE = "FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE"
+# W-42 / PS-108: a closed-session cycle restored the released stop (journal-first,
+# once per original sell command) for the shares an ended exit sell left uncovered.
+CLOSED_SESSION_PROTECTION_RESTORED = "CLOSED_SESSION_PROTECTION_RESTORED"
+# PS-108: a closed snapshot may carry exactly one sendable command kind. Any
+# other command or broker action derived from closed facts is refused.
+EXIT_CLOSED_SESSION_ACTION_REFUSED = "EXIT_CLOSED_SESSION_ACTION_REFUSED"
 _FULL_EXIT_KINDS = frozenset(
     {
         PaperExitCommandKind.TIME_EXIT,
@@ -332,6 +338,61 @@ class PaperExitActionRefresher(Protocol):
     ) -> tuple[PaperExitBrokerSnapshot, AlpacaExitSnapshot | None] | None: ...
 
 
+@runtime_checkable
+class PaperExitClosedRestoreRefresher(Protocol):
+    """W-42 / PS-108: the same bounded broker read, also usable while closed.
+
+    A closed read carries ``regular_session_open=False`` and never a quote; it
+    may only ever authorize RESTORE_PRIOR_PROTECTION (see
+    ``closed_session_command_allowed``).
+    """
+
+    def refresh_restore_facts(
+        self,
+        *,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        now: datetime,
+    ) -> tuple[PaperExitBrokerSnapshot, AlpacaExitSnapshot | None] | None: ...
+
+
+def closed_session_command_allowed(command: PaperExitCommand) -> bool:
+    """PS-108: the only command a closed-session snapshot may ever journal or send.
+
+    RESTORE_PRIOR_PROTECTION, a reduce-only GTC stop at the released stop's
+    price, releasing nothing. Every other kind (market or DAY sells, cancels,
+    runner raises) is refused while the regular session is closed.
+    """
+    return bool(
+        command.kind is PaperExitCommandKind.RESTORE_PRIOR_PROTECTION
+        and command.compensation is not None
+        and command.reduce_only is True
+        and command.required_protective_release_quantity == 0
+        and isinstance(command.stop_price, Decimal)
+        and command.stop_price == command.compensation.stop_price
+    )
+
+
+def closed_session_action_allowed(
+    command: PaperExitCommand, action: ExitBrokerAction
+) -> bool:
+    """PS-108: the only broker action a closed-session snapshot may ever send."""
+    request = action.request
+    return bool(
+        closed_session_command_allowed(command)
+        and action.kind is ExitBrokerActionKind.SUBMIT_STOP_SELL
+        and action.cancel_identity is None
+        and request is not None
+        and request.side is PaperOrderSide.SELL
+        and request.order_type is PaperOrderType.STOP
+        and request.time_in_force is PaperTimeInForce.GTC
+        and request.limit_price is None
+        and request.stop_price == command.stop_price
+        and request.quantity == command.quantity
+        and request.idempotency_key == command.idempotency_key
+    )
+
+
 class PaperExitApplicationWorkflow:
     """Apply one already-decided exit transition under fail-closed boundaries."""
 
@@ -553,6 +614,18 @@ class PaperExitApplicationWorkflow:
         if (
             not codes
             and transition.commands
+            and broker_snapshot.regular_session_open is not True
+            and not all(
+                closed_session_action_allowed(transition.commands[0], action)
+                for action in actions
+            )
+        ):
+            # PS-108 (second assertion): nothing but the restore's one GTC stop is
+            # ever journaled from a closed snapshot.
+            codes.append(EXIT_CLOSED_SESSION_ACTION_REFUSED)
+        if (
+            not codes
+            and transition.commands
             and transition.commands[0].kind is PaperExitCommandKind.RAISE_RUNNER_STOP
             and plan.exit_lifecycle.exit_policy == TRAILING_V2_POLICY
             and not (
@@ -746,6 +819,27 @@ class PaperExitApplicationWorkflow:
             if usable is None:
                 return self._blocked(transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", calls)
             snapshot, quote, checked_at = usable
+            if snapshot.regular_session_open is not True and not closed_session_action_allowed(
+                command, dispatch.action
+            ):
+                # PS-108 (third assertion): a closed snapshot never sends a
+                # non-restore action (no MARKET/DAY sell, no cancel, no raise).
+                # Shares a confirmed cancel left without a stop get the released
+                # stop back instead; the unsent sell is abandoned there.
+                if (
+                    command.kind is not PaperExitCommandKind.RESTORE_PRIOR_PROTECTION
+                    and command.compensation is not None
+                    and _prior_stop_confirmed_absent(command.compensation, snapshot, dispatches)
+                ):
+                    return self._restore_prior_protection(
+                        plan,
+                        transition,
+                        dispatches,
+                        snapshot,
+                        gates=gates,
+                        prior_calls=calls,
+                    )
+                return self._blocked(transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", calls)
             evidence = replace(
                 template,
                 evaluated_at=checked_at,
@@ -886,11 +980,7 @@ class PaperExitApplicationWorkflow:
             if attempt:
                 self._sleep(_POST_CANCEL_REFRESH_PAUSE_SECONDS)
                 now = self._clock()
-            refreshed = self._action_refresher.refresh_action_facts(
-                plan=plan,
-                exit=transition.exit,
-                now=now,
-            )
+            refreshed = self._refresh_facts(plan, transition.exit, now, allow_closed=True)
             if refreshed is None:
                 continue
             snapshot, quote = refreshed
@@ -898,11 +988,29 @@ class PaperExitApplicationWorkflow:
             if (
                 snapshot.complete
                 and snapshot.symbol == plan.symbol
-                and snapshot.regular_session_open
+                and isinstance(snapshot.regular_session_open, bool)
+                and (snapshot.regular_session_open or quote is None)
                 and timedelta(0) <= checked_at - snapshot.observed_at <= _BROKER_FACT_MAX_AGE
             ):
+                # A closed read is returned too; the caller lets it authorize
+                # only RESTORE_PRIOR_PROTECTION (PS-108).
                 return snapshot, quote, checked_at
         return None
+
+    def _refresh_facts(
+        self,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        now: datetime,
+        *,
+        allow_closed: bool,
+    ) -> tuple[PaperExitBrokerSnapshot, AlpacaExitSnapshot | None] | None:
+        """The bounded broker read; the closed-capable form only where a restore may follow."""
+        refresher = self._action_refresher
+        assert refresher is not None
+        if allow_closed and isinstance(refresher, PaperExitClosedRestoreRefresher):
+            return refresher.refresh_restore_facts(plan=plan, exit=exit, now=now)
+        return refresher.refresh_action_facts(plan=plan, exit=exit, now=now)
 
     def _refresh_and_restore(
         self,
@@ -914,11 +1022,8 @@ class PaperExitApplicationWorkflow:
     ) -> PaperExitApplicationResult:
         if self._action_refresher is None:
             return self._blocked(transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", calls)
-        refreshed = self._action_refresher.refresh_action_facts(
-            plan=plan,
-            exit=transition.exit,
-            now=self._clock(),
-        )
+        # PS-108: the restore may run while the regular session is closed.
+        refreshed = self._refresh_facts(plan, transition.exit, self._clock(), allow_closed=True)
         if refreshed is None:
             return self._blocked(transition.exit, "EXIT_PROTECTION_RECOVERY_CRITICAL", calls)
         return self._restore_prior_protection(
@@ -937,20 +1042,37 @@ class PaperExitApplicationWorkflow:
         exit: PaperExit,
         gates: PaperExitApplicationGates,
     ) -> PaperExitApplicationResult:
-        """PS-104: give shares left by a terminal full-exit sell their stop back.
+        """PS-104: the in-session full-exit form of ``restore_after_terminal_exit_sell``."""
+        if exit.phase is not PaperExitPhase.FULL_EXIT_PENDING:
+            return self._blocked(exit, FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE, 0)
+        return self.restore_after_terminal_exit_sell(plan=plan, exit=exit, gates=gates)
 
-        The caller has seen this exit's acknowledged full-exit market sell end
-        (rejected, canceled or expired, possibly after partial fills) with
-        shares left, no stop and no working sell. The journaled command and its
-        complete, settled action chain (stop cancel then market sell) supply the
-        exact stop it released. The shared compensation path then re-reads the
-        broker, re-verifies that the released stop is canceled, that nothing
-        else works and the remaining quantity, journals RESTORE_PRIOR_PROTECTION
-        (deterministic key per original command, so at most once) and sends one
-        GTC stop at the prior stop price for the remaining shares. Anything
-        unusable fails closed with nothing sent. A later cycle confirms the
-        stop; a whole position then retries the exit through the existing
-        bounded ``:retry1`` authority, a partial one stays under review.
+    def restore_after_terminal_exit_sell(
+        self,
+        *,
+        plan: PaperTradePlan,
+        exit: PaperExit,
+        gates: PaperExitApplicationGates,
+        closed: bool = False,
+    ) -> PaperExitApplicationResult:
+        """PS-104 / W-42: give shares left by a terminal exit sell their stop back.
+
+        The caller has seen this exit's acknowledged market sell (a full exit,
+        or the FIRST_REDUCTION half-sell) end (rejected, canceled or expired,
+        possibly after partial fills) with shares no stop covers and no working
+        sell. The journaled command and its complete, settled action chain
+        (stop cancel, any residual stop, then the market sell) supply the exact
+        stop it released. The shared compensation path then re-reads the
+        broker, re-verifies that the released stop is canceled, that the sell
+        ended, that nothing else works and the remaining quantity, journals
+        RESTORE_PRIOR_PROTECTION (deterministic key per original command, so
+        at most once) and sends one GTC stop at the prior stop price for
+        exactly the uncovered shares. Anything unusable fails closed with
+        nothing sent. ``closed`` (PS-108) is the closed-session call: the same
+        path, the broker read may be closed, and the restore is then the only
+        command that read can authorize. A later regular-session cycle confirms
+        the stop; a whole position then retries through the bounded
+        ``:retry1`` authority, a partial one stays under review.
         """
         if not gates.open:
             return self._blocked(exit, "PAPER_EXIT_APPLICATION_DISABLED", 0)
@@ -959,7 +1081,8 @@ class PaperExitApplicationWorkflow:
             chain = (
                 reader.full_exit_command_chain(plan=plan, command_id=exit.pending_command_id)
                 if isinstance(reader, PaperExitCommandChainReader)
-                and exit.phase is PaperExitPhase.FULL_EXIT_PENDING
+                and exit.phase
+                in {PaperExitPhase.FULL_EXIT_PENDING, PaperExitPhase.FIRST_REDUCTION_PENDING}
                 and exit.pending_command_id is not None
                 else None
             )
@@ -969,11 +1092,21 @@ class PaperExitApplicationWorkflow:
             return self._blocked(exit, FULL_EXIT_PROTECTION_RESTORE_UNAVAILABLE, 0)
         command, dispatches = chain
         actions = tuple(item.action for item in dispatches)
+        if exit.phase is PaperExitPhase.FULL_EXIT_PENDING:
+            kind_matches = (
+                command.kind in _FULL_EXIT_KINDS
+                and command.kind is exit.pending_full_exit_kind
+                and command.quantity == exit.pending_full_exit_quantity
+            )
+        else:
+            kind_matches = (
+                command.kind is PaperExitCommandKind.FIRST_REDUCTION
+                and exit.first_reduction_quantity is not None
+                and command.quantity == exit.first_reduction_quantity
+            )
         if (
-            command.kind not in _FULL_EXIT_KINDS
+            not kind_matches
             or command.command_id != exit.pending_command_id
-            or command.kind is not exit.pending_full_exit_kind
-            or command.quantity != exit.pending_full_exit_quantity
             or command.compensation is None
             or command.compensation.original_command_id != command.command_id
             or command.action_evidence is None
@@ -992,12 +1125,15 @@ class PaperExitApplicationWorkflow:
             result.status is ExitApplicationStatus.APPLIED
             and result.exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
         ):
+            restored_code = (
+                CLOSED_SESSION_PROTECTION_RESTORED
+                if closed
+                else FULL_EXIT_TERMINAL_PROTECTION_RESTORED
+            )
             return replace(
                 result,
                 discrepancy_codes=tuple(
-                    dict.fromkeys(
-                        (*result.discrepancy_codes, FULL_EXIT_TERMINAL_PROTECTION_RESTORED)
-                    )
+                    dict.fromkeys((*result.discrepancy_codes, restored_code))
                 ),
             )
         return result
@@ -1902,7 +2038,17 @@ def _application_codes(
         )
     ):
         codes.append("EXIT_BROKER_SNAPSHOT_FLAG_INVALID")
-    if not snapshot.regular_session_open and require_regular_session:
+    if (
+        snapshot.regular_session_open is not True
+        and require_regular_session
+        and not (
+            len(transition.commands) == 1
+            and closed_session_command_allowed(transition.commands[0])
+            and exit.phase is PaperExitPhase.PROTECTION_RESTORE_PENDING
+        )
+    ):
+        # PS-064 as amended by PS-108: a closed snapshot authorizes no command
+        # except the journaled RESTORE_PRIOR_PROTECTION GTC stop.
         codes.append("EXIT_REGULAR_SESSION_CLOSED")
     snapshot_time_valid = (
         isinstance(snapshot.observed_at, datetime)
