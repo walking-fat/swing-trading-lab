@@ -137,6 +137,9 @@ class ExitObservation:
     # (0 when absent or terminal) and its broker submission time.
     full_exit_open_quantity: int = 0
     full_exit_submitted_at: datetime | None = None
+    # W-42 (A): the same facts for the journaled FIRST_REDUCTION market sell.
+    first_reduction_open_quantity: int = 0
+    first_reduction_submitted_at: datetime | None = None
     action_evidence: ExitActionEvidence | None = None
     completed_closes: tuple[Decimal, ...] = ()
     completed_closes_at: datetime | None = None
@@ -822,6 +825,110 @@ def full_exit_protection_restore_required(
     )
 
 
+def _non_bool_ints(*values: object) -> bool:
+    return not any(isinstance(value, bool) or not isinstance(value, int) for value in values)
+
+
+def _aware_time(value: object) -> bool:
+    return isinstance(value, datetime) and value.tzinfo is not None and value.utcoffset() is not None
+
+
+def first_reduction_sell_covers_unprotected(exit: PaperExit, observation: ExitObservation) -> bool:
+    """W-42 (A): EXIT_IN_PROGRESS for the +1.5 R half-sell (PS-078, NVDA 2026-10-02).
+
+    A reduction cancels the whole stop, re-places a residual stop for the
+    shares it keeps and sends one market sell for the rest. While that
+    journaled sell (client ID = the pending command) works, unfilled for
+    exactly the shares the residual stop does not cover, the residual stop is
+    at the last confirmed price, the two together are the only open sells and
+    the sell is inside PLANNED_EXIT_SELL_WINDOW, the uncovered shares are being
+    sold, not unprotected. Anything else stays UNPROTECTED_POSITION.
+    """
+    open_quantity = observation.first_reduction_open_quantity
+    position = observation.broker_position_quantity
+    protective = observation.confirmed_protective_quantity
+    submitted_at = observation.first_reduction_submitted_at
+    observed_at = observation.observed_at
+    if (
+        exit.phase is not PaperExitPhase.FIRST_REDUCTION_PENDING
+        or exit.pending_command_id is None
+        or exit.first_reduction_quantity is None
+        or exit.previous_confirmed_stop is None
+        or observation.first_reduction_client_order_id != exit.pending_command_id
+        or observation.first_reduction_order_terminal is not False
+        or not _non_bool_ints(
+            open_quantity,
+            position,
+            protective,
+            observation.aggregate_open_sell_quantity,
+            observation.broker_available_long_quantity,
+        )
+        or not 0 < open_quantity <= exit.first_reduction_quantity
+        or open_quantity != position - protective
+        or observation.confirmed_stop is None
+        or observation.confirmed_stop != exit.previous_confirmed_stop
+        or observation.aggregate_open_sell_quantity != position
+        or observation.broker_available_long_quantity != 0
+        or not _aware_time(submitted_at)
+        or not _aware_time(observed_at)
+    ):
+        return False
+    assert submitted_at is not None
+    age = observed_at - submitted_at
+    return -_PLANNED_EXIT_SELL_CLOCK_SKEW <= age <= PLANNED_EXIT_SELL_WINDOW
+
+
+def first_reduction_protection_restore_required(
+    exit: PaperExit, plan: PaperTradePlan, observation: ExitObservation
+) -> bool:
+    """W-42 (B): the reduction's market sell ended with shares the residual stop lacks.
+
+    The journaled FIRST_REDUCTION sell is terminal (canceled, expired or
+    rejected; possibly after partial fills), no sell of it works, the residual
+    stop at the last confirmed price is the only open sell and the remaining
+    uncovered shares are free. Only then may the application restore the
+    released stop for exactly those shares. The application re-reads and
+    re-verifies the broker before anything is sent.
+    """
+    quantity = exit.first_reduction_quantity
+    if (
+        exit.phase is not PaperExitPhase.FIRST_REDUCTION_PENDING
+        or exit.pending_command_id is None
+        or quantity is None
+        or exit.previous_confirmed_stop is None
+        or exit.discrepancy_codes
+        or observation.first_reduction_client_order_id != exit.pending_command_id
+        or observation.first_reduction_order_terminal is not True
+        or observation.protective_triggered_or_filled is not False
+        or not _non_bool_ints(
+            observation.first_reduction_filled_quantity,
+            observation.first_reduction_open_quantity,
+            observation.broker_position_quantity,
+            observation.broker_available_long_quantity,
+            observation.aggregate_open_sell_quantity,
+            observation.confirmed_protective_quantity,
+        )
+    ):
+        return False
+    if [
+        code for code in _observation_codes(exit, plan, observation)
+        if code != "UNPROTECTED_POSITION"
+    ]:
+        return False
+    filled = observation.first_reduction_filled_quantity
+    position = observation.broker_position_quantity
+    protective = observation.confirmed_protective_quantity
+    return bool(
+        exit.first_reduction_filled_quantity <= filled < quantity
+        and observation.first_reduction_open_quantity == 0
+        and position == exit.frozen_entry_quantity - filled
+        and observation.confirmed_stop == exit.previous_confirmed_stop
+        and observation.aggregate_open_sell_quantity == protective
+        and 0 < observation.broker_available_long_quantity == position - protective
+        and observation.broker_available_long_quantity == quantity - filled
+    )
+
+
 def initial_protection_quarantine(exit: PaperExit, plan: PaperTradePlan) -> bool:
     """Recognize the exact pristine quarantine produced by the old handoff race."""
     return exit == replace(
@@ -1434,6 +1541,7 @@ def _observation_codes(
             or observation.confirmed_protective_quantity < observation.broker_position_quantity
         )
         and not full_exit_sell_covers_position(exit, observation)
+        and not first_reduction_sell_covers_unprotected(exit, observation)
     ):
         codes.append("UNPROTECTED_POSITION")
     if observation.confirmed_stop is not None and (

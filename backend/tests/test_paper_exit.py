@@ -610,15 +610,23 @@ def test_commands_and_state_are_immutable() -> None:
         transition.exit.phase = PaperExitPhase.CLOSED  # type: ignore[misc]
 
 
-def test_ps_078_working_first_reduction_sell_derives_an_unstamped_quarantine() -> None:
+def test_ps_078_working_first_reduction_sell_is_exit_in_progress() -> None:
     """2026-10-02 NVDA race: the reduction market sell was still NEW one cycle later.
 
     After cancel/replace the runner stop covers only the runner; the reduction
-    quantity is covered by a working market sell, not a stop. The generic
-    protection check reports UNPROTECTED_POSITION and the state machine derives
-    a quarantine that keeps the prior observation time, which the append-only
-    journal can never record (observations must advance).
+    quantity is covered by its own working market sell, not a stop. W-42 (A):
+    inside PLANNED_EXIT_SELL_WINDOW that is exit progress, not
+    UNPROTECTED_POSITION, so the observation advances and is journalable.
+    Without the sell's submission facts (or after the window) the generic
+    protection check still derives the unstamped quarantine it always did.
     """
+    from dataclasses import replace
+
+    from swing_trading_assistant.execution.paper_exit import (
+        PLANNED_EXIT_SELL_WINDOW,
+        first_reduction_sell_covers_unprotected,
+    )
+
     plan = _plan()
     frozen = _frozen_exit(plan)
     reduction = apply_exit_observation(
@@ -634,22 +642,41 @@ def test_ps_078_working_first_reduction_sell_derives_an_unstamped_quarantine() -
     )
     assert reduction.exit.phase is PaperExitPhase.FIRST_REDUCTION_PENDING
     command = reduction.commands[0]
+    submitted = NOW + timedelta(seconds=2)
 
-    working = apply_exit_observation(
-        reduction.exit,
-        plan,
-        _observation(
-            plan=plan,
-            observed_at=NOW + timedelta(seconds=40),
-            position=5,
-            open_sells=5,
-            protected=3,
-            reduction_filled=0,
-            reduction_id=command.command_id,
-        ),
-    )
+    def working_at(seconds: int, **changes: object):
+        return replace(
+            _observation(
+                plan=plan,
+                observed_at=NOW + timedelta(seconds=seconds),
+                position=5,
+                open_sells=5,
+                protected=3,
+                reduction_filled=0,
+                reduction_id=command.command_id,
+            ),
+            **{
+                "first_reduction_open_quantity": 2,
+                "first_reduction_submitted_at": submitted,
+                **changes,
+            },
+        )
 
-    assert working.exit.phase is PaperExitPhase.QUARANTINED
-    assert "UNPROTECTED_POSITION" in working.discrepancy_codes
-    assert working.exit.last_observed_at == reduction.exit.last_observed_at
+    working = apply_exit_observation(reduction.exit, plan, working_at(40))
+    assert first_reduction_sell_covers_unprotected(reduction.exit, working_at(40))
+    assert working.discrepancy_codes == ()
+    assert working.exit.phase is PaperExitPhase.FIRST_REDUCTION_PENDING
+    assert working.exit.last_observed_at == NOW + timedelta(seconds=40)
     assert working.commands == ()
+
+    # The pre-W-42 shape (no sell facts) and a spent window stay unprotected.
+    window = int(PLANNED_EXIT_SELL_WINDOW.total_seconds())
+    for observation in (
+        working_at(40, first_reduction_open_quantity=0, first_reduction_submitted_at=None),
+        working_at(3 + window),
+    ):
+        quarantined = apply_exit_observation(reduction.exit, plan, observation)
+        assert quarantined.exit.phase is PaperExitPhase.QUARANTINED
+        assert "UNPROTECTED_POSITION" in quarantined.discrepancy_codes
+        assert quarantined.exit.last_observed_at == reduction.exit.last_observed_at
+        assert quarantined.commands == ()

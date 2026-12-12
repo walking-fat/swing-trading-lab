@@ -316,6 +316,23 @@ class PostgresPaperExitObservationSource:
         and original action deadlines before interpreting that gap or restoring.
         Quote failure never fabricates quote/trade evidence or broker freshness.
         """
+        return self._refresh(plan=plan, exit=exit, now=now, allow_closed=False)
+
+    def refresh_restore_facts(
+        self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime,
+    ) -> tuple[PaperExitBrokerSnapshot, AlpacaExitSnapshot | None] | None:
+        """W-42 / PS-108: ``refresh_action_facts`` that also accepts a closed clock.
+
+        The same reads and checks. A closed broker clock is accepted only with a
+        valid ``next_open``; the snapshot then carries
+        ``regular_session_open=False`` and no quote is read. The application lets
+        such a snapshot authorize RESTORE_PRIOR_PROTECTION and nothing else.
+        """
+        return self._refresh(plan=plan, exit=exit, now=now, allow_closed=True)
+
+    def _refresh(
+        self, *, plan: PaperTradePlan, exit: PaperExit, now: datetime, allow_closed: bool,
+    ) -> tuple[PaperExitBrokerSnapshot, AlpacaExitSnapshot | None] | None:
         if not _local_identity_valid(plan, exit, now):
             _refresh_rejected(plan.symbol, "IDENTITY_INVALID")
             return None
@@ -343,7 +360,12 @@ class PostgresPaperExitObservationSource:
             clock = self._broker.clock()
             received = self._clock()
             raw_clock = clock.get("timestamp")
-            if not isinstance(raw_clock, str) or clock.get("is_open") is not True:
+            is_open = clock.get("is_open")
+            if (
+                not isinstance(raw_clock, str)
+                or not isinstance(is_open, bool)
+                or (is_open is False and not allow_closed)
+            ):
                 _refresh_rejected(plan.symbol, "CLOCK_INVALID")
                 return None
             clock_at = datetime.fromisoformat(raw_clock.replace("Z", "+00:00"))
@@ -354,12 +376,25 @@ class PostgresPaperExitObservationSource:
                     or not 0 <= monotonic() - started_monotonic <= 5):
                 _refresh_rejected(plan.symbol, "ASSEMBLY_EXPIRED")
                 return None
+            if is_open is False:
+                # PS-108: closed only with a valid next open (as facts_for_exit).
+                raw_next = clock.get("next_open")
+                if not isinstance(raw_next, str):
+                    _refresh_rejected(plan.symbol, "CLOSED_SESSION_INVALID")
+                    return None
+                next_open = datetime.fromisoformat(raw_next.replace("Z", "+00:00"))
+                if (
+                    not _aware(next_open)
+                    or not received < next_open <= received + timedelta(days=10)
+                ):
+                    _refresh_rejected(plan.symbol, "CLOSED_SESSION_INVALID")
+                    return None
             facts = _broker_facts(plan, exit, orders, fills, positions, received)
             if facts is None:
                 _refresh_rejected(plan.symbol, "BROKER_FACTS_INVALID")
                 return None
             snapshot = PaperExitBrokerSnapshot(
-                observed_at=received, complete=True, regular_session_open=True,
+                observed_at=received, complete=True, regular_session_open=is_open,
                 symbol=plan.symbol, position_quantity=facts.position_quantity,
                 available_long_quantity=facts.available_quantity,
                 aggregate_open_sell_quantity=facts.open_sell_quantity,
@@ -369,6 +404,8 @@ class PostgresPaperExitObservationSource:
         except (ArithmeticError, KeyError, RuntimeError, TypeError, ValueError):
             _refresh_rejected(plan.symbol, "PROVIDER_ERROR")
             return None
+        if not snapshot.regular_session_open:
+            return snapshot, None  # PS-108: no quote is read while closed.
         try:
             market = self._market_data.exit_snapshot(plan.symbol)
             completed = self._clock()
@@ -759,6 +796,8 @@ class PostgresPaperExitObservationSource:
             full_exit_order_terminal=broker_facts.full_exit_terminal,
             full_exit_open_quantity=broker_facts.full_exit_open_quantity,
             full_exit_submitted_at=broker_facts.full_exit_submitted_at,
+            first_reduction_open_quantity=broker_facts.first_reduction_open_quantity,
+            first_reduction_submitted_at=broker_facts.first_reduction_submitted_at,
             action_evidence=action_evidence,
         )
         snapshot = PaperExitBrokerSnapshot(
@@ -978,6 +1017,8 @@ class _BrokerFacts:
         self.full_exit_terminal = False
         self.full_exit_open_quantity = 0
         self.full_exit_submitted_at: datetime | None = None
+        self.first_reduction_open_quantity = 0
+        self.first_reduction_submitted_at: datetime | None = None
         self.open_protective_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_orders: tuple[AlpacaPaperOrder, ...] = ()
         self.recent_fills: tuple[AlpacaPaperFill, ...] = ()
@@ -1337,6 +1378,7 @@ def _broker_facts(
                 facts.first_reduction_client_id = reduction_id
                 facts.first_reduction_filled = filled
                 facts.first_reduction_terminal = terminal
+                facts.first_reduction_submitted_at = _order_submitted_at(order)
             elif order.client_order_id == full_id:
                 facts.full_exit_client_id = full_id
                 facts.full_exit_terminal = terminal
@@ -1352,6 +1394,8 @@ def _broker_facts(
                 facts.open_sell_quantity += quantity - filled
                 if order.client_order_id == full_id:
                     facts.full_exit_open_quantity = quantity - filled
+                elif order.client_order_id == reduction_id:
+                    facts.first_reduction_open_quantity = quantity - filled
             classified.add(order.client_order_id)
         else:
             return None
