@@ -131,7 +131,7 @@ def collect(*, recovery=False):
     compose = command(['docker', 'compose', '-p', 'swing-trading-assistant',
                        '-f', 'compose.yaml', '-f', 'compose.cloud-paper.yaml', 'config', '--format', 'json'], ROOT)
     timers={}
-    for name in ('swing-healthcheck.timer','swing-backup.timer'):
+    for name in ('swing-healthcheck.timer','swing-backup.timer','swing-dividends.timer'):
         if recovery:
             value=subprocess.run(['systemctl','is-active',name],capture_output=True,timeout=15)
             timers[name]=value.stdout.decode().strip()

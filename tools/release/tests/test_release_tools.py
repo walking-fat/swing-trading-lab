@@ -692,6 +692,15 @@ class StageReleaseTests(unittest.TestCase):
         self.assertTrue(any("alembic" in item for item in problems))
         self.assertTrue(any("tags" in item for item in problems))
 
+    def test_host_scripts_are_the_systemd_entrypoints(self):
+        repo = HERE.parents[1]
+        units = "".join(path.read_text() for path in (repo / "deploy/systemd").glob("*.service"))
+        for script in stage_release.HOST_SCRIPTS:
+            self.assertTrue((repo / script).is_file(), script)
+        for script in ("cloud_health_alert", "cloud_backup.py", "cloud_dividends.py"):
+            self.assertIn(script, units)
+        self.assertIn("backend/scripts/cloud_dividends.py", stage_release.HOST_SCRIPTS)
+
 
 LOCK_A = ("alembic==1.20.0 \\\n    --hash=sha256:" + "a" * 64 + "\n"
           "tzdata==2026.5 ; sys_platform == 'win32' \\\n    --hash=sha256:" + "b" * 64 + "\n")

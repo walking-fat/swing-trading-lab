@@ -52,7 +52,7 @@ ROLES = ("worker", "planner", "governor", "advisor", "notifier", "api", "migrate
 ROLE_MODULES = ("worker", "governor", "notifier", "api", "config")
 PINNED_REF = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}")
 HOST_SCRIPTS = ("backend/scripts/cloud_healthcheck.py", "backend/scripts/cloud_health_alert.py",
-                "backend/scripts/cloud_backup.py")
+                "backend/scripts/cloud_backup.py", "backend/scripts/cloud_dividends.py")
 RUNTIME_LOCK = "backend/requirements.lock"
 LOCK_FILES = (RUNTIME_LOCK, "backend/requirements-build.lock", "backend/requirements-dev.lock")
 IMAGE_LOCKS = LOCK_FILES[:2]  # the dev lock never reaches a deployed image
