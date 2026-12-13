@@ -55,31 +55,34 @@ CORE_FILES = ro.FILES  # QQQ.json, SPY.json, DTB3.csv in --data
 SECTOR_FILES = tuple(f"{t}.json" for t in SECTORS)  # in --sectors
 INPUT_FILES = CORE_FILES + SECTOR_FILES  # the fourteen pinned inputs
 
-# docs/25 section 4 step 6 fills these in a separate pinning commit. Until every value is set
-# and matches the file, run mode refuses to compute anything (item 13, section 1.3 Pinning).
+# Pinned on 2026-12-13 per docs/25 section 2 and section 4 step 6 (the separate pinning
+# commit). Unless every value is set and matches the file, run mode refuses to compute
+# anything (item 13, section 1.3 Pinning).
 PINNED_INPUT_SHA256: dict[str, str | None] = {
-    "QQQ.json": None,
-    "SPY.json": None,
-    "DTB3.csv": None,
-    "XLB.json": None,
-    "XLE.json": None,
-    "XLF.json": None,
-    "XLI.json": None,
-    "XLK.json": None,
-    "XLP.json": None,
-    "XLU.json": None,
-    "XLV.json": None,
-    "XLY.json": None,
-    "XLRE.json": None,
-    "XLC.json": None,
+    "QQQ.json": "efe3cd121f31164b9c096f99480942cce7178b620fd5da711ca644cbd90041fc",
+    "SPY.json": "b44a0bfb4bb5ce84a01a1f1397f776a8577a016c82ce97d92e26751fbcba53f8",
+    "DTB3.csv": "03ec32ba6230e1349f4062a0999a45722059afa2dbb78e7a5170b77e450a67b9",
+    "XLB.json": "9f78c6c65c7ff2ed7f0dbcd7f75532bf3cead2a6516c6c4ffdae22d90993a46c",
+    "XLE.json": "f5fec7d5db931d076003dde25e266872816d554ce7cb94743a8e4fbc84b864e7",
+    "XLF.json": "8e9ee23de0648f0fa15cdee6760c66bbdeab51b57bb19702a220353450e460f8",
+    "XLI.json": "b65014b3dab5ebf6c4116f78cefab41b546c6da6fc9cb1728430f18a5e3e2dfb",
+    "XLK.json": "138c5706c01503688a49f8c9086294f4388e35fe3a6d2a53f90247226af3c0dc",
+    "XLP.json": "dc698fc500bdf7661d6cf19b28d660499beea562643f79162afb2adf28b5debb",
+    "XLU.json": "271808124ba0070c28b8654f8f0a6cd1523b46537ded6975f7b30f01338fa115",
+    "XLV.json": "0e447c35d92e727a0b2d0ab1f3fe1fc3f2b58c689cd8066901a2ca373ed1b3a4",
+    "XLY.json": "3ab79124c827f714eae9a8ea236a5d114dd4b4b31fc9c61a9ff7bd65e28d6afa",
+    "XLRE.json": "36b4fd8680f6074ab6bb54de520d71fa21c6f6f688df3abd08687ad84c373688",
+    "XLC.json": "52589730145455b4d529d8e1f7f6cf18dbb7a30d4273c6e96809f19747c4c099",
 }
 # Git blob ids of the calculation-bearing dependencies named in docs/25 section 4 step 6. The
-# docs/23 script's blob is fixed by docs/25 section 4 step 2; the other two are pinned at
-# step 6. This script cannot hold its own blob; the registered command checks it (step 6).
+# docs/23 script's blob is fixed by docs/25 section 4 step 2; the other two were pinned on
+# 2026-12-13 per docs/25 section 2 and section 4 step 6. This script cannot hold its own
+# blob; the registered command checks it (step 6).
 PINNED_CODE_BLOBS: dict[str, str | None] = {
     "backend/scripts/research_overlays.py": "9d9665e729a593377d5a756087523dd49eac022f",
-    "backend/scripts/core_accumulation_backtest.py": None,
-    "backend/src/swing_trading_assistant/strategy/capital_eligibility.py": None,
+    "backend/scripts/core_accumulation_backtest.py": "c92dafd927a02353f4e59b858ee1ca13dc5f5b41",
+    "backend/src/swing_trading_assistant/strategy/capital_eligibility.py": (
+        "d251b48b6ed7d81f683ddbd1fc2d105bb528dd7c"),
 }
 
 LOOKBACK_MONTHS = 12  # item 5: TR(m(t-1)) / TR(m(t-12)) - 1

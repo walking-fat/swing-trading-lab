@@ -1107,10 +1107,11 @@ def test_pinning_unset_input_hash_stops_before_any_portfolio_result(
         raise AssertionError("strategy code reached")
     monkeypatch.setattr(rsr, "study", boom)
     monkeypatch.setattr(rsr, "load_and_check", boom)
-    assert all(v is None for v in rsr.PINNED_INPUT_SHA256.values())
-    assert len(rsr.PINNED_INPUT_SHA256) == 14
+    unset: dict[str, str | None] = _hashes(data, sectors)
+    unset["QQQ.json"] = None
     with pytest.raises(SystemExit, match="QQQ.json: pinned SHA-256 is unset"):
-        rsr.run(data, sectors, tmp_path / "o.json", PARAMS, expected_blobs=_blobs())
+        rsr.run(data, sectors, tmp_path / "o.json", PARAMS, expected_inputs=unset,
+                expected_blobs=_blobs())
     record = json.loads((tmp_path / "o.json").read_text())
     assert record["status"] == "STOPPED" and record["stage"] == "pinning"
     assert "curves" not in record and "months" not in record
@@ -1148,16 +1149,44 @@ def test_pinning_unset_or_wrong_code_blob_stops(tmp_path: Path) -> None:
                 expected_inputs=_hashes(data, sectors), expected_blobs=blobs)
 
 
-def test_pinning_cli_refuses_with_the_constants_unset(tmp_path: Path) -> None:
+def test_pinning_cli_refuses_synthetic_files_against_the_pinned_constants(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     data, sectors = _write(tmp_path, _spec())
+
+    def boom(*_: Any, **__: Any) -> Any:
+        raise AssertionError("strategy code reached")
+    monkeypatch.setattr(rsr, "study", boom)
+    monkeypatch.setattr(rsr, "load_and_check", boom)
+    pinned = rsr.PINNED_INPUT_SHA256["QQQ.json"]
     with pytest.raises(SystemExit) as stop:
         rsr.main(["--data", str(data), "--sectors", str(sectors), "--out",
                   str(tmp_path / "o.json")])
     assert stop.value.code not in (0, None)
-    assert json.loads((tmp_path / "o.json").read_text())["status"] == "STOPPED"
+    assert re.fullmatch(rf"QQQ\.json: SHA-256 [0-9a-f]{{64}} differs from the pinned value "
+                        rf"{pinned}", str(stop.value.code))
+    record = json.loads((tmp_path / "o.json").read_text())
+    assert record["status"] == "STOPPED" and record["stage"] == "pinning"
+    assert "curves" not in record and "months" not in record
     with pytest.raises(SystemExit) as usage:
         rsr.main(["--data", str(data), "--sectors", str(sectors), "--out", "x", "--admit"])
     assert usage.value.code == 2
+
+
+def test_pinned_constants_are_complete_and_match_the_executed_dependencies() -> None:
+    hashes = rsr.PINNED_INPUT_SHA256
+    assert list(hashes) == list(rsr.INPUT_FILES) and len(hashes) == 14
+    assert set(hashes) == {"QQQ.json", "SPY.json", "DTB3.csv", "XLB.json", "XLE.json",
+                           "XLF.json", "XLI.json", "XLK.json", "XLP.json", "XLU.json",
+                           "XLV.json", "XLY.json", "XLRE.json", "XLC.json"}
+    for name, value in hashes.items():
+        assert value is not None and re.fullmatch(r"[0-9a-f]{64}", value), name
+    blobs = rsr.PINNED_CODE_BLOBS
+    assert set(blobs) == {"backend/scripts/research_overlays.py",
+                          "backend/scripts/core_accumulation_backtest.py",
+                          "backend/src/swing_trading_assistant/strategy/capital_eligibility.py"}
+    for name, value in blobs.items():
+        assert value is not None and re.fullmatch(r"[0-9a-f]{40}", value), name
+    assert rsr.verify_code_blobs(rsr.PINNED_CODE_BLOBS) == blobs
 
 
 # --------------------------------------------------------------------------- admission mode
