@@ -332,6 +332,22 @@ def test_d3_equal_scores_resolve_by_ascending_ticker() -> None:
     assert members == ["XLB", "XLE", "XLF"]
 
 
+def test_d3_score_skips_the_signal_month() -> None:
+    # April 2000 signal (k = 13): m(t) = session 27, m(t-1) = 25, m(t-12) = 3.
+    # XLE rose in March 2000 (month 12); XLB doubles only inside April 2000 (month 13).
+    xle = [1.0] * 24 + [1.2] * 44
+    xlb = [1.0] * 26 + [2.0] * 42
+    m = _market({"XLB": xlb, "XLE": xle, "XLF": [1.0] * 68})
+    s = rsr.scheduled_evaluations(GRID, PARAMS)[1]
+    assert (s.signal, s.last, s.anchor) == (27, 25, 3)
+    assert rsr.momentum_score(xlb, s) == xlb[25] / xlb[3] - 1.0 == 0.0
+    assert rsr.momentum_score(xle, s) == xle[25] / xle[3] - 1.0
+    _, months = rsr.simulate_sr(m, PARAMS)
+    apr = _by_month(months)["2000-04"]
+    assert apr["scores"] == {"XLB": 0.0, "XLE": 1.2 / 1.0 - 1.0, "XLF": 0.0}
+    assert apr["membership"] == ["XLE"]  # including April would have admitted XLB too
+
+
 def test_d3_hurdle_compounds_the_cash_factors_over_the_score_dates() -> None:
     m = _market({t: _monthly(a) for t, a in SCENARIO.items()}, rate=4.0)
     s = rsr.scheduled_evaluations(GRID, PARAMS)[0]
@@ -531,6 +547,27 @@ def _drop(d: date) -> Any:
     return fn
 
 
+def _late_original(f: Fund) -> None:
+    """An original fund whose first bar is the fifth grid session (1999-05-10)."""
+    k = f.dates.index(GRID[4])
+    gone = set(f.dates[:k])
+    f.dates, f.close = f.dates[k:], f.close[k:]
+    f.dividends = {d: a for d, a in f.dividends.items() if d not in gone}
+
+
+def test_d4_original_fund_must_cover_the_whole_grid(tmp_path: Path) -> None:
+    with pytest.raises(SystemExit, match=f"XLB: missing required session {GRID[0]}"):
+        _load(tmp_path, _mutated(XLB=_late_original))
+    (tmp_path / "adm").mkdir()
+    data, sectors = _write(tmp_path / "adm", _mutated(XLB=_late_original))
+    manifest = _manifest(tmp_path / "m.sha256", _hashes(data, sectors))
+    with pytest.raises(SystemExit, match="XLB: missing required session"):
+        rsr.admit(data, sectors, manifest, tmp_path / "adm.json", PARAMS)
+    rec = json.loads((tmp_path / "adm.json").read_text())
+    assert rec["status"] == "DATA_FAULT"
+    assert rec["fault"] == f"XLB: missing required session {GRID[0]}"
+
+
 def test_d4_missing_required_session_stops(tmp_path: Path) -> None:
     with pytest.raises(SystemExit, match=f"XLE: missing required session {GRID[40]}"):
         _load(tmp_path, _mutated(XLE=_drop(GRID[40])))
@@ -697,14 +734,59 @@ def test_corporate_action_unexplained_discrepancy_stops() -> None:
                                {ex: 15.0}, [(ex, "100:85")])  # split-adjusted AND a dividend
     with pytest.raises(SystemExit, match="XLF: unexplained TR-vs-adjclose discrepancy"):
         rsr.event_record(double, tr, WINDOW)
-    omitted, tr = _event_series([100.0, 100.0, 85.85, 85.85], [85.0, 85.0, 85.85, 85.85],
-                                {}, [])  # the distribution is missing from the source
+    wrong_adj, tr = _event_series([100.0, 100.0, 85.85, 85.85], [100.0, 100.0, 85.85, 85.85],
+                                  {ex: 15.0}, [])  # adjclose does not carry the distribution
     with pytest.raises(SystemExit, match="XLF: unexplained TR-vs-adjclose discrepancy"):
-        rsr.event_record(omitted, tr, WINDOW)
+        rsr.event_record(wrong_adj, tr, WINDOW)
     bad, tr = _event_series([85.0, 85.0, 85.85, 85.85], [85.0, 85.0, 85.85, 85.85], {},
                             [(ex, "a:b")])
     with pytest.raises(SystemExit, match="split entry 'a:b' on 2016-09-19 cannot be processed"):
         rsr.event_record(bad, tr, WINDOW)
+
+
+def test_corporate_action_no_event_entry_in_the_window_stops() -> None:
+    # Omitted from the source (prices unadjusted) or folded into prices without an entry:
+    # both are data faults, whatever the TR-versus-adjclose figures say.
+    for close in ([100.0, 100.0, 85.85, 85.85], [85.0, 85.0, 85.85, 85.85]):
+        series, tr = _event_series(close, [85.0, 85.0, 85.85, 85.85], {}, [])
+        with pytest.raises(SystemExit, match=re.escape(
+                "XLF: the source shows no dividend or split entry in the event window "
+                "2016-09-01..2016-09-30; the event cannot be reconciled")):
+            rsr.event_record(series, tr, WINDOW)
+
+
+def test_corporate_action_no_event_entry_is_an_admission_data_fault(tmp_path: Path) -> None:
+    def no_event(f: Fund) -> None:
+        f.dividends.pop(XLF_EVENT)  # adjclose is rebuilt to match, so only the new rule fires
+    data, sectors = _write(tmp_path, _mutated(XLF=no_event))
+    manifest = _manifest(tmp_path / "m.sha256", _hashes(data, sectors))
+    with pytest.raises(SystemExit, match="XLF: the source shows no dividend or split entry"):
+        rsr.admit(data, sectors, manifest, tmp_path / "adm.json", PARAMS)
+    rec = json.loads((tmp_path / "adm.json").read_text())
+    assert rec["status"] == "DATA_FAULT"
+    assert rec["fault"] == ("XLF: the source shows no dividend or split entry in the event "
+                            "window 2000-09-01..2000-09-30; the event cannot be reconciled")
+    with pytest.raises(SystemExit, match="XLF: the source shows no dividend or split entry"):
+        _load(tmp_path, _mutated(XLF=no_event))
+
+
+def test_corporate_action_split_represented_event_passes_admission(tmp_path: Path) -> None:
+    def as_split(f: Fund) -> None:
+        # Back-adjust earlier closes by the event ratio and drop the dividend entry.
+        k = f.dates.index(XLF_EVENT)
+        prev = f.close[k - 1]
+        assert prev is not None
+        div = f.dividends.pop(XLF_EVENT)
+        ratio = prev / (prev - div)
+        f.close = [None if c is None else (c / ratio if j < k else c)
+                   for j, c in enumerate(f.close)]
+        f.dividends = {d: (a / ratio if d < XLF_EVENT else a) for d, a in f.dividends.items()}
+        f.splits[XLF_EVENT] = f"{prev}:{prev - div}"
+    data, sectors = _write(tmp_path, _mutated(XLF=as_split))
+    manifest = _manifest(tmp_path / "m.sha256", _hashes(data, sectors))
+    rec = rsr.admit(data, sectors, manifest, tmp_path / "adm.json", PARAMS)
+    assert rec["status"] == "ADMITTED"
+    assert rec["data_checks"]["funds"]["XLF"]["event_record"]["representation"] == "split"
 
 
 def test_corporate_action_event_record_is_written_for_xlf(tmp_path: Path) -> None:

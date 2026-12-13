@@ -487,7 +487,9 @@ def event_record(series: cb.PriceSeries, tr: Sequence[float], window: tuple[date
 
     Records the raw dividend and split entries dated inside ``window``; then compares the
     rebuilt TR growth with the adjusted-close growth on every session in the window (base: the
-    session before it) and across the whole window. A split entry whose ratio cannot be parsed
+    session before it) and across the whole window. No dividend and no split entry in the
+    window is a data fault (the event is known to fall inside it). A split entry whose ratio
+    cannot be parsed
     or that is not on a session is a representation the loader cannot process; a discrepancy
     above the 1 % guard is unexplained. Either stops the run.
     """
@@ -501,6 +503,11 @@ def event_record(series: cb.PriceSeries, tr: Sequence[float], window: tuple[date
             raise SystemExit(f"{t}: split entry {r!r} on {d} cannot be processed")
         if d not in idx:
             raise SystemExit(f"{t}: split entry on {d} is not on a session of the fund")
+    if not divs and not splits:
+        # The XLF distribution of XLRE shares happened inside the frozen window: a source with
+        # neither entry has omitted it or folded it into prices invisibly (data fault).
+        raise SystemExit(f"{t}: the source shows no dividend or split entry in the event "
+                         f"window {lo}..{hi}; the event cannot be reconciled")
     inside = [k for k, d in enumerate(series.dates) if lo <= d <= hi]
     if not inside or inside[0] == 0:
         raise SystemExit(f"{t}: no base session before the event window {lo}..{hi}")
@@ -526,7 +533,7 @@ def event_record(series: cb.PriceSeries, tr: Sequence[float], window: tuple[date
     kinds = (["dividend"] if divs else []) + (["split"] if splits else [])
     return {
         "window": [lo.isoformat(), hi.isoformat()],
-        "representation": "+".join(kinds) if kinds else "no dividend or split entry",
+        "representation": "+".join(kinds),
         "dividend_entries": [[d.isoformat(), a] for d, a in divs],
         "split_entries": [[d.isoformat(), r] for d, r in splits],
         "event_sessions": per_session,
