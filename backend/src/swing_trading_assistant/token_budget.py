@@ -17,9 +17,9 @@ COUNT_FIELDS = frozenset({
 })
 NON_INPUT_FIELDS = frozenset({"max_output_tokens", "store"})
 # Absolute ceiling on any preflight cap. Per-route ceilings are tighter
-# (config.ROUTE_INPUT_CEILINGS: advisor 32k; the weekly critique 64k, owner
-# 2026-11-16); OpenAI paths stay at 16k/10k.
-MAX_INPUT_LIMIT = 64_000
+# (config.ROUTE_INPUT_CEILINGS: advisor 80k, W-44 owner 2026-12-12; the weekly
+# critique 64k, owner 2026-11-16); OpenAI paths stay at 16k/10k.
+MAX_INPUT_LIMIT = 80_000
 
 
 class InputBudgetError(RuntimeError):

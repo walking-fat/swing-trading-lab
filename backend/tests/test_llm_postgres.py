@@ -179,7 +179,7 @@ def test_durable_input_budget_accepts_the_anthropic_cap() -> None:
         payload = {"model": "claude-opus-5-5", "messages": [{"role": "user", "content": "x"}]}
         counted = budget.require(logical_key=str(uuid4()), payload=payload,
                                  limit=MAX_INPUT_LIMIT, counter=lambda request: 20_000)
-        assert counted == 20_000 and MAX_INPUT_LIMIT == 64_000
+        assert counted == 20_000 and MAX_INPUT_LIMIT == 80_000
         with pytest.raises(InputBudgetError, match="INPUT_BUDGET_EXCEEDED"):
             budget.require(logical_key=str(uuid4()), payload=payload, limit=16_000,
                            counter=lambda request: 20_000)

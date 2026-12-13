@@ -117,7 +117,7 @@ def _uncompacted(facts: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> int:
 
 
 def test_named_default_is_the_cap_in_force_and_env_still_overrides() -> None:
-    assert ADVISOR_DEFAULT_MAX_INPUT_TOKENS == 32_000
+    assert ADVISOR_DEFAULT_MAX_INPUT_TOKENS == 80_000
     assert LLM_INPUT_CAP_DEFAULTS["anthropic"][0] == ADVISOR_DEFAULT_MAX_INPUT_TOKENS
     unset = Settings.from_env({"LLM_PROVIDER": "anthropic"})
     route = unset.llm_route("advisor")

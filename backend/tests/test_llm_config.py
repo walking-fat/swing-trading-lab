@@ -172,11 +172,11 @@ def test_input_caps_are_provider_aware() -> None:
     openai = _settings()
     assert (_cap(openai, "advisor"), _cap(openai, "critique")) == (16000, 10000)
     anthropic = _settings(LLM_PROVIDER="anthropic")
-    assert (_cap(anthropic, "advisor"), _cap(anthropic, "critique")) == (32000, 64000)
+    assert (_cap(anthropic, "advisor"), _cap(anthropic, "critique")) == (80000, 64000)
     canary = _settings(LLM_CANARY_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="12000")
     assert _cap(canary, "advisor") == 12000
     # The canary always uses its provider's defaults.
-    assert _cap(canary, "advisor", canary=True) == 32000
+    assert _cap(canary, "advisor", canary=True) == 80000
     assert _cap(canary, "critique", canary=True) == 64000
 
 
@@ -184,19 +184,21 @@ def test_input_cap_names_and_openai_alias() -> None:
     alias = _settings(OPENAI_STRATEGY_MAX_INPUT_TOKENS="12000")
     assert (_cap(alias, "advisor"), _cap(alias, "critique")) == (12000, 10000)
     ignored = _settings(LLM_PROVIDER="anthropic", OPENAI_STRATEGY_MAX_INPUT_TOKENS="12000")
-    assert _cap(ignored, "advisor") == 32000
+    assert _cap(ignored, "advisor") == 80000
     neutral = _settings(LLM_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="24000",
                         CRITIQUE_MAX_INPUT_TOKENS="15000")
     assert (_cap(neutral, "advisor"), _cap(neutral, "critique")) == (24000, 15000)
-    # Per-route hard ceilings: critique 64k (owner, 2026-11-16), advisor 32k.
+    # Per-route hard ceilings: critique 64k (owner, 2026-11-16), advisor 80k (W-44).
     owner = _settings(LLM_PROVIDER="anthropic", CRITIQUE_MAX_INPUT_TOKENS="64000")
     assert _cap(owner, "critique") == 64000
     with pytest.raises(ConfigurationError,
                        match="CRITIQUE_MAX_INPUT_TOKENS must be 1 through 64000"):
         _settings(CRITIQUE_MAX_INPUT_TOKENS="64001")
+    assert _cap(_settings(LLM_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="80000"),
+                "advisor") == 80000
     with pytest.raises(ConfigurationError,
-                       match="ADVISOR_MAX_INPUT_TOKENS must be 1 through 32000"):
-        _settings(LLM_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="32001")
+                       match="ADVISOR_MAX_INPUT_TOKENS must be 1 through 80000"):
+        _settings(LLM_PROVIDER="anthropic", ADVISOR_MAX_INPUT_TOKENS="80001")
     with pytest.raises(ConfigurationError, match="ADVISOR_MAX_INPUT_TOKENS must be positive"):
         _settings(ADVISOR_MAX_INPUT_TOKENS="0")
 
