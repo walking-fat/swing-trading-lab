@@ -510,7 +510,7 @@ def test_canary_keys_and_purpose_from_settings() -> None:
                                             session_factory=object())  # type: ignore[arg-type]
     primary = LLMAdvisorClient.from_settings(settings, session_factory=object())  # type: ignore[arg-type]
     try:
-        assert canary.advisor_route == LLMRoute("anthropic", "claude-opus-5-5", "medium", 32000)
+        assert canary.advisor_route == LLMRoute("anthropic", "claude-opus-5-5", "medium", 80000)
         assert canary._critique_route == LLMRoute("anthropic", "claude-fable-5-2", "high", 64000)
         assert canary._purpose == "advisor-canary"
         assert canary._critique_purpose == "weekly-critique-canary"
@@ -564,18 +564,18 @@ def test_facts_over_the_openai_cap_pass_on_the_anthropic_route() -> None:
     assert blocked.data_quality_observations == ("INPUT_BUDGET_EXCEEDED",)
 
     route = Settings.from_env({"LLM_PROVIDER": "anthropic"}).llm_route("advisor")
-    assert route is not None and route.max_input_tokens == 32000
+    assert route is not None and route.max_input_tokens == 80000
     anthropic_budget = _LimitBudget(20_000)
     messages = FakeMessages(_message(content=[anthropic_text(json.dumps(_report_json()))]))
     advisor = LLMAdvisorClient(
         advisor=AnthropicClient(sdk_client=FakeSDK(messages), input_budget=anthropic_budget),
         advisor_route=route, max_output_tokens=8000, key_suffix=":anthropic")
     passed = advisor.analyze(source)
-    assert anthropic_budget.limits == [32000]
+    assert anthropic_budget.limits == [80000]
     assert passed.provider == "anthropic" and passed.model == "claude-opus-5-5"
     assert passed.input_budget is not None
     assert passed.input_budget["counted_input_tokens"] == 20_000
-    assert passed.input_budget["hard_limit"] == 32000
+    assert passed.input_budget["hard_limit"] == 80000
 
 
 def test_fallback_report_records_the_route_cap() -> None:

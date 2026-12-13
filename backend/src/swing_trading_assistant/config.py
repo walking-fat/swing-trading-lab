@@ -125,15 +125,20 @@ CRITIQUE_MODEL_DEFAULTS: dict[str, str] = {"anthropic": "claude-fable-5-2"}
 # The Anthropic weekly critique cap is 64k (owner, 2026-11-16).
 # W-35: the daily-advisor input cap used when ADVISOR_MAX_INPUT_TOKENS is unset,
 # named so the cap in force does not depend on host env being unset. Anthropic is
-# the effective production value (32k); ADVISOR_MAX_INPUT_TOKENS still overrides.
-ADVISOR_DEFAULT_MAX_INPUT_TOKENS = 32_000
+# the effective production value; ADVISOR_MAX_INPUT_TOKENS still overrides.
+# W-44 (owner, 2026-12-12): 32k to 80k. Busy days (9+ accepted plans) exceeded
+# 32k and fell back to the deterministic report; 40 accepted plans (the 40-v5
+# maximum) measure about 76k. The weekly critique stays at its 64k ceiling.
+ADVISOR_DEFAULT_MAX_INPUT_TOKENS = 80_000
 OPENAI_ADVISOR_DEFAULT_MAX_INPUT_TOKENS = 16_000
 LLM_INPUT_CAP_DEFAULTS: dict[str, tuple[int, int]] = {
     "openai": (OPENAI_ADVISOR_DEFAULT_MAX_INPUT_TOKENS, 10_000),
     "anthropic": (ADVISOR_DEFAULT_MAX_INPUT_TOKENS, 64_000),
 }
 # Hard ceiling per path for *_MAX_INPUT_TOKENS (never above token_budget.MAX_INPUT_LIMIT).
-ROUTE_INPUT_CEILINGS: dict[str, int] = {"advisor": 32_000, "critique": MAX_INPUT_LIMIT}
+ROUTE_INPUT_CEILINGS: dict[str, int] = {"advisor": 80_000, "critique": 64_000}
+if max(ROUTE_INPUT_CEILINGS.values()) > MAX_INPUT_LIMIT:  # pragma: no cover
+    raise RuntimeError("ROUTE_INPUT_CEILINGS exceeds token_budget.MAX_INPUT_LIMIT")
 # Weekly critique output cap (CRITIQUE_MAX_OUTPUT_TOKENS): default and hard
 # ceiling 16k on Anthropic (owner, 2026-11-16; adaptive thinking counts against
 # it). OpenAI keeps the advisor output cap it always shared.
