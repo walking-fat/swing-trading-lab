@@ -248,3 +248,85 @@ def test_fixed_reference_uses_production_sizing_and_preserves_nonsizing_fields()
     assert reference.decision_hash != production.decision_hash
     assert study_reference_plan(production) == reference
     assert production.quantity == 7
+
+
+def test_legacy_manifest_identity_and_hash_are_unchanged_by_w45():
+    # The production shallow-pullback study (closed, 16 pairs) stays decodable
+    # and keeps its persisted manifest_hash: no minimum_pairs, no window key.
+    from datetime import datetime
+    from uuid import NAMESPACE_URL, UUID, uuid5
+
+    sessions = (
+        "2026-09-21", "2026-09-22", "2026-09-23", "2026-09-24", "2026-09-25",
+        "2026-09-28", "2026-09-29", "2026-09-30", "2026-10-01", "2026-10-02",
+        "2026-10-05", "2026-10-06", "2026-10-07", "2026-10-08", "2026-10-09",
+    )
+    legacy = CancellationStudyManifest(
+        id=UUID("9fcfa08c-abc7-5b3e-8ed0-4f11ae2394dd"),
+        frozen_at=datetime.fromisoformat("2026-09-21 05:19:24.215420+00:00"),
+        strategy_id="champion_trend_pullback",
+        strategy_version="research-shallow-pullback-v1",
+        expected_sessions=tuple(date.fromisoformat(day) for day in sessions),
+        market_calendar_hash="233aa47f395daf2d2ed86372e24e98719938d765dd49399f7ab1a0bd4a733723",
+        planning_policy_hash="3009b07b21ebcd997336d720e55fd2bdab7f1c6d3b5f1560b886e2c6002182c2",
+    )
+    assert legacy.minimum_pairs is None
+    assert legacy.program_hash == (
+        "a8baf87ff5604778d54957fc3f4bb6d4238776a7a7198cedaecaac9f18b2ed86"
+    )
+    assert legacy.id == uuid5(
+        NAMESPACE_URL, "cancellation-floor-v1:champion_trend_pullback:research-shallow-pullback-v1"
+    )
+
+
+def test_window_identity_includes_first_session_and_fixed_minimum_pairs():
+    from swing_trading_assistant.strategy.cancellation_study import (
+        MINIMUM_PAIRS_PER_WINDOW,
+        study_window_id,
+    )
+
+    first = study_window_id("s", "v", date(2026, 12, 14))
+    assert first == study_window_id("s", "v", date(2026, 12, 14))
+    assert first != study_window_id("s", "v", date(2027, 1, 6))  # A later window can register.
+    assert first != study_window_id("s", "v2", date(2026, 12, 14))
+    manifest = _plan().program
+    stated = replace(manifest, minimum_pairs=MINIMUM_PAIRS_PER_WINDOW)
+    assert MINIMUM_PAIRS_PER_WINDOW == 30
+    assert stated.program_hash != manifest.program_hash  # The floor is part of the identity.
+    assert stated.window_start == manifest.expected_sessions[0]
+    for bad in (0, -1, True):
+        with pytest.raises(ValueError, match="exactly 15"):
+            replace(manifest, minimum_pairs=bad)
+
+
+@pytest.mark.parametrize(
+    ("regime", "admitted", "excluded"),
+    # 15-v2 research reference on 100,000: notional cap 15 % (7.5 % in YELLOW),
+    # so two shares need a maximum entry of at most 7,500 (3,750 in YELLOW).
+    [("GREEN", "7500", "7500.01"), ("YELLOW", "3750", "3750.01")],
+)
+def test_reference_under_two_shares_is_a_counted_exclusion(regime, admitted, excluded):
+    from swing_trading_assistant.strategy.cancellation_study import (
+        REFERENCE_UNDER_TWO_SHARES,
+        StudyReferenceExcluded,
+    )
+    from swing_trading_assistant.strategy.champion_v1 import Regime
+
+    base = replace(_plan().paper_plan, effective_regime=Regime(regime))
+
+    def priced(maximum: str):
+        top = Decimal(maximum)
+        # A tight stop so only the notional cap binds.
+        return replace(
+            base,
+            entry_trigger=top - Decimal("1"),
+            maximum_entry=top,
+            initial_stop=top - Decimal("2"),
+            pullback_low=top - Decimal("1.5"),
+        )
+
+    assert study_reference_plan(priced(admitted)).quantity == 2
+    with pytest.raises(StudyReferenceExcluded) as caught:
+        study_reference_plan(priced(excluded))
+    assert caught.value.reason == REFERENCE_UNDER_TWO_SHARES
+    assert isinstance(caught.value, ValueError)  # Old callers still fail closed.

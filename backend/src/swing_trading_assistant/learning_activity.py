@@ -18,24 +18,42 @@ def cancellation_study_lines(value: object) -> tuple[str, ...]:
     failure = value.get("latest_runtime_failure")
     failure_lines: tuple[str, ...] = ()
     if isinstance(failure, Mapping):
-        reason = failure.get("reason")
-        shown = reason if isinstance(reason, str) and 0 < len(reason) <= 100 and all(
-            character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for character in reason
-        ) else "UNKNOWN"
-        failure_lines = (f"Last recorded study runtime failure: {shown}; "
-                         "historical global diagnostic, not current health.",)
+        failure_lines = (f"Last study runtime failure (this window or last 2 days): "
+                         f"{_code(failure.get('reason'))}; not current health.",)
+    notice = value.get("latest_enrollment_notice")
+    if isinstance(notice, Mapping):
+        failure_lines = (*failure_lines,
+                         f"Latest enrollment notice: {_code(notice.get('reason'))}.")
     if value.get("status") == "NOT_REGISTERED":
-        return ("Cancellation-floor research: no registration recorded for this strategy version; "
+        return ("Cancellation-floor research: no manifest for the current strategy version yet "
+                "(an earlier version's study is closed and not pooled); "
                 "current runtime health is not established.", *failure_lines)
-    counts = value.get("counts")
-    counts = counts if isinstance(counts, Mapping) else {}
+    raw_counts = value.get("counts")
+    counts: Mapping[str, Any] = raw_counts if isinstance(raw_counts, Mapping) else {}
+    raw_coverage = value.get("session_coverage")
+    coverage: Mapping[str, Any] = raw_coverage if isinstance(raw_coverage, Mapping) else {}
 
-    def count(key: str) -> str:
-        number = counts.get(key)
+    def count(key: str, source: Mapping[str, Any] | None = None) -> str:
+        number = (counts if source is None else source).get(key)
         return str(number) if type(number) is int and 0 <= number <= 10**12 else "UNKNOWN"
 
+    sessions = value.get("expected_sessions")
+    window = (f"{_code_date(sessions[0])}..{_code_date(sessions[-1])}"
+              if isinstance(sessions, list) and sessions else "UNKNOWN")
+    minimum = value.get("minimum_pairs")
+    exclusions = value.get("exclusions_by_reason")
+    excluded = ", ".join(
+        f"{_code(reason)}={count(reason, exclusions)}" for reason in sorted(exclusions)[:5]
+    ) if isinstance(exclusions, Mapping) and exclusions else "none"
     return (
         "Cancellation-floor research — non-executing, not promotion evidence.",
+        f"Current version window {window}: {_code(value.get('window_status'))}; "
+        f"{count('elapsed', coverage)} of {count('expected', coverage)} sessions elapsed "
+        f"({count('with_pairs', coverage)} with pairs, "
+        f"{count('expected_empty', coverage)} expected-empty with no published plans, "
+        f"{count('published_not_enrolled', coverage)} with plans but none enrolled); "
+        f"too-thin below {minimum if type(minimum) is int else 'UNSTATED'} pairs; "
+        f"excluded plans: {excluded}.",
         *failure_lines,
         "Recorded pairs: enrolled=" + count("enrolled_pairs")
         + "; observed=" + count("observed_pairs")
@@ -49,6 +67,18 @@ def cancellation_study_lines(value: object) -> tuple[str, ...]:
         "Counts do not prove continuous coverage or current collector health. "
         "Missing paths remain UNKNOWN; hypothetical fills are not broker executions.",
     )
+
+
+def _code(value: object) -> str:
+    return value if isinstance(value, str) and 0 < len(value) <= 100 and all(
+        character in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" for character in value
+    ) else "UNKNOWN"
+
+
+def _code_date(value: object) -> str:
+    return value if isinstance(value, str) and len(value) == 10 and all(
+        character in "0123456789-" for character in value
+    ) else "UNKNOWN"
 
 
 def collect_learning_activity(
@@ -109,6 +139,7 @@ def collect_cancellation_activity(
     return {
         "schema_version": "cancellation-activity-v1", "as_of": as_of.isoformat(),
         "status": "STUDY_REGISTERED" if enabled else "NOT_REGISTERED",
+        "window_status": _window_status(facts) if enabled else "NO_MANIFEST_FOR_VERSION",
         "registration_recorded": enabled,
         "capture_active": None if enabled else False,
         "scope": "paired pullback-low versus initial-stop cancellation research",
@@ -121,6 +152,29 @@ def collect_cancellation_activity(
             "Fifteen expected sessions are fixed; unobserved sessions are not excluded.",
         ],
     }
+
+
+def _window_status(facts: Mapping[str, Any]) -> str:
+    """This window only (never pooled with another window or version).
+
+    The too-thin floor is the manifest's own ``minimum_pairs``, fixed before the
+    window started; a pre-W-45 manifest has none (THRESHOLD_UNSTATED).
+    """
+    coverage = facts.get("session_coverage") or {}
+    expected, elapsed = coverage.get("expected"), coverage.get("elapsed")
+    if not isinstance(expected, int) or not isinstance(elapsed, int) or expected <= 0:
+        return "UNKNOWN"
+    if elapsed == 0:
+        return "WAITING_FOR_FIRST_SESSION"
+    if elapsed < expected:
+        return "ENROLLING"
+    minimum = facts.get("minimum_pairs")
+    pairs = (facts.get("counts") or {}).get("enrolled_pairs")
+    if type(minimum) is not int:
+        return "COMPLETE_THRESHOLD_UNSTATED"
+    if type(pairs) is not int:
+        return "UNKNOWN"
+    return "COMPLETE_TOO_THIN" if pairs < minimum else "COMPLETE"
 
 
 _CANCELLATION_SQL = """
@@ -150,17 +204,54 @@ WITH study AS (
  GROUP BY p.production_plan_id,r.cutoff_at HAVING count(DISTINCT p.cohort)=2
 ), state AS (
  SELECT p.*,l.lifecycle FROM plans p LEFT JOIN latest l ON l.plan_id=p.id
+), window_sessions AS (
+ SELECT day.value::date AS day FROM study
+ CROSS JOIN LATERAL jsonb_array_elements_text(study.manifest->'expected_sessions') day(value)
+), published AS (
+ SELECT signal.signal_session AS day,count(*) AS plans
+ FROM trade_plans plan JOIN signals signal ON signal.id=plan.signal_id JOIN study ON true
+ WHERE plan.published_at>=study.enabled_at AND plan.published_at<=:as_of
+ AND plan.decision_snapshot->>'strategy_id'=:strategy_id
+ AND plan.decision_snapshot->>'strategy_version'=:strategy_version
+ AND signal.signal_session IN (SELECT day FROM window_sessions)
+ GROUP BY signal.signal_session
+), coverage AS (
+ SELECT w.day,w.day<:local_date AS elapsed,
+  EXISTS(SELECT 1 FROM plans WHERE plans.signal_session=w.day) AS enrolled,
+  COALESCE((SELECT published.plans FROM published WHERE published.day=w.day),0) AS published
+ FROM window_sessions w
+), failures AS (
+ SELECT * FROM cancellation_study_runtime_failures
+ WHERE recorded_at<=:as_of AND observed_at<=:as_of
 )
 SELECT jsonb_build_object(
  'study_id',(SELECT id FROM study),
  'enabled_at',(SELECT enabled_at FROM study),
  'expected_sessions',COALESCE((SELECT manifest->'expected_sessions' FROM study),'[]'::jsonb),
+ 'minimum_pairs',(SELECT manifest->'minimum_pairs' FROM study),
  'latest_capture_received_at',(SELECT max((facts->>'received_at')::timestamptz) FROM raw),
  'latest_runtime_failure',(SELECT jsonb_build_object(
-    'scope','GLOBAL_STUDY_RUNTIME','stage',stage,'reason',reason,
+    'scope','CURRENT_WINDOW_OR_LAST_2_DAYS','stage',stage,'reason',reason,
     'observed_at',observed_at,'recorded_at',recorded_at)
-   FROM cancellation_study_runtime_failures WHERE recorded_at<=:as_of AND observed_at<=:as_of
+   FROM failures WHERE stage NOT LIKE 'SKIPPED:%' AND stage NOT LIKE 'EXCLUDED:%'
+   AND observed_at>=COALESCE((SELECT enabled_at FROM study),
+                             CAST(:as_of AS timestamptz)-interval '2 days')
    ORDER BY recorded_at DESC,id DESC LIMIT 1),
+ 'latest_enrollment_notice',(SELECT jsonb_build_object(
+    'reason',reason,'signal_session',signal_session,'observed_at',observed_at)
+   FROM failures WHERE stage='SKIPPED:'||:strategy_version
+   ORDER BY recorded_at DESC,id DESC LIMIT 1),
+ 'exclusions_by_reason',COALESCE((SELECT jsonb_object_agg(reason,n) FROM (
+    SELECT reason,count(*) AS n FROM failures JOIN study ON failures.stage='EXCLUDED:'||study.id
+    GROUP BY reason) excluded),'{}'::jsonb),
+ 'session_coverage',jsonb_build_object(
+  'expected',(SELECT count(*) FROM coverage),
+  'elapsed',(SELECT count(*) FROM coverage WHERE elapsed),
+  'with_pairs',(SELECT count(*) FROM coverage WHERE enrolled),
+  'expected_empty',(SELECT count(*) FROM coverage
+                    WHERE elapsed AND NOT enrolled AND published=0),
+  'published_not_enrolled',(SELECT count(*) FROM coverage
+                            WHERE elapsed AND NOT enrolled AND published>0)),
  'count_basis','persisted records known through as_of; pairs and branch plans are distinct',
  'counts',jsonb_build_object(
   'enrolled_pairs',(SELECT count(*) FROM (

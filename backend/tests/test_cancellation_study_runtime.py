@@ -310,3 +310,103 @@ def test_calendar_study_and_ordinary_planning_share_one_forward_request():
     _calendar_windows(ordinary, PLANNER_NOW)
     assert len(ordinary.calls) == 1
     assert ordinary.calls[0][1] == (PLANNER_NOW + timedelta(days=60)).date()
+
+
+class _ManifestRepository:
+    """Version-filtered manifest lookup plus deduplicated notices (W-45)."""
+
+    def __init__(self, manifests):
+        self.manifests = manifests
+        self.lookups = []
+        self.rows = {}
+
+    def active_manifest(self, *, strategy_id, strategy_version):
+        self.lookups.append((strategy_id, strategy_version))
+        matching = [
+            m for m in self.manifests
+            if (m.strategy_id, m.strategy_version) == (strategy_id, strategy_version)
+        ]
+        return max(matching, key=lambda m: m.frozen_at, default=None)
+
+    def record_runtime_failure(self, *, stage, now, signal_session, reason, once_key=None):
+        self.rows.setdefault(once_key or (stage, now, signal_session, reason), (stage, reason))
+
+
+def _study_planner(manifests):
+    from swing_trading_assistant.strategy.cancellation_study_runtime import (
+        CancellationStudyPlanner,
+    )
+
+    planner = CancellationStudyPlanner.__new__(CancellationStudyPlanner)
+    planner.factory = None
+    planner.repository = _ManifestRepository(manifests)
+    return planner
+
+
+def _live_release(version):
+    from swing_trading_assistant.strategy.release import BASELINE_RELEASE
+
+    return replace(BASELINE_RELEASE, version=version)
+
+
+def test_other_version_manifest_never_absorbs_or_silences_live_enrollment():
+    from swing_trading_assistant.strategy.cancellation_study_runtime import (
+        NO_MANIFEST_FOR_LIVE_VERSION,
+    )
+
+    closed = study_plan().program  # Another (closed) study's manifest.
+    planner = _study_planner([closed])
+    live = _live_release("research-conditional-hold-v1")
+    assert closed.strategy_version != live.version
+    session = closed.expected_sessions[3]
+    for minute in range(3):  # Every planner cycle retries; one notice per session.
+        assert planner.enroll_published_session(
+            signal_session=session, now=NOW + timedelta(minutes=minute), release=live
+        ) == 0
+    assert planner.repository.lookups[-1] == (live.strategy_id, live.version)
+    assert list(planner.repository.rows.values()) == [
+        (f"SKIPPED:{live.version}", NO_MANIFEST_FOR_LIVE_VERSION)
+    ]
+    planner.enroll_published_session(
+        signal_session=closed.expected_sessions[4], now=NOW, release=live
+    )
+    assert len(planner.repository.rows) == 2  # A new session gets its own notice.
+
+
+def test_live_version_calendar_freeze_is_not_blocked_by_another_version():
+    planner = _study_planner([study_plan().program])
+    live = _live_release("research-conditional-hold-v1")
+    # Pre-W-45 this returned early on the newest global manifest; now the lookup
+    # is version-bound and the freeze proceeds (here: it validates the calendar).
+    with pytest.raises(ValueError, match="15 verified"):
+        planner.calendar_received(sessions=(), now=NOW, release=live)
+    assert planner.repository.lookups == [(live.strategy_id, live.version)]
+    own = replace(
+        study_plan().program,
+        strategy_id=live.strategy_id,
+        strategy_version=live.version,
+    )
+    planner.repository.manifests.append(own)
+    planner.calendar_received(sessions=(), now=NOW, release=live)  # Already frozen: no-op.
+
+
+def test_sessions_outside_the_live_window_record_their_reason_once():
+    from swing_trading_assistant.strategy.cancellation_study_runtime import (
+        SESSION_AFTER_WINDOW,
+        SESSION_BEFORE_WINDOW,
+    )
+
+    live = _live_release("research-conditional-hold-v1")
+    window = replace(
+        study_plan().program, strategy_id=live.strategy_id, strategy_version=live.version
+    )
+    planner = _study_planner([window])
+    before = window.window_start - timedelta(days=1)
+    after = window.expected_sessions[-1] + timedelta(days=1)
+    for _ in range(2):
+        assert planner.enroll_published_session(signal_session=before, now=NOW, release=live) == 0
+        assert planner.enroll_published_session(signal_session=after, now=NOW, release=live) == 0
+    assert sorted(reason for _, reason in planner.repository.rows.values()) == [
+        SESSION_AFTER_WINDOW,
+        SESSION_BEFORE_WINDOW,
+    ]

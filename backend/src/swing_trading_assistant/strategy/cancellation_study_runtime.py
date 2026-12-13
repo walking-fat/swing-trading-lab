@@ -13,7 +13,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, replace
 from datetime import UTC, date, datetime
 from typing import Protocol
-from uuid import NAMESPACE_URL, UUID, uuid5
+from uuid import UUID, uuid5
 
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
@@ -28,8 +28,11 @@ from swing_trading_assistant.persistence.paper_execution import (
 )
 from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivationSnapshot
 from swing_trading_assistant.strategy.cancellation_study import (
+    MINIMUM_PAIRS_PER_WINDOW,
     CancellationStudyManifest,
     CancellationStudyPlan,
+    StudyReferenceExcluded,
+    study_window_id,
 )
 from swing_trading_assistant.strategy.cancellation_study_repository import (
     PostgresCancellationStudyRepository,
@@ -63,6 +66,16 @@ from swing_trading_assistant.strategy.shadow_runtime import (
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# W-45 enrollment notices: diagnostic rows, stored once per signal session under
+# a version-scoped stage (not failures, not health). Exclusions are stored once
+# per production plan under a study-scoped stage so each window counts its own.
+SKIPPED_STAGE_PREFIX = "SKIPPED:"
+EXCLUSION_STAGE_PREFIX = "EXCLUDED:"
+NO_MANIFEST_FOR_LIVE_VERSION = "STUDY_NO_MANIFEST_FOR_LIVE_VERSION"
+MANIFEST_VERSION_MISMATCH = "STUDY_MANIFEST_VERSION_MISMATCH"
+SESSION_BEFORE_WINDOW = "STUDY_SESSION_BEFORE_WINDOW"
+SESSION_AFTER_WINDOW = "STUDY_SESSION_AFTER_WINDOW"
 
 
 class StudyObservationRepository(ShadowObservationRepository, Protocol):
@@ -490,7 +503,11 @@ class CancellationStudyPlanner:
     def calendar_received(
         self, *, sessions: tuple[MarketSession, ...], now: datetime, release: StrategyRelease
     ) -> None:
-        existing = self.repository.active_manifest()
+        # W-45: bound to the live release. One window is frozen automatically
+        # per strategy version; another version's (closed) study never blocks it.
+        existing = self.repository.active_manifest(
+            strategy_id=release.strategy_id, strategy_version=release.version
+        )
         if existing is not None:
             return
         expected = tuple(item for item in sessions if item.close_at > now)[:15]
@@ -506,9 +523,7 @@ class CancellationStudyPlanner:
             _store_sessions(session, expected, now)
         self.repository.freeze_manifest(
             CancellationStudyManifest(
-                id=uuid5(
-                    NAMESPACE_URL, f"cancellation-floor-v1:{release.strategy_id}:{release.version}"
-                ),
+                id=study_window_id(release.strategy_id, release.version, expected[0].session_date),
                 frozen_at=now,
                 strategy_id=release.strategy_id,
                 strategy_version=release.version,
@@ -517,7 +532,22 @@ class CancellationStudyPlanner:
                     shadow_canonical_json(tuple(asdict(item) for item in expected)).encode()
                 ).hexdigest(),
                 planning_policy_hash=PRODUCTION_PLANNING_POLICY_HASH,
+                minimum_pairs=MINIMUM_PAIRS_PER_WINDOW,
             )
+        )
+
+    def _notice(
+        self, *, signal_session: date, now: datetime, release: StrategyRelease, reason: str
+    ) -> None:
+        self.repository.record_runtime_failure(
+            stage=f"{SKIPPED_STAGE_PREFIX}{release.version}",
+            now=now,
+            signal_session=signal_session,
+            reason=reason,
+            once_key=(
+                f"notice:{release.strategy_id}:{release.version}:"
+                f"{signal_session.isoformat()}:{reason}"
+            ),
         )
 
     def enroll_published_session(
@@ -527,16 +557,35 @@ class CancellationStudyPlanner:
         # planner or a plan with a relabeled equity value.
         from swing_trading_assistant.strategy.cancellation_study import study_reference_plan
 
-        manifest = self.repository.active_manifest()
-        if manifest is None or signal_session not in manifest.expected_sessions:
+        manifest = self.repository.active_manifest(
+            strategy_id=release.strategy_id, strategy_version=release.version
+        )
+        if manifest is None:
+            # The calendar step freezes the live version's window; until it has,
+            # say so once per session instead of returning 0 silently.
+            self._notice(
+                signal_session=signal_session,
+                now=now,
+                release=release,
+                reason=NO_MANIFEST_FOR_LIVE_VERSION,
+            )
             return 0
+        reason: str | None = None
         if (manifest.strategy_id, manifest.strategy_version) != (
             release.strategy_id,
             release.version,
         ):
+            reason = MANIFEST_VERSION_MISMATCH
+        elif signal_session < manifest.window_start:
+            reason = SESSION_BEFORE_WINDOW
+        elif signal_session not in manifest.expected_sessions:
+            reason = SESSION_AFTER_WINDOW
+        if reason is not None:
+            self._notice(signal_session=signal_session, now=now, release=release, reason=reason)
             return 0
         count = 0
         enrollments: list[tuple[tuple[CancellationStudyPlan, ...], UUID, UUID]] = []
+        exclusions: list[tuple[UUID, str]] = []
         with self.factory() as session:
             rows = (
                 session.execute(
@@ -554,8 +603,14 @@ class CancellationStudyPlanner:
             )
             for row in rows:
                 production = _hydrate_paper_trade_plan(row)
+                try:
+                    reference = study_reference_plan(production)
+                except StudyReferenceExcluded as excluded:
+                    # Counted by reason in the window's report; never a silent
+                    # drop and never a failure of the whole session.
+                    exclusions.append((row["id"], excluded.reason))
+                    continue
                 policy = _portfolio_policy_evidence_from_row(session, row=row, plan=production)
-                reference = study_reference_plan(production)
                 rank = int(row["signal_decision_snapshot"]["portfolio_selection"]["selection_rank"])
                 paired = tuple(
                     CancellationStudyPlan(
@@ -572,6 +627,14 @@ class CancellationStudyPlanner:
                     for cohort in ShadowCohort
                 )
                 enrollments.append((paired, row["id"], row["instrument_id"]))
+        for production_id, excluded_reason in exclusions:
+            self.repository.record_runtime_failure(
+                stage=f"{EXCLUSION_STAGE_PREFIX}{manifest.id}",
+                now=now,
+                signal_session=signal_session,
+                reason=excluded_reason,
+                once_key=f"exclusion:{manifest.id}:{production_id}:{excluded_reason}",
+            )
         # Close the source read transaction before entering the independently
         # atomic enrollment transaction, which revalidates publication and state.
         for paired, production_id, instrument_id in enrollments:

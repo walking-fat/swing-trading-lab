@@ -66,6 +66,7 @@ def _manifest(value: dict[str, Any]) -> CancellationStudyManifest:
         expected_sessions=tuple(date.fromisoformat(day) for day in value["expected_sessions"]),
         market_calendar_hash=value["market_calendar_hash"],
         planning_policy_hash=value["planning_policy_hash"],
+        minimum_pairs=value.get("minimum_pairs"),
     )
 
 
@@ -167,13 +168,23 @@ class PostgresCancellationStudyRepository:
             )
             return True
 
-    def active_manifest(self) -> CancellationStudyManifest | None:
+    def active_manifest(
+        self, *, strategy_id: str, strategy_version: str
+    ) -> CancellationStudyManifest | None:
+        """Newest window bound to this strategy id AND version (W-45).
+
+        A manifest of another strategy or version is a separate, closed study:
+        it is never returned here, so it can neither block nor absorb a new one.
+        """
         with self._factory() as session:
             value = session.execute(
                 text(
                     "SELECT manifest FROM cancellation_study_manifests "
-                    "ORDER BY enabled_at DESC LIMIT 1"
-                )
+                    "WHERE manifest->>'strategy_id'=:strategy_id "
+                    "AND manifest->>'strategy_version'=:strategy_version "
+                    "ORDER BY enabled_at DESC,id DESC LIMIT 1"
+                ),
+                {"strategy_id": strategy_id, "strategy_version": strategy_version},
             ).scalar_one_or_none()
         return None if value is None else _manifest(value)
 
@@ -988,11 +999,27 @@ class PostgresCancellationStudyRepository:
                 )
 
     def record_runtime_failure(
-        self, *, stage: str, now: datetime, signal_session: date | None, reason: str
+        self,
+        *,
+        stage: str,
+        now: datetime,
+        signal_session: date | None,
+        reason: str,
+        once_key: str | None = None,
     ) -> None:
+        """Append one diagnostic row; with ``once_key`` at most one row per key.
+
+        ``once_key`` gives a deterministic identity (insert-or-ignore), so a
+        per-session notice repeated by every planner cycle is stored once.
+        """
         if not stage or len(stage) > 64 or not reason or len(reason) > 100:
             raise ValueError("Study failure identity must use bounded diagnostic codes.")
-        identity = uuid5(NAMESPACE_URL, _hash((stage, now, signal_session, reason)))
+        identity = uuid5(
+            NAMESPACE_URL,
+            _hash((stage, now, signal_session, reason))
+            if once_key is None
+            else f"cancellation-study-once:{once_key}",
+        )
         with self._factory.begin() as session:
             session.execute(
                 text(

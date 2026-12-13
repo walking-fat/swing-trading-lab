@@ -18,9 +18,46 @@ from swing_trading_assistant.learning_activity import (
 def test_missing_or_legacy_study_summary_never_implies_active_capture():
     assert "no dated" in cancellation_study_lines(None)[0]
     assert "no dated" in cancellation_study_lines({"status": "NOT_IMPLEMENTED"})[0]
-    assert "no registration" in cancellation_study_lines({
+    assert "no manifest for the current strategy version" in cancellation_study_lines({
         "schema_version": "cancellation-activity-v1", "status": "NOT_REGISTERED",
     })[0]
+
+
+def test_current_version_window_status_replaces_stale_global_failure():
+    lines = cancellation_study_lines({
+        "schema_version": "cancellation-activity-v1", "status": "NOT_REGISTERED",
+        "latest_enrollment_notice": {"reason": "STUDY_NO_MANIFEST_FOR_LIVE_VERSION"},
+    })
+    assert "Latest enrollment notice: STUDY_NO_MANIFEST_FOR_LIVE_VERSION." in lines
+    assert not any("historical global" in line for line in lines)
+    joined = " ".join(cancellation_study_lines({
+        "schema_version": "cancellation-activity-v1", "status": "STUDY_REGISTERED",
+        "window_status": "ENROLLING", "minimum_pairs": 30,
+        "expected_sessions": ["2026-12-14", "2027-01-05"],
+        "session_coverage": {"expected": 15, "elapsed": 4, "with_pairs": 2,
+                             "expected_empty": 1, "published_not_enrolled": 1},
+        "exclusions_by_reason": {"STUDY_REFERENCE_UNDER_TWO_SHARES": 2, "bad code": -1},
+        "counts": {"enrolled_pairs": 5},
+    }))
+    assert "window 2026-12-14..2027-01-05: ENROLLING; 4 of 15 sessions elapsed" in joined
+    assert "2 with pairs, 1 expected-empty with no published plans" in joined
+    assert "1 with plans but none enrolled" in joined
+    assert "too-thin below 30 pairs" in joined
+    assert "STUDY_REFERENCE_UNDER_TWO_SHARES=2" in joined and "UNKNOWN=UNKNOWN" in joined
+
+
+@pytest.mark.parametrize(("coverage", "minimum", "pairs", "status"), [
+    ({"expected": 15, "elapsed": 0}, 30, 0, "WAITING_FOR_FIRST_SESSION"),
+    ({"expected": 15, "elapsed": 9}, 30, 3, "ENROLLING"),
+    ({"expected": 15, "elapsed": 15}, 30, 29, "COMPLETE_TOO_THIN"),
+    ({"expected": 15, "elapsed": 15}, 30, 30, "COMPLETE"),
+    ({"expected": 15, "elapsed": 15}, None, 99, "COMPLETE_THRESHOLD_UNSTATED"),
+])
+def test_window_status_uses_the_manifest_floor_not_results(coverage, minimum, pairs, status):
+    from swing_trading_assistant.learning_activity import _window_status
+
+    assert _window_status({"session_coverage": coverage, "minimum_pairs": minimum,
+                           "counts": {"enrolled_pairs": pairs}}) == status
 
 
 def test_activity_displays_only_valid_counts_and_no_execution_endorsement():
@@ -111,6 +148,41 @@ def test_study_counts_respect_recording_time_version_pairing_and_gaps():
                 assert other["status"] == "NOT_REGISTERED" and other["capture_active"] is False
                 assert all(value == 0 for value in other["counts"].values())
                 json.dumps(report)
+                # W-45: this window only; a pre-window global failure is not shown.
+                assert report["window_status"] == "WAITING_FOR_FIRST_SESSION"
+                assert report["session_coverage"]["expected"] == 1
+                assert report["minimum_pairs"] is None
+                assert report["latest_runtime_failure"] is None
+                for stage, reason, observed in (
+                    ("ENROLLMENT", "STUDY_PLANNING_EVIDENCE_UNAVAILABLE", "2026-09-20 13:00Z"),
+                    (f"EXCLUDED:{study}", "STUDY_REFERENCE_UNDER_TWO_SHARES", "2026-09-21 13:10Z"),
+                    (f"EXCLUDED:{uuid4()}", "STUDY_REFERENCE_UNDER_TWO_SHARES",
+                     "2026-09-21 13:10Z"),
+                    ("SKIPPED:v1", "STUDY_SESSION_AFTER_WINDOW", "2026-09-21 13:20Z"),
+                ):
+                    connection.execute(text("""
+                        INSERT INTO cancellation_study_runtime_failures
+                        (id,stage,observed_at,signal_session,reason,recorded_at)
+                        VALUES (:id,:stage,:at,'2026-09-21',:reason,:at)
+                    """), {"id": uuid4(), "stage": stage, "reason": reason, "at": observed})
+                later = collect_cancellation_activity(session, **{
+                    **kwargs, "as_of": datetime(2026, 9, 22, 15, tzinfo=UTC),
+                })
+                assert later["latest_runtime_failure"] is None  # Stale 09-20 row hidden.
+                assert later["exclusions_by_reason"] == {"STUDY_REFERENCE_UNDER_TWO_SHARES": 1}
+                assert later["latest_enrollment_notice"]["reason"] == "STUDY_SESSION_AFTER_WINDOW"
+                assert later["session_coverage"] == {
+                    "expected": 1, "elapsed": 1, "with_pairs": 1, "expected_empty": 0,
+                    "published_not_enrolled": 0,
+                }
+                assert later["window_status"] == "COMPLETE_THRESHOLD_UNSTATED"
+                unregistered = collect_cancellation_activity(session, **{
+                    **kwargs, "strategy_version": "v2",
+                    "as_of": datetime(2026, 9, 22, 15, tzinfo=UTC),
+                })
+                assert unregistered["window_status"] == "NO_MANIFEST_FOR_VERSION"
+                assert unregistered["latest_runtime_failure"] is None  # Older than 2 days.
+                assert unregistered["latest_enrollment_notice"] is None  # v1's, not v2's.
             transaction.rollback()
     finally:
         engine.dispose()
