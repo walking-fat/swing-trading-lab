@@ -11,7 +11,7 @@ Knowledge lives in the repo, not here. This skill only sets the order of steps.
 1. Read these in order: [docs/handoff/strategy-audit.md](../../../docs/handoff/strategy-audit.md) (state, "Waiting on", "Open work", "How we work"), [CLAUDE.md](../../../CLAUDE.md), the board row "Strategy-audit program" in [docs/handoff/README.md](../../../docs/handoff/README.md), the last ~10 entries of [docs/owner-decisions.md](../../../docs/owner-decisions.md), and the tracker rows named in "Open work" in [docs/reviews/2026-10-work-breakdown.md](../../../docs/reviews/2026-10-work-breakdown.md).
 2. Run `git log --oneline -5 main`, `git worktree list` and `git branch --list 'docs/*' 'feat/*'` (all read-only). Do not run `make sync-check`; that is the coordinator's.
 3. Name yourself `YYYY-MM-DD Strategy audit #<N+1>` (PT start date first, owner 2026-12-14), where N is the last row of the session log in strategy-audit.md. Ask the owner to rename the session to match if the app has not.
-4. Use `ListAgents` to find the coordinator (its name starts with "Coordinator"). Send it one line: the new audit name, and that merge confirmations and facts for the audit go here from now on.
+4. Use `ListAgents` to find the coordinator (a name containing "Coordinator"; if more than one is listed, the last row of the session log in docs/handoff/coordinator.md). Send it one line: the new audit name, and that merge confirmations and facts for the audit go here from now on.
 5. Tell the owner, in PT and in no more than 5 lines: what is waited on, from whom, and anything the owner has to do.
 
 ## Running
