@@ -1,6 +1,6 @@
 ---
 name: swing-coordinator
-description: Start, run, or hand off the swing-trading-assistant coordinator session (the one thread that owns the board, merges, releases and cleanup), or close out a task-worker session. Use when the owner types /swing-coordinator, says "you are the coordinator", starts a new coordinator, or asks to hand off / wrap up a session so it can be archived.
+description: Start, run, or hand off the swing-trading-assistant coordinator session (the one thread that owns the board, merges, releases and cleanup). Task workers use swing-worker instead. Use when the owner types /swing-coordinator, says "you are the coordinator", starts a new coordinator, or asks to hand off / wrap up a session so it can be archived.
 ---
 
 # Swing coordinator
@@ -15,14 +15,13 @@ Knowledge lives in the repo, not here. This skill only sets the order of steps.
 5. Tell the owner, in PT and in no more than 5 lines: what is due next and anything waiting on them.
 
 ## Running
-- One coordinator at a time. Task work goes to subagents (`isolation: worktree`) or to owner-started worker sessions named `YYYY-MM-DD W-<n> <short title>`. Do not spawn a new coordinator per bug.
+- One coordinator at a time. Task work goes to subagents (`isolation: worktree`) or to owner-started worker sessions; every brief says "follow swing-worker" (naming, limits, compose hold, close-out). Do not spawn a new coordinator per bug.
 - Record each owner approval in docs/owner-decisions.md, quoting the owner's words, in the same turn you receive it.
 - Keep the board's "In progress" rows short. Closed releases go to HISTORY, and small leftovers go to "Dated follow-ups".
 
-## Hand-off (coordinator) or close-out (worker)
+## Hand-off
 Hand off only at a quiet point: no deploy, acceptance window or review in flight. Do it when the session has been compacted or feels long, or when the owner asks.
-1. Coordinator: rewrite coordinator.md "State" and "Today / next" so a fresh session can act without this transcript, fill in the end date of your row in the session log, tidy the board, commit and push, then run `make sync-check`.
-   Worker: report branch, commits and tests to the coordinator. A new problem goes to the coordinator; do not start it.
+1. Rewrite coordinator.md "State" and "Today / next" so a fresh session can act without this transcript, fill in the end date of your row in the session log, tidy the board, commit and push, then run `make sync-check`.
 2. Print the archive line as the last line of the final message, exactly one of these:
    - `ARCHIVE: SAFE. Handed off to coordinator.md at <sha>; nothing in flight.`
    - `ARCHIVE: NOT YET. <what is still running or unrecorded>.`
