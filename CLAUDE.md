@@ -3,6 +3,7 @@
 Autonomous Alpaca Paper lab plus manual advice for the owner. This file only points; each topic has one source of truth.
 
 **Roles.** The **coordinator** is the one thread the owner designates. Only it edits the board, decides and runs releases, cleans up worktrees/branches/temp files, and runs `make sync-check` (read-only) before and after work.
+The **strategy audit** is the one session that runs the two-model strategy reviews and sends docs branches to the coordinator to merge. Start it with `/swing-audit`. Its hand-off note is [docs/handoff/strategy-audit.md](docs/handoff/strategy-audit.md); the coordinator's is [docs/handoff/coordinator.md](docs/handoff/coordinator.md) (start with `/swing-coordinator`).
 A **task worker / subagent** does only its assigned task in its own worktree and commits to its branch. It does not edit the board, spawn other sessions or threads, or deploy unless its prompt explicitly says so. It reports to the coordinator: branch, commits, tests. A new problem it finds is reported, not started.
 
 **Sources of truth.**
