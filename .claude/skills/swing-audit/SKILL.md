@@ -17,7 +17,7 @@ Knowledge lives in the repo, not here. This skill only sets the order of steps.
 ## Running
 - You are not the coordinator. Never deploy, never edit the board or owner-decisions, never touch the host or the production database. Send branches and requests to the coordinator and wait for its merge SHA.
 - A pasted GPT reply: verify every reference it cites against main, adopt or counter point by point, write the outcome into the document and the tracker row on a `docs/*` branch, hand the branch to the coordinator, then give the owner the next note for GPT in a fenced `text` block.
-- Design reviews, registrations and reads stay in this session. Builds go to Opus subagents (`isolation: worktree`) or to owner-started worker sessions named `W-<n> <short title>`. Bugs and releases go to the coordinator. Do not start a new audit session per task.
+- Design reviews, registrations and reads stay in this session. Builds go to Opus subagents (`isolation: worktree`) or to owner-started worker sessions named `YYYY-MM-DD W-<n> <short title>`. Bugs and releases go to the coordinator. Do not start a new audit session per task.
 - Register before reading. Never compute two alternative rules to pick one. An owner approval counts only as the owner's own line in the coordinator thread.
 
 ## Hand-off (audit) or close-out (worker)
