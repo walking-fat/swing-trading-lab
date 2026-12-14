@@ -17,13 +17,12 @@ Knowledge lives in the repo, not here. This skill only sets the order of steps.
 ## Running
 - You are not the coordinator. Never deploy, never edit the board or owner-decisions, never touch the host or the production database. Send branches and requests to the coordinator and wait for its merge SHA.
 - A pasted GPT reply: verify every reference it cites against main, adopt or counter point by point, write the outcome into the document and the tracker row on a `docs/*` branch, hand the branch to the coordinator, then give the owner the next note for GPT in a fenced `text` block.
-- Design reviews, registrations and reads stay in this session. Builds go to Opus subagents (`isolation: worktree`) or to owner-started worker sessions named `YYYY-MM-DD W-<n> <short title>`. Bugs and releases go to the coordinator. Do not start a new audit session per task.
+- Design reviews, registrations and reads stay in this session. Builds go to Opus subagents (`isolation: worktree`) or to owner-started worker sessions; every brief says "follow swing-worker". Bugs and releases go to the coordinator. Do not start a new audit session per task.
 - Register before reading. Never compute two alternative rules to pick one. An owner approval counts only as the owner's own line in the coordinator thread.
 
-## Hand-off (audit) or close-out (worker)
+## Hand-off
 Hand off only at a quiet point: no subagent running, no compose hold, no half-recorded GPT reply. Do it when the session has been compacted or feels long, or when the owner asks.
-1. Audit: rewrite strategy-audit.md "State", "Waiting on" and "Open work" so a fresh session can act without this transcript, add a row to the session log, commit on a `docs/*` branch and hand it to the coordinator.
-   Worker: report branch, commits and tests to the audit. A new problem goes to the audit; do not start it.
+1. Rewrite strategy-audit.md "State", "Waiting on" and "Open work" so a fresh session can act without this transcript, add a row to the session log, commit on a `docs/*` branch and hand it to the coordinator.
 2. Print the archive line as the last line of the final message, exactly one of these:
    - `ARCHIVE: SAFE. Handed off to strategy-audit.md at <sha>; nothing in flight.`
    - `ARCHIVE: NOT YET. <what is still running, unmerged or unrecorded>.`
