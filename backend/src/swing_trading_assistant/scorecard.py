@@ -616,14 +616,35 @@ def _trade_flag(
     return SafetyFlag(name, breach(average), inputs, rule)
 
 
+def _kill2_flag(trades: Mapping[str, Any] | None) -> SafetyFlag:
+    """Kill 2 (CP1-4): a first breach, persisted or found in this walk, stays TRUE
+    after the latest average recovers; otherwise the latest-average rule, with a
+    gap or an unreadable breach record at or above 100 trades UNKNOWN."""
+    breach = None if trades is None else trades.get("breach")
+    if isinstance(breach, Mapping):
+        inputs = {"closed_trades": int(breach["n"]), "minimum_trades": AVERAGE_R_FLOOR_TRADES,
+                  "average_r": str(breach["average_r"]), "first_breach": dict(breach),
+                  "closed_trades_now": None if trades is None else trades.get("closed")}
+        return SafetyFlag("average_r_below_floor", True, inputs, RULE_AVERAGE_R)
+    flag = _trade_flag("average_r_below_floor", RULE_AVERAGE_R, trades,
+                       minimum=AVERAGE_R_FLOOR_TRADES, breach=lambda r: r < AVERAGE_R_FLOOR)
+    if (
+        trades is not None and trades.get("breach_record_known") is False
+        and flag.triggered is False and int(trades["closed"]) >= AVERAGE_R_FLOOR_TRADES
+    ):
+        return SafetyFlag(flag.name, None, flag.inputs, flag.rule)
+    return flag
+
+
 def safety_flags(
     since: WindowScore | None,
     readings: Sequence[CheckpointReading],
     trades: Mapping[str, Any] | None,
 ) -> SafetyFlags:
     """``since`` is the since-start window (drawdown rule); ``readings`` the checkpoints
-    reached so far in date order; ``trades`` the closed-trade summary from the T6 exit
-    comparison (``closed``, ``average_r``) or None when unavailable."""
+    reached so far in date order; ``trades`` the Kill 2 population summary
+    (``closed``, ``average_r``, ``breach``; W-47, ``kill2_trade_summary``) or None when
+    unavailable."""
     ordered = sorted(readings, key=lambda reading: reading.checkpoint)
     recent = ordered[-ROLLING_BEHIND_CHECKPOINTS:]
     behind_inputs: dict[str, Any] = {
@@ -653,8 +674,7 @@ def safety_flags(
                        "max_excess_drawdown": excess, "threshold": DRAWDOWN_EXCESS_POINTS}
     return SafetyFlags(
         SafetyFlag("behind_qqq_two_checkpoints", behind, behind_inputs, RULE_BEHIND),
-        _trade_flag("average_r_below_floor", RULE_AVERAGE_R, trades,
-                    minimum=AVERAGE_R_FLOOR_TRADES, breach=lambda r: r < AVERAGE_R_FLOOR),
+        _kill2_flag(trades),
         _trade_flag("no_edge_after_many_trades", RULE_NO_EDGE, trades,
                     minimum=NO_EDGE_TRADES, breach=lambda r: r <= 0),
         SafetyFlag("drawdown_excess_vs_qqq",
@@ -1071,6 +1091,9 @@ def collect_scorecard_facts(
             window.series["Paper"].total_return, window.series["QQQ"].total_return,
         ))
     exit_line, trade_summary = _exit_comparison(run, as_of)
+    # W-47 (owner line of 2026-12-14): Kill 2 and Kill 3 read the Kill 2 population,
+    # not the paired exit comparison, whose failed replays it does not drop.
+    kill_trades = kill2_trade_summary(run, as_of)
     assert since_inputs is not None
     since_sessions, since_equity, since_levels = since_inputs
     core_satellite = core_satellite_line(
@@ -1081,13 +1104,14 @@ def collect_scorecard_facts(
     return ScorecardFacts(
         as_of, tuple(windows),
         performance=performance_from_windows(windows),
-        safety_flags=safety_flags(windows[0], readings, trade_summary),
+        safety_flags=safety_flags(windows[0], readings, kill_trades),
         eligibility=Eligibility(),
         flags=tuple(flags),
         costs=costs_for(last.year, last.month),
         extra={"generated_at": generated_at.astimezone(UTC).isoformat(),
                "exit_comparison": exit_line,
-               "closed_trades": trade_summary},
+               "closed_trades": trade_summary,
+               "kill2_population": kill_trades},
         research_dispositions=_research_dispositions(run, as_of, last),
         dividend_source=dividend_source,
         total_return_unknown=tuple(unknown_total_return),
@@ -1124,6 +1148,73 @@ def _exit_comparison(run: QueryRunner, as_of: datetime) -> tuple[str, dict[str, 
         "conditional_average_r": _decimal_text(averages.get(CONDITIONAL_EXIT_POLICY)),
     }
     return comparison.summary_line(), summary
+
+
+KILL2_STORED_BREACH_SQL = """
+SELECT triggering_trade_count, CAST(triggering_plan_id AS text) AS triggering_plan_id,
+       triggering_closed_at, detected_at, cumulative_r, average_r, evidence_hash
+FROM paper_checkpoint_kill_assessments
+WHERE rule = 'DOCS19_KILL_2' AND kind = 'BREACH' AND detected_at <= CAST(:as_of AS timestamptz)
+"""
+
+
+def kill2_trade_summary(run: QueryRunner, as_of: datetime) -> dict[str, Any] | None:
+    """Kill 2 and Kill 3 inputs from the Kill 2 population (``closed``, ``average_r``).
+
+    ``average_r`` is the latest complete cumulative mean, None from the first gap
+    on (UNKNOWN, never PASS). ``breach`` is the persisted first breach, else the
+    first breach of this reading's walk: either one is shown even when the latest
+    average has recovered. None when the population cannot be read (UNKNOWN).
+    """
+    from swing_trading_assistant.strategy.checkpoint_kill import (
+        assess_kill2,
+        load_kill2_population,
+    )
+
+    try:
+        population = load_kill2_population(run, as_of=as_of)
+    except Exception:  # read-only evidence: degrade to UNKNOWN, never fail the email
+        return None
+    assessment = assess_kill2(population.rows)
+    stored: dict[str, Any] | None = None
+    stored_known = True
+    try:
+        rows = run(KILL2_STORED_BREACH_SQL, {"as_of": as_of})
+        if rows:
+            row = rows[0]
+            stored = {
+                "n": int(row["triggering_trade_count"]),
+                "plan_id": str(row["triggering_plan_id"]),
+                "closed_at": str(row["triggering_closed_at"]),
+                "detected_at": str(row["detected_at"]),
+                "cumulative_r": str(row["cumulative_r"]),
+                "average_r": str(row["average_r"]),
+                "evidence_hash": str(row["evidence_hash"]),
+                "recorded": True,
+            }
+    except Exception:  # an unreadable record is UNKNOWN, not "no breach"
+        stored_known = False
+    fresh = assessment.first_breach
+    breach = stored or (None if fresh is None else {
+        "n": fresh.n, "plan_id": fresh.plan_id, "closed_at": fresh.closed_at.isoformat(),
+        "cumulative_r": str(fresh.cumulative_r), "average_r": str(fresh.average_r),
+        "evidence_hash": fresh.evidence_hash, "recorded": False,
+    })
+    latest = assessment.latest
+    return {
+        "closed": assessment.closed_count,
+        "average_r": (
+            None if assessment.first_gap is not None or latest is None
+            else str(latest.average_r)
+        ),
+        "gap_position": None if assessment.first_gap is None else assessment.first_gap.position,
+        "missing_plan_ids": (
+            [] if assessment.first_gap is None else list(assessment.first_gap.missing_plan_ids)
+        ),
+        "never_filled_excluded": len(population.never_filled),
+        "breach": breach,
+        "breach_record_known": stored_known,
+    }
 
 
 def _research_dispositions(
@@ -1203,6 +1294,10 @@ def _flag_line(flag: SafetyFlag) -> str:
     if flag.name == "behind_qqq_two_checkpoints":
         return ("Stop rule: Paper has trailed QQQ by more than 3 points over the past 6 months "
                 "at two checkpoints in a row.")
+    if flag.name == "average_r_below_floor" and "first_breach" in inputs:
+        return (f"Stop rule: at closed trade {inputs['closed_trades']} the average trade had "
+                f"lost {abs(Decimal(inputs['average_r'])):.2f} times its planned risk (worse "
+                "than the 0.10 limit); later trades do not erase it.")
     if flag.name == "average_r_below_floor":
         return (f"Stop rule: after {inputs['closed_trades']} closed trades the average trade "
                 f"lost {abs(Decimal(inputs['average_r'])):.2f} times its planned risk "

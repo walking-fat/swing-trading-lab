@@ -9,6 +9,7 @@ from swing_trading_assistant.exit_comparison import (
     replay_policy,
 )
 from swing_trading_assistant.scorecard import collect_scorecard_facts, render_scorecard_email
+from swing_trading_assistant.strategy.checkpoint_kill import KILL2_POPULATION_SQL
 
 D = Decimal
 START = date(2026, 9, 1)
@@ -97,9 +98,19 @@ def test_incomplete_evidence_is_excluded_not_invented():
     assert "no completed pairs" in comparison.summary_line()
 
 
+def _kill2_rows(fills):
+    """The same fills as the W-47 Kill 2 population query returns them."""
+    closed = max(row["executed_at"] for row in fills)
+    return [{**row, "plan_id": "00000000-0000-0000-0000-000000000001",
+             "fill_id": f"f{index}", "broker": "ALPACA_PAPER",
+             "strategy_version_id": "00000000-0000-0000-0000-0000000000aa",
+             "lifecycle_closed_at": closed, "broker_order_filled": True}
+            for index, row in enumerate(fills)]
+
+
 def test_scorecard_carries_exit_comparison_into_facts_and_safety_flags():
-    """The owner mail no longer prints the exit line (W-01d); the facts keep it and the
-    closed-trade R feeds the safety flags, UNKNOWN when the query fails."""
+    """The owner mail no longer prints the exit line (W-01d); the facts keep it. Since
+    W-47 the safety flags read the Kill 2 population, UNKNOWN when it cannot be read."""
     days = [date(2026, 9, 9), date(2026, 9, 10), date(2026, 9, 30), date(2026, 10, 1)]
     series = [{"session_date": d, "equity": 100000 + i, "invested": 0}
               for i, d in enumerate(days)]
@@ -108,6 +119,8 @@ def test_scorecard_carries_exit_comparison_into_facts_and_safety_flags():
     def run(sql, params):
         if sql == CLOSED_TRADE_FILLS_SQL:
             return early
+        if sql == KILL2_POPULATION_SQL:
+            return _kill2_rows(early)
         if "market_sessions" in sql:
             return series
         if "bar.open" in sql:
@@ -129,7 +142,7 @@ def test_scorecard_carries_exit_comparison_into_facts_and_safety_flags():
     assert "Exit" not in body and "R" not in body.replace("QQQ", "").replace("SPY", "")
 
     def failing(sql, params):
-        if sql == CLOSED_TRADE_FILLS_SQL:
+        if sql in (CLOSED_TRADE_FILLS_SQL, KILL2_POPULATION_SQL):
             raise RuntimeError("relation missing")
         return run(sql, params)
 
