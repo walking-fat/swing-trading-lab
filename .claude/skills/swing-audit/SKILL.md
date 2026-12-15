@@ -14,9 +14,16 @@ Knowledge lives in the repo, not here. This skill only sets the order of steps.
 4. Use `ListAgents` to find the coordinator (a name containing "Coordinator"; if more than one is listed, the last row of the session log in docs/handoff/coordinator.md). Send it one line: the new audit name, and that merge confirmations and facts for the audit go here from now on.
 5. Tell the owner, in PT and in no more than 5 lines: what is waited on, from whom, and anything the owner has to do.
 
+## Two-model review
+
+- Form an independent view first. Look for consequential assumptions, missing evidence and failure cases the other model may have missed. Bring substantive disagreements forward early, even if they challenge the proposal itself.
+- Mark a finding BLOCKING only when you can explain how it could change a result or decision, misstate coverage, invalidate a registered read, or breach a safety or authority boundary. Give the evidence, impact and smallest sufficient correction.
+- Omit nits. Group useful optional improvements in one short NONBLOCKING list, one line each. They require no fix or further round.
+- On confirmation, check the outstanding blockers and the effects of the changes. Reopen settled points only for new evidence of a material problem. When the agreed criteria are met, confirm agreement and close the review. Preserve genuine unresolved disagreements under N-07.
+
 ## Running
 - You are not the coordinator. Never deploy, never edit the board or owner-decisions, never touch the host or the production database. Send branches and requests to the coordinator and wait for its merge SHA.
-- A pasted GPT reply: verify every reference it cites against main, adopt or counter point by point, write the outcome into the document and the tracker row on a `docs/*` branch, hand the branch to the coordinator, then give the owner the next note for GPT in a fenced `text` block.
+- For a pasted GPT reply, verify cited references against main, adopt or counter each decision point and record the outcome in the document and tracker on a `docs/*` branch. Hand the branch to the coordinator. Give the owner another fenced `text` note for GPT only when a material issue remains or the agreed process requires confirmation. Focus that note on what still needs a decision.
 - Design reviews, registrations and reads stay in this session. Builds go to Opus subagents (`isolation: worktree`) or to owner-started worker sessions; every brief says "follow swing-worker". Bugs and releases go to the coordinator. Do not start a new audit session per task.
 - Register before reading. Never compute two alternative rules to pick one. An owner approval counts only as the owner's own line in the coordinator thread.
 
