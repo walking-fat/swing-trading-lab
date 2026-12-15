@@ -122,13 +122,16 @@ def _w06_inputs(sleeve: et.SleeveResult, inp: et.Stage2Inputs) -> cs.CoreSatelli
 # --------------------------------------------------------------------------- parity (item 14)
 
 
-@pytest.mark.parametrize("seed, rate", [(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0),
-                                        (3, 0.00012), (4, 0.00012), (6, 0.00012)])
-def test_parity_reconstruction_equals_reconstruct_core_satellite(seed: int, rate: float) -> None:
-    n, base = 700, 220
+PARITY_N, PARITY_BASE = 700, 220
+
+
+def _parity_case(seed: int, rate: float, end: int | None = None
+                 ) -> tuple[et.SleeveResult, et.Stage2Result, et.Stage2Inputs,
+                            cs.CoreSatelliteResult]:
+    n = PARITY_N
     data = {s: _gapless(seed * 17 + k, n) for k, s in enumerate(et.FUNDS[:8])}
     factors = [1.0] + [1.0 + rate] * (n - 1)
-    sleeve, got, inp = _run(data, n, base, factors=factors)
+    sleeve, got, inp = _run(data, n, PARITY_BASE, end=end, factors=factors)
     # The parity condition: no satellite distribution and a close-t reservation equal to the
     # next session's actual entries (no opening gap; the provisional accrual factor 1.0 and the
     # actual accrual agree on every integer quantity here).
@@ -136,11 +139,97 @@ def test_parity_reconstruction_equals_reconstruct_core_satellite(seed: int, rate
     assert not sleeve.distributions
     ref = cs.reconstruct_core_satellite(_w06_inputs(sleeve, inp))
     assert ref.status == cs.AVAILABLE
+    return sleeve, got, inp, ref
+
+
+@pytest.mark.parametrize("seed, rate", [(1, 0.0), (2, 0.0), (3, 0.0), (4, 0.0),
+                                        (3, 0.00012), (4, 0.00012)])
+def test_parity_reconstruction_equals_reconstruct_core_satellite(seed: int, rate: float) -> None:
+    sleeve, got, inp, ref = _parity_case(seed, rate)
+    # Compatible by construction: no sale on the final session (named exception 1 below).
+    assert not [f for f in sleeve.fills if f.session == sleeve.end and f.side == "SELL"]
     assert tuple(got.marks) == ref.marks
     assert tuple(got.events) == ref.events
     assert any(e.kind is K.QQQ_SELL for e in ref.events)
     assert any(e.kind is K.SLEEVE_SELL for e in ref.events)
-    assert got.reconciliations == n - base
+    assert got.reconciliations == PARITY_N - PARITY_BASE
+
+
+def test_parity_exception_1_final_session_sale_settles_t_plus_1_not_in_the_reference() -> None:
+    # Named parity exception 1 (item 11, T+1 settlement of every sale): the W-06 reference
+    # credits a sale on the final session as settled cash and its closing surplus step buys QQQ
+    # with it; the harness keeps those proceeds pending at the final mark. Everything before the
+    # final session is exactly equal; on it the one difference is that reference QQQ_BUY.
+    full = et.run_sleeve({s: _gapless(17 + k, PARITY_N) for k, s in enumerate(et.FUNDS[:8])},
+                         [1.0] * PARITY_N, PARITY_BASE, PARITY_N - 1)
+    end = max(f.session for f in full.fills if f.side == "SELL")
+    sleeve, got, inp, ref = _parity_case(1, 0.0, end=end)
+    assert not [f for f in sleeve.fills if f.session == end and f.side == "BUY"]
+    day = inp.dates[end]
+    assert tuple(got.marks[:-1]) == ref.marks[:-1]
+    assert [e for e in got.events if e.session < day] == [e for e in ref.events
+                                                          if e.session < day]
+    mine = [e for e in got.events if e.session == day]
+    theirs = [e for e in ref.events if e.session == day]
+    only_ref = [e for e in theirs if e not in mine]
+    assert [e for e in theirs if e in mine] == mine  # nothing only in the harness
+    assert [e.kind for e in mine] == [K.SLEEVE_SELL]
+    assert [e.kind for e in only_ref] == [K.QQQ_BUY]
+    sale, buy = mine[0], only_ref[0]
+    proceeds = sale.notional - sale.cost
+    assert sale.settles_on is None  # no calendar date after the final session
+    assert got.marks[-1].pending_cash == proceeds and ref.marks[-1].pending_cash == D0
+    assert got.marks[-1].settled_cash == ref.marks[-1].settled_cash
+    assert got.marks[-1].sleeve_value == ref.marks[-1].sleeve_value
+    assert buy.notional + buy.cost == pytest.approx(proceeds, rel=Decimal("1e-20"))
+    assert ref.marks[-1].qqq_units - got.marks[-1].qqq_units == pytest.approx(
+        buy.quantity, rel=Decimal("1e-20"))
+    assert got.marks[-1].equity - ref.marks[-1].equity == pytest.approx(
+        buy.cost, rel=Decimal("1e-12"))
+
+
+# Named parity exception 2: residue transactions after a partial fill. The harness spends all
+# settled cash on a partial fill (B2); the reference rebuilds the cost from the rounded
+# fractional quantity and can keep a Decimal residue, which it then trades. Seed 6 at rate
+# 0.00012 is the fixture where this shows (seven reference-only events on Python 3.15).
+RESIDUE_NOTIONAL = Decimal("1e-20")  # USD on a USD 100,000 book: far below any real trade
+
+
+def test_parity_exception_2_reference_trades_partial_fill_residues_seed_6() -> None:
+    _, got, inp, ref = _parity_case(6, 0.00012)
+    # identical daily marks of equity and of the satellite; cash and core differ by residues
+    assert [m.equity for m in got.marks] == [m.equity for m in ref.marks]
+    assert [m.sleeve_value for m in got.marks] == [m.sleeve_value for m in ref.marks]
+    for a, b in zip(got.marks, ref.marks, strict=True):
+        assert abs(a.settled_cash - b.settled_cash) < RESIDUE_NOTIONAL
+        assert abs(a.pending_cash - b.pending_cash) < RESIDUE_NOTIONAL
+        assert abs(a.qqq_value - b.qqq_value) < RESIDUE_NOTIONAL
+    # every harness event is in the reference, in order; the rest are residue-sized
+    only_ref = [e for e in ref.events if e not in got.events]
+    assert [e for e in ref.events if e not in only_ref] == list(got.events)
+    assert only_ref
+    assert all(e.notional < RESIDUE_NOTIONAL for e in only_ref)
+    # Each residue starts right after a partial fill: a reference-only event on a session with
+    # a PARTIAL entry immediately follows that entry's SLEEVE_BUY in the reference stream.
+    partial = {(inp.dates[e["session"]], e["position_id"]) for e in got.entries
+               if e["status"] == "PARTIAL"}
+    partial_days = {d for d, _ in partial}
+    assert only_ref[0].session in partial_days
+    for e in only_ref:
+        if e.session in partial_days:
+            prev = ref.events[ref.events.index(e) - 1]
+            assert prev.kind is K.SLEEVE_BUY and (prev.session, prev.position_id) in partial
+    # ...and the residue trades only itself: satellite residue bought is sold again, and the
+    # core residue left is the final core difference.
+    for pid in {e.position_id for e in only_ref if e.position_id}:
+        side = {k: sum((e.quantity for e in only_ref if e.position_id == pid and e.kind is k),
+                       D0) for k in (K.SLEEVE_BUY, K.SLEEVE_SELL)}
+        assert side[K.SLEEVE_BUY] == pytest.approx(side[K.SLEEVE_SELL], rel=Decimal("1e-20"))
+    core = (sum((e.quantity for e in only_ref if e.kind is K.QQQ_BUY), D0)
+            - sum((e.quantity for e in only_ref if e.kind is K.QQQ_SELL), D0))
+    assert ref.marks[-1].qqq_units - got.marks[-1].qqq_units == pytest.approx(
+        core, rel=Decimal("1e-12"))
+    assert got.reconciliations == PARITY_N - PARITY_BASE
 
 
 # --------------------------------------------------------------------------- the invariance
@@ -349,6 +438,118 @@ def test_terminal_session_keeps_the_marked_portfolio_and_builds_no_funding_sale(
     assert len(res.marks) == end - START + 1
     assert sleeve.quantities[end]  # OPEN positions stay marked; no closing trade
     assert [t["reason"] for t in sleeve.trades].count("OPEN") == len(sleeve.quantities[end])
+
+
+def _terminal_sale_and_entry() -> dict[str, et.FundBars]:
+    """Future A with XLK opening at 31.10 (high 31.15) on T + 1: the XLB channel sale and the
+    XLK entry share that session, and the entry needs more than the settled cash."""
+    data = _scenario("A")
+    x = data["XLK"]
+    opens, highs = list(x.open), list(x.high)
+    opens[T + 1], highs[T + 1] = 31.10, 31.15
+    data["XLK"] = et.FundBars(opens, highs, list(x.low), list(x.close))
+    return data
+
+
+def test_final_session_sale_settles_t_plus_1_and_cannot_fund_that_day() -> None:
+    # Item 11 (B1): proceeds of a sale on the final session stay pending; they neither fund an
+    # entry nor buy QQQ that day, so ending the calendar there changes no funding.
+    runs = {end: _run(_terminal_sale_and_entry(), N, START, end=end, factors=_factors("A"))
+            for end in (T + 1, T + 2)}
+    entry = {end: next(e for e in res.entries if e["session"] == T + 1)
+             for end, (_, res, _) in runs.items()}
+    assert entry[T + 1]["status"] == "PARTIAL"
+    assert entry[T + 1] == entry[T + 2]
+    sleeve, res, inp = runs[T + 1]
+    day = inp.dates[T + 1]
+    assert [(f.symbol, f.side) for f in sleeve.fills if f.session == T + 1] == [
+        ("XLB", "SELL"), ("XLK", "BUY")]
+    sale = next(e for e in res.events if e.session == day and e.kind is K.SLEEVE_SELL)
+    last = res.marks[-1]
+    # the sale proceeds are the only pending cash at the terminal mark, counted once in it
+    assert last.pending_cash == sale.notional - sale.cost
+    assert last.settled_cash == D0
+    assert not [e for e in res.events if e.session == day and e.kind is K.QQQ_BUY]
+    assert last.equity == (last.settled_cash + last.pending_cash + last.qqq_value
+                           + last.sleeve_value)
+    # the terminal reconciliation and the hypothetical tax liquidation count it once as cash
+    assert res.reconciliations == T + 1 - START + 1
+    terminal_close = {f: Decimal(c[T + 1]) for f, c in inp.closes.items()}
+    subject = et.TaxSubject("TS", res.tax, last.equity, last.settled_cash + last.pending_cash,
+                            terminal_close, res.costs())
+    value = sum((lot["value"] for lot in res.tax.open_lots(terminal_close)), D0)
+    # (the harness's own terminal check and tolerance: lots hold economic share units)
+    assert abs(value + last.settled_cash + last.pending_cash - last.equity) <= (
+        et.RECONCILE_TOLERANCE * last.equity)
+    # counting the pending proceeds twice (or not at all) would break it by far more
+    assert abs(value + last.settled_cash - last.equity) > last.pending_cash / 2
+    _, schedule, qualified = et.TAX_ROWS[0]
+    row = et.tax_row(subject, schedule, qualified, inp.dates[START], day, Decimal(100_000))
+    assert row["pre_tax_ending_value"] == float(last.equity / Decimal(100_000))
+
+
+def _three_entries_one_session() -> dict[str, et.FundBars]:
+    """XLE, XLF and XLK break out at T and enter at T + 1 in that ranked order. XLE is sized by
+    its ATR (wide bars) and opens at twice its close: it spends far more than its close-T
+    reservation, so XLF is partly funded and XLK, last, finds no settled cash. XLF and XLK go
+    ex-dividend at T + 3."""
+    def fund(p: float, up: float, gap: float, spread: float,
+             divs: dict[int, float] | None = None) -> et.FundBars:
+        close = [p] * T + [p * up] + [p * up * gap] * (N - T - 1)
+        return _bars(close, open_=close, spread=spread, dividends=divs)
+    return {"XLE": fund(40.0, 1.06, 2.0, 0.65),
+            "XLF": fund(23.0, 1.05, 1.0, 0.05, {T + 3: 0.1}),
+            "XLK": fund(30.0, 31 / 30, 1.0, 1.0, {T + 3: 0.2})}
+
+
+def test_partial_fill_exhausts_settled_cash_and_later_entries_are_unfunded() -> None:
+    # B2: a partial fill spends all settled cash. Rebuilding its cost from the fractional
+    # quantity used to leave a Decimal residue here, which gave XLK a fill of about 1.8e-25
+    # shares (and so a purchase lot and a distribution).
+    sleeve, res, inp = _run(_three_entries_one_session(), N, START)
+    day = inp.dates[T + 1]
+    assert [o.symbol for o in sleeve.plans[T].orders] == ["XLE", "XLF", "XLK"]
+    status = {e["symbol"]: e for e in res.entries if e["session"] == T + 1}
+    assert [status[s]["status"] for s in ("XLE", "XLF", "XLK")] == [
+        "FUNDED", "PARTIAL", "UNFUNDED"]
+    xlf = status["XLF"]
+    buy = next(e for e in res.events if e.kind is K.SLEEVE_BUY and e.position_id == f"XLF:{T + 1}")
+    settled_before = Decimal(xlf["requested"]) * buy.price * et.BUY_RATE - xlf["shortfall_cash"]
+    assert buy.notional + buy.cost == pytest.approx(settled_before, rel=Decimal("1e-20"))
+    assert res.marks[T + 1 - START].settled_cash == D0  # exhausted exactly, no residue
+    assert not [e for e in res.events if e.session == day and e.kind is K.QQQ_BUY]
+    xlk = status["XLK"]
+    assert xlk["funded"] == D0 and xlk["shortfall_cash"] > 0
+    pid = xlk["position_id"]
+    assert [e.kind for e in res.events if e.position_id == pid] == [K.FUNDING_SHORTFALL]
+    assert not [p for p in res.tax.purchases if p["fund"] == "XLK"]
+    assert [d["symbol"] for d in res.distributions] == ["XLF"]  # XLK receives none
+    assert "XLK" in {d.symbol for d in sleeve.distributions}  # stage 1 does
+    assert res.reconciliations == N - START
+
+
+def test_partial_fill_residue_regression_single_run_completes() -> None:
+    # GPT's reproduction: nineteen funds over 1,800 sessions with distributions. Before the B2
+    # fix, QQQ:1304 received about 3e-53 shares and the run stopped at session 1326 with "QQQ:
+    # tax lots and the book disagree after the sale". The FIFO guard is unchanged.
+    from tests.test_research_etf_trend_sleeve import _random_ohlc
+    n, base = 1800, 240
+    data = {}
+    for k, s in enumerate(et.FUNDS):
+        o = _random_ohlc(172 + k, n)
+        divs = {i: 0.002 * o.close[i] for i in range(252 + k, n, 62)}
+        data[s] = et.FundBars(o.open, o.high, o.low, o.close, divs)
+    sleeve, res, _ = _run(data, n, base, factors=[1.00001] * n)
+    assert res.reconciliations == n - base
+    assert any(e["status"] == "PARTIAL" for e in res.entries)
+    # no residue purchases: every funded quantity and every lot is at least a millionth share
+    assert all(e["funded"] == D0 or e["funded"] > Decimal("1e-6") for e in res.entries)
+    assert all(p["shares"] > Decimal("1e-6") for p in res.tax.purchases)
+    for e in res.entries:  # after a partial fill, later entries of that session get nothing
+        if e["status"] == "PARTIAL":
+            later = [x for x in res.entries if x["session"] == e["session"]
+                     and res.entries.index(x) > res.entries.index(e)]
+            assert all(x["status"] == "UNFUNDED" for x in later)
 
 
 # --------------------------------------------------------------------------- funding cases
