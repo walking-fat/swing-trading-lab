@@ -181,6 +181,13 @@ def assert_real_research_plan_claim(database_factory, connection, decision_hash,
             database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
         )
         ps107_rollback.rollback()
+    from test_w47_kill_entries_postgres import assert_postgres_w47_kill_entries
+
+    with connection.begin_nested() as w47_rollback:
+        assert_postgres_w47_kill_entries(
+            database_factory, connection, claimable.paper_trade_plan, portfolio_id, now,
+        )
+        w47_rollback.rollback()
     from test_entry_fill_protection import (
         assert_postgres_pre_exit_protection_known_through_cycle_start,
     )

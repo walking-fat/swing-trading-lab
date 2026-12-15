@@ -57,6 +57,7 @@ from swing_trading_assistant.planning import PaperTradePlan
 from swing_trading_assistant.workflows.paper_execution import (
     UNSENT_ENTRY_ABANDON_REASONS,
     DispatchOutcome,
+    EntryAuthorityKilledBeforeSent,
     JournaledDispatch,
     RejectedProtectiveStop,
     RejectedProtectiveStopOutcome,
@@ -594,6 +595,12 @@ class PostgresPaperExecutionJournal:
 
         A replay returns false after any attempt event. The caller must then use
         client-order-id lookup/reconciliation and must never repeat the POST.
+
+        W-47 A4a: a SUBMIT_ENTRY dispatch first takes the portfolio lock (the one
+        the governor holds while it appends a kill row), then the attempt lock, the
+        order ``abandon_unsent_entry_dispatch`` uses. A replay of an existing
+        attempt stays lookup-only (false) even after a kill; only crossing SENT is
+        refused, with ``EntryAuthorityKilledBeforeSent`` and nothing written.
         """
         _aware(sent_at, "sent_at")
         try:
@@ -606,6 +613,9 @@ class PostgresPaperExecutionJournal:
                 .mappings()
                 .one()
             )
+            entry = row["command_kind"] == CommandKind.SUBMIT_ENTRY.value
+            if entry:
+                _lock(session, "portfolio-entry-claim:CHAMPION_PAPER")
             _lock(session, f"attempt:{row['attempt_id']}")
             latest = session.execute(
                 text(
@@ -622,6 +632,11 @@ class PostgresPaperExecutionJournal:
                 )
             if latest is not None:
                 return False
+            if entry and _latest_authority_killed(session):
+                raise EntryAuthorityKilledBeforeSent(
+                    "The Champion Paper authority is killed (CP1-4); the entry "
+                    "reservation cannot cross SENT."
+                )
             _append_attempt_event(
                 session,
                 attempt_id=row["attempt_id"],
@@ -640,6 +655,11 @@ class PostgresPaperExecutionJournal:
                 occurred_at=sent_at,
             )
             return True
+
+    def entry_authority_killed(self) -> bool:
+        """W-47: the latest Champion Paper activation row carries the kill code."""
+        with self._factory.begin() as session:
+            return _latest_authority_killed(session)
 
     def abandon_unsent_entry_dispatch(
         self,
@@ -1911,6 +1931,21 @@ def _safe_asdict(value: object) -> dict[str, object]:
         raise TypeError("A durable snapshot must be a dataclass instance.")
     result = asdict(value)  # type: ignore[arg-type]
     return {str(key): item for key, item in result.items()}
+
+
+def _latest_authority_killed(session: Session) -> bool:
+    """W-47 A4a: read under the portfolio lock that the governor's kill row takes."""
+    # Imported here: checkpoint_kill reads the scorecard, which imports persistence.
+    from swing_trading_assistant.strategy.checkpoint_kill import CHECKPOINT_KILL_2_REASON
+
+    return bool(session.execute(
+        text(
+            "SELECT COALESCE((SELECT reason_codes @> CAST(:code AS jsonb) "
+            "FROM paper_strategy_activation_events "
+            "ORDER BY occurred_at DESC, id DESC LIMIT 1), false)"
+        ),
+        {"code": f'["{CHECKPOINT_KILL_2_REASON}"]'},
+    ).scalar_one())
 
 
 def _lock(session: Session, scope: str) -> None:

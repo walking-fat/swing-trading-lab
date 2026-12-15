@@ -46,6 +46,7 @@ from swing_trading_assistant.providers.alpaca_market_data import AlpacaActivatio
 from swing_trading_assistant.strategy.champion_v1 import Regime, SignalCandidate
 from swing_trading_assistant.workflows.paper_execution import (
     DispatchOutcome,
+    EntryAuthorityKilledBeforeSent,
     JournaledDispatch,
     PaperExecutionWorkflow,
     activation_observation_from_alpaca,
@@ -224,7 +225,13 @@ class FakeJournal:
         self.outcomes.append(dict(values))
         self.events.append(f"journal:outcome:{outcome.value}")
 
+    kill_on_sent = False
+
     def mark_dispatch_sent(self, **values: object) -> bool:
+        if self.kill_on_sent:
+            # W-47: the journal refuses SENT under a killed authority, writing nothing.
+            self.events.append(f"journal:sent-refused-killed:{values['dispatch_id']}")
+            raise EntryAuthorityKilledBeforeSent("killed")
         self.events.append(f"journal:sent:{values['dispatch_id']}")
         return self.sent_boundary_result
 
@@ -232,6 +239,11 @@ class FakeJournal:
         self.abandoned.append(dict(values))
         self.events.append(f"journal:abandon:{values['reason_code']}")
         return self.abandon_result
+
+    killed = False
+
+    def entry_authority_killed(self) -> bool:
+        return self.killed
 
     def prepare_protection_recovery(self, **values: object) -> JournaledDispatch | None:
         execution = values["execution"]
@@ -1437,3 +1449,109 @@ def test_ps_107_abandon_reason_vocabulary_matches_the_terminal_verifier() -> Non
     )
 
     assert UNSENT_ENTRY_ABANDON_REASONS == ENTRY_UNSENT_ABANDON_REASONS
+
+
+# --- W-47 Part A (A4a, 14.1 item 2): no entry crosses SENT under a killed authority ---
+
+
+def test_w47_dispatch_refused_at_sent_is_abandoned_as_authority_killed() -> None:
+    """k40 (workflow half): the kill committed between claim and SENT."""
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    journal.kill_on_sent = True
+    broker.entry_order = _alpaca_order(execution)
+    result = workflow.activate(
+        plan=plan, execution=execution, gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+    )
+    assert not broker.submissions
+    assert not any(event.startswith("journal:sent:") for event in events)
+    assert events.index("journal:sent-refused-killed:dispatch-1") < events.index(
+        f"broker:lookup:{execution.client_order_id}"
+    ) < events.index("journal:abandon:ENTRY_AUTHORITY_KILLED")
+    assert [item["reason_code"] for item in journal.abandoned] == ["ENTRY_AUTHORITY_KILLED"]
+    assert result.execution.state is PaperExecutionState.REJECTED
+    assert not result.entry_submission_attempted
+
+
+def test_w47_failed_lookup_after_kill_leaves_the_reservation_pending_and_unsent() -> None:
+    plan = _plan()
+    execution = new_paper_execution(plan)
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    journal.kill_on_sent = True
+    broker.lookup_error = True
+    result = workflow.activate(
+        plan=plan, execution=execution, gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+    )
+    assert not broker.submissions and not journal.abandoned
+    assert result.execution.state is PaperExecutionState.SUBMISSION_PENDING
+
+
+@pytest.mark.parametrize("gates", [
+    PaperExecutionGates(provider_connectivity_enabled=True,
+                        paper_order_submission_enabled=True, kill_switch_engaged=True),
+    _open_gates(),
+])
+def test_w47_recovery_abandons_a_young_reservation_under_the_kill(gates) -> None:
+    """k41 (workflow half): recovery abandons before the submission gate."""
+    plan = _plan()
+    execution, dispatch = _pending_entry(plan, NOW - timedelta(minutes=1))
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    journal.killed = True
+    broker.entry_order = _alpaca_order(execution)
+    result = workflow.recover_entry_dispatches(
+        plan=plan, execution=execution, dispatches=(dispatch,), gates=gates,
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+    )
+    assert not broker.submissions
+    assert not any(event.startswith(("quote:", "journal:sent:")) for event in events)
+    assert [item["reason_code"] for item in journal.abandoned] == ["ENTRY_AUTHORITY_KILLED"]
+    assert result.execution.state is PaperExecutionState.REJECTED
+
+
+def test_w47_sent_replay_after_the_kill_stays_lookup_only_and_never_reposts() -> None:
+    """14.1 item 2 and k43: a replay of an existing SENT attempt is lookup-only."""
+    plan = _plan()
+    execution = replace(
+        new_paper_execution(plan), state=PaperExecutionState.SUBMISSION_UNCERTAIN,
+        submission_requested=True,
+    )
+    command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY, f"paper-entry:{plan.decision_hash}", plan.quantity,
+        maximum_limit_price=plan.maximum_entry, order_type="LIMIT", time_in_force="DAY",
+    )
+    sent = JournaledDispatch("sent", command, False, True, True, True, True)
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    journal.killed = True
+    journal.kill_on_sent = True
+    result = workflow.recover_entry_dispatches(
+        plan=plan, execution=execution, dispatches=(sent,), gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+    )
+    assert not broker.submissions and not journal.abandoned
+    assert events.count(f"broker:lookup:{execution.client_order_id}") == 1
+    assert not any(event.startswith("journal:sent") for event in events)
+    assert result.execution.state is not PaperExecutionState.REJECTED
+
+
+def test_w47_kill_reason_joins_both_abandon_vocabularies() -> None:
+    from swing_trading_assistant.persistence.paper_execution import (
+        ENTRY_UNSENT_ABANDON_REASONS,
+    )
+    from swing_trading_assistant.workflows.paper_execution import (
+        ENTRY_AUTHORITY_KILLED,
+        UNSENT_ENTRY_ABANDON_REASONS,
+    )
+
+    assert ENTRY_AUTHORITY_KILLED in UNSENT_ENTRY_ABANDON_REASONS
+    assert ENTRY_AUTHORITY_KILLED in ENTRY_UNSENT_ABANDON_REASONS

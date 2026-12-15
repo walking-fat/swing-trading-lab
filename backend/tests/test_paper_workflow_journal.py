@@ -107,8 +107,10 @@ def test_sent_boundary_is_durable_before_http_and_replay_forces_lookup() -> None
     session = _FakeSession(
         [
             _Result(mapping=dispatch),
-            _Result(),
-            _Result(),
+            _Result(),  # W-47: portfolio lock (entry only)
+            _Result(),  # attempt lock
+            _Result(),  # no attempt event yet
+            _Result(scalar=False),  # W-47: the latest authority is not killed
             _Result(),
             _Result(),
             _Result(scalar=0),
@@ -122,8 +124,13 @@ def test_sent_boundary_is_durable_before_http_and_replay_forces_lookup() -> None
     )
     assert event_insert[1]["event_type"] == "SENT"
     assert event_insert[1]["event_data"] == '{"boundary":"BEFORE_BROKER_HTTP"}'
+    # W-47 A4a: portfolio lock, then attempt lock (the abandonment's order).
+    scopes = [params.get("scope") for _, params in session.calls if "scope" in params]
+    assert scopes[:2] == ["portfolio-entry-claim:CHAMPION_PAPER", f"attempt:{attempt_id}"]
 
-    replay_session = _FakeSession([_Result(mapping=dispatch), _Result(), _Result(scalar="SENT")])
+    replay_session = _FakeSession([
+        _Result(mapping=dispatch), _Result(), _Result(), _Result(scalar="SENT"),
+    ])
     replay = PostgresPaperExecutionJournal(  # type: ignore[arg-type]
         _Factory(replay_session)
     )

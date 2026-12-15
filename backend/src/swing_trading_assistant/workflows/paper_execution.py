@@ -86,7 +86,18 @@ UNSENT_ENTRY_ABANDON_REASONS = frozenset({
     "UNSENT_RESERVATION_STALE",
     "DISPATCH_OBSERVATION_STALE",
     "DISPATCH_REVALIDATION_CANCELED",
+    # W-47 A4a: the latest Champion Paper authority carries the CP1-4 kill code.
+    "ENTRY_AUTHORITY_KILLED",
 })
+ENTRY_AUTHORITY_KILLED = "ENTRY_AUTHORITY_KILLED"
+
+
+class EntryAuthorityKilledBeforeSent(Exception):
+    """W-47 A4a: an ENTRY reservation may not cross SENT under a killed authority.
+
+    Raised by the journal under the portfolio lock and then the attempt lock, with
+    nothing written. The dispatch path abandons through PS-107 instead.
+    """
 
 
 class BrokerOrderMappingError(ValueError):
@@ -263,6 +274,10 @@ class PaperExecutionJournal(Protocol):
         True when abandoned (or already abandoned); false when an attempt event
         exists (SENT or later), in which case the dispatch stays lookup-only.
         """
+        ...
+
+    def entry_authority_killed(self) -> bool:
+        """W-47: the latest Champion Paper activation row carries the kill code."""
         ...
 
     def reconciliation_report(
@@ -459,10 +474,14 @@ def _entry_recovery_dispatch_matches(
 
 def _unsent_entry_abandon_reason(
     plan: PaperTradePlan, dispatch: JournaledDispatch, now: datetime,
+    *, authority_killed: Callable[[], bool] | None = None,
 ) -> str | None:
     """PS-107: why a never-SENT entry reservation may no longer be dispatched."""
     if dispatch.command.kind is not CommandKind.SUBMIT_ENTRY or not dispatch.should_dispatch:
         return None
+    if authority_killed is not None and authority_killed():
+        # W-47 A4a: decided before the submission gate, like a stale reservation.
+        return ENTRY_AUTHORITY_KILLED
     if now >= plan.expires_at:
         return "PLAN_EXPIRED"
     prepared_at = dispatch.prepared_at
@@ -738,7 +757,10 @@ class PaperExecutionWorkflow:
                     plan, execution, dispatch, now
                 )
             elif dispatch.should_dispatch and (
-                abandon_reason := _unsent_entry_abandon_reason(plan, dispatch, self._clock())
+                abandon_reason := _unsent_entry_abandon_reason(
+                    plan, dispatch, self._clock(),
+                    authority_killed=self._journal.entry_authority_killed,
+                )
             ) is not None:
                 # PS-107: decided before the submission gate, so an unavailable
                 # recovery context cannot keep a stale reservation pending, and a
@@ -876,9 +898,19 @@ class PaperExecutionWorkflow:
                 recorded_at=now,
             )
             return transition.execution, 0, False, eligibility
-        if not self._journal.mark_dispatch_sent(
-            dispatch_id=prepared.dispatch_id, sent_at=now
-        ):
+        try:
+            sent = self._journal.mark_dispatch_sent(
+                dispatch_id=prepared.dispatch_id, sent_at=now
+            )
+        except EntryAuthorityKilledBeforeSent:
+            # W-47 A4a: the kill committed first; this reservation never crosses
+            # SENT. Verified PS-107 abandonment; a failed lookup leaves it pending
+            # and the next attempt is refused again.
+            execution, calls, _ = self._abandon_unsent_entry(
+                plan, execution, prepared, ENTRY_AUTHORITY_KILLED,
+            )
+            return execution, calls, False, eligibility
+        if not sent:
             recovered, calls = self._lookup_entry_after_sent(
                 plan, execution, prepared, now
             )
