@@ -588,8 +588,10 @@ def reconstruct(sleeve: SleeveResult, inp: Stage2Inputs) -> Stage2Result:
     1. accrual of settled and pending cash (the session's docs/23 factor; none at s0);
     2. T+1 settlement;
     3. the sleeve's fills of the session in stage-1 order, at raw prices with this stage's
-       0.10 % cost; a BUY spends settled cash only and is reduced (recorded) when short; a SELL
-       sells the funded quantity, proceeds settling next session;
+       0.10 % cost; a BUY spends settled cash only and is reduced (recorded) when short, a
+       partial fill spending all of it; a SELL sells the funded quantity, proceeds settling
+       next session (item 11), on the final session too: they stay pending at the final mark
+       and count once there, in the terminal reconciliation and in the tax liquidation;
     4. satellite distributions on the funded quantity held at the preceding close, credited as
        settled cash (item 12, R2);
     5. the core trade: the need is the close-t provisional reservation (``close_reservation``);
@@ -600,7 +602,12 @@ def reconstruct(sleeve: SleeveResult, inp: Stage2Inputs) -> Stage2Result:
 
     With no satellite distribution and a reservation equal to the next session's actual entries
     (same funds, quantities and order, funding price close_t) the marks and events equal
-    ``reconstruct_core_satellite`` exactly (differential parity, tested).
+    ``reconstruct_core_satellite`` exactly (differential parity, tested), with two deliberate,
+    named exceptions where the W-06 reference (unchanged) differs: (1) a sale on the final
+    session, which the reference credits as settled cash (its closing surplus buys QQQ with
+    it) and this stage keeps pending (T+1); (2) after a partial fill, the reference keeps the
+    Decimal residue of rebuilding the cost from the fractional quantity and trades it
+    (residue-sized transactions), where this stage leaves settled cash at exactly zero.
     """
     base, end = sleeve.base, sleeve.end
     dates = inp.dates
@@ -684,7 +691,9 @@ def reconstruct(sleeve: SleeveResult, inp: Stage2Inputs) -> Stage2Result:
                 if funded_quantity > 0:
                     notional = funded_quantity * price
                     cost = notional * cs.COST_PER_SIDE
-                    settled = max(settled - notional - cost, ZERO)
+                    # A partial fill spends all settled cash: rebuilding its cost from the
+                    # fractional quantity may leave a Decimal residue, never spendable.
+                    settled = ZERO if shortfall > ZERO else max(settled - notional - cost, ZERO)
                     events.append(cs.FundingEvent(
                         session=day, kind=cs.EventKind.SLEEVE_BUY, position_id=pid,
                         quantity=funded_quantity, price=price, notional=notional, cost=cost,
@@ -710,10 +719,9 @@ def reconstruct(sleeve: SleeveResult, inp: Stage2Inputs) -> Stage2Result:
                 if sold > 0:
                     notional = sold * price
                     cost = notional * cs.COST_PER_SIDE
-                    if settles_on is None:
-                        settled += notional - cost  # the calendar ends: count it as cash.
-                    else:
-                        pending.append((i + 1, notional - cost))
+                    # Item 11, T+1 for every sale, the final session's included: those
+                    # proceeds stay pending through the final mark (never spendable that day).
+                    pending.append((i + 1, notional - cost))
                     events.append(cs.FundingEvent(
                         session=day, kind=cs.EventKind.SLEEVE_SELL, position_id=pid,
                         quantity=sold, price=price, notional=notional, cost=cost,
