@@ -127,7 +127,7 @@ E1_REPORT_ONLY_MARKER = "REPORT_ONLY_UNDER_PAPER_RUNTIME_PAUSE_V2"
 # pause or resume decision, and a recorded breach appends a FROZEN kill row that no
 # automatic path lifts. The placeholder keeps the block off; the coordinator sets
 # the real date at release.
-CHECKPOINT_KILL_EFFECTIVE_SESSION = date(2099, 1, 1)
+CHECKPOINT_KILL_EFFECTIVE_SESSION = date(2026, 12, 16)
 REACTIVATION_CHECKPOINT_KILL = "REACTIVATION_REFUSED_CHECKPOINT_KILL"
 _NEW_YORK = ZoneInfo("America/New_York")
 _EXIT_PURPOSES = frozenset(
