@@ -18,12 +18,19 @@ and every file is validated with its parser before anything is written.
   the manifest is written last and the whole export is re-verified with the schema loader.
 
 Rules this script fixes where the contract leaves the source open (reported to the audit):
-* Session release (E5 release, expected members, E6 membership): the ``paper_universe_releases``
-  row of that signal session whose ``<policy_version>:<decision_hash[:12]>`` equals the one
-  universe version stamped on the session's evaluations; with no evaluation, the session's only
-  release. Anything else (no row, several candidates, several stamped versions) is no dated
-  evidence. Members are ``selection_snapshot.core_symbols`` plus
-  ``selection_snapshot.dynamic_members[].symbol``.
+* Champion population: every read of ``strategy_evaluations`` (E1, E5, the newest-evaluation cut
+  behind C2, C3 and read (b), and the release resolution behind E5 members and E6 membership)
+  is limited to the registered Champion ``strategy_id`` (``champion_v1.identity.STRATEGY_ID``),
+  every historical version kept. E2 and E6 follow from those candidates; evaluation conflict
+  events are limited to evaluation keys of that strategy id.
+* Session release (E5 release, expected members, E6 membership): with Champion evaluations on
+  the session, every one of them must carry the same non-null universe version and exactly one
+  ``paper_universe_releases`` row of that session must have ``<policy_version>:
+  <decision_hash[:12]>`` equal to it; with no evaluation, the session's release when it has
+  exactly one. Anything else (a missing stamp, mixed stamps, no row, several rows) is no dated
+  evidence: no release and no member set, and no substitute roster is built.
+  ``environment-legacy`` matches no release. Members are ``selection_snapshot.core_symbols``
+  plus ``selection_snapshot.dynamic_members[].symbol``.
 * Activation at the cut: the latest ``paper_strategy_activation_events`` row (``occurred_at``,
   then ``id``) at or before the newest evaluation of the session, or, for a session with no
   evaluation, at or before the next market session's ``open_at``. ``operating_state`` is that
@@ -69,6 +76,7 @@ from scripts.cp13_schema import (
     ExportError,
 )
 from swing_trading_assistant.ingestion.daily_bars import massive_bar_stamp
+from swing_trading_assistant.strategy.champion_v1.identity import STRATEGY_ID
 
 Connection = psycopg.Connection[dict[str, Any]]
 Row = dict[str, Any]
@@ -173,15 +181,20 @@ class SessionRelease:
 def _session_release(
     session: date, releases: Sequence[Row], versions: set[str | None]
 ) -> SessionRelease:
-    stamped = {version for version in versions if version is not None}
-    if len(stamped) > 1:
-        return SessionRelease(None, None)
-    if stamped:
-        (key,) = stamped
+    """The session's dated release; ``versions`` holds every Champion evaluation's stamp.
+
+    With evaluations: one non-null stamp on all of them (``None`` is a missing stamp and
+    disqualifies the session) and exactly one release whose key equals it. Without: the
+    session's release when it has exactly one. Otherwise no release and no member set.
+    """
+    if versions:
+        if len(versions) != 1:  # mixed stamps, or a stamp missing on some evaluation
+            return SessionRelease(None, None)
+        (key,) = versions
+        if key is None:  # no evaluation carries a universe version
+            return SessionRelease(None, None)
         matching = [row for row in releases if _release_key(row) == key]
         return SessionRelease(key, matching[0] if len(matching) == 1 else None)
-    if versions:  # evaluations exist but carry no universe version
-        return SessionRelease(None, None)
     if len(releases) == 1:
         return SessionRelease(_release_key(releases[0]), releases[0])
     return SessionRelease(None, None)
@@ -448,8 +461,9 @@ def _read(connection: Connection) -> Snapshot:
         JOIN instruments i ON i.id = e.instrument_id
         JOIN strategy_versions v ON v.id = e.strategy_version_id
         WHERE e.signal_session BETWEEN %(start)s AND %(end)s
+          AND v.strategy_id = %(strategy_id)s
         """,
-        {"start": WINDOW_START, "end": WINDOW_END},
+        {"start": WINDOW_START, "end": WINDOW_END, "strategy_id": STRATEGY_ID},
     )
     newest: dict[date, datetime] = {}
     for row in evaluations:
@@ -581,11 +595,13 @@ def _read(connection: Connection) -> Snapshot:
     for row in _all(
         connection,
         """
-        SELECT DISTINCT signal_session,
-               decision_snapshot->'features'->'universe'->>'version' AS universe_version
-        FROM strategy_evaluations WHERE signal_session BETWEEN %(start)s AND %(cutoff)s
+        SELECT DISTINCT e.signal_session,
+               e.decision_snapshot->'features'->'universe'->>'version' AS universe_version
+        FROM strategy_evaluations e JOIN strategy_versions v ON v.id = e.strategy_version_id
+        WHERE e.signal_session BETWEEN %(start)s AND %(cutoff)s
+          AND v.strategy_id = %(strategy_id)s
         """,
-        {"start": WINDOW_START, "cutoff": OUTCOME_CUTOFF},
+        {"start": WINDOW_START, "cutoff": OUTCOME_CUTOFF, "strategy_id": STRATEGY_ID},
     ):
         versions_by_session[row["signal_session"]].add(row["universe_version"])
     session_releases = {
@@ -644,6 +660,7 @@ def _read(connection: Connection) -> Snapshot:
                event_data->>'symbol' AS symbol, event_data->>'session' AS session
         FROM audit_events
         WHERE (action = %(evaluation)s
+               AND starts_with(event_data->>'evaluation_key', %(strategy_prefix)s)
                AND event_data->>'evaluation_key' ~ ':[0-9]{4}-[0-9]{2}-[0-9]{2}$'
                AND right(event_data->>'evaluation_key', 10) BETWEEN %(start)s AND %(end)s)
            OR (action = %(bar)s
@@ -652,6 +669,7 @@ def _read(connection: Connection) -> Snapshot:
         """,
         {
             "evaluation": EVALUATION_INPUT_CONFLICT,
+            "strategy_prefix": f"{STRATEGY_ID}:",
             "bar": DAILY_BAR_CONFLICT,
             "start": WINDOW_START.isoformat(),
             "end": WINDOW_END.isoformat(),

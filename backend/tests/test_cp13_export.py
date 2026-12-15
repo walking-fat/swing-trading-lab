@@ -8,7 +8,11 @@ result with the diagnostics' own loader (``cp13_schema.load_export``) and both b
 Covered: a noncandidate evaluation, conflict events in and out of scope, a session with no
 sensor payload (explicit zero C2 counts), sensor payloads of every purpose (planner, late,
 backfill, after the window), raw bars recovered from retained payloads at original precision,
-the read-(b) cutoff 2026-12-11 and the refusal of a non-empty output directory.
+the read-(b) cutoff 2026-12-11, the refusal of a non-empty output directory, the session
+release rule (a missing or mixed universe stamp gives no dated member set) and the Champion
+scope (a foreign strategy's rows on the same sessions and symbols change no file).
+
+The ``_session_release`` unit tests need no database; every other test skips without one.
 """
 
 from __future__ import annotations
@@ -32,10 +36,7 @@ from scripts import cp13_diagnostics as cd
 from scripts import cp13_export as ce
 from scripts import cp13_schema as sc
 from swing_trading_assistant.paper_universe_coverage import LEGACY_UNIVERSE_POLICY
-
-pytestmark = pytest.mark.skipif(
-    os.environ.get("RUN_POSTGRES_INTEGRATION") != "1", reason="requires PostgreSQL",
-)
+from swing_trading_assistant.strategy.champion_v1.identity import STRATEGY_ID
 
 TABLES = (
     "market_sessions", "instruments", "raw_provider_payloads", "daily_bars",
@@ -45,7 +46,8 @@ TABLES = (
 )
 NS = uuid.UUID("5d1c2f0e-8a8e-4c55-9d43-0c1f3c0b7a11")
 BASIS = sc.BAR_ADJUSTMENT_BASIS
-STRATEGY = ("champion_trend_pullback", "1.2.2", "p" * 64, "c" * 64)
+STRATEGY = (STRATEGY_ID, "1.2.2", "p" * 64, "c" * 64)
+FOREIGN = ("foreign_breakout", "0.1.0", "f" * 64, "e" * 64)
 T = sc.WINDOW_END  # 2026-12-11, the last signal session and the read-(b) cutoff
 S0 = sc.WINDOW_START
 F1 = DATES[IDX[T] + 1]  # 2026-12-14, after the window
@@ -151,14 +153,16 @@ class Seed:
                 values,
             )
 
-    def strategy(self) -> str:
-        sid = uid("strategy", *STRATEGY)
+    def strategy(self, identity: tuple[str, str, str, str] = STRATEGY) -> str:
+        sid = uid("strategy", *identity)
         self.x(
             "INSERT INTO strategy_versions VALUES (%(id)s, %(a)s, %(b)s, %(c)s, %(d)s,"
             " 'ACTIVE', %(t)s)",
-            {"id": sid, "a": STRATEGY[0], "b": STRATEGY[1], "c": STRATEGY[2], "d": STRATEGY[3],
+            {"id": sid, "a": identity[0], "b": identity[1], "c": identity[2], "d": identity[3],
              "t": at(DATES[0], 12)},
         )
+        if identity != STRATEGY:
+            return sid
         self.x(
             "INSERT INTO paper_strategy_activation_events VALUES (%(id)s, %(sv)s, NULL, NULL,"
             " 'BASELINE', CAST(%(r)s AS jsonb), %(k)s, true, false, %(t)s)",
@@ -183,29 +187,31 @@ class Seed:
     def evaluation(
         self, strategy: str, symbol: str, d: date, *, status: str, hashes: list[str],
         candidate: dict[str, Any] | None = None, priority: dict[str, Any] | None = None,
-        selection: dict[str, Any] | None = None, universe: str = "environment-legacy",
-        created: datetime | None = None,
+        selection: dict[str, Any] | None = None, universe: str | None = "environment-legacy",
+        created: datetime | None = None, identity: tuple[str, str, str, str] = STRATEGY,
     ) -> str:
+        """``universe=None`` writes no ``features.universe`` (a missing universe stamp)."""
         features: dict[str, Any] = {
-            "universe": {"version": universe, "bucket": "core"},
             "regime_history": [
                 {"session": day.isoformat(), "predicates": [True] * 5, "score": 5,
                  "raw_regime": "GREEN"}
                 for day in DATES[IDX[d] - sc.REGIME_OBSERVATIONS + 1 : IDX[d] + 1]
             ],
         }
+        if universe is not None:
+            features["universe"] = {"version": universe, "bucket": "core"}
         if priority is not None:
             features["priority"] = priority
         snapshot: dict[str, Any] = {
-            "schema_version": "1.0", "strategy_id": STRATEGY[0], "strategy_version": STRATEGY[1],
-            "parameter_hash": STRATEGY[2], "code_hash": STRATEGY[3], "status": status,
+            "schema_version": "1.0", "strategy_id": identity[0], "strategy_version": identity[1],
+            "parameter_hash": identity[2], "code_hash": identity[3], "status": status,
             "effective_regime": "GREEN", "bar_content_hashes": hashes, "features": features,
             "candidate": candidate,
             "rejection_reasons": [] if candidate else ["NO_PULLBACK"],
         }
         if selection is not None:
             snapshot["portfolio_selection"] = selection
-        eid = uid("evaluation", symbol, d)
+        eid = uid("evaluation", symbol, d, *(() if identity == STRATEGY else identity[:2]))
         self.x(
             "INSERT INTO strategy_evaluations VALUES (%(id)s, %(i)s, %(sv)s, %(d)s, %(ih)s,"
             " %(dh)s, %(st)s, NULL, CAST(%(rr)s AS jsonb), CAST(%(ds)s AS jsonb), %(t)s)",
@@ -317,28 +323,20 @@ def seed(connection: psycopg.Connection[Any]) -> World:
             candidate=_candidate(), priority=_priority("AAA"), universe=key_f1,
         ),
     }
-    for horizon, through in ((1, F1), (3, DATES[IDX[T] + 3])):
-        s.x(
-            "INSERT INTO shadow_candidate_outcomes VALUES (%(id)s, %(e)s, %(h)s,"
-            " 'SIGNAL_CLOSE_MARK_TO_MARKET', %(s)s, %(o)s, 100.12345679, 101.5, 102, 99,"
-            " 0.01378421, 0.02, -0.01, CAST(%(src)s AS jsonb), %(oh)s, %(t)s)",
-            {"id": uid("outcome", horizon), "e": ids["AAA"], "h": horizon, "s": T, "o": through,
-             "src": canon(["a" * 64] * (horizon + 1)), "oh": sha(("outcome", horizon)),
-             "t": at(through, 23)},
-        )
+    _outcomes(s, ids["AAA"])
 
     sensor_conflict_key = f"{STRATEGY[0]}:{STRATEGY[1]}:BBB:{T.isoformat()}"
     in_scope = {
-        s.audit(cd.EVALUATION_INPUT_CONFLICT, f"evaluation-conflict:{sensor_conflict_key}:x",
+        s.audit(sc.EVALUATION_INPUT_CONFLICT, f"evaluation-conflict:{sensor_conflict_key}:x",
                 bbb, {"evaluation_key": sensor_conflict_key, "new_decision_hash": "d" * 64},
                 at(T, 23, 45)),
-        s.audit(cd.DAILY_BAR_CONFLICT, "bar-conflict:AAA:old", aaa,
+        s.audit(sc.DAILY_BAR_CONFLICT, "bar-conflict:AAA:old", aaa,
                 {"symbol": "AAA", "session": DATES[IDX[T] - 5].isoformat()}, at(T, 22)),
     }
-    s.audit(cd.EVALUATION_INPUT_CONFLICT, "evaluation-conflict:later", aaa,
+    s.audit(sc.EVALUATION_INPUT_CONFLICT, "evaluation-conflict:later", aaa,
             {"evaluation_key": f"{STRATEGY[0]}:{STRATEGY[1]}:AAA:{F1.isoformat()}",
              "new_decision_hash": "e" * 64}, at(F1, 23))
-    s.audit(cd.DAILY_BAR_CONFLICT, "bar-conflict:AAA:later", aaa,
+    s.audit(sc.DAILY_BAR_CONFLICT, "bar-conflict:AAA:later", aaa,
             {"symbol": "AAA", "session": F1.isoformat()}, at(F1, 23))
     s.audit("CHAMPION_HOLDINGS_POLICY_FROZEN",
             f"champion-holdings-policy:{STRATEGY[0]}:{STRATEGY[1]}:{T.isoformat()}",
@@ -349,6 +347,64 @@ def seed(connection: psycopg.Connection[Any]) -> World:
         {"k": "a" * 64, "u": at(T, 23, 10), "d": T, "s": at(T, 21, 45), "f": at(T, 23, 5)},
     )
     return World(ids, p, in_scope)
+
+
+def _outcomes(s: Seed, evaluation: str, tag: str = "") -> None:
+    for horizon, through in ((1, F1), (3, DATES[IDX[T] + 3])):
+        s.x(
+            "INSERT INTO shadow_candidate_outcomes VALUES (%(id)s, %(e)s, %(h)s,"
+            " 'SIGNAL_CLOSE_MARK_TO_MARKET', %(s)s, %(o)s, 100.12345679, 101.5, 102, 99,"
+            " 0.01378421, 0.02, -0.01, CAST(%(src)s AS jsonb), %(oh)s, %(t)s)",
+            {"id": uid("outcome", tag, horizon) if tag else uid("outcome", horizon),
+             "e": evaluation, "h": horizon, "s": T, "o": through,
+             "src": canon(["a" * 64] * (horizon + 1)),
+             "oh": sha(("outcome", tag, horizon) if tag else ("outcome", horizon)),
+             "t": at(through, 23)},
+        )
+
+
+def seed_foreign(connection: psycopg.Connection[Any], world: World) -> dict[str, str]:
+    """Another strategy's rows on the Champion's sessions and symbols.
+
+    Each would change an unscoped export: a candidate (E1, E2, E6), evaluations created after
+    the Champion's cut on T (the C2 eligible count and the read-(b) payload projection), a
+    window session with no Champion evaluation (C2 cut, activation cut), a mixed universe stamp
+    on T and a missing one on F1 (E5 release and members, E6 membership), a sensor evaluation
+    (E5 sensor rows) and an evaluation conflict event (E5 conflicts).
+    """
+    s = Seed(connection)
+    foreign = s.strategy(FOREIGN)
+    d1 = DATES[IDX[T] - 1]
+    ids = {
+        "AAA": s.evaluation(
+            foreign, "AAA", T, status="ACCEPTED", hashes=world.payloads["AAA"].hashes,
+            candidate=_candidate(), priority=_priority("AAA"), created=at(T, 23, 40),
+            selection={"selection_rank": 1, "reason_codes": [], "selected": True},
+            identity=FOREIGN,
+        ),
+        "QQQ": s.evaluation(
+            foreign, "QQQ", T, status="REJECTED", hashes=world.payloads["QQQ"].hashes,
+            created=at(T, 23, 40), identity=FOREIGN,
+        ),
+        "CCC-S0": s.evaluation(
+            foreign, "CCC", S0, status="REJECTED", hashes=world.payloads["BBB"].hashes,
+            universe="foreign-universe", identity=FOREIGN,
+        ),
+        "CCC-D1": s.evaluation(
+            foreign, "CCC", d1, status="REJECTED", hashes=world.payloads["BBB"].hashes,
+            identity=FOREIGN,
+        ),
+        "BBB-F1": s.evaluation(
+            foreign, "BBB", F1, status="ACCEPTED", hashes=world.payloads["BBB"].hashes,
+            candidate=_candidate("52.00", "49.00"), priority=_priority("BBB"), universe=None,
+            identity=FOREIGN,
+        ),
+    }
+    _outcomes(s, ids["AAA"], "foreign")
+    key = f"{FOREIGN[0]}:{FOREIGN[1]}:AAA:{T.isoformat()}"
+    s.audit(sc.EVALUATION_INPUT_CONFLICT, f"evaluation-conflict:{key}:x", uid("instrument", "AAA"),
+            {"evaluation_key": key, "new_decision_hash": "d" * 64}, at(T, 23, 50))
+    return ids
 
 
 # ===================================================================================== fixtures
@@ -368,6 +424,8 @@ class Database:
 
 @pytest.fixture
 def database() -> Iterator[Database]:
+    if os.environ.get("RUN_POSTGRES_INTEGRATION") != "1":
+        pytest.skip("requires PostgreSQL")
     url = ce.libpq_url(os.environ["DATABASE_URL"])
     schema = "cp13x_" + uuid.uuid4().hex[:12]
     with psycopg.connect(url, autocommit=True) as admin:
@@ -397,6 +455,11 @@ def exported(database: Database, tmp_path: Path) -> tuple[World, Path, ce.Export
 
 def rows(out: Path, name: str) -> list[dict[str, Any]]:
     return [json.loads(line) for line in (out / name).read_text().splitlines()]
+
+
+def run_export(database: Database, out: Path) -> ce.ExportResult:
+    with database.connect() as connection:
+        return ce.export(connection, out, query_commit=COMMIT, planned_extraction_utc=None)
 
 
 # ======================================================================================= tests
@@ -466,10 +529,10 @@ def test_conflict_events_linked_to_window_sessions(
     world, out, _ = exported
     events = rows(out, "e5_conflict_events.jsonl")
     assert {r["event_id"] for r in events} == world.conflicts_in_scope
-    evaluation = next(r for r in events if r["action"] == cd.EVALUATION_INPUT_CONFLICT)
+    evaluation = next(r for r in events if r["action"] == sc.EVALUATION_INPUT_CONFLICT)
     assert evaluation["evaluation_key"].endswith(T.isoformat())
     assert evaluation["symbol"] is None and evaluation["session"] is None
-    bar = next(r for r in events if r["action"] == cd.DAILY_BAR_CONFLICT)
+    bar = next(r for r in events if r["action"] == sc.DAILY_BAR_CONFLICT)
     assert bar["symbol"] == "AAA" and bar["entity_id"] == uid("instrument", "AAA")
     kinds = {r["cut_kind"].split(":")[0] for r in rows(out, "e3_cut_times.jsonl")}
     assert kinds == {
@@ -594,3 +657,104 @@ def test_refuses_a_bad_commit_and_a_connection_without_autocommit(
     ) as connection, pytest.raises(sc.ExportError, match="autocommit"):
         ce.read_snapshot(connection)
     assert not (tmp_path / "a").exists()
+
+
+# ================================================================ session release (11.2 item 4)
+
+
+def _release_row(session: date, decision: str) -> dict[str, Any]:
+    return {"signal_session": session, "policy_version": LEGACY_UNIVERSE_POLICY,
+            "decision_hash": decision}
+
+
+def test_session_release_needs_one_non_null_stamp_and_one_matching_release() -> None:
+    one = _release_row(T, "a" * 64)
+    key = ce._release_key(one)
+    twin = _release_row(T, "a" * 12 + "b" * 52)  # same key, a second row
+    other = _release_row(T, "c" * 64)
+    assert ce._session_release(T, [one, other], {key}) == ce.SessionRelease(key, one)
+    # A missing stamp on any evaluation, alone or beside a valid key: no dated evidence.
+    assert ce._session_release(T, [one], {key, None}) == ce.SessionRelease(None, None)
+    assert ce._session_release(T, [one], {None}) == ce.SessionRelease(None, None)
+    # Mixed non-null stamps, even when each matches a release.
+    assert ce._session_release(T, [one, other], {key, ce._release_key(other)}) == (
+        ce.SessionRelease(None, None)
+    )
+    # Ambiguous or absent matching release.
+    assert ce._session_release(T, [one, twin], {key}) == ce.SessionRelease(key, None)
+    assert ce._session_release(T, [other], {key}) == ce.SessionRelease(key, None)
+    # environment-legacy never matches a release; no substitute roster.
+    assert ce._session_release(T, [one], {"environment-legacy"}) == (
+        ce.SessionRelease("environment-legacy", None)
+    )
+
+
+def test_session_release_without_evaluations_takes_only_a_sole_release() -> None:
+    one = _release_row(T, "a" * 64)
+    assert ce._session_release(T, [one], set()) == ce.SessionRelease(ce._release_key(one), one)
+    assert ce._session_release(T, [one, _release_row(T, "c" * 64)], set()) == (
+        ce.SessionRelease(None, None)
+    )
+    assert ce._session_release(T, [], set()) == ce.SessionRelease(None, None)
+
+
+def test_missing_or_mixed_universe_stamps_give_no_dated_member_set(
+    database: Database, tmp_path: Path,
+) -> None:
+    d1, d2 = DATES[IDX[T] - 1], DATES[IDX[T] - 2]
+    with database.connect(read_only=False) as connection:
+        world = seed(connection)
+        s = Seed(connection)
+        strategy = uid("strategy", *STRATEGY)
+        hashes = world.payloads["BBB"].hashes
+        # d1: {valid key, missing stamp}; d2: {valid key, environment-legacy}.
+        for d, second in ((d1, None), (d2, "environment-legacy")):
+            key = s.release(d, ["AAA", "CCC"])
+            s.evaluation(strategy, "CCC", d, status="REJECTED", hashes=hashes, universe=key)
+            s.evaluation(strategy, "AAA", d, status="REJECTED", hashes=hashes, universe=second)
+        # F1 (a forward session of the T candidates): {key_f1, missing stamp}.
+        s.evaluation(strategy, "CCC", F1, status="REJECTED", hashes=hashes, universe=None)
+    out = tmp_path / "export"
+    run_export(database, out)
+    releases = {r["signal_session"]: r for r in rows(out, "e5_session_releases.jsonl")}
+    for d in (d1, d2):
+        assert releases[d.isoformat()] == {
+            "signal_session": d.isoformat(), "release_key": None, "release": None
+        }
+    members = {r["signal_session"] for r in rows(out, "e5_expected_members.jsonl")}
+    assert members == {T.isoformat()}  # not d1 or d2
+    membership = [r for r in rows(out, "e6_membership.jsonl")
+                  if r["session_date"] == F1.isoformat()]
+    assert {r["evaluation_id"] for r in membership} == {world.ids["AAA"], world.ids["BBB"]}
+    assert all(r["is_member"] is None for r in membership)
+    # The analysis accepts it end to end.
+    cd.build_read_a(sc.load_export(out, sc.READ_A_FILES)[1])
+
+
+# ======================================================================= Champion scope (F1)
+
+
+def test_a_foreign_strategy_changes_no_file_and_no_count(
+    database: Database, tmp_path: Path,
+) -> None:
+    with database.connect(read_only=False) as connection:
+        world = seed(connection)
+    before = run_export(database, tmp_path / "before")
+    with database.connect(read_only=False) as connection:
+        foreign = seed_foreign(connection, world)
+    with database.connect() as connection:
+        stored = connection.execute(
+            "SELECT count(*) AS n FROM strategy_evaluations WHERE id = ANY(%(ids)s::uuid[])",
+            {"ids": list(foreign.values())},
+        ).fetchone()
+    assert stored is not None and stored["n"] == len(foreign)
+    after = run_export(database, tmp_path / "after")
+    assert after.rows == before.rows
+    for name in sc.FILES:
+        text = (tmp_path / "after" / name).read_bytes()
+        assert text == (tmp_path / "before" / name).read_bytes(), name
+        assert not any(eid.encode() in text for eid in foreign.values()), name
+        assert FOREIGN[0].encode() not in text, name
+    manifests = [json.loads((tmp_path / d / sc.MANIFEST_NAME).read_text())
+                 for d in ("before", "after")]
+    assert manifests[0]["files"] == manifests[1]["files"]
