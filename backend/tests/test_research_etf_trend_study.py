@@ -622,7 +622,9 @@ def test_initial_costs_inside_the_first_daily_return_for_every_curve(
     # TS: the s0 core purchase cost is inside the first return, not in the base
     first_cost = sum((x.cost for x in ts.events if x.session == market.dates[s0]), Decimal(0))
     assert first_cost > 0
-    assert ts.s0_post_trade_equity == Decimal(100_000) - first_cost
+    # The harness reaches the post-trade mark as holdings value, not as one subtraction, so
+    # the two agree to Decimal context precision (28 digits), not bit for bit.
+    assert abs(ts.s0_post_trade_equity - (Decimal(100_000) - first_cost)) <= Decimal("1e-18")
     assert ts.levels()[1] == float(ts.marks[1].equity / Decimal(100_000))
     # the first return is measured from the pre-trade 1.0: it equals the post-trade mark's own
     # move times the post-trade/pre-trade ratio, so it carries the purchase cost
