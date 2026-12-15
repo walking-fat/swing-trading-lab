@@ -605,6 +605,28 @@ def test_read_b_projection_stops_at_the_signal_cutoff(
         out, "e5_sensor_evaluations.jsonl")
 
 
+def test_read_b_eligible_count_matches_the_export_and_late_responses_are_projected_out(
+    exported: tuple[World, Path, ce.ExportResult],
+) -> None:
+    """Two matching QQQ responses at T, one eligible by the cut (GPT implementation review D)."""
+    _, out, _ = exported
+    counts = {(r["signal_session"], r["symbol"]): r
+              for r in rows(out, "e4_sensor_request_counts.jsonl")}
+    qqq = counts[(T.isoformat(), "QQQ")]
+    assert (qqq["matching_request_payloads"], qqq["eligible_by_cut"]) == (2, 1)
+    read = cd.build_read_b(sc.load_export(out, sc.READ_B_FILES)[1])
+    row = next(r for r in read.rows if r["signal_session"] == T)["c2"]["QQQ"]
+    assert row["eligible_by_cut"] == 1 and row["eligible_count_differs"] is False
+    assert row["matching_payloads_not_in_projection"] == 1  # the late response
+    assert row["integrity_failures"] == 0  # the fixture's hashes are the writer's
+    summary = cd.summary_b(read)["c2_counts"]
+    for symbol in sc.SENSORS:
+        assert summary[symbol]["sessions_where_eligible_count_differs"] == 0, symbol
+        assert summary[symbol]["integrity_failures"] == 0, symbol
+    assert summary["QQQ"]["matching_payloads_not_in_projection"] == 1
+    assert summary["QQQ"]["sessions_with_matching_payloads_not_in_projection"] == 1
+
+
 def test_candidate_bars_keep_the_raw_object_and_its_hash(
     exported: tuple[World, Path, ce.ExportResult],
 ) -> None:
