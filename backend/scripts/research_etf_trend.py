@@ -111,8 +111,10 @@ PINNED_ADMISSION: dict[str, Any] = {
     "performance_first": None,
     "performance_sessions": None,
     "performance_daily_intervals": None,
-    "coverage": None,  # fund -> {"first_observed_session", "first_eligible_session"}
+    "coverage": None,  # fund -> the COVERAGE_FIGURES below
 }
+COVERAGE_FIGURES = ("first_observed_session", "first_grid_session", "required_grid_sessions",
+                    "first_eligible_session")
 
 SUB_WINDOWS: tuple[tuple[str, tuple[int, int], tuple[int, int]], ...] = (  # section 3, gate 4
     ("2004-01..2006-12", (2004, 1), (2006, 12)),
@@ -1059,8 +1061,7 @@ def admission_figures(record: Mapping[str, Any]) -> dict[str, Any]:
         "performance_first": cal["performance_first"],
         "performance_sessions": cal["performance_sessions"],
         "performance_daily_intervals": cal["performance_daily_intervals"],
-        "coverage": {t: {"first_observed_session": f["coverage"]["first_observed_session"],
-                         "first_eligible_session": f["coverage"]["first_eligible_session"]}
+        "coverage": {t: {k: f["coverage"][k] for k in COVERAGE_FIGURES}
                      for t, f in record["funds"].items()},
     }
 

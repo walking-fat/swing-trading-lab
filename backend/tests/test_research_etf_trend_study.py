@@ -444,6 +444,8 @@ def test_admission_mode_computes_no_strategy_figure(tmp_path: Path,
     assert cov["first_eligible_session"] == GRID[GRID.index(LATE_START) + 200].isoformat()
     assert written["frozen_figures_for_pinning"]["coverage"]["EEM"] == {
         "first_observed_session": LATE_START.isoformat(),
+        "first_grid_session": LATE_START.isoformat(),
+        "required_grid_sessions": len(GRID) - GRID.index(LATE_START),
         "first_eligible_session": cov["first_eligible_session"]}
 
 
