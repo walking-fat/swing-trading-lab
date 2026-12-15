@@ -38,14 +38,24 @@ Two modes (inside the repo test image, network off):
 
 from __future__ import annotations
 
+import argparse
+import json
+import math
+import re
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from datetime import date
+from dataclasses import asdict, dataclass, field, replace
+from datetime import UTC, date, datetime
 from decimal import Decimal
+from pathlib import Path
 from typing import Any
 
+from scripts import core_accumulation_backtest as cb
 from scripts import research_a2 as a2
+from scripts import research_overlays as ro
+from scripts import research_sector_rotation as rsr
+from swing_trading_assistant import total_return as trm
+from swing_trading_assistant.strategy import capital_eligibility as ce
 from swing_trading_assistant.strategy import core_satellite as cs
 
 # ============================================================================ frozen constants
@@ -72,6 +82,50 @@ RANK_SESSIONS = 126  # item 9: the 126-session price ratio (``research_a2.trend_
 WARMUP_SESSIONS = 200  # item 5: own valid sessions strictly before the signal session
 COST = a2.SIDE_COST  # 0.001 per side, stage 1 (float, as the reference)
 INITIAL_EQUITY = 100_000.0  # item 4: both ledgers
+
+CAP_DATE = ro.CAP_DATE  # 2021-12-31: later rows are dropped in the loader (docs/26 Holdout)
+SECTOR_FUNDS = ("XLB", "XLE", "XLF", "XLI", "XLK", "XLP", "XLU", "XLV", "XLY")  # docs/25 files
+NEW_FUNDS = ("DIA", "IWM", "EFA", "EEM", "TLT", "IEF", "LQD", "IYR")  # docs/26 section 2
+CORE_FILES = ro.FILES  # QQQ.json, SPY.json, DTB3.csv in --data
+SECTOR_FILES = tuple(f"{t}.json" for t in SECTOR_FUNDS)  # in --sectors
+NEW_FILES = tuple(f"{t}.json" for t in NEW_FUNDS)  # in --etfs
+INPUT_FILES = CORE_FILES + SECTOR_FILES + NEW_FILES  # the twenty pinned inputs (section 2)
+assert sorted((*SECTOR_FUNDS, *NEW_FUNDS, QQQ, SPY)) == sorted(FUNDS)
+
+# docs/26 section 4: pinned at registration, not by this build. Unless every value is set and
+# matches, run mode refuses to compute anything (item 18, as docs/25 items 13 and 15).
+PINNED_INPUT_SHA256: dict[str, str | None] = {name: None for name in INPUT_FILES}
+PINNED_CODE_BLOBS: dict[str, str | None] = {
+    "backend/scripts/research_a2.py": None,
+    "backend/src/swing_trading_assistant/strategy/core_satellite.py": None,
+    "backend/scripts/research_overlays.py": None,
+    "backend/scripts/core_accumulation_backtest.py": None,
+    "backend/src/swing_trading_assistant/total_return.py": None,
+    "backend/src/swing_trading_assistant/strategy/capital_eligibility.py": None,
+    "backend/scripts/research_sector_rotation.py": None,
+}
+# docs/26 section 2: frozen before signing, from the admission run. Run mode stops unless the
+# rebuilt figures equal these (and refuses while any is unset).
+PINNED_ADMISSION: dict[str, Any] = {
+    "session_list_sha256": None,
+    "performance_first": None,
+    "performance_sessions": None,
+    "performance_daily_intervals": None,
+    "coverage": None,  # fund -> {"first_observed_session", "first_eligible_session"}
+}
+
+SUB_WINDOWS: tuple[tuple[str, tuple[int, int], tuple[int, int]], ...] = (  # section 3, gate 4
+    ("2004-01..2006-12", (2004, 1), (2006, 12)),
+    ("2007-01..2009-12", (2007, 1), (2009, 12)),
+    ("2009-04..2019-12", (2009, 4), (2019, 12)),
+    ("2018-01..2021-12", (2018, 1), (2021, 12)),
+)
+# docs/23 metric, window and gate code with the docs/26 window: performance from the first
+# January 2004 session close to the last December 2021 close (item 4, section 2). The margins
+# (0.15, 0.60, 2 points, 0.30), the cost, the annualisation and the docs/23 grid start are
+# unchanged.
+OVERLAY = replace(ro.FROZEN, performance_start=(2004, 1), performance_end=(2021, 12),
+                  sub_windows=SUB_WINDOWS)
 
 BUY_RATE = Decimal(1) + Decimal("0.001")  # stage 2 and the reservation (W-06 ``buy_rate``)
 
@@ -861,3 +915,894 @@ def _reconcile_terminal(last: cs.DailyMark, tax: TaxInventory, inp: Stage2Inputs
     tol = RECONCILE_TOLERANCE * max(Decimal(1), last.equity)
     if abs(value + last.settled_cash + last.pending_cash - last.equity) > tol:
         raise _stop("open lots + cash do not equal the final mark")
+
+
+# ============================================================================ parameters
+
+
+@dataclass(frozen=True)
+class GridSpec:
+    """Item 2: the verified docs/23 QQQ/SPY common grid (as docs/25 item 2)."""
+
+    first: date = date(1999, 3, 10)
+    last: date = date(2021, 12, 31)
+    sessions: int = 5743
+
+
+@dataclass(frozen=True)
+class Params:
+    """Frozen docs/26 values. Tests substitute small synthetic grids; the CLI never does."""
+
+    overlay: ro.Params = OVERLAY
+    grid: GridSpec = GridSpec()
+    event_fund: str = "XLF"  # docs/25 item 3: the XLF distribution of XLRE shares
+    event_window: tuple[date, date] = (date(2016, 9, 1), date(2016, 9, 30))
+    initial_equity: float = INITIAL_EQUITY
+
+
+FROZEN = Params()
+
+
+# ============================================================================ pinning
+
+
+def input_paths(data: Path, sectors: Path, etfs: Path) -> dict[str, Path]:
+    paths = {name: data / name for name in CORE_FILES}
+    paths.update({name: sectors / name for name in SECTOR_FILES})
+    paths.update({name: etfs / name for name in NEW_FILES})
+    return paths
+
+
+def code_paths() -> dict[str, Path]:
+    return {
+        "backend/scripts/research_a2.py": Path(a2.__file__),
+        "backend/src/swing_trading_assistant/strategy/core_satellite.py": Path(cs.__file__),
+        "backend/scripts/research_overlays.py": Path(ro.__file__),
+        "backend/scripts/core_accumulation_backtest.py": Path(cb.__file__),
+        "backend/src/swing_trading_assistant/total_return.py": Path(trm.__file__),
+        "backend/src/swing_trading_assistant/strategy/capital_eligibility.py": Path(ce.__file__),
+        "backend/scripts/research_sector_rotation.py": Path(rsr.__file__),
+    }
+
+
+def verify_inputs(paths: Mapping[str, Path], expected: Mapping[str, str | None],
+                  label: str = "pinned") -> dict[str, dict[str, Any]]:
+    """Stop unless every one of the twenty files exists and matches its expected SHA-256."""
+    if set(expected) != set(INPUT_FILES):
+        raise SystemExit(f"{label} input hashes must name exactly {list(INPUT_FILES)}")
+    out: dict[str, dict[str, Any]] = {}
+    for name in INPUT_FILES:
+        want = expected[name]
+        if want is None:
+            raise SystemExit(f"{name}: {label} SHA-256 is unset; refusing to compute anything")
+        path = paths[name]
+        if not path.is_file():
+            raise SystemExit(f"{name}: input file missing at {path}")
+        got = rsr.file_sha256(path)
+        if got != want:
+            raise SystemExit(f"{name}: SHA-256 {got} differs from the {label} value {want}")
+        out[name] = {"sha256": got, "bytes": path.stat().st_size, "matches": label}
+    return out
+
+
+def verify_code_blobs(expected: Mapping[str, str | None]) -> dict[str, str]:
+    """Stop unless every pinned dependency blob is set and equals the executed file's blob."""
+    paths = code_paths()
+    if set(expected) != set(paths):
+        raise SystemExit(f"pinned code blobs must name exactly {sorted(paths)}")
+    out: dict[str, str] = {}
+    for name, path in sorted(paths.items()):
+        want = expected[name]
+        if want is None:
+            raise SystemExit(f"{name}: pinned code blob is unset; refusing to compute anything")
+        got = rsr.git_blob(path)
+        if got != want:
+            raise SystemExit(f"{name}: code blob {got} differs from the pinned blob {want}")
+        out[name] = got
+    return out
+
+
+def code_blob_record() -> dict[str, str]:
+    rec = {name: rsr.git_blob(path) for name, path in sorted(code_paths().items())}
+    rec["backend/scripts/research_etf_trend.py"] = rsr.git_blob(Path(__file__))
+    return rec
+
+
+_SHA_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def read_manifest(path: Path) -> dict[str, str | None]:
+    """``shasum -a 256`` lines naming exactly the twenty input files, once each."""
+    if not path.is_file():
+        raise SystemExit(f"manifest missing at {path}")
+    found: dict[str, str | None] = {}
+    for n, line in enumerate(path.read_text().splitlines(), start=1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        parts = text.split(maxsplit=1)
+        if len(parts) != 2 or not _SHA_RE.match(parts[0]):
+            raise SystemExit(f"manifest line {n} is not '<sha256>  <file name>': {text!r}")
+        name = Path(parts[1].strip().lstrip("*")).name
+        if name in found:
+            raise SystemExit(f"manifest names {name} twice")
+        found[name] = parts[0]
+    if set(found) != set(INPUT_FILES):
+        missing = sorted(set(INPUT_FILES) - set(found))
+        extra = sorted(set(found) - set(INPUT_FILES))
+        raise SystemExit(f"manifest must name exactly the twenty inputs; missing {missing}, "
+                         f"unexpected {extra}")
+    return found
+
+
+def verify_admission_figures(record: Mapping[str, Any], expected: Mapping[str, Any]
+                             ) -> dict[str, Any]:
+    """Section 2: the figures frozen from the admission run must be set and equal the rebuilt
+    ones (grid hash, performance counts, per-fund coverage and eligibility dates)."""
+    if set(expected) != set(PINNED_ADMISSION):
+        raise SystemExit(f"frozen admission figures must name exactly {sorted(PINNED_ADMISSION)}")
+    rebuilt = admission_figures(record)
+    for key in PINNED_ADMISSION:
+        if expected[key] is None:
+            raise SystemExit(f"frozen admission figure {key} is unset; refusing to compute "
+                             "anything")
+        if expected[key] != rebuilt[key]:
+            raise SystemExit(f"admission figure {key} {rebuilt[key]!r} differs from the frozen "
+                             f"value {expected[key]!r}")
+    return rebuilt
+
+
+def admission_figures(record: Mapping[str, Any]) -> dict[str, Any]:
+    cal = record["calendar"]
+    return {
+        "session_list_sha256": cal["session_list_sha256"],
+        "performance_first": cal["performance_first"],
+        "performance_sessions": cal["performance_sessions"],
+        "performance_daily_intervals": cal["performance_daily_intervals"],
+        "coverage": {t: {"first_observed_session": f["coverage"]["first_observed_session"],
+                         "first_eligible_session": f["coverage"]["first_eligible_session"]}
+                     for t, f in record["funds"].items()},
+    }
+
+
+# ============================================================================ data (items 2, 3)
+#
+# Everything in this section is data admission: hashes and source metadata, calendar membership
+# and coverage, duplicate/missing/null/invalid observations and bar validity, the total-return
+# rebuild and its guards, first observed sessions, coverage-based eligibility dates, event
+# reconciliation, DTB3 coverage and the canonical calendar. Nothing here computes a breakout,
+# ATR, ranking, position, funding quantity, return, metric or gate (item 18).
+
+FIELDS = ("open", "high", "low", "close", "adjclose")
+
+
+@dataclass
+class RawBars:
+    """Every source bar on or before the cap, read before the shared loader drops anything."""
+
+    ticker: str
+    file: str
+    dates: list[date]
+    values: dict[str, list[float | None]]  # FIELDS -> per bar
+    dividends: list[tuple[date, float]]
+    splits: list[tuple[date, str]]
+    cap: dict[str, Any]
+
+    def is_null(self, k: int) -> bool:
+        return any(self.values[f][k] is None for f in FIELDS)
+
+    def loader_dates(self) -> list[date]:
+        """The bars the shared docs/22 loader keeps: close and adjusted close not null."""
+        return [d for k, d in enumerate(self.dates)
+                if self.values["close"][k] is not None and self.values["adjclose"][k] is not None]
+
+
+def _raw_value(value: Any) -> float | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return math.nan
+    return float(value)
+
+
+def read_raw_bars(path: Path, ticker: str, cap: date = CAP_DATE) -> RawBars:
+    """Parse the Yahoo chart file directly (UTC session dates as docs/23 item 1). Timestamps and
+    the five arrays are checked for equal length before anything is filtered (item 2); then every
+    bar, dividend and split after the cap is dropped and recorded."""
+    if not path.is_file():
+        raise SystemExit(f"{ticker}: input file missing at {path}")
+    try:
+        result = json.loads(path.read_text())["chart"]["result"][0]
+        symbol = result["meta"]["symbol"]
+        stamps = list(result["timestamp"])
+        quote = result["indicators"]["quote"][0]
+        arrays = {f: list(quote[f]) for f in ("open", "high", "low", "close")}
+        arrays["adjclose"] = list(result["indicators"]["adjclose"][0]["adjclose"])
+        events = result.get("events") or {}
+        div_entries = list((events.get("dividends") or {}).values())
+        split_entries = list((events.get("splits") or {}).values())
+        dividends = [(datetime.fromtimestamp(v["date"], tz=UTC).date(), float(v["amount"]))
+                     for v in div_entries]
+        splits = [(datetime.fromtimestamp(v["date"], tz=UTC).date(), str(v["splitRatio"]))
+                  for v in split_entries]
+    except (OSError, OverflowError, ValueError, KeyError, IndexError, TypeError) as exc:
+        raise SystemExit(f"{ticker}: {path.name} is not a Yahoo chart file the loader can read"
+                         f" ({exc!r})") from None
+    if symbol != ticker:
+        raise SystemExit(f"{ticker}: {path.name} holds symbol {symbol!r}")
+    lengths = {f: len(v) for f, v in arrays.items()}
+    if any(n != len(stamps) for n in lengths.values()):
+        raise SystemExit(f"{ticker}: timestamp ({len(stamps)}) and price array lengths "
+                         f"{lengths} differ")
+    try:
+        dates = [datetime.fromtimestamp(ts, tz=UTC).date() for ts in stamps]
+    except (OverflowError, ValueError, TypeError, OSError) as exc:
+        raise SystemExit(f"{ticker}: unreadable timestamp ({exc!r})") from None
+    keep = [k for k, d in enumerate(dates) if d <= cap]
+    dropped = [d for d in dates if d > cap]
+    return RawBars(
+        ticker=ticker, file=path.name,
+        dates=[dates[k] for k in keep],
+        values={f: [_raw_value(arrays[f][k]) for k in keep] for f in FIELDS},
+        dividends=sorted((d, a) for d, a in dividends if d <= cap),
+        splits=sorted((d, r) for d, r in splits if d <= cap),
+        cap={"file": path.name, "cap": cap.isoformat(), "kept": len(keep),
+             "dropped": len(dropped),
+             "first_dropped": min(dropped).isoformat() if dropped else None,
+             "last_dropped": max(dropped).isoformat() if dropped else None,
+             "dividends_dropped": sum(d > cap for d, _ in dividends),
+             "splits_dropped": sum(d > cap for d, _ in splits)},
+    )
+
+
+def check_raw_bars(raw: RawBars) -> dict[str, Any]:
+    """Order, duplicate sessions, duplicate dividend dates, and invalid values (each stops); a
+    non-null value that is not finite and positive is invalid wherever it appears. Null bars are
+    recorded here and become a fault only on a required session (``check_coverage``)."""
+    t = raw.ticker
+    if not raw.dates:
+        raise SystemExit(f"{t}: no bars on or before the cap")
+    seen: set[date] = set()
+    for k, d in enumerate(raw.dates):
+        if d in seen:
+            raise SystemExit(f"{t}: duplicate session {d}")
+        if k and d < raw.dates[k - 1]:
+            raise SystemExit(f"{t}: bar dated {d} is out of order")
+        seen.add(d)
+    div_days = [d for d, _ in raw.dividends]
+    if len(div_days) != len(set(div_days)):
+        raise SystemExit(f"{t}: two dividend entries on one date; the loader keeps only one")
+    for f in FIELDS:
+        for k, v in enumerate(raw.values[f]):
+            if v is not None and not (math.isfinite(v) and v > 0):
+                raise SystemExit(f"{t}: invalid {f} {v} on {raw.dates[k]}")
+    for d, amount in raw.dividends:
+        if not (math.isfinite(amount) and amount > 0):
+            raise SystemExit(f"{t}: invalid dividend amount {amount} on {d}")
+    nulls = [d for k, d in enumerate(raw.dates) if raw.is_null(k)]
+    return {
+        "source_bars": len(raw.dates),
+        "first_observed_session": raw.dates[0].isoformat(),
+        "last_observed_session": raw.dates[-1].isoformat(),
+        "null_bars": len(nulls),
+        "null_bar_dates": [d.isoformat() for d in nulls],
+        "dividend_entries": len(raw.dividends),
+        "split_entries": [[d.isoformat(), r] for d, r in raw.splits],
+    }
+
+
+def check_coverage(raw: RawBars, grid: Sequence[date]) -> dict[str, Any]:
+    """Item 2 for one fund. Required sessions: every grid session from the fund's raw first
+    observed session (nulls included) through the cap. Each required bar has finite positive
+    open, high, low, close and adjusted close with low <= min(open, close) <= max(open, close)
+    <= high. A bar or an ex-date inside the grid range off the grid stops; nothing is filled,
+    repaired or deleted. Observations before the first grid session are not required."""
+    t = raw.ticker
+    grid_set = set(grid)
+    lo, hi = grid[0], grid[-1]
+    for d in raw.dates:
+        if lo <= d <= hi and d not in grid_set:
+            raise SystemExit(f"{t}: bar dated {d} inside the grid range is not a grid session")
+    for d, _ in raw.dividends:
+        if lo <= d <= hi and d not in grid_set:
+            raise SystemExit(f"{t}: dividend ex-date {d} inside the grid range has no grid "
+                             "session")
+    first = raw.dates[0]
+    pos = {d: k for k, d in enumerate(raw.dates)}
+    required = [d for d in grid if d >= first]
+    if not required:
+        raise SystemExit(f"{t}: first observed session {first} is after the grid")
+    for d in required:
+        k = pos.get(d)
+        if k is None:
+            raise SystemExit(f"{t}: missing required session {d}")
+        if raw.is_null(k):
+            raise SystemExit(f"{t}: null value on required session {d} (a missing session)")
+        o, h, low, c = (raw.values[f][k] for f in ("open", "high", "low", "close"))
+        assert o is not None and h is not None and low is not None and c is not None
+        if not low <= min(o, c) <= max(o, c) <= h:
+            raise SystemExit(f"{t}: invalid bar on {d}: open {o}, high {h}, low {low}, "
+                             f"close {c}")
+    first_index = grid.index(required[0])
+    eligible = first_index + WARMUP_SESSIONS
+    return {
+        "first_observed_session": first.isoformat(),
+        "first_grid_session": required[0].isoformat(),
+        "required_grid_sessions": len(required),
+        "valid_on_required_sessions": len(required),
+        "pre_inception_grid_sessions": first_index,
+        "observations_before_first_grid_session": sum(d < lo for d in raw.dates),
+        # item 5 / item 18: eligibility from coverage alone (200 own valid grid sessions)
+        "first_eligible_session": grid[eligible].isoformat() if eligible < len(grid) else None,
+    }
+
+
+def shared_series(raw: RawBars, path: Path, cap: date = CAP_DATE) -> cb.PriceSeries:
+    """The docs/22 loader plus the docs/23 cap; it must agree with our own raw read."""
+    series, _ = ro.load_yahoo_capped(path, cap)
+    if series.dates != raw.loader_dates():
+        raise SystemExit(f"{raw.ticker}: shared loader and raw read disagree on the sessions")
+    return series
+
+
+def check_grid(market: ro.Market, params: Params = FROZEN) -> dict[str, Any]:
+    """Item 2: the rebuilt QQQ/SPY grid must equal the canonical figures, else stop. The
+    performance figures are recorded (section 2: frozen from the admission run)."""
+    dates, g = market.dates, params.grid
+    if dates[0] != g.first or dates[-1] != g.last or len(dates) != g.sessions:
+        raise SystemExit(
+            f"session grid: first {dates[0]}, last {dates[-1]}, {len(dates)} sessions; "
+            f"expected {g.first}, {g.last}, {g.sessions}")
+    s0, e = ro.performance_bounds(dates, params.overlay)
+    return {
+        "first": dates[0].isoformat(), "last": dates[-1].isoformat(), "sessions": len(dates),
+        "performance_first": dates[s0].isoformat(), "performance_last": dates[e].isoformat(),
+        "performance_sessions": e - s0 + 1, "performance_daily_intervals": e - s0,
+        "session_list_sha256": rsr.calendar_sha256(dates),
+        "session_list_hash_convention": "sha256 of ISO dates joined by '\\n', UTF-8",
+    }
+
+
+@dataclass
+class EtfMarket:
+    """The aligned grid. ``base`` is the docs/23 QQQ/SPY Market (QQQ and SPY total-return levels
+    and the DTB3 cash factors); ``bars`` the nineteen funds' raw split-adjusted bars on the grid
+    in the registered order, with their ex-date dividends."""
+
+    base: ro.Market
+    bars: dict[str, FundBars]
+    first_observed: dict[str, date]
+
+    @property
+    def dates(self) -> list[date]:
+        return self.base.dates
+
+
+def load_and_check(data: Path, sectors: Path, etfs: Path, params: Params = FROZEN,
+                   record: dict[str, Any] | None = None) -> EtfMarket:
+    """All of item 2, the item 3 guards, the DTB3 start and the grid; fills ``record`` as it goes
+    so that a stop still leaves the checks done so far. Stops before any strategy code."""
+    rec: dict[str, Any] = {} if record is None else record
+    paths = input_paths(data, sectors, etfs)
+    cap = CAP_DATE
+    funds: dict[str, dict[str, Any]] = {}
+    rec["funds"] = funds
+    raws: dict[str, RawBars] = {}
+    for t in FUNDS:
+        raw = read_raw_bars(paths[f"{t}.json"], t, cap)
+        raws[t] = raw
+        funds[t] = {"cap": raw.cap, "source": check_raw_bars(raw)}
+    q = shared_series(raws[QQQ], paths["QQQ.json"], cap)
+    s = shared_series(raws[SPY], paths["SPY.json"], cap)
+    rates, dtb3_cap = ro.load_dtb3_capped(paths["DTB3.csv"], cap)
+    rec["dtb3"] = {"cap": asdict(dtb3_cap)}
+    qs_market, qs_checks = ro.check_and_align(q, s, rates, params.overlay)
+    rec["calendar"] = check_grid(qs_market, params)
+    rec["calendar"]["sessions_outside_common_grid"] = qs_checks["grid"][
+        "sessions_outside_common_grid"]
+    grid = qs_market.dates
+    rec["dtb3"].update(rsr.dtb3_record(rates, grid))
+    pos = {d: i for i, d in enumerate(grid)}
+    bars: dict[str, FundBars] = {}
+    first_observed: dict[str, date] = {}
+    for t in FUNDS:
+        raw = raws[t]
+        funds[t]["coverage"] = check_coverage(raw, grid)
+        series = q if t == QQQ else s if t == SPY else shared_series(raw, paths[f"{t}.json"], cap)
+        if t in (QQQ, SPY):
+            funds[t]["tr_guards"] = qs_checks[t]
+            tr = None
+        else:
+            tr, funds[t]["tr_guards"] = rsr.fund_total_return(series)
+        if t == params.event_fund:
+            assert tr is not None
+            funds[t]["event_record"] = rsr.event_record(series, tr, params.event_window)
+        first_index = grid.index(date.fromisoformat(funds[t]["coverage"]["first_grid_session"]))
+        values = {f: [math.nan] * len(grid) for f in ("open", "high", "low", "close")}
+        rawpos = {d: k for k, d in enumerate(raw.dates)}
+        for i in range(first_index, len(grid)):
+            k = rawpos[grid[i]]
+            for f in values:
+                v = raw.values[f][k]
+                assert v is not None  # checked by check_coverage
+                values[f][i] = v
+        sdx = {d: k for k, d in enumerate(series.dates)}
+        for i in range(first_index, len(grid)):  # the loader's close is the same close
+            if series.close[sdx[grid[i]]] != values["close"][i]:
+                raise SystemExit(f"{t}: loader close differs from the raw close on {grid[i]}")
+        divs = {pos[d]: a for d, a in series.dividends.items()
+                if d in pos and pos[d] >= first_index}
+        bars[t] = FundBars(values["open"], values["high"], values["low"], values["close"],
+                           divs, first_index)
+        first_observed[t] = raw.dates[0]
+    rec["status_after_checks"] = "all data checks passed"
+    return EtfMarket(qs_market, bars, first_observed)
+
+
+# ============================================================================ admission mode
+
+
+ADMISSION_NOTE = (
+    "Data admission only (docs/26 item 18, section 4). Coverage-based eligibility dates are "
+    "recorded. No breakout, ATR, ranking, position, funding quantity, portfolio value, Sharpe, "
+    "drawdown or gate figure is computed or shown. A failed admission is a data fault, not a "
+    "failure of the strategy screen; a correction or a further attempt needs a two-model "
+    "amendment."
+)
+
+
+def _json_default(x: Any) -> Any:
+    if isinstance(x, Decimal):
+        return float(x)
+    if isinstance(x, date):
+        return x.isoformat()
+    raise TypeError(f"not JSON serialisable: {type(x)}")
+
+
+def _write(out: Path, payload: Mapping[str, Any]) -> None:
+    out.write_text(json.dumps(payload, indent=1, default=_json_default))
+
+
+def admit(data: Path, sectors: Path, etfs: Path, manifest: Path, out: Path,
+          params: Params = FROZEN) -> dict[str, Any]:
+    """Validate the twenty files against the manifest and write the data record only. Calls
+    the pinning and data sections only. A stop writes a retained DATA_FAULT record and re-raises
+    (non-zero exit)."""
+    record: dict[str, Any] = {
+        "generated_utc": datetime.now(tz=UTC).isoformat(timespec="seconds"),
+        "mode": "admission",
+        "registration": REGISTRATION,
+        "note": ADMISSION_NOTE,
+        "status": "IN_PROGRESS",
+        "manifest": {"file": manifest.name},
+        "code_blobs": code_blob_record(),
+    }
+    checks: dict[str, Any] = {}
+    record["data_checks"] = checks
+    try:
+        expected = read_manifest(manifest)
+        record["manifest"]["sha256"] = rsr.file_sha256(manifest)
+        record["inputs"] = verify_inputs(input_paths(data, sectors, etfs), expected, "manifest")
+        load_and_check(data, sectors, etfs, params, checks)
+        record["frozen_figures_for_pinning"] = admission_figures(checks)
+    except SystemExit as stop:
+        record["status"] = "DATA_FAULT"
+        record["fault"] = str(stop.code)
+        _write(out, record)
+        raise
+    record["status"] = "ADMITTED"
+    _write(out, record)
+    return record
+
+
+# ============================================================================ comparators (15)
+
+
+@dataclass
+class BuyAndHold:
+    """A comparator: the docs/23 curve (gated levels) and its tax inventory in USD."""
+
+    name: str
+    levels: list[float]
+    tax: TaxInventory
+    final_value: Decimal
+    final_cash: Decimal
+    costs: Decimal
+    executions: list[dict[str, Any]]
+
+
+BH_LEVEL_TOLERANCE = 1e-12  # our replay vs the docs/23 simulate(), as C1
+
+
+def buy_and_hold(market: EtfMarket, asset: str, s0: int, e: int, params: Params = FROZEN
+                 ) -> BuyAndHold:
+    """Item 15 and item 4: pre-trade 1.0 at s0, buy 100 % at that close with 10 bp, never trade
+    again; the levels are the docs/23 ``run_design`` curve. The replay on the docs/23 ``Book``
+    and ``rebalance`` supplies the holding for the tax inventory and must equal that curve."""
+    docs23 = ro.run_design(market.base, f"BH-{asset}", s0, e, params.overlay)
+    book = ro.Book({asset: 0.0}, 1.0, {asset: 0.0})
+    res = ro.rebalance(book, market.base, s0, {asset: 1.0}, params.overlay.cost)
+    replay = [1.0]
+    for i in range(s0 + 1, e + 1):
+        book.cash *= market.base.cash[i]
+        replay.append(book.total(market.base, i))
+    if len(replay) != len(docs23.levels) or any(
+            abs(a - b) > BH_LEVEL_TOLERANCE * max(1.0, abs(b))
+            for a, b in zip(replay, docs23.levels, strict=True)):
+        raise SystemExit(f"BH-{asset}: ledger replay differs from the docs/23 curve")
+    init = Decimal(params.initial_equity)
+    bars = market.bars[asset]
+    tax = TaxInventory()
+    notional, cost = Decimal(res.notional) * init, Decimal(res.cost) * init
+    shares = notional / Decimal(bars.close[s0])
+    dates = market.dates
+    tax.buy(asset, dates[s0], shares, notional + cost, "BUY_AND_HOLD")
+    for i in range(s0 + 1, e + 1):
+        div = bars.dividends.get(i)
+        if div:
+            held = tax.shares(asset)
+            amount = held * Decimal(div)
+            tax.reinvest(asset, dates[i], amount, amount / Decimal(bars.close[i]), held)
+    final = Decimal(docs23.levels[-1]) * init
+    cash = Decimal(book.cash) * init
+    value = tax.shares(asset) * Decimal(bars.close[e])
+    if abs(value + cash - final) > RECONCILE_TOLERANCE * max(Decimal(1), final):
+        raise SystemExit(f"BH-{asset}: tax lots + cash do not equal the final value")
+    return BuyAndHold(f"BH-{asset}", list(docs23.levels), tax, final, cash, cost,
+                      [{"date": dates[s0].isoformat(), "target": {asset: 1.0},
+                        "notional": notional, "cost": cost}])
+
+
+# ============================================================================ tax stresses (17)
+
+TAX_ROWS = rsr.TAX_ROWS  # FLAT_23_8, ST37_LT23_8, ST37_LT23_8_NONQUALIFIED (as docs/25)
+TAX_DISCLOSURE = (
+    "Hypothetical stress schedules from the W-10 code, reported, not a gate. They are not an "
+    "estimate of anyone's tax liability. The ST37_LT23_8 row treats every distribution as "
+    "qualified (an assumption, optimistic for the bond funds TLT, IEF and LQD, for IYR and for "
+    "the higher-yield funds) and ST37_LT23_8_NONQUALIFIED treats every one as non-qualified; "
+    "together they show the sensitivity to the two extreme classifications, not a verified "
+    "classification. Wash sales are not modelled (W-10 convention). A corporate event is taxed "
+    "as the source represents it: a dividend entry is a distribution, a split entry is not "
+    "taxable (the XLF September 2016 event, as docs/25). Amounts are in units of the initial "
+    "equity (1.0 = USD 100,000). The terminal liquidation is hypothetical, confined to this "
+    "stress, done once with its cost and the terminal-year tax charged once; the strategy "
+    "curve keeps its OPEN positions marked."
+)
+
+
+@dataclass(frozen=True)
+class TaxSubject:
+    """What a tax row needs from a portfolio, in USD."""
+
+    name: str
+    tax: TaxInventory
+    final_value: Decimal
+    final_cash: Decimal
+    terminal_close: Mapping[str, Decimal]
+    trading_costs: Decimal
+
+
+def tax_ledger(subject: TaxSubject, qualified: bool, unit: Decimal) -> ce.TaxLedger:
+    """The W-10 ledger in units of the initial equity (W-10 and the flows are linear)."""
+    led = subject.tax
+    return ce.TaxLedger(
+        realised=tuple(ce.RealisedLot(s["acquired"], s["date"], s["basis"] / unit,
+                                      s["proceeds"] / unit) for s in led.sales),
+        open_lots=tuple(ce.OpenLot(o["acquired"], o["basis"] / unit, o["value"] / unit)
+                        for o in led.open_lots(subject.terminal_close)),
+        distributions=tuple(ce.Distribution(d["date"], d["amount"] / unit, qualified)
+                            for d in led.distributions),
+        cash_interest=tuple(ce.CashInterest(c["date"], c["amount"] / unit)
+                            for c in led.cash_interest),
+    )
+
+
+def tax_row(subject: TaxSubject, schedule: ce.TaxSchedule, qualified: bool, start: date,
+            terminal: date, unit: Decimal) -> dict[str, Any]:
+    ledger = tax_ledger(subject, qualified, unit)
+    sim = ce.simulate_taxes(ledger, schedule, terminal)
+    wealth = subject.final_value / unit
+    cash = subject.final_cash / unit
+    if abs(sim.liquidation_value + cash - wealth) > RECONCILE_TOLERANCE * max(Decimal(1),
+                                                                              wealth):
+        raise SystemExit(f"{subject.name}: open lots + cash do not reconcile to the final value")
+    flows, after = rsr.investor_flows(start, terminal, wealth, sim)
+    mwr = ce.money_weighted_return(flows)
+    last = sim.years[-1] if sim.years else None
+    return {
+        "schedule": schedule.name,
+        "distributions_qualified": qualified,
+        "pre_tax_ending_value": float(wealth),
+        "hypothetical_liquidations": 1,
+        "liquidated_open_lots": len(ledger.open_lots),
+        "terminal_proceeds_after_liquidation_cost_and_terminal_tax": float(after),
+        "annual_tax_payments": [{"year": y.year, "paid_on": y.paid_on.isoformat(),
+                                 "tax": float(y.tax)} for y in sim.years],
+        "years": [{"year": y.year, "short_term_taxable": float(y.short_term_taxable),
+                   "long_term_taxable": float(y.long_term_taxable),
+                   "qualified_distributions": float(y.qualified_distributions),
+                   "ordinary_distributions": float(y.ordinary_distributions),
+                   "cash_interest": float(y.cash_interest), "tax": float(y.tax),
+                   "short_term_carryforward": float(y.short_term_carryforward),
+                   "long_term_carryforward": float(y.long_term_carryforward)}
+                  for y in sim.years],
+        "total_tax_paid": float(sim.total_tax),
+        "trading_costs": float(subject.trading_costs / unit),
+        "liquidation_cost": float(sim.liquidation_cost),
+        "total_trading_and_liquidation_costs": float(subject.trading_costs / unit
+                                                     + sim.liquidation_cost),
+        "realised_gains": rsr._realised_by_character(ledger, terminal),
+        "unused_loss_carryforward": {
+            "short_term": float(last.short_term_carryforward) if last else 0.0,
+            "long_term": float(last.long_term_carryforward) if last else 0.0,
+        },
+        "investor_flows": [[d.isoformat(), float(a)] for d, a in flows],
+        "money_weighted_return": {
+            "status": mwr.status.value, "rate": mwr.rate,
+            "unavailable_reason": None if mwr.rate is not None else mwr.reason,
+            "roots": list(mwr.roots), "sign_changes": mwr.sign_changes,
+            "convention": "W-10: Actual/365, root bracket -99 % .. +1,000 %, unique root",
+        },
+    }
+
+
+def tax_report(subjects: Sequence[TaxSubject], start: date, terminal: date, unit: Decimal
+               ) -> dict[str, Any]:
+    rows: dict[str, dict[str, Any]] = {}
+    for row_name, schedule, qualified in TAX_ROWS:
+        row = {s.name: tax_row(s, schedule, qualified, start, terminal, unit) for s in subjects}
+        q = row["BH-QQQ"]["money_weighted_return"]["rate"]
+        for name, item in row.items():
+            r = item["money_weighted_return"]["rate"]
+            if r is None or q is None:
+                who = name if r is None else "BH-QQQ"
+                item["mwr_gap_to_BH-QQQ"] = None
+                item["mwr_gap_unavailable_reason"] = f"{who} money-weighted return unavailable"
+            else:
+                item["mwr_gap_to_BH-QQQ"] = r - q
+        rows[row_name] = row
+    return {"disclosure": TAX_DISCLOSURE, "terminal_date": terminal.isoformat(),
+            "liquidation_cost_rate": float(ce.LIQUIDATION_COST_RATE), "rows": rows}
+
+
+# ============================================================================ study (15-17)
+
+
+def stage2_inputs(market: EtfMarket, params: Params = FROZEN) -> Stage2Inputs:
+    return Stage2Inputs(
+        dates=market.dates,
+        qqq_level=market.base.tr[QQQ],
+        qqq_close=market.bars[QQQ].close,
+        factors=market.base.cash,
+        closes={t: b.close for t, b in market.bars.items()},
+        dividends={t: b.dividends for t, b in market.bars.items()},
+        initial_equity=Decimal(params.initial_equity),
+    )
+
+
+def _curve_json(levels: Sequence[float], ev: ro.Evaluated) -> dict[str, Any]:
+    return {"full": asdict(ev.full), "sub_windows": {k: asdict(v) for k, v in ev.sub.items()},
+            "final_level": levels[-1], "sessions": len(levels)}
+
+
+def _date(dates: Sequence[date], i: int | None) -> str | None:
+    return None if i is None or i >= len(dates) else dates[i].isoformat()
+
+
+def study(market: EtfMarket, params: Params = FROZEN) -> dict[str, Any]:
+    dates = market.dates
+    s0, e = ro.performance_bounds(dates, params.overlay)
+    unit = Decimal(params.initial_equity)
+    sleeve = run_sleeve(market.bars, market.base.cash, s0, e, capital=params.initial_equity)
+    ts = reconstruct(sleeve, stage2_inputs(market, params))
+    bh = {a: buy_and_hold(market, a, s0, e, params) for a in (QQQ, SPY)}
+    levels = {"TS": ts.levels(), "BH-QQQ": bh[QQQ].levels, "BH-SPY": bh[SPY].levels,
+              "TS stage 1 (diagnostic)": sleeve.levels()}
+    ev = {name: ro.evaluate(market.base, s0, lv, params.overlay) for name, lv in levels.items()}
+    gate = ro.gates(ev["TS"], ev["BH-QQQ"], params.overlay)
+    gate["signed_distance_from_threshold"] = rsr.gate_distances(gate)
+    terminal_close = {t: Decimal(b.close[e]) for t, b in market.bars.items()}
+    last = ts.marks[-1]
+    subjects = [
+        TaxSubject("TS", ts.tax, last.equity, last.settled_cash + last.pending_cash,
+                   terminal_close, ts.costs()),
+        *(TaxSubject(b.name, b.tax, b.final_value, b.final_cash, terminal_close, b.costs)
+          for b in bh.values()),
+    ]
+    k = {i: dates[i].isoformat() for i in range(s0, e + 1)}
+    out: dict[str, Any] = {
+        "performance": {"start": dates[s0].isoformat(), "end": dates[e].isoformat(),
+                        "sessions": e - s0 + 1,
+                        "years": (dates[e] - dates[s0]).days / ro.DAYS_PER_YEAR},
+        "warmup": {t: {"first_observed_session": market.first_observed[t].isoformat(),
+                       "first_eligible_session": _date(dates, w.first_eligible),
+                       "first_actual_signal": _date(dates, w.first_signal)}
+                   for t, w in sleeve.warmup.items()},
+        "curves": {name: _curve_json(lv, ev[name]) for name, lv in levels.items()},
+        "gates_vs_BH-QQQ": gate,
+        "diagnostics_note": ("BH-SPY and the stage-1 curve are diagnostics: no gate, route or "
+                             "slot is computed against or from them"),
+        "start_convention": {"pre_trade_level": 1.0,
+                             "TS_s0_post_trade_equity": ts.s0_post_trade_equity,
+                             "initial_equity": params.initial_equity},
+        "stage1": {
+            "position_id_convention": "'<fund>:<grid index of the entry session>'",
+            "fills": [{"date": k[f.session], "position_id": f.position_id,
+                       "symbol": f.symbol, "side": f.side, "requested_quantity": f.quantity,
+                       "raw_price": f.price, "cost_inclusive_price": f.cost_inclusive_price,
+                       "reason": f.reason} for f in sleeve.fills],
+            "trades": [t | {"exit_date": k[t["exit_index"]]} for t in sleeve.trades],
+            "distributions": [asdict(d) | {"date": k[d.session]}
+                              for d in sleeve.distributions],
+            "open_positions_at_end": sorted(sleeve.quantities[e]),
+            "final_signals_not_traded": sleeve.final_signals_not_traded,
+        },
+        "stage2": {
+            "events": [asdict(x) for x in ts.events],
+            "entries": [x | {"date": k[x["session"]]} for x in ts.entries],
+            "unfilled_provisional_orders": ts.unfilled_orders,
+            "funding": ts.funding,
+            "distributions": ts.distributions,
+            "costs": {"funding_sales": ts.costs(cs.EventKind.QQQ_SELL),
+                      "core_reinvestment": ts.costs(cs.EventKind.QQQ_BUY),
+                      "satellite": ts.costs(cs.EventKind.SLEEVE_BUY, cs.EventKind.SLEEVE_SELL),
+                      "total": ts.costs()},
+            "gross_qqq_exposure": ts.gross_qqq,
+            "daily_marks": [asdict(m) | {"equity": m.equity} for m in ts.marks],
+            "daily_reconciliations": ts.reconciliations,
+            "open_positions_at_end": "OPEN, marked; no closing trade (item 16)",
+        },
+        "lot_ledgers": {s.name: {"purchases": s.tax.purchases, "sales": s.tax.sales,
+                                 "distributions": s.tax.distributions,
+                                 "cash_interest": s.tax.cash_interest,
+                                 "open_lots_at_end": s.tax.open_lots(terminal_close)}
+                        for s in subjects},
+        "tax_stresses": tax_report(subjects, dates[s0], dates[e], unit),
+        "multiplicity": {"designs_tested": 1, "design": "TS", "passed": gate["pass"],
+                         "all_attempts_retained": True,
+                         "note": "exploratory historical screen, not a significance claim"},
+    }
+    out["summary"] = render_summary(out)
+    return out
+
+
+def _pct(x: float | None) -> str:
+    return "n/a" if x is None else f"{100 * x:.2f} %"
+
+
+def _num(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:.3f}"
+
+
+def render_summary(out: Mapping[str, Any]) -> str:
+    perf, g = out["performance"], out["gates_vs_BH-QQQ"]
+    lines = [f"ETF trend satellite TS (docs/26), performance {perf['start']} to {perf['end']}; "
+             "one design, one attempt, retained whatever the result."]
+    for name, row in out["curves"].items():
+        f = row["full"]
+        lines.append(f"{name}: Sharpe {_num(f['sharpe'])}, max drawdown "
+                     f"{_pct(f['max_drawdown'])}, CAGR {_pct(f['cagr'])}.")
+    lines.append(f"Gates vs BH-QQQ: Sharpe {g['sharpe']['pass']}, drawdown "
+                 f"{g['max_drawdown']['pass']}, CAGR {g['cagr']['pass']}, sub-windows "
+                 f"{g['sub_windows']['pass']}; PASS {g['pass']}.")
+    for row_name, row in out["tax_stresses"]["rows"].items():
+        parts = []
+        for name, item in row.items():
+            m = item["money_weighted_return"]
+            parts.append(f"{name} {_pct(m['rate'])}" if m["rate"] is not None
+                         else f"{name} unavailable ({m['unavailable_reason']})")
+        lines.append(f"After-tax MWR {row_name}: " + ", ".join(parts) + ".")
+    lines.append(TAX_DISCLOSURE)
+    lines.append(ro.CASH_DISCLOSURE)
+    lines.append(DISTRIBUTION_DISCLOSURE)
+    return "\n".join(lines)
+
+
+DISTRIBUTION_DISCLOSURE = (
+    "Satellite distributions are recognised as settled cash at the ex-date close. Actual "
+    "distribution payment dates may be later, so the research model can make distribution cash "
+    "available for reinvestment earlier than an executable account would receive it (docs/26 "
+    "item 12, R2). The close-based QQQ funding sale is an idealised research execution "
+    "convention and does not establish manual executability (item 13)."
+)
+
+
+def parameters_json(params: Params = FROZEN) -> dict[str, Any]:
+    o = params.overlay
+    return {
+        "cap_date": CAP_DATE.isoformat(),
+        "universe": list(FUNDS),
+        "grid": {k: (v.isoformat() if isinstance(v, date) else v)
+                 for k, v in asdict(params.grid).items()},
+        "performance_start": list(o.performance_start),
+        "performance_end": list(o.performance_end),
+        "sub_windows": [[n, list(a), list(b)] for n, a, b in o.sub_windows],
+        "breakout": BREAKOUT, "channel": CHANNEL, "atr": ATR_SESSIONS,
+        "initial_stop_atr": INITIAL_ATR, "trail_atr": TRAIL_ATR, "risk": RISK,
+        "notional_cap": NOTIONAL_CAP, "max_positions": MAX_POSITIONS, "sma": SMA_SESSIONS,
+        "rank_sessions": RANK_SESSIONS, "warmup_sessions": WARMUP_SESSIONS,
+        "cost_per_side": o.cost, "initial_equity": params.initial_equity,
+        "annualisation": o.annualisation, "sharpe_margin": o.sharpe_margin,
+        "drawdown_ratio": o.drawdown_ratio, "cagr_margin": o.cagr_margin,
+        "sub_window_sharpe_margin": o.sub_window_sharpe_margin,
+        "event_fund": params.event_fund,
+        "event_window": [d.isoformat() for d in params.event_window],
+        "liquidation_cost_rate": float(ce.LIQUIDATION_COST_RATE),
+    }
+
+
+# ============================================================================ run mode
+
+
+def run(data: Path, sectors: Path, etfs: Path, out: Path, params: Params = FROZEN, *,
+        expected_inputs: Mapping[str, str | None] = PINNED_INPUT_SHA256,
+        expected_blobs: Mapping[str, str | None] = PINNED_CODE_BLOBS,
+        expected_admission: Mapping[str, Any] = PINNED_ADMISSION) -> dict[str, Any]:
+    """The single registered run. Pins first, then every data check and the frozen admission
+    figures, then the strategy. Any stop is written to ``out`` as a retained STOPPED record and
+    re-raised (non-zero exit)."""
+    generated = datetime.now(tz=UTC).isoformat(timespec="seconds")
+    checks: dict[str, Any] = {}
+    stage = "pinning"
+    try:
+        blobs = verify_code_blobs(expected_blobs)
+        inputs = verify_inputs(input_paths(data, sectors, etfs), expected_inputs)
+        for key in PINNED_ADMISSION:  # refuse before reading any data while a figure is unset
+            if expected_admission.get(key) is None:
+                raise SystemExit(f"frozen admission figure {key} is unset; refusing to compute "
+                                 "anything")
+        stage = "data checks"
+        market = load_and_check(data, sectors, etfs, params, checks)
+        frozen = verify_admission_figures(checks, expected_admission)
+        stage = "strategy"
+        body = study(market, params)
+    except SystemExit as stop:
+        _write(out, {"generated_utc": generated, "mode": "run", "registration": REGISTRATION,
+                     "status": "STOPPED", "stage": stage, "stop": str(stop.code),
+                     "data_checks": checks if stage != "pinning" else {}})
+        raise
+    result = {
+        "generated_utc": generated,
+        "mode": "run",
+        "registration": REGISTRATION,
+        "status": "COMPLETED",
+        "inputs": {"files": inputs, "code_blobs": blobs, "executed_blobs": code_blob_record(),
+                   "frozen_admission_figures": frozen,
+                   "parameters": parameters_json(params),
+                   "cash_disclosure": ro.CASH_DISCLOSURE},
+        "data_checks": checks,
+        **body,
+    }
+    _write(out, result)
+    return result
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--data", type=Path, required=True,
+                        help="dir with QQQ.json, SPY.json, DTB3.csv")
+    parser.add_argument("--sectors", type=Path, required=True,
+                        help="dir with the nine sector files XLB ... XLY")
+    parser.add_argument("--etfs", type=Path, required=True,
+                        help="dir with DIA, IWM, EFA, EEM, TLT, IEF, LQD, IYR")
+    parser.add_argument("--out", type=Path, required=True, help="output JSON path")
+    parser.add_argument("--admit", action="store_true",
+                        help="data admission only (docs/26 item 18, section 4)")
+    parser.add_argument("--manifest", type=Path,
+                        help="admission: file of '<sha256>  <file name>' lines")
+    args = parser.parse_args(argv)
+    if args.admit != (args.manifest is not None):
+        parser.error("--admit and --manifest go together, and only in admission mode")
+    if args.admit:
+        record = admit(args.data, args.sectors, args.etfs, args.manifest, args.out)
+        print(f"admission {record['status']}: {args.out}")
+        return 0
+    result = run(args.data, args.sectors, args.etfs, args.out)
+    print(result["summary"])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
