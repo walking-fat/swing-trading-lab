@@ -41,6 +41,8 @@ def test_default_policy_matches_owner_email_policy_t3b() -> None:
         "STRATEGY_ACTIVATION_FROZEN", "STRATEGY_ACTIVATION_ROLLED_BACK",
         "OWNER_OPPORTUNITY", "OWNER_OPPORTUNITY_UPDATE", "OWNER_EXIT_ADVICE",
         "INTENT_SAFETY", "EXIT_SAFETY", "HEALTH_INCIDENT", "MONTHLY_SCORECARD",
+        # W-47: owner line of 2026-12-14 turned this new type ON.
+        "CHECKPOINT_KILL_INCIDENT",
     }
     assert {key for key, mode in DEFAULTS.items() if mode == DIGEST} == set()
     assert {key for key, mode in DEFAULTS.items() if mode == OFF} == {

@@ -46,6 +46,7 @@ HEALTH_INCIDENT = "HEALTH_INCIDENT"
 WEEKLY_DIGEST = "WEEKLY_DIGEST"
 OWNER_EXIT_ADVICE = "OWNER_EXIT_ADVICE"
 MONTHLY_SCORECARD = "MONTHLY_SCORECARD"
+CHECKPOINT_KILL_INCIDENT = "CHECKPOINT_KILL_INCIDENT"
 
 DEFAULTS: Mapping[str, str] = MappingProxyType({
     # Owner email policy T3b (2026-09-28): only actionable, short mail.
@@ -74,6 +75,11 @@ DEFAULTS: Mapping[str, str] = MappingProxyType({
     # Weekly digest code is kept; enable via NOTIFICATION_POLICY_WEEKLY_DIGEST=IMMEDIATE.
     WEEKLY_DIGEST: OFF,
     MONTHLY_SCORECARD: IMMEDIATE,
+    # W-47: owner line of 2026-12-14 (owner-decisions "W-47 kill record", line 3):
+    # immediate owner-only P1 mail for an unresolved Kill 2 UNKNOWN incident at 100
+    # or more eligible closes, once per incident. An exception to the default-OFF
+    # rule for new types.
+    CHECKPOINT_KILL_INCIDENT: IMMEDIATE,
 })
 # Safety sources may never be silenced entirely.
 NEVER_OFF = frozenset({INTENT_SAFETY, EXIT_SAFETY, HEALTH_INCIDENT})

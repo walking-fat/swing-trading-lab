@@ -553,6 +553,17 @@ TIMED_PAUSE_NOTE = (
     "waits for the owner instead. The owner can also re-activate it at any time."
 )
 
+# W-47 (CP1-4): a Kill 2 kill row. No digits, like the other notes.
+CHECKPOINT_KILL_NOTE = (
+    "This is a checkpoint kill under the average-R kill rule: after at least one hundred "
+    "closed trades the cumulative average realized R fell strictly below minus one "
+    "tenth of the planned risk. The strategy is idle: no new trade plans are published "
+    "and no new entries are started, and an entry that had not been sent is never sent. "
+    "Open positions keep their stops and planned exits. No automatic path lifts a kill "
+    "and the owner re-activation tool refuses it; Paper stays idle until a separately "
+    "registered and approved replacement. Later trades never erase the recorded breach."
+)
+
 
 def _freeze_facts(
     latest: Mapping[str, Any] | None, *, now: datetime | None = None
@@ -564,10 +575,17 @@ def _freeze_facts(
     """
     if latest is None or latest["action"] != "FROZEN":
         return {}
-    from swing_trading_assistant.strategy import paper_autopilot, promotion
+    from swing_trading_assistant.strategy import checkpoint_kill, paper_autopilot, promotion
 
     codes = latest["reason_codes"]
     hard = isinstance(codes, list) and paper_autopilot.HARD_FREEZE_REASON in codes
+    if isinstance(codes, list) and checkpoint_kill.CHECKPOINT_KILL_2_REASON in codes:
+        return {
+            "frozen_note": CHECKPOINT_KILL_NOTE,
+            "idle_after_kill": True,
+            **({"hard_freeze_note": HARD_FREEZE_NOTE} if hard else {}),
+            "governor_reason_while_frozen": checkpoint_kill.CHAMPION_PAPER_IDLE_AFTER_KILL,
+        }
     if (
         not hard and isinstance(codes, list)
         and promotion.RUNTIME_GUARD_TIMED_PAUSE in codes

@@ -27,6 +27,7 @@ from swing_trading_assistant.database import build_session_factory
 from swing_trading_assistant.event_analysis import event_email_text
 from swing_trading_assistant.learning_activity import cancellation_study_lines
 from swing_trading_assistant.notification_policy import (
+    CHECKPOINT_KILL_INCIDENT,
     DAILY_BRIEF,
     DAILY_BRIEF_ACTIONABLE,
     DIAGNOSTIC_EARLY_REPLAY,
@@ -74,9 +75,11 @@ from swing_trading_assistant.scorecard import (
     render_scorecard_email,
 )
 from swing_trading_assistant.signal_loss import append_daily_mail_block
+from swing_trading_assistant.strategy import checkpoint_kill
 from swing_trading_assistant.strategy.paper_autopilot import (
     AUTOPILOT_POLICY_VERSION,
     CORE_SYMBOL,
+    HARD_FREEZE_REASON,
     PROMOTION_MINIMUM_AVERAGE_R,
     PROMOTION_MINIMUM_AVERAGE_R_IMPROVEMENT,
     PROMOTION_MINIMUM_PROFIT_FACTOR,
@@ -493,7 +496,17 @@ class PostgresNotificationRepository:
                                 'PAPER_RUNTIME_GUARD_PAUSE_OWNER_FREEZE')
                             ORDER BY guard.occurred_at DESC, guard.id DESC
                             LIMIT 1
-                           ) AS runtime_guard_event
+                           ) AS runtime_guard_event,
+                           -- W-47: the kill facts written with a kill or combined row.
+                           (SELECT kill.event_data
+                            FROM audit_events kill
+                            WHERE kill.entity_id = activation.id
+                              AND kill.action IN (
+                                'PAPER_CHECKPOINT_KILL_RECORDED',
+                                'PAPER_CHECKPOINT_KILL_HARD_FREEZE_RECORDED')
+                            ORDER BY kill.occurred_at DESC, kill.id DESC
+                            LIMIT 1
+                           ) AS checkpoint_kill_event
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
                       ON strategy.id = activation.strategy_version_id
@@ -532,6 +545,58 @@ class PostgresNotificationRepository:
                     body=body,
                     now=observed_at,
                 )
+            created += self._enqueue_checkpoint_kill_incidents(
+                session, recipient_hash=recipient_hash, not_before=not_before,
+                observed_at=observed_at,
+            )
+        return created
+
+    def _enqueue_checkpoint_kill_incidents(
+        self, session: Session, *, recipient_hash: str, not_before: datetime,
+        observed_at: datetime,
+    ) -> int:
+        """W-47 (owner line 3 of 2026-12-14): one P1 mail per unresolved Kill 2
+        UNKNOWN incident (a GAP_OPENED row, written only at 100 or more eligible
+        closes), deduplicated by the incident row id."""
+        if not self._policy.immediate(CHECKPOINT_KILL_INCIDENT):
+            return 0
+        rows = list(session.execute(
+            text(
+                """
+                SELECT incident.id, incident.triggering_trade_count, incident.detected_at,
+                       incident.triggering_plan_id, incident.unknown_reasons,
+                       incident.evidence_hash
+                FROM paper_checkpoint_kill_assessments incident
+                WHERE incident.rule = 'DOCS19_KILL_2' AND incident.kind = 'GAP_OPENED'
+                  AND incident.detected_at >= :not_before
+                  AND NOT EXISTS (
+                    SELECT 1 FROM paper_checkpoint_kill_assessments resolved
+                    WHERE resolved.kind = 'GAP_RESOLVED'
+                      AND resolved.resolves_id = incident.id)
+                ORDER BY incident.detected_at, incident.id
+                """
+            ),
+            {"not_before": not_before.astimezone(UTC)},
+        ).mappings())
+        created = 0
+        for row in rows:
+            deadline = checkpoint_kill.escalation_deadline(
+                checkpoint_kill.session_runner(session), detected_at=row["detected_at"],
+            )
+            subject, body, priority = render_checkpoint_kill_incident_email(
+                dict(row), deadline=deadline,
+            )
+            created += self._insert_notification(
+                session,
+                dedupe_key=f"checkpoint-kill-incident:{row['id']}:email:{recipient_hash}",
+                source_type="PAPER_CHECKPOINT_KILL_INCIDENT",
+                source_id=row["id"],
+                priority=priority,
+                recipient_hash=recipient_hash,
+                subject=subject,
+                body=body,
+                now=observed_at,
+            )
         return created
 
     def enqueue_strategy_diagnostics(
@@ -1495,6 +1560,8 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
     ):
         return _render_owner_reactivation_email(row, version=version)
     if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes)):
+        if action == "FROZEN" and checkpoint_kill.CHECKPOINT_KILL_2_REASON in reasons:
+            return _render_checkpoint_kill_email(row, version=version, reasons=reasons)
         if action == "FROZEN" and RUNTIME_GUARD_TIMED_PAUSE in reasons:
             return _render_guard_pause_email(row, version=version)
         if action == "FROZEN" and RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE in reasons:
@@ -1554,6 +1621,94 @@ def _render_owner_reactivation_email(
         f"{SHORT_SUBJECT_PREFIX} Strategy switched back on: {version}",
         "\n".join(lines[:ACTIVATION_MAX_LINES]),
         "P2",
+    )
+
+
+def _render_checkpoint_kill_email(
+    row: Mapping[str, Any], *, version: str, reasons: Sequence[object],
+) -> tuple[str, str, str]:
+    """W-47 A5: a CP1-4 kill row (or a combined kill + hard-freeze row) is a freeze."""
+    value = row.get("checkpoint_kill_event")
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except ValueError:
+            value = None
+    event: Mapping[str, Any] = value if isinstance(value, Mapping) else {}
+    hard = HARD_FREEZE_REASON in reasons
+    count = event.get("triggering_trade_count")
+    try:
+        cumulative = f"{Decimal(str(event.get('cumulative_r'))):+.4f} R"
+        average = f"{Decimal(str(event.get('average_r'))):+.4f} R"
+    except (ArithmeticError, ValueError):
+        cumulative = average = "see the kill record"
+    outstanding = event.get("outstanding_entries_at_detection")
+    outstanding = outstanding if isinstance(outstanding, Mapping) else {}
+    by_class = outstanding.get("by_class")
+    classes = (
+        ", ".join(f"{key} {value}" for key, value in by_class.items())
+        if isinstance(by_class, Mapping) and by_class else "none"
+    )
+    lines = [
+        f"Paper strategy {version} is KILLED by the CP1-4 Kill 2 rule: the cumulative "
+        f"average realized R fell strictly below -0.10 R at closed trade "
+        f"{count if type(count) is int else 'n/a'}.",
+        f"Cumulative R {cumulative}; average R {average} (full precision in the record).",
+        "Paper stays idle until a separately registered and approved replacement.",
+        "Open positions keep their exits and stops; no forced liquidation.",
+        f"Outstanding entries at detection: {outstanding.get('count', 'n/a')} ({classes}); "
+        "later fills are reported by the kill render script.",
+    ]
+    if hard:
+        lines.append("The account hard freeze also applies (account drawdown); both stay "
+                     "recorded and neither clears the other.")
+    lines += [
+        f"When: {row['occurred_at']}",
+        "Paper authority: FROZEN (killed); real-account authority: DISABLED",
+    ]
+    subject = (
+        f"{SHORT_SUBJECT_PREFIX} Strategy KILLED (Kill 2"
+        + (" + account hard freeze" if hard else "") + f"): {version}"
+    )
+    return subject, "\n".join(lines[:ACTIVATION_MAX_LINES]), "P1"
+
+
+def render_checkpoint_kill_incident_email(
+    row: Mapping[str, Any], *, deadline: datetime | None,
+) -> tuple[str, str, str]:
+    """W-47: an unresolved Kill 2 UNKNOWN incident at 100 or more eligible closes."""
+    reasons = row.get("unknown_reasons")
+    if isinstance(reasons, str):
+        try:
+            reasons = json.loads(reasons)
+        except ValueError:
+            reasons = None
+    missing = len(reasons) if isinstance(reasons, list) else "n/a"
+    codes = sorted({
+        str(code) for item in (reasons if isinstance(reasons, list) else ())
+        if isinstance(item, Mapping) for code in item.get("reasons") or ()
+    })
+    detected = row["detected_at"]
+    detected_text = (
+        detected.astimezone(UTC).isoformat() if isinstance(detected, datetime) else str(detected)
+    )
+    lines = [
+        "The Kill 2 reading is UNKNOWN: a closed Champion Paper plan has no usable "
+        f"actual R (first at closed trade {row['triggering_trade_count']}; "
+        f"{missing} plan(s) missing).",
+        "Reasons: " + (", ".join(codes)[:200] if codes else "not recorded"),
+        "UNKNOWN never counts as a pass and never clears a kill. Nothing was paused.",
+        f"Detected: {detected_text} (UTC).",
+        "Resolve or escalate within two completed market sessions of detection: by "
+        + (deadline.astimezone(UTC).isoformat() + " (UTC)" if deadline else "not known yet")
+        + ".",
+        "Details: scripts/render_kill_assessment.py on the Paper host.",
+        f"Incident: {row['id']}",
+    ]
+    return (
+        f"{SHORT_SUBJECT_PREFIX} Kill 2 reading UNKNOWN: incident open",
+        "\n".join(lines),
+        "P1",
     )
 
 
