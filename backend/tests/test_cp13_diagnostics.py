@@ -27,6 +27,7 @@ from scripts import cp13_diagnostics as cd
 from scripts import cp13_schema as sc
 from swing_trading_assistant import paper_universe
 from swing_trading_assistant.paper_universe_coverage import LEGACY_UNIVERSE_POLICY
+from swing_trading_assistant.strategy.champion_v1.identity import STRATEGY_ID
 from swing_trading_assistant.strategy.champion_v1.indicators import (
     effective_regime,
     regime_observations,
@@ -56,8 +57,8 @@ def _dates() -> list[date]:
 DATES = _dates()
 IDX = {d: i for i, d in enumerate(DATES)}
 WINDOW = [d for d in DATES if sc.WINDOW_START <= d <= sc.WINDOW_END]
-IDENTITY = ("champion-v1", "1.0.0", "p" * 16, "c" * 16)
-OTHER_IDENTITY = ("champion-v1", "1.0.1", "p" * 16, "d" * 16)
+IDENTITY = (STRATEGY_ID, "1.0.0", "p" * 16, "c" * 16)  # F1: the registered Champion id
+OTHER_IDENTITY = (STRATEGY_ID, "1.0.1", "p" * 16, "d" * 16)
 RELEASE_KEY = f"{LEGACY_UNIVERSE_POLICY}:{'a' * 12}"
 
 
@@ -717,14 +718,48 @@ def test_f10_outcome_states_faults_and_forward_evidence(tmp_path: Path) -> None:
         "missing valid complete forward bar"] == 1
     assert cov["forward_evidence_by_horizon"]["1"]["PRESENT"].get(
         "missing valid complete forward bar", 0) == 0
-    # IMMATURE: a horizon beyond the calendar's last session or the cutoff.
-    short = cd.Calendar([
-        {"session_date": d, "open_at": at(d, 13, 30), "close_at": at(d, 20)}
-        for d in DATES if d <= date(2026, 12, 24)
-    ])
+    # The shortened-calendar case is now test_a_* below: an unresolved horizon session is a
+    # DATA FAULT, never IMMATURE (GPT implementation review, item 2).
+
+
+def _calendar_of(dates: list[date]) -> cd.Calendar:
+    return cd.Calendar(
+        [{"session_date": d, "open_at": at(d, 13, 30), "close_at": at(d, 20)} for d in dates]
+    )
+
+
+def test_a_unresolved_horizon_session_is_data_fault_not_immature() -> None:
+    short = _calendar_of([d for d in DATES if d <= date(2026, 12, 24)])
     late = {"status": "ACCEPTED", "signal_session": sc.WINDOW_END}
-    assert cd.outcome_state(late, 10, [], short).state == cd.IMMATURE
+    state = cd.outcome_state(late, 10, [], short)
+    assert (state.state, state.fault) == (cd.DATA_FAULT, cd.UNRESOLVED_CALENDAR)
     assert cd.outcome_state(late, 3, [], short).state == cd.UNAVAILABLE
+
+
+def test_a_genuinely_immature_horizon_session() -> None:
+    extended = _calendar_of([*DATES, date(2026, 12, 29), date(2026, 12, 30), date(2026, 12, 31)])
+    after_window = DATES[IDX[sc.WINDOW_END] + 1]
+    candidate = {"status": "ACCEPTED", "signal_session": after_window}
+    assert extended.after(after_window, 10) == date(2026, 12, 29)  # resolved, after the cutoff
+    assert cd.outcome_state(candidate, 10, [], extended).state == cd.IMMATURE
+    assert cd.outcome_state(candidate, 5, [], extended).state == cd.UNAVAILABLE
+    row = {"basis": sc.OUTCOME_BASIS}
+    assert cd.outcome_state(candidate, 10, [row], extended).fault == (
+        "outcome row for an immature horizon"
+    )
+
+
+def test_a_interior_missing_calendar_session_stops_read_a(tmp_path: Path) -> None:
+    interior = date(2026, 12, 21)
+    assert interior in IDX and sc.OUTCOME_CUTOFF in IDX
+    holed = [d for d in DATES if d != interior]  # 2026-12-28 still present
+    late = {"status": "ACCEPTED", "signal_session": sc.WINDOW_END}
+    state = cd.outcome_state(late, 10, [], _calendar_of(holed))
+    assert (state.state, state.fault) == (cd.DATA_FAULT, cd.UNRESOLVED_CALENDAR)
+    exp = _full(Export())
+    exp.calendar = holed
+    with pytest.raises(sc.ExportError, match="tenth session after 2026-12-11 must be 2026-12-28"):
+        read_a(exp, tmp_path)
 
 
 # =================================================== fixture 11: QQQ sign and C1 precision
@@ -956,14 +991,20 @@ def test_f14_regime_stored_r1_r2_and_attribution(tmp_path: Path) -> None:
     exp.add_session(S(3), [])
     exp.payload("QQQ", S(3), extra={"request_id": "second"}, retrieved=at(S(3), 22, 30))
     # A sensor evaluation's ordered hashes resolve an otherwise ambiguous QQQ request.
-    exp.add_session(S(4), [])
+    # Fixture consistency: QQQ's own ordinary evaluation exists (e5_evaluations, expected
+    # member) with the same id and time as its sensor-evaluation row.
+    exp.add_session(S(4), [], others=("ZZNONE", "QQQ"))
+    qqq_evaluation = next(r for r in exp.rows["e5_evaluations.jsonl"]
+                          if r["signal_session"] == S(4) and r["symbol"] == "QQQ")
     exp.payload("QQQ", S(4), close=lambda d: round(700.0 + IDX[d], 2), retrieved=at(S(4), 21))
     resolved = next(p for p in exp.rows["e4_sensor_payloads.jsonl"]
                     if p["symbol"] == "QQQ" and p["payload"]["request"]["end"] == S(4).isoformat())
     results = resolved["payload"]["response"]["results"]
     exp.rows["e5_sensor_evaluations.jsonl"].append({
-        "signal_session": S(4), "symbol": "QQQ", "evaluation_id": uid("qqq-eval", S(4)),
-        "created_at": at(S(4), 23), "bar_content_hashes": [sha(r) for r in results],
+        "signal_session": S(4), "symbol": "QQQ",
+        "evaluation_id": qqq_evaluation["evaluation_id"],
+        "created_at": qqq_evaluation["created_at"],
+        "bar_content_hashes": [sha(r) for r in results],
     })
     # No eligible XLK evidence.
     exp.add_session(S(5), [], sensors=False)
@@ -997,7 +1038,7 @@ def test_f14_regime_stored_r1_r2_and_attribution(tmp_path: Path) -> None:
     assert disagreements["r2_vs_stored"]["sessions"] == 1  # S(1): stored effective altered
     assert disagreements["r2_vs_stored"]["effective_differs"] == 1
     assert disagreements["r2_vs_stored"]["comparable_sessions"] == 4  # S(0), S(1), S(3), S(4)
-    assert summary["c2_counts"]["XLK"]["sessions_where_export_counts_differ"] == 0
+    assert summary["c2_counts"]["XLK"]["sessions_where_eligible_count_differs"] == 0
     rows = {r["signal_session"]: r for r in read.rows}
     assert rows[S(6)]["effective_regime"] == cd.UNKNOWN and rows[S(6)]["evaluations"] == 0
     assert rows[S(5)]["c2"]["XLK"]["eligible_by_cut"] == 0
@@ -1245,3 +1286,286 @@ def test_fail_closed_raw_bar_hash_round_trips_through_jsonl(tmp_path: Path) -> N
     _, files = sc.load_export(directory, ("e6_candidate_bars.jsonl",))
     for row in files["e6_candidate_bars.jsonl"]:
         assert sha(row["raw_bar"]) == row["raw_content_hash"]
+
+
+# ======================== GPT implementation review fixes (regressions, synthetic rows only)
+
+
+def _e1(exp: Export, eid: str) -> dict[str, Any]:
+    return next(r for r in exp.rows["e1_candidates.jsonl"] if r["evaluation_id"] == eid)
+
+
+def test_b_incomplete_key_with_valid_components_still_compared(tmp_path: Path) -> None:
+    exp = Export()
+    incomplete = exp.add_session(S(0), [Cand("K1", rank=1)])
+    invalid = exp.add_session(S(1), [Cand("K2", rank=1)])
+    del _e1(exp, incomplete["K1"])["priority"]["symbol"]  # incomplete key
+    _e1(exp, invalid["K2"])["priority"]["stop_distance_fraction"] = "abc"  # one invalid part
+    read = read_a(exp, tmp_path)
+    assert read.sessions[S(0)].reason == cd.R_KEY  # rank eligibility unchanged
+    assert read.sessions[S(1)].reason == cd.R_KEY
+    assert read.recompute[incomplete["K1"]] == dict.fromkeys(cd.COMPONENTS, cd.MATCH)
+    assert read.recompute[invalid["K2"]] == {
+        "excess_return_vs_qqq_20": cd.MATCH, "confirmation_count": cd.MATCH,
+        "stop_distance_fraction": cd.NO_STORED_VALUE, "median_dollar_volume_20": cd.MATCH,
+    }
+
+
+def test_c_qqq_sign_uses_pairs_within_one_history() -> None:
+    t = S(5)
+    start = DATES[IDX[t] - 20]
+    exp = Export()
+    exp.payload("QQQ", t, close=lambda d: 101.0 if d == t else 100.0)
+    exp.payload("QQQ", t, close=lambda d: 121.0 if d == t else 120.0, retrieved=at(t, 21))
+    attribution = _attribution(exp, t)
+    pairs = {(h[-21].bar.close, h[-1].bar.close) for h in attribution.histories}
+    assert pairs == {(Decimal("100.0"), Decimal("101.0")), (Decimal("120.0"), Decimal("121.0"))}
+    assert attribution.histories[0][-21].bar.session == start
+    assert Decimal("101.0") / Decimal("120.0") - 1 < 0  # the cross pairing would be negative
+    assert cd.qqq_return_sign(attribution) == cd.NONNEGATIVE
+    assert cd.qqq_priority_bars(attribution) is None  # C1 still needs a unique pair
+
+
+def test_d_late_matching_payload_projected_out_no_false_disagreement(tmp_path: Path) -> None:
+    exp = _full(Export())
+    exp.payload("QQQ", S(0), retrieved=at(S(0), 23) + timedelta(hours=1),
+                extra={"request_id": "late"})
+    rows = exp.finalize()
+    count = next(r for r in rows["e4_sensor_request_counts.jsonl"]
+                 if r["signal_session"] == S(0) and r["symbol"] == "QQQ")
+    assert (count["matching_request_payloads"], count["eligible_by_cut"]) == (2, 1)
+    read = read_b(exp, tmp_path)
+    c2 = next(r for r in read.rows if r["signal_session"] == S(0))["c2"]["QQQ"]
+    assert c2["projected_matching_request_payloads"] == 1 and c2["eligible_by_cut"] == 1
+    assert c2["eligible_count_differs"] is False
+    assert c2["matching_payloads_not_in_projection"] == 1
+    summary = cd.summary_b(read)["c2_counts"]["QQQ"]
+    assert summary["sessions_where_eligible_count_differs"] == 0
+    assert summary["matching_payloads_not_in_projection"] == 1
+    assert summary["sessions_with_matching_payloads_not_in_projection"] == 1
+    a = read_a(exp, tmp_path / "a")
+    assert a.coverage["qqq_c2_counts"]["sessions_where_matching_count_differs"] == 0
+    assert a.coverage["qqq_c2_counts"]["sessions_where_eligible_count_differs"] == 0
+
+    def genuine(rows: dict[str, list[dict[str, Any]]]) -> None:
+        for row in rows["b_e4_sensor_request_counts.jsonl"]:
+            if row["signal_session"] == S(0) and row["symbol"] == "QQQ":
+                row["eligible_by_cut"] = 2
+
+    exp.edits.append(genuine)
+    differs = cd.summary_b(read_b(exp, tmp_path / "b2"))["c2_counts"]["QQQ"]
+    assert differs["sessions_where_eligible_count_differs"] == 1
+
+
+@pytest.mark.parametrize("name", [
+    "e1_candidates.jsonl", "e5_evaluations.jsonl", "b_e5_evaluations.jsonl",
+])
+def test_f1_foreign_strategy_id_stops_the_run(tmp_path: Path, name: str) -> None:
+    exp = _full(Export())
+
+    def foreign(rows: dict[str, list[dict[str, Any]]]) -> None:
+        rows[name][0]["strategy_id"] = "some_other_strategy"
+
+    exp.edits.append(foreign)
+    message = f"{name}: strategy_id is not {STRATEGY_ID}"
+    with pytest.raises(sc.ExportError, match=message):
+        (read_b if name.startswith("b_") else read_a)(exp, tmp_path)
+
+
+def test_f2_sensor_hash_mismatch_not_admitted_counted_and_unknown(tmp_path: Path) -> None:
+    exp = Export()
+    ids = exp.add_session(S(0), [Cand("H1", rank=1)])
+    qqq = next(p for p in exp.rows["e4_sensor_payloads.jsonl"] if p["symbol"] == "QQQ")
+    qqq["content_hash"] = sha("tampered")  # the retained envelope no longer matches its hash
+    read = read_a(exp, tmp_path / "a")
+    assert read.signs[S(0)] == cd.UNKNOWN
+    counts = read.coverage["qqq_c2_counts"]
+    assert counts["integrity_failures"] == 1 and counts["integrity_failures_by_session"] == {
+        S(0): 1
+    }
+    assert counts["eligible_by_cut"] == 1 and counts["normalized"] == 0
+    assert read.recompute[ids["H1"]]["excess_return_vs_qqq_20"] == cd.INPUT_UNKNOWN
+    b = read_b(exp, tmp_path / "b")
+    assert b.r2[S(0)].history is None and b.r2[S(0)].unknown_reason == (
+        "QQQ: no admissible payload"
+    )
+    assert b.drawdowns[S(0)].lower is None
+    row = next(r for r in b.rows if r["signal_session"] == S(0))
+    assert row["c2"]["QQQ"]["integrity_failures"] == 1
+    assert row["c2"]["SPY"]["integrity_failures"] == 0
+    summary = cd.summary_b(b)
+    assert summary["c2_counts"]["QQQ"]["integrity_failures"] == 1
+    assert summary["c2_integrity_failures_total"] == 1
+
+
+def test_f2_writer_hash_mirror_parity_with_production(tmp_path: Path) -> None:
+    pytest.importorskip("sqlalchemy")
+    from swing_trading_assistant.persistence.champion import _hash_json, _json_safe
+
+    values: list[Any] = [
+        {"request": {"symbol": "QQQ", "start": "2025-09-02", "end": "2026-09-10",
+                     "adjusted": True},
+         "response": {"status": "OK", "results": [{"t": 1, "c": 1.25, "v": 1e-05}],
+                      "note": "café"}},
+        {"d": Decimal("1.50"), "t": datetime(2026, 9, 10, 9, 30, tzinfo=NY),
+         "s": date(2026, 9, 10), "tuple": (1, 2.5, None), 7: [True, {"n": -0.0}]},
+    ]
+    for value in values:
+        assert cd._writer_json_safe(value) == _json_safe(value)
+        assert cd.writer_content_hash(value) == _hash_json(value)
+    # The loader's parsed envelope reproduces the writer's hash after the JSONL round trip.
+    exp = _full(Export())
+    _, files = sc.load_export(exp.write(tmp_path / "export"), ("e4_sensor_payloads.jsonl",))
+    assert all(
+        cd.writer_content_hash(r["payload"]) == r["content_hash"]
+        for r in files["e4_sensor_payloads.jsonl"]
+    )
+
+
+def test_f2_jsonb_exponent_float_edge_is_an_integrity_failure() -> None:
+    written = {"request": {"symbol": "QQQ"}, "response": {"v": 1e16}}
+    stored_hash = cd.writer_content_hash(written)  # what the writer stored
+    as_read = json.loads('{"request": {"symbol": "QQQ"}, "response": {"v": 10000000000000000}}')
+    assert cd.writer_content_hash(as_read) != stored_hash  # counted, never repaired
+
+
+def test_e_missing_t20_original_keeps_dollar_volume_comparison(tmp_path: Path) -> None:
+    exp = Export()
+    ids = exp.add_session(S(0), [Cand("E1", rank=1), Cand("E2", growth=0.01, rank=2)])
+    first = DATES[IDX[S(0)] - 20]
+    middle = DATES[IDX[S(0)] - 7]
+
+    def drop(rows: dict[str, list[dict[str, Any]]]) -> None:
+        for row in rows["e6_candidate_bars.jsonl"]:
+            if (row["evaluation_id"], row["session_date"]) in (
+                (ids["E1"], first), (ids["E2"], middle)
+            ):
+                row["raw_bar"] = None
+                row["payload_retrieved_at"] = None
+
+    exp.edits.append(drop)
+    read = read_a(exp, tmp_path)
+    assert read.recompute[ids["E1"]] == {
+        "excess_return_vs_qqq_20": cd.INPUT_UNKNOWN, "confirmation_count": cd.MATCH,
+        "stop_distance_fraction": cd.MATCH, "median_dollar_volume_20": cd.MATCH,
+    }
+    assert read.recompute[ids["E2"]] == {
+        "excess_return_vs_qqq_20": cd.MATCH, "confirmation_count": cd.MATCH,
+        "stop_distance_fraction": cd.MATCH, "median_dollar_volume_20": cd.INPUT_UNKNOWN,
+    }
+    assert read.coverage["priority_input_unknown_reasons"] == {
+        "candidate bars: raw bar object not retained by the cut": 2
+    }
+
+
+def test_f3_t4_includes_unverified_sessions_t1_t3_t6_do_not(tmp_path: Path) -> None:
+    exp = Export()
+    exp.add_session(S(0), ranked({"V1": 0.09, "V2": 0.06, "V3": 0.03}))
+    exp.add_session(S(1), [
+        Cand("N1", growth=0.09, rank=3), Cand("N2", growth=0.06, rank=2),
+        Cand("N3", growth=0.03, rank=1),
+    ])
+    read = read_a(exp, tmp_path)
+    assert not read.sessions[S(1)].verified
+    tables = cd.tables_a(read)
+
+    def candidates(name: str) -> int:
+        return sum(c["candidates"] for c in tables[name] if c["horizon"] == 1)
+
+    assert candidates("T4_sector") == 6  # stored attributes, no rank: all observations
+    assert candidates("T1_priority_group") == 3
+    assert candidates("T3_priority_group_by_admission_status") == 3
+    t6 = [c for c in tables["T6_paired_third0_minus_third2"] if c["horizon"] == 1]
+    assert sum(c["first_side_observations"]["total"] + c["second_side_observations"]["total"]
+               for c in t6) == 2  # V1 and V3 only
+    assert read.coverage["order_by_period"]["legacy"]["verified"] == 1
+    assert read.coverage["order_by_period"]["legacy"]["not_verified_by_first_reason"] == {
+        cd.R_RANK: 1
+    }
+    assert read.coverage["order_by_period"]["wide"]["sessions_with_evaluations"] == 0
+
+
+def test_f4_capacity_skipped_overlap_and_unknown_membership(tmp_path: Path) -> None:
+    exp = Export()
+    skipped = dict(status="CAPACITY_SKIPPED", reason_codes=["CAP"])
+    ids = exp.add_session(S(0), [
+        Cand("A1", growth=0.09, rank=1),
+        Cand("K1", growth=0.08, **skipped), Cand("K2", growth=0.07, **skipped),
+        Cand("K3", growth=0.06, **skipped), Cand("K4", growth=0.05, **skipped),
+    ])
+    forward_session = {k: DATES[IDX[S(0)] + k] for k in range(1, 11)}
+
+    def evidence(rows: dict[str, list[dict[str, Any]]]) -> None:
+        for row in rows["e6_forward_bars.jsonl"]:
+            if (row["evaluation_id"], row["forward_index"]) in (
+                (ids["K1"], 2), (ids["K4"], 7), (ids["A1"], 1)
+            ):
+                row["valid_complete_bar"] = False
+        for row in rows["e6_membership.jsonl"]:
+            key = (row["evaluation_id"], row["session_date"])
+            if key in ((ids["K1"], forward_session[2]), (ids["K3"], forward_session[4])):
+                row["is_member"] = False
+            if key == (ids["K2"], forward_session[1]):
+                row["is_member"] = None  # present record, unresolved evidence
+
+    exp.edits.append(evidence)
+    read = read_a(exp, tmp_path)
+    by_horizon = read.coverage["capacity_skipped_forward_evidence_by_horizon"]
+
+    def counts(h: int) -> tuple[int, ...]:
+        c = by_horizon[str(h)]["PRESENT"]
+        return (c["observations"], c[cd.MISSING_BAR], c[cd.DEPARTURE], c[cd.BOTH],
+                c[cd.UNRESOLVED_MEMBERSHIP])
+
+    assert counts(1) == (4, 0, 0, 0, 1)
+    assert counts(3) == (4, 1, 1, 1, 1)
+    assert counts(5) == (4, 1, 2, 1, 1)
+    assert counts(10) == (4, 2, 2, 1, 1)
+    mature = read.coverage["forward_evidence_by_horizon"]["1"]["PRESENT"]
+    assert mature[cd.MISSING_BAR] == 1  # A1 is in the all-status evidence, not the skipped one
+
+
+@pytest.mark.parametrize("damage,message", [
+    ("drop_forward", "e6_forward_bars.jsonl: forward records do not match"),
+    ("redate_forward", "e6_forward_bars.jsonl: forward records do not match"),
+    ("drop_membership", "e6_membership.jsonl: membership records do not match"),
+])
+def test_f4_missing_or_mismatched_forward_record_stops(
+    tmp_path: Path, damage: str, message: str
+) -> None:
+    exp = _full(Export())
+
+    def edit(rows: dict[str, list[dict[str, Any]]]) -> None:
+        if damage == "drop_forward":
+            rows["e6_forward_bars.jsonl"].pop(3)
+        elif damage == "redate_forward":
+            row = rows["e6_forward_bars.jsonl"][3]
+            row["session_date"] = DATES[IDX[row["session_date"]] + 1]
+        else:
+            rows["e6_membership.jsonl"].pop(3)
+
+    exp.edits.append(edit)
+    with pytest.raises(sc.ExportError, match=message):
+        read_a(exp, tmp_path)
+
+
+def test_f5_paired_side_counts_and_one_sided_split() -> None:
+    a, b, c = WINDOW[:3]
+    observations = [
+        observation(a, "0.02"),
+        observation(a, None, state=cd.UNAVAILABLE, status="CAPACITY_SKIPPED"),
+        observation(b, "0.01", status="CAPACITY_SKIPPED"),
+        observation(b, None, state=cd.UNAVAILABLE),
+        observation(b, None, state=cd.UNAVAILABLE, status="CAPACITY_SKIPPED"),
+        observation(c, "0.03"),
+        observation(c, "0.01", status="CAPACITY_SKIPPED"),
+    ]
+    cell = cd.paired_statistics(
+        observations, lambda o: o.status == "ACCEPTED", lambda o: o.status == "CAPACITY_SKIPPED"
+    )
+    assert cell["paired_sessions"] == 1 and cell["one_sided_sessions"] == 2
+    assert cell["one_sided_sessions_second_side_missing"] == 1  # session a
+    assert cell["one_sided_sessions_first_side_missing"] == 1  # session b
+    first, second = cell["first_side_observations"], cell["second_side_observations"]
+    assert (first["total"], first[cd.PRESENT], first[cd.UNAVAILABLE]) == (3, 2, 1)
+    assert (second["total"], second[cd.PRESENT], second[cd.UNAVAILABLE]) == (4, 2, 2)

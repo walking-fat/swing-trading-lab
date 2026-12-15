@@ -14,8 +14,11 @@ Production code is imported, never edited or reimplemented: ``priority_sort_key`
 ``priority_values`` (ranking), ``regime_observations``, ``effective_regime`` and ``raw_regime``
 (indicators), ``research_population_complete`` and the Massive normalizer. The one permitted
 replay is R1 (the two-session confirmation loop over 11 stored raw regimes), tested for parity
-against ``effective_regime``. No test, p-value, interval or standard error is computed anywhere,
-and there is no table by stop distance (P7).
+against ``effective_regime``. One serializer is mirrored rather than imported, because its module
+needs the database stack: the sensor payload writer's ``_json_safe``/``_hash_json``
+(``persistence/champion.py``), tested for parity against production. The registered strategy
+id is the imported ``identity.STRATEGY_ID``. No test, p-value, interval or standard error is
+computed anywhere, and there is no table by stop distance (P7).
 """
 
 from __future__ import annotations
@@ -26,7 +29,7 @@ import json
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from statistics import median
@@ -66,6 +69,7 @@ from swing_trading_assistant.ingestion.daily_bars import (
 )
 from swing_trading_assistant.paper_universe_coverage import research_population_complete
 from swing_trading_assistant.providers.massive import MassiveDailyBarsResponse
+from swing_trading_assistant.strategy.champion_v1.identity import STRATEGY_ID
 from swing_trading_assistant.strategy.champion_v1.indicators import (
     effective_regime,
     raw_regime,
@@ -120,6 +124,7 @@ R_CONFLICT = "3 blocking conflict event"
 R_KEY = "4 priority key incomplete or invalid"
 R_SYMBOL = "4 normalized symbols not unique"
 R_RANK = "5 stored selection ranks inconsistent with the rebuilt order"
+UNRESOLVED_CALENDAR = "unresolved calendar"
 
 
 def _norm(symbol: str) -> str:
@@ -169,6 +174,49 @@ def _validate_calendar(calendar: Calendar, *, last: date, name: str) -> None:
         raise ExportError(f"{name}: the running-high anchor session is missing")
 
 
+def _validate_outcome_cutoff(calendar: Calendar, *, name: str) -> None:
+    """P1/P6: the tenth session after WINDOW_END must be exactly OUTCOME_CUTOFF.
+
+    Checked before either maturity table exists; a missing interior session (with the cutoff
+    still present) stops the run instead of turning a mature horizon into IMMATURE.
+    """
+    tenth = calendar.after(WINDOW_END, max(HORIZONS))
+    if tenth != OUTCOME_CUTOFF:
+        raise ExportError(
+            f"{name}: the tenth session after {WINDOW_END.isoformat()} must be"
+            f" {OUTCOME_CUTOFF.isoformat()} (calendar gives"
+            f" {'none' if tenth is None else tenth.isoformat()})"
+        )
+
+
+# ======================================================= F2: the payload writer's hash
+
+
+def _writer_json_safe(value: Any) -> Any:
+    """Mirror of ``persistence.champion._json_safe`` (parity-tested against production)."""
+    if isinstance(value, dict):
+        return {str(key): _writer_json_safe(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_writer_json_safe(item) for item in value]
+    if isinstance(value, Decimal):
+        return str(value)
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).isoformat()
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return value
+
+
+def writer_content_hash(value: Any) -> str:
+    """Mirror of ``persistence.champion._hash_json``: the stored payload ``content_hash``.
+
+    Applied to the envelope as the loader parsed it (Python ``json`` defaults, as psycopg reads
+    ``jsonb``). A value that does not reproduce its hash is an integrity failure, never repaired.
+    """
+    text = json.dumps(_writer_json_safe(value), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
 # ============================================================== C2: sensor inputs of a cut
 
 
@@ -180,6 +228,7 @@ class Attribution:
     session: date
     matching: int
     eligible: int
+    integrity_failures: int  # eligible payloads whose envelope does not hash to content_hash
     normalized: int
     histories: tuple[tuple[NormalizedDailyBar, ...], ...]
     unknown_reason: str | None
@@ -245,7 +294,7 @@ def attribute_sensor(
 ) -> Attribution:
     sessions = calendar.ending(session, PLANNER_SESSIONS)
     if sessions is None:
-        return Attribution(symbol, session, 0, 0, 0, (), "calendar")
+        return Attribution(symbol, session, 0, 0, 0, 0, (), "calendar")
     start = sessions[0].session_date
     matching = sorted(
         (row for row in payloads if _planner_request(row, symbol, start, session)),
@@ -256,8 +305,12 @@ def attribute_sensor(
         for row in matching
         if newest_evaluation is not None and row["retrieved_at"] <= newest_evaluation
     ]
+    # F2: verify the stored envelope against its content hash before admitting it.
+    verified = [
+        row for row in eligible if writer_content_hash(row["payload"]) == row["content_hash"]
+    ]
     normalized: list[tuple[NormalizedDailyBar, ...]] = []
-    for row in eligible:
+    for row in verified:
         try:
             normalized.append(_normalize_payload(row, symbol, sessions))
         except (BarIngestionError, KeyError, TypeError, ValueError, OverflowError):
@@ -286,6 +339,7 @@ def attribute_sensor(
         session,
         len(matching),
         len(eligible),
+        len(eligible) - len(verified),
         len(normalized),
         tuple(unique.values()),
         reason,
@@ -297,12 +351,12 @@ def _sign(value: Decimal) -> str:
 
 
 def qqq_return_sign(attribution: Attribution) -> str:
-    """P5: sign of close[t] / close[t-20] - 1 over every admissible endpoint pairing."""
+    """P5: sign of close[t] / close[t-20] - 1 over the distinct endpoint pairs that occur
+    together within one admissible history (never a cross pairing of different histories)."""
     if not attribution.known:
         return UNKNOWN
-    ends = {h[-1].bar.close for h in attribution.histories}
-    starts = {h[-PRIORITY_SESSIONS].bar.close for h in attribution.histories}
-    signs = {_sign(end / begin - Decimal(1)) for end in ends for begin in starts}
+    pairs = {(h[-PRIORITY_SESSIONS].bar.close, h[-1].bar.close) for h in attribution.histories}
+    signs = {_sign(end / begin - Decimal(1)) for begin, end in pairs}
     return signs.pop() if len(signs) == 1 else UNKNOWN
 
 
@@ -476,16 +530,50 @@ def parse_priority(priority: Any, symbol: str) -> tuple[Decimal, int, Decimal, D
     return (excess, confirmations, stop, volume, key_symbol)
 
 
+def stored_components(priority: Any) -> dict[str, Any]:
+    """B: each stored comparison component on its own; None when absent or invalid.
+
+    Independent of key completeness: an incomplete or invalid key still makes the session
+    ORDER NOT VERIFIED (``parse_priority``), but a valid component stays comparable.
+    """
+    values: dict[str, Any] = dict.fromkeys(COMPONENTS)
+    if not isinstance(priority, dict):
+        return values
+    for component in ("excess_return_vs_qqq_20", "stop_distance_fraction",
+                      "median_dollar_volume_20"):
+        if component in priority:
+            try:
+                values[component] = sc.parse_decimal(priority[component])
+            except ValueError:
+                values[component] = None
+    confirmations = priority.get("confirmation_count")
+    if isinstance(confirmations, int) and not isinstance(confirmations, bool):
+        values["confirmation_count"] = confirmations
+    return values
+
+
 def recover_candidate_bars(
     candidate: Row, versions: Sequence[Row], calendar: Calendar
-) -> tuple[list[DailyBar] | None, str | None]:
-    """C1: the 21 original bars from retained raw bar objects, hashes verified."""
+) -> tuple[list[DailyBar | None] | None, list[str]]:
+    """C1: the 21 original bars from retained raw bar objects, hashes verified, per session.
+
+    Returns None when the 21-session calendar alignment or the 21 hashes are missing; otherwise
+    one entry per aligned session, None where that session's original input is not established
+    (E: availability is decided per component from these entries), and the distinct reasons.
+    """
     sessions = calendar.ending(candidate["signal_session"], PRIORITY_SESSIONS)
     hashes = candidate["bar_content_hashes"]
     if sessions is None or len(hashes) < PRIORITY_SESSIONS:
-        return None, "fewer than 21 aligned hashes or sessions"
+        return None, ["fewer than 21 aligned hashes or sessions"]
     cut = candidate["created_at"]
-    raws: list[dict[str, Any]] = []
+    bars: list[DailyBar | None] = []
+    reasons: list[str] = []
+
+    def fail(reason: str) -> None:
+        bars.append(None)
+        if reason not in reasons:
+            reasons.append(reason)
+
     for market_session, expected in zip(sessions, hashes[-PRIORITY_SESSIONS:], strict=True):
         matches = [
             row
@@ -497,61 +585,64 @@ def recover_candidate_bars(
             and row["version_at"] <= cut
         ]
         if len(matches) != 1:
-            return None, "no unique stored version for a hash"
+            fail("no unique stored version for a hash")
+            continue
         raw = matches[0]["raw_bar"]
         retrieved = matches[0]["payload_retrieved_at"]
         if raw is None or retrieved is None or retrieved > cut:
-            return None, "raw bar object not retained by the cut"
-        digest = hashlib.sha256(_canonical(raw).encode()).hexdigest()
-        if digest != expected:
-            return None, "raw bar object hash not verified"
-        raws.append(raw)
-    try:
-        normalized = normalize_massive_daily_bars(
-            MassiveDailyBarsResponse(
-                symbol=candidate["symbol"], status="OK", results=tuple(raws), raw_payload={}
-            ),
-            expected_sessions=sessions,
-            ingested_at=cut,
-        )
-    except (BarIngestionError, KeyError, TypeError, ValueError, OverflowError):
-        return None, "production normalization failed"
-    if [b.raw_content_hash for b in normalized] != list(hashes[-PRIORITY_SESSIONS:]):
-        return None, "normalized hashes differ"
-    return [b.bar for b in normalized], None
+            fail("raw bar object not retained by the cut")
+            continue
+        if hashlib.sha256(_canonical(raw).encode()).hexdigest() != expected:
+            fail("raw bar object hash not verified")
+            continue
+        try:
+            (normalized,) = normalize_massive_daily_bars(
+                MassiveDailyBarsResponse(
+                    symbol=candidate["symbol"], status="OK", results=(raw,), raw_payload={}
+                ),
+                expected_sessions=(market_session,),
+                ingested_at=cut,
+            )
+        except (BarIngestionError, KeyError, TypeError, ValueError, OverflowError):
+            fail("production normalization failed")
+            continue
+        if normalized.raw_content_hash != expected:
+            fail("normalized hashes differ")
+            continue
+        bars.append(normalized.bar)
+    return bars, reasons
 
 
 def recompute_priority(
     candidate: Row,
-    stored: tuple[Decimal, int, Decimal, Decimal, str] | None,
-    bars: list[DailyBar] | None,
+    stored: Mapping[str, Any],
+    bars: Sequence[DailyBar | None] | None,
     qqq: list[DailyBar] | None,
     calendar: Calendar,
 ) -> dict[str, str]:
-    """C1: MATCH / MISMATCH / INPUT UNKNOWN per component; never replaces the stored key.
+    """C1: MATCH / MISMATCH / INPUT UNKNOWN / NO STORED VALUE per component.
 
-    The production ``priority_values`` computes every component. Where an input is unknown a
-    placeholder stands in and that component is reported INPUT UNKNOWN, never compared.
+    Never replaces the stored key. The production ``priority_values`` computes every component;
+    where an input is unknown a placeholder stands in, and a component that depends on a
+    placeholder is INPUT UNKNOWN, never compared (E): the excess return needs the symbol's bars
+    at t-20 and t and a uniquely attributed QQQ pair; the median dollar volume needs the final 20
+    bars. A component whose own stored value is absent or invalid is NO STORED VALUE (B).
     """
-    if stored is None:
-        return dict.fromkeys(COMPONENTS, NO_STORED_VALUE)
     sessions = calendar.ending(candidate["signal_session"], PRIORITY_SESSIONS)
-    placeholder = (
-        None
-        if sessions is None
-        else [
-            DailyBar(s.session_date, Decimal(1), Decimal(1), Decimal(1), Decimal(1), Decimal(1))
-            for s in sessions
-        ]
-    )
+    aligned = sessions is not None and bars is not None and len(bars) == PRIORITY_SESSIONS
     maximum_entry = candidate["candidate_maximum_entry"]
     initial_stop = candidate["candidate_initial_stop"]
     prices_known = maximum_entry is not None and initial_stop is not None and maximum_entry != 0
     confirmations = candidate["candidate_confirmation_count"]
-    symbol_bars = bars if bars is not None else placeholder
-    if symbol_bars is None:
-        values = None
-    else:
+    values = None
+    if sessions is not None:
+        symbol_bars = [
+            bar
+            if aligned and bars is not None and (bar := bars[i]) is not None
+            else DailyBar(s.session_date, Decimal(1), Decimal(1), Decimal(1), Decimal(1),
+                          Decimal(1))
+            for i, s in enumerate(sessions)
+        ]
         signal = candidate["signal_session"]
         values = priority_values(
             symbol=_norm(candidate["symbol"]),
@@ -571,23 +662,32 @@ def recompute_priority(
                 initial_stop=initial_stop if prices_known else Decimal(0),
             ),
         )
+    excess_known = (
+        aligned and bars is not None and bars[0] is not None and bars[-1] is not None
+        and qqq is not None
+    )
+    volume_known = aligned and bars is not None and all(b is not None for b in bars[1:])
 
-    def compare(known: bool, position: int) -> str:
+    def compare(component: str, known: bool, position: int) -> str:
+        if stored[component] is None:
+            return NO_STORED_VALUE
         if not known or values is None:
             return INPUT_UNKNOWN
-        return MATCH if values[position] == stored[position] else MISMATCH
+        return MATCH if values[position] == stored[component] else MISMATCH
 
     return {
-        "excess_return_vs_qqq_20": compare(bars is not None and qqq is not None, 0),
+        "excess_return_vs_qqq_20": compare("excess_return_vs_qqq_20", excess_known, 0),
         "confirmation_count": (
-            INPUT_UNKNOWN
+            NO_STORED_VALUE
+            if stored["confirmation_count"] is None
+            else INPUT_UNKNOWN
             if confirmations is None
             else MATCH
-            if confirmations == stored[1]
+            if confirmations == stored["confirmation_count"]
             else MISMATCH
         ),
-        "stop_distance_fraction": compare(prices_known, 2),
-        "median_dollar_volume_20": compare(bars is not None, 3),
+        "stop_distance_fraction": compare("stop_distance_fraction", prices_known, 2),
+        "median_dollar_volume_20": compare("median_dollar_volume_20", volume_known, 3),
     }
 
 
@@ -704,10 +804,11 @@ def outcome_state(
     if candidate["status"] not in OUTCOME_ELIGIBLE_STATUSES:
         return OutcomeState(NOT_APPLICABLE)
     signal = candidate["signal_session"]
-    if signal not in calendar.index:
-        return OutcomeState(DATA_FAULT, fault="calendar does not resolve the signal session")
     expected = calendar.after(signal, horizon)
-    if expected is None or expected > OUTCOME_CUTOFF:
+    if expected is None:
+        # A: a horizon session the calendar cannot resolve is never IMMATURE.
+        return OutcomeState(DATA_FAULT, fault=UNRESOLVED_CALENDAR)
+    if expected > OUTCOME_CUTOFF:  # IMMATURE only when demonstrably after the cutoff
         if rows:
             return OutcomeState(DATA_FAULT, fault="outcome row for an immature horizon")
         return OutcomeState(IMMATURE)
@@ -778,28 +879,45 @@ def paired_statistics(
     first: Callable[[Observation], bool],
     second: Callable[[Observation], bool],
 ) -> dict[str, Any]:
-    """P7 T5/T6: one difference per session with a PRESENT observation on each side."""
+    """P7 T5/T6: one difference per session with a PRESENT observation on each side.
+
+    F5: per side, the observation count by outcome state (PRESENT, UNAVAILABLE and the rest);
+    one-sided sessions split by the side that had no PRESENT observation. No estimate changes.
+    """
     sides: dict[date, tuple[list[Decimal], list[Decimal]]] = defaultdict(lambda: ([], []))
+    side_states: tuple[Counter[str], Counter[str]] = (Counter(), Counter())
     for o in observations:
+        side = 0 if first(o) else 1 if second(o) else None
+        if side is None:
+            continue
+        side_states[side][o.state] += 1
         if o.state != PRESENT or o.close_return is None:
             continue
-        if first(o):
-            sides[o.session][0].append(o.close_return)
-        elif second(o):
-            sides[o.session][1].append(o.close_return)
+        sides[o.session][side].append(o.close_return)
     differences: list[Decimal] = []
-    one_sided = 0
+    second_missing = first_missing = 0
     for _, (a, b) in sorted(sides.items()):
         if a and b:
             differences.append(_mean(a) - _mean(b))
-        elif a or b:
-            one_sided += 1
+        elif a:
+            second_missing += 1
+        elif b:
+            first_missing += 1
     cell: dict[str, Any] = {
         "paired_sessions": len(differences),
         "positive": sum(1 for d in differences if d > 0),
         "zero": sum(1 for d in differences if d == 0),
         "negative": sum(1 for d in differences if d < 0),
-        "one_sided_sessions": one_sided,
+        "one_sided_sessions": second_missing + first_missing,
+        "one_sided_sessions_second_side_missing": second_missing,
+        "one_sided_sessions_first_side_missing": first_missing,
+        **{
+            f"{name}_side_observations": {
+                "total": sum(counts.values()),
+                **{state: counts.get(state, 0) for state in OUTCOME_STATES},
+            }
+            for name, counts in zip(("first", "second"), side_states, strict=True)
+        },
     }
     if len(differences) < STATISTICS_FLOOR:
         cell["statistics"] = "counts only (fewer than 10 paired sessions)"
@@ -858,6 +976,7 @@ def paired_table(
     observations: Sequence[Observation],
     first: Callable[[Observation], bool],
     second: Callable[[Observation], bool],
+    labels: tuple[str, str] = ("first", "second"),
 ) -> list[dict[str, Any]]:
     cells: dict[tuple[int, str, str, str], list[Observation]] = defaultdict(list)
     for o in observations:
@@ -866,7 +985,10 @@ def paired_table(
     table = []
     for key in sorted(cells, key=_sort_population):
         h, s, p, c = key
-        cell = {"horizon": h, "qqq_sign": s, "period": p, "completeness": c}
+        cell = {
+            "horizon": h, "qqq_sign": s, "period": p, "completeness": c,
+            "first_side": labels[0], "second_side": labels[1],
+        }
         cell.update(paired_statistics(cells[key], first, second))
         table.append(cell)
     return table
@@ -926,21 +1048,38 @@ def _sensor_index(
     return payloads, hashes
 
 
-def _c2_counts(
+def _c2_counts_projection(
     attribution: Attribution, export_counts: Mapping[tuple[date, str], Row]
 ) -> dict[str, Any]:
-    exported = export_counts.get((attribution.session, attribution.symbol))
+    """D, read (b): the full export's two counts are kept as exported coverage.
+
+    Read (b) sees only the projection, so it recomputes eligible-by-cut and compares that
+    count with the full export's eligible-by-cut. It never compares its projected matching
+    count with the full archive's matching count: the difference is reported as matching
+    payloads not in the projection (projected out), apart from any genuine discrepancy.
+    """
+    exported = export_counts[(attribution.session, attribution.symbol)]
     return {
-        "export_matching_request_payloads": (
-            None if exported is None else exported["matching_request_payloads"]
-        ),
-        "export_eligible_by_cut": None if exported is None else exported["eligible_by_cut"],
-        "matching_request_payloads": attribution.matching,
+        "export_matching_request_payloads": exported["matching_request_payloads"],
+        "export_eligible_by_cut": exported["eligible_by_cut"],
+        "projected_matching_request_payloads": attribution.matching,
         "eligible_by_cut": attribution.eligible,
+        "eligible_count_differs": exported["eligible_by_cut"] != attribution.eligible,
+        "matching_payloads_not_in_projection": (
+            exported["matching_request_payloads"] - attribution.matching
+        ),
+        "integrity_failures": attribution.integrity_failures,
         "normalized": attribution.normalized,
         "distinct_admissible_inputs": len(attribution.histories),
         "unknown_reason": attribution.unknown_reason,
     }
+
+
+def _check_strategy_identity(name: str, rows: Iterable[Row]) -> None:
+    """F1: every evaluation or candidate row belongs to the registered Champion strategy."""
+    for row in rows:
+        if row["strategy_id"] != STRATEGY_ID:
+            raise ExportError(f"{name}: strategy_id is not {STRATEGY_ID}")
 
 
 def _check_counts_rows(name: str, rows: Sequence[Row], window: Sequence[date]) -> None:
@@ -956,6 +1095,69 @@ def _check_counts_rows(name: str, rows: Sequence[Row], window: Sequence[date]) -
         raise ExportError(f"{name}: one row per window session and sensor is required")
 
 
+MISSING_BAR = "missing valid complete forward bar"
+DEPARTURE = "dated universe departure"
+BOTH = "missing bar and dated departure"
+UNRESOLVED_MEMBERSHIP = "unresolved membership evidence"
+
+
+def _check_forward_evidence(
+    candidates: Sequence[Row],
+    forward: Mapping[str, list[Row]],
+    membership: Mapping[str, list[Row]],
+    calendar: Calendar,
+) -> None:
+    """F4: exactly one forward-availability and one membership record for every candidate and
+    every forward session through the cutoff, dated and indexed as E3 gives them."""
+    for row in candidates:
+        expected: list[tuple[int, date]] = []
+        for index in range(1, max(HORIZONS) + 1):
+            session = calendar.after(row["signal_session"], index)
+            if session is None or session > OUTCOME_CUTOFF:
+                break
+            expected.append((index, session))
+        eid = row["evaluation_id"]
+        found = sorted((f["forward_index"], f["session_date"]) for f in forward.get(eid, []))
+        if found != expected:
+            raise ExportError(
+                "e6_forward_bars.jsonl: forward records do not match the E3 forward sessions"
+            )
+        dates = sorted(m["session_date"] for m in membership.get(eid, []))
+        if dates != [d for _, d in expected]:
+            raise ExportError(
+                "e6_membership.jsonl: membership records do not match the E3 forward sessions"
+            )
+
+
+def _forward_flags(
+    forward: Sequence[Row], membership: Sequence[Row], horizon: int, horizon_session: date | None
+) -> tuple[bool, bool, bool]:
+    """Observed coverage evidence through the horizon; never a cause of a missing outcome.
+
+    Missing bar: any of the first h forward sessions lacks a valid complete bar (the
+    materializer stops at the first gap). Departure: dated evidence of non-membership on a
+    session through the horizon session. Unresolved: a membership record with null evidence.
+    """
+    missing = any(not f["valid_complete_bar"] for f in forward if f["forward_index"] <= horizon)
+    through = [
+        m
+        for m in membership
+        if horizon_session is not None and m["session_date"] <= horizon_session
+    ]
+    departure = any(m["is_member"] is False for m in through)
+    unresolved = any(m["is_member"] is None for m in through)
+    return missing, departure, unresolved
+
+
+def _count_flags(counter: Counter[str], total: str, flags: tuple[bool, bool, bool]) -> None:
+    missing, departure, unresolved = flags
+    counter[total] += 1
+    counter[MISSING_BAR] += missing
+    counter[DEPARTURE] += departure
+    counter[BOTH] += missing and departure
+    counter[UNRESOLVED_MEMBERSHIP] += unresolved
+
+
 @dataclass(slots=True)
 class ReadA:
     sessions: dict[date, SessionOrder]
@@ -969,9 +1171,12 @@ class ReadA:
 def build_read_a(files: Mapping[str, list[Row]]) -> ReadA:
     calendar = Calendar(files["e3_calendar.jsonl"])
     _validate_calendar(calendar, last=OUTCOME_CUTOFF, name="e3_calendar.jsonl")
+    _validate_outcome_cutoff(calendar, name="e3_calendar.jsonl")
     window = calendar.window()
     candidates = files["e1_candidates.jsonl"]
     evaluations = files["e5_evaluations.jsonl"]
+    _check_strategy_identity("e1_candidates.jsonl", candidates)
+    _check_strategy_identity("e5_evaluations.jsonl", evaluations)
     for name, rows in (
         ("e1_candidates.jsonl", candidates),
         ("e5_evaluations.jsonl", evaluations),
@@ -1015,9 +1220,9 @@ def build_read_a(files: Mapping[str, list[Row]]) -> ReadA:
     ):
         if any(row[column] not in candidate_ids for row in files[name]):
             raise ExportError(f"{name}: row of an evaluation outside E1")
-    for row in files["e6_forward_bars.jsonl"]:
-        if not 1 <= row["forward_index"] <= max(HORIZONS):
-            raise ExportError("e6_forward_bars.jsonl: forward_index out of range")
+    forward = _group_rows(files["e6_forward_bars.jsonl"], "evaluation_id")
+    membership = _group_rows(files["e6_membership.jsonl"], "evaluation_id")
+    _check_forward_evidence(candidates, forward, membership, calendar)
     release_rows = {row["signal_session"]: row for row in files["e5_session_releases.jsonl"]}
 
     evaluations_by_session = _group_rows(evaluations, "signal_session")
@@ -1074,16 +1279,17 @@ def build_read_a(files: Mapping[str, list[Row]]) -> ReadA:
     recompute: dict[str, dict[str, str]] = {}
     input_unknown_reasons: Counter[str] = Counter()
     for row in candidates:
-        stored = parse_priority(row["priority"], row["symbol"])
-        bars, reason = recover_candidate_bars(
+        bars, reasons = recover_candidate_bars(
             row, versions_by_evaluation.get(row["evaluation_id"], []), calendar
         )
-        if reason is not None:
+        for reason in reasons:
             input_unknown_reasons[f"candidate bars: {reason}"] += 1
         qqq = qqq_priority_bars(qqq_attributions[row["signal_session"]])
         if qqq is None:
             input_unknown_reasons["QQQ input not uniquely attributed"] += 1
-        recompute[row["evaluation_id"]] = recompute_priority(row, stored, bars, qqq, calendar)
+        recompute[row["evaluation_id"]] = recompute_priority(
+            row, stored_components(row["priority"]), bars, qqq, calendar
+        )
 
     # P6 outcome states.
     ignored_after_cutoff = 0
@@ -1097,13 +1303,14 @@ def build_read_a(files: Mapping[str, list[Row]]) -> ReadA:
             unregistered_horizon_rows += 1
             continue
         outcome_rows[(row["evaluation_id"], row["horizon_sessions"])].append(row)
-    forward = _group_rows(files["e6_forward_bars.jsonl"], "evaluation_id")
-    membership = _group_rows(files["e6_membership.jsonl"], "evaluation_id")
 
     observations: list[Observation] = []
     faults: Counter[str] = Counter()
     not_applicable_with_rows = 0
     forward_evidence: dict[int, dict[str, Counter[str]]] = {
+        h: defaultdict(Counter) for h in HORIZONS
+    }
+    skipped_evidence: dict[int, dict[str, Counter[str]]] = {
         h: defaultdict(Counter) for h in HORIZONS
     }
     for row in candidates:
@@ -1116,22 +1323,16 @@ def build_read_a(files: Mapping[str, list[Row]]) -> ReadA:
                 not_applicable_with_rows += len(rows)
             if state.fault is not None:
                 faults[state.fault] += 1
+            flags = _forward_flags(
+                forward.get(row["evaluation_id"], []),
+                membership.get(row["evaluation_id"], []),
+                horizon,
+                calendar.after(session, horizon),
+            )
             if state.state in (PRESENT, UNAVAILABLE):
-                horizon_session = calendar.after(session, horizon)
-                evidence = forward_evidence[horizon][state.state]
-                evidence["mature candidates"] += 1
-                if any(
-                    not f["valid_complete_bar"]
-                    for f in forward.get(row["evaluation_id"], [])
-                    if f["forward_index"] <= horizon
-                ):
-                    evidence["missing valid complete forward bar"] += 1
-                if any(
-                    m["is_member"] is False
-                    for m in membership.get(row["evaluation_id"], [])
-                    if horizon_session is not None and m["session_date"] <= horizon_session
-                ):
-                    evidence["dated universe departure"] += 1
+                _count_flags(forward_evidence[horizon][state.state], "mature candidates", flags)
+            if row["status"] == "CAPACITY_SKIPPED":
+                _count_flags(skipped_evidence[horizon][state.state], "observations", flags)
             observations.append(
                 Observation(
                     evaluation_id=row["evaluation_id"],
@@ -1166,6 +1367,7 @@ def build_read_a(files: Mapping[str, list[Row]]) -> ReadA:
         not_applicable_with_rows=not_applicable_with_rows,
         faults=faults,
         forward_evidence=forward_evidence,
+        skipped_evidence=skipped_evidence,
         activation=files["e5_activation.jsonl"],
         cut_times=files["e3_cut_times.jsonl"],
     )
@@ -1225,12 +1427,48 @@ def _coverage_a(**k: Any) -> dict[str, Any]:
     )
     qqq: list[Attribution] = list(k["qqq_attributions"].values())
     export_counts = k["export_counts"]
-    eligible_mismatch = sum(
+    # D: read (a) holds the full request population, so both export counts are compared,
+    # each reported on its own.
+    matching_mismatch = sum(
         1
         for a in qqq
-        if export_counts[(a.session, "QQQ")]["eligible_by_cut"] != a.eligible
-        or export_counts[(a.session, "QQQ")]["matching_request_payloads"] != a.matching
+        if export_counts[(a.session, "QQQ")]["matching_request_payloads"] != a.matching
     )
+    eligible_mismatch = sum(
+        1 for a in qqq if export_counts[(a.session, "QQQ")]["eligible_by_cut"] != a.eligible
+    )
+
+    def period_of(d: date) -> str:
+        return WIDE if d >= WIDE_PERIOD_FROM else LEGACY
+
+    order_by_period = {
+        period: {
+            "sessions_with_evaluations": sum(
+                1 for d, s in sessions.items() if s.evaluations and period_of(d) == period
+            ),
+            "verified": sum(
+                1 for d, s in sessions.items() if s.verified and period_of(d) == period
+            ),
+            "not_verified_by_first_reason": dict(
+                sorted(
+                    Counter(
+                        s.reason
+                        for d, s in sessions.items()
+                        if s.evaluations and not s.verified and period_of(d) == period
+                    ).items()
+                )
+            ),
+            "candidates_in_verified_sessions": sum(
+                s.candidates for d, s in sessions.items() if s.verified and period_of(d) == period
+            ),
+            "candidates_in_not_verified_sessions": sum(
+                s.candidates
+                for d, s in sessions.items()
+                if s.evaluations and not s.verified and period_of(d) == period
+            ),
+        }
+        for period in PERIODS
+    }
     return {
         "calendar_sessions_in_window": len(k["window"]),
         "sessions_with_evaluations": len(with_evaluations),
@@ -1253,6 +1491,7 @@ def _coverage_a(**k: Any) -> dict[str, Any]:
                 s.candidates for s in sessions.values() if s.evaluations and not s.verified
             ),
         },
+        "order_by_period": order_by_period,
         "research_population_by_period": {
             period: {
                 c: populations.get((period, c), 0) for c in COMPLETENESS
@@ -1272,6 +1511,10 @@ def _coverage_a(**k: Any) -> dict[str, Any]:
         "forward_evidence_by_horizon": {
             str(h): {state: dict(sorted(c.items())) for state, c in sorted(v.items())}
             for h, v in k["forward_evidence"].items()
+        },
+        "capacity_skipped_forward_evidence_by_horizon": {
+            str(h): {state: dict(sorted(c.items())) for state, c in sorted(v.items())}
+            for h, v in k["skipped_evidence"].items()
         },
         "priority_recomputation": components,
         "priority_input_unknown_reasons": dict(sorted(k["input_unknown_reasons"].items())),
@@ -1294,11 +1537,16 @@ def _coverage_a(**k: Any) -> dict[str, Any]:
         "qqq_c2_counts": {
             "matching_request_payloads": sum(a.matching for a in qqq),
             "eligible_by_cut": sum(a.eligible for a in qqq),
+            "integrity_failures": sum(a.integrity_failures for a in qqq),
+            "integrity_failures_by_session": {
+                a.session: a.integrity_failures for a in qqq if a.integrity_failures
+            },
             "normalized": sum(a.normalized for a in qqq),
             "sessions_by_distinct_admissible_inputs": dict(
                 sorted(Counter(str(len(a.histories)) for a in qqq).items())
             ),
-            "sessions_where_export_counts_differ": eligible_mismatch,
+            "sessions_where_matching_count_differs": matching_mismatch,
+            "sessions_where_eligible_count_differs": eligible_mismatch,
         },
         "activation_operating_states": dict(
             sorted(Counter(str(r["operating_state"]) for r in k["activation"]).items())
@@ -1327,10 +1575,12 @@ def tables_a(read: ReadA) -> dict[str, list[dict[str, Any]]]:
             read.observations, [("sector", lambda o: o.sector, lambda v: (0, v))]
         ),
         "T5_paired_accepted_minus_capacity_skipped": paired_table(
-            read.observations, _status_side("ACCEPTED"), _status_side("CAPACITY_SKIPPED")
+            read.observations, _status_side("ACCEPTED"), _status_side("CAPACITY_SKIPPED"),
+            ("ACCEPTED", "CAPACITY_SKIPPED"),
         ),
         "T6_paired_third0_minus_third2": paired_table(
-            verified, _group_side(GROUP_LABELS[0]), _group_side(GROUP_LABELS[2])
+            verified, _group_side(GROUP_LABELS[0]), _group_side(GROUP_LABELS[2]),
+            (GROUP_LABELS[0], GROUP_LABELS[2]),
         ),
     }
 
@@ -1382,6 +1632,7 @@ def build_read_b(files: Mapping[str, list[Row]]) -> ReadB:
     _validate_calendar(calendar, last=WINDOW_END, name="b_e3_calendar.jsonl")
     window = calendar.window()
     evaluations = files["b_e5_evaluations.jsonl"]
+    _check_strategy_identity("b_e5_evaluations.jsonl", evaluations)
     _in_window("b_e5_evaluations.jsonl", evaluations)
     _in_window("b_e5_sensor_evaluations.jsonl", files["b_e5_sensor_evaluations.jsonl"])
     _check_counts_rows(
@@ -1453,7 +1704,9 @@ def build_read_b(files: Mapping[str, list[Row]]) -> ReadB:
                 "qqq_drawdown_lower": drawdown.lower,
                 "qqq_drawdown_upper": drawdown.upper,
                 "qqq_drawdown_unknown_reason": drawdown.unknown_reason,
-                "c2": {s: _c2_counts(a, export_counts) for s, a in attributions.items()},
+                "c2": {
+                    s: _c2_counts_projection(a, export_counts) for s, a in attributions.items()
+                },
             }
         )
     return result
@@ -1508,20 +1761,28 @@ def summary_b(read: ReadB) -> dict[str, Any]:
     c2: dict[str, Any] = {}
     for symbol in SENSORS:
         items = [read.attributions[d][symbol] for d in window]
+        counts = [row["c2"][symbol] for row in read.rows]
         c2[symbol] = {
-            "matching_request_payloads": sum(a.matching for a in items),
+            "export_matching_request_payloads": sum(
+                c["export_matching_request_payloads"] for c in counts
+            ),
+            "export_eligible_by_cut": sum(c["export_eligible_by_cut"] for c in counts),
+            "projected_matching_request_payloads": sum(a.matching for a in items),
             "eligible_by_cut": sum(a.eligible for a in items),
+            "integrity_failures": sum(a.integrity_failures for a in items),
             "normalized": sum(a.normalized for a in items),
             "sessions_by_distinct_admissible_inputs": dict(
                 sorted(Counter(str(len(a.histories)) for a in items).items())
             ),
-            "sessions_where_export_counts_differ": sum(
-                1
-                for row in read.rows
-                if row["c2"][symbol]["export_eligible_by_cut"]
-                != row["c2"][symbol]["eligible_by_cut"]
-                or row["c2"][symbol]["export_matching_request_payloads"]
-                != row["c2"][symbol]["matching_request_payloads"]
+            # D: a genuine count discrepancy, reported apart from projected-out responses.
+            "sessions_where_eligible_count_differs": sum(
+                1 for c in counts if c["eligible_count_differs"]
+            ),
+            "matching_payloads_not_in_projection": sum(
+                c["matching_payloads_not_in_projection"] for c in counts
+            ),
+            "sessions_with_matching_payloads_not_in_projection": sum(
+                1 for c in counts if c["matching_payloads_not_in_projection"]
             ),
         }
     return {
@@ -1558,6 +1819,7 @@ def summary_b(read: ReadB) -> dict[str, Any]:
             },
         },
         "c2_counts": c2,
+        "c2_integrity_failures_total": sum(c2[s]["integrity_failures"] for s in SENSORS),
     }
 
 
