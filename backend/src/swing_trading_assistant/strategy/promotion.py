@@ -22,7 +22,7 @@ from swing_trading_assistant.paper_performance import (
     PaperPerformanceFill,
     calculate_closed_paper_trade,
 )
-from swing_trading_assistant.strategy import paper_autopilot
+from swing_trading_assistant.strategy import checkpoint_kill, paper_autopilot
 from swing_trading_assistant.strategy.champion_v1.identity import CODE_HASH, STRATEGY_ID
 from swing_trading_assistant.strategy.champion_v1.models import (
     PARAMETER_SCHEMA_VERSION,
@@ -121,6 +121,14 @@ RUNTIME_GUARD_PAUSE_ENDED_OWNER_FREEZE = "PAPER_RUNTIME_GUARD_PAUSE_ENDED_OWNER_
 RESUME_EQUITY_DRAWDOWN_UNKNOWN = "PAPER_RUNTIME_GUARD_RESUME_EQUITY_DRAWDOWN_UNKNOWN"
 GUARD_PAUSE_OWNER_FREEZE_AUDIT_ACTION = "PAPER_RUNTIME_GUARD_PAUSE_OWNER_FREEZE"
 E1_REPORT_ONLY_MARKER = "REPORT_ONLY_UNDER_PAPER_RUNTIME_PAUSE_V2"
+# W-47 Part A (CP1-4, owner 2026-12-12 and 2026-12-14; design
+# docs/reviews/2026-12-14-w47-kill-record-design.md). From this New York calendar
+# date of the governor's clock, every cycle evaluates the Kill 2 record before any
+# pause or resume decision, and a recorded breach appends a FROZEN kill row that no
+# automatic path lifts. The placeholder keeps the block off; the coordinator sets
+# the real date at release.
+CHECKPOINT_KILL_EFFECTIVE_SESSION = date(2099, 1, 1)
+REACTIVATION_CHECKPOINT_KILL = "REACTIVATION_REFUSED_CHECKPOINT_KILL"
 _NEW_YORK = ZoneInfo("America/New_York")
 _EXIT_PURPOSES = frozenset(
     {
@@ -306,8 +314,18 @@ class PostgresPaperStrategyGovernor:
             if active["action"] != "FROZEN":
                 return outcome("REFUSED", (REACTIVATION_NOT_FROZEN,), str(active["action"]))
             freeze_reasons = tuple(str(code) for code in active.get("reason_codes") or ())
-            if paper_autopilot.HARD_FREEZE_REASON in freeze_reasons:
-                return outcome("REFUSED", (REACTIVATION_HARD_FREEZE,))
+            # W-47 (Q4): a checkpoint kill is never re-activated by this tool; the
+            # hard-freeze refusal stays independent, so a combined row gives both.
+            refusals = tuple(
+                code for condition, code in (
+                    (checkpoint_kill.CHECKPOINT_KILL_2_REASON in freeze_reasons,
+                     REACTIVATION_CHECKPOINT_KILL),
+                    (paper_autopilot.HARD_FREEZE_REASON in freeze_reasons,
+                     REACTIVATION_HARD_FREEZE),
+                ) if condition
+            )
+            if refusals:
+                return outcome("REFUSED", refusals)
             if not matches:
                 return outcome("REFUSED", (REACTIVATION_IDENTITY_MISMATCH,))
             if active["trial_id"] is not None or active["prior_strategy_version_id"] is None:
@@ -394,179 +412,202 @@ class PostgresPaperStrategyGovernor:
                 return StrategyActivationCycleResult("IDLE", ("NO_PAPER_STRATEGY_AUTHORITY",))
             _validate_active_identity(active)
 
-            if active["action"] == "FROZEN" and (
-                paper_autopilot.HARD_FREEZE_REASON in (active.get("reason_codes") or ())
+            incident_open = False
+            if checkpoint_kill_active(occurred_at):
+                # W-47: Kill 2 before the hard-freeze early return and before any
+                # W-36 B pause or resume decision (CP1-4 item 6).
+                killed, incident_open = _checkpoint_kill_cycle(
+                    session, active=active, now=occurred_at,
+                )
+                if killed is not None:
+                    return killed
+            result = self._reconcile_unkilled(session, active=active, occurred_at=occurred_at)
+            if incident_open and checkpoint_kill.KILL2_UNKNOWN_INCIDENT_OPEN not in (
+                result.reason_codes
             ):
-                # Account-level hard freeze never auto-unfreezes (owner action).
-                # DEFERRED keeps host health green; the freeze already mailed.
-                return StrategyActivationCycleResult(
-                    "DEFERRED",
-                    (paper_autopilot.HARD_FREEZE_REASON,),
+                # Visible in the governor cycle report until resolved (Q2).
+                result = replace(result, reason_codes=(
+                    *result.reason_codes, checkpoint_kill.KILL2_UNKNOWN_INCIDENT_OPEN,
+                ))
+            return result
+
+    def _reconcile_unkilled(
+        self, session: Session, *, active: dict[str, Any], occurred_at: datetime,
+    ) -> StrategyActivationCycleResult:
+        """The governor cycle as before W-47, inside the caller's two locks."""
+        if active["action"] == "FROZEN" and (
+            paper_autopilot.HARD_FREEZE_REASON in (active.get("reason_codes") or ())
+        ):
+            # Account-level hard freeze never auto-unfreezes (owner action).
+            # DEFERRED keeps host health green; the freeze already mailed.
+            return StrategyActivationCycleResult(
+                "DEFERRED",
+                (paper_autopilot.HARD_FREEZE_REASON,),
+                action="FROZEN",
+                strategy_version=str(active["version"]),
+            )
+        # The account hard freeze is evaluated before any promotion, and on
+        # a FROZEN release too, so a hard freeze always records its reason.
+        account_drawdown = _account_drawdown(session, since=None)
+        if paper_autopilot.hard_freeze_required(account_drawdown):
+            return _freeze(
+                session, active=active, now=occurred_at,
+                reason_codes=(paper_autopilot.HARD_FREEZE_REASON,),
+                identity_suffix=f"hard-freeze:{active['activation_event_id']}",
+                assessment_status="ACCOUNT_DRAWDOWN",
+            )
+        if active["action"] == "FROZEN":
+            # W-36 B: a timed performance pause (switch on) resumes the same
+            # version by itself once its five sessions passed and every
+            # check holds; any other freeze waits for the owner as before.
+            paused = _paused_release_cycle(
+                session, active=active, now=occurred_at,
+                account_drawdown=account_drawdown,
+            )
+            if paused is not None:
+                return paused
+            # W-27: never roll back automatically; new entries stay stopped
+            # until the owner re-activates. Open positions keep their exits.
+            # DEFERRED keeps host health green; the freeze already mailed.
+            return StrategyActivationCycleResult(
+                "DEFERRED",
+                (FROZEN_AWAITING_OWNER_REACTIVATION,),
+                action="FROZEN",
+                strategy_version=str(active["version"]),
+                trial_hash=_optional_string(active["trial_hash"]),
+            )
+
+        assessment: RuntimeAssessment | None = None
+        if active["action"] in {"PROMOTED", "EXPERIMENTAL"}:
+            assessment = _assess_promoted_release(session, active=active, now=occurred_at)
+            assessment = _apply_autopilot_rollback(
+                session, active=active, assessment=assessment, now=occurred_at
+            )
+            _persist_assessment(session, active=active, assessment=assessment, now=occurred_at)
+            if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
+                freeze_codes = assessment.reason_codes
+                trip_number: int | None = None
+                if _is_performance_trip(assessment):
+                    # W-36 B: the trip number comes from the append-only
+                    # journal, so it survives resumes and restarts.
+                    trip_number = 1 + _performance_trips_since_authorization(
+                        session, strategy_version_id=active["strategy_version_id"],
+                    )
+                    freeze_codes = (
+                        RUNTIME_GUARD_TIMED_PAUSE
+                        if trip_number <= AUTOMATIC_RESUME_TRIP_LIMIT
+                        else RUNTIME_GUARD_THIRD_TRIP_FREEZE,
+                        *assessment.reason_codes,
+                    )
+                _retire_unsubmitted_plans(
+                    session,
+                    strategy_version_id=active["strategy_version_id"],
+                    action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_FREEZE",
+                    reason_codes=freeze_codes,
+                    now=occurred_at,
+                )
+                frozen_id = _append_activation(
+                    session,
+                    strategy_version_id=active["strategy_version_id"],
+                    prior_strategy_version_id=active["prior_strategy_version_id"],
+                    trial_id=active["trial_id"],
                     action="FROZEN",
-                    strategy_version=str(active["version"]),
+                    reason_codes=freeze_codes,
+                    paper_authority=False,
+                    now=occurred_at,
+                    identity_suffix=assessment.evidence_hash,
                 )
-            # The account hard freeze is evaluated before any promotion, and on
-            # a FROZEN release too, so a hard freeze always records its reason.
-            account_drawdown = _account_drawdown(session, since=None)
-            if paper_autopilot.hard_freeze_required(account_drawdown):
-                return _freeze(
-                    session, active=active, now=occurred_at,
-                    reason_codes=(paper_autopilot.HARD_FREEZE_REASON,),
-                    identity_suffix=f"hard-freeze:{active['activation_event_id']}",
-                    assessment_status="ACCOUNT_DRAWDOWN",
-                )
-            if active["action"] == "FROZEN":
-                # W-36 B: a timed performance pause (switch on) resumes the same
-                # version by itself once its five sessions passed and every
-                # check holds; any other freeze waits for the owner as before.
-                paused = _paused_release_cycle(
-                    session, active=active, now=occurred_at,
-                    account_drawdown=account_drawdown,
-                )
-                if paused is not None:
-                    return paused
-                # W-27: never roll back automatically; new entries stay stopped
-                # until the owner re-activates. Open positions keep their exits.
-                # DEFERRED keeps host health green; the freeze already mailed.
+                if trip_number is not None:
+                    _record_performance_trip(
+                        session, active=active, assessment=assessment,
+                        frozen_event_id=frozen_id, trip_number=trip_number,
+                        now=occurred_at,
+                    )
                 return StrategyActivationCycleResult(
-                    "DEFERRED",
-                    (FROZEN_AWAITING_OWNER_REACTIVATION,),
+                    "COMPLETE",
+                    freeze_codes,
                     action="FROZEN",
                     strategy_version=str(active["version"]),
                     trial_hash=_optional_string(active["trial_hash"]),
+                    assessment_status=assessment.status,
                 )
+            # A promoted Paper release with too few closed trades remains
+            # safe to run, but must not deadlock a later independently
+            # qualified starvation Challenger. Hard degradation and
+            # invariant failures were already frozen above.
 
-            assessment: RuntimeAssessment | None = None
-            if active["action"] in {"PROMOTED", "EXPERIMENTAL"}:
-                assessment = _assess_promoted_release(session, active=active, now=occurred_at)
-                assessment = _apply_autopilot_rollback(
-                    session, active=active, assessment=assessment, now=occurred_at
-                )
-                _persist_assessment(session, active=active, assessment=assessment, now=occurred_at)
-                if assessment.status in {"DEGRADED", "INVARIANT_FAILED"}:
-                    freeze_codes = assessment.reason_codes
-                    trip_number: int | None = None
-                    if _is_performance_trip(assessment):
-                        # W-36 B: the trip number comes from the append-only
-                        # journal, so it survives resumes and restarts.
-                        trip_number = 1 + _performance_trips_since_authorization(
-                            session, strategy_version_id=active["strategy_version_id"],
-                        )
-                        freeze_codes = (
-                            RUNTIME_GUARD_TIMED_PAUSE
-                            if trip_number <= AUTOMATIC_RESUME_TRIP_LIMIT
-                            else RUNTIME_GUARD_THIRD_TRIP_FREEZE,
-                            *assessment.reason_codes,
-                        )
-                    _retire_unsubmitted_plans(
-                        session,
-                        strategy_version_id=active["strategy_version_id"],
-                        action="PAPER_TRADE_PLAN_CANCELED_FOR_STRATEGY_FREEZE",
-                        reason_codes=freeze_codes,
-                        now=occurred_at,
-                    )
-                    frozen_id = _append_activation(
-                        session,
-                        strategy_version_id=active["strategy_version_id"],
-                        prior_strategy_version_id=active["prior_strategy_version_id"],
-                        trial_id=active["trial_id"],
-                        action="FROZEN",
-                        reason_codes=freeze_codes,
-                        paper_authority=False,
-                        now=occurred_at,
-                        identity_suffix=assessment.evidence_hash,
-                    )
-                    if trip_number is not None:
-                        _record_performance_trip(
-                            session, active=active, assessment=assessment,
-                            frozen_event_id=frozen_id, trip_number=trip_number,
-                            now=occurred_at,
-                        )
-                    return StrategyActivationCycleResult(
-                        "COMPLETE",
-                        freeze_codes,
-                        action="FROZEN",
-                        strategy_version=str(active["version"]),
-                        trial_hash=_optional_string(active["trial_hash"]),
-                        assessment_status=assessment.status,
-                    )
-                # A promoted Paper release with too few closed trades remains
-                # safe to run, but must not deadlock a later independently
-                # qualified starvation Challenger. Hard degradation and
-                # invariant failures were already frozen above.
-
-            challenger = _next_qualified_challenger(session, active=active)
-            replay_bar: tuple[str, ...] = ()
-            if challenger is not None:
-                replay_bar = tuple(challenger.get("promotion_bar_reasons") or ())
-                if replay_bar:
-                    # Below the section 6 bar or without a clean-universe gate
-                    # record: the replay stays nomination-only; consult Shadow.
-                    challenger = None
-            shadow = (
-                self._shadow_repository.qualified_for_promotion(
-                    session=session, active=active, now=occurred_at,
-                )
-                if challenger is None and self._shadow_repository is not None
-                else None
+        challenger = _next_qualified_challenger(session, active=active)
+        replay_bar: tuple[str, ...] = ()
+        if challenger is not None:
+            replay_bar = tuple(challenger.get("promotion_bar_reasons") or ())
+            if replay_bar:
+                # Below the section 6 bar or without a clean-universe gate
+                # record: the replay stays nomination-only; consult Shadow.
+                challenger = None
+        shadow = (
+            self._shadow_repository.qualified_for_promotion(
+                session=session, active=active, now=occurred_at,
             )
-            if challenger is None and shadow is None:
-                reasons = (
-                    assessment.reason_codes
-                    if assessment is not None
-                    else replay_bar or ("NO_QUALIFIED_CHALLENGER",)
-                )
-                return StrategyActivationCycleResult(
-                    "IDLE",
-                    reasons,
-                    strategy_version=str(active["version"]),
-                    assessment_status=(assessment.status if assessment else None),
-                )
-            if account_drawdown is None:
-                # Fail closed: never promote without drawdown evidence. A
-                # runtime freeze above still applies; exits are unaffected.
-                return StrategyActivationCycleResult(
-                    "DEFERRED",
-                    (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,),
-                    strategy_version=str(active["version"]),
-                    assessment_status=(assessment.status if assessment else None),
-                )
-            # One promotion at a time: >= 10 closed sessions since the last one.
-            cooldown = paper_autopilot.promotion_cooldown_reasons(
-                _sessions_since_last_promotion(session, now=occurred_at)
+            if challenger is None and self._shadow_repository is not None
+            else None
+        )
+        if challenger is None and shadow is None:
+            reasons = (
+                assessment.reason_codes
+                if assessment is not None
+                else replay_bar or ("NO_QUALIFIED_CHALLENGER",)
             )
-            if cooldown:
-                return StrategyActivationCycleResult(
-                    "DEFERRED",
-                    cooldown,
-                    strategy_version=str(active["version"]),
-                    assessment_status=(assessment.status if assessment else None),
-                )
-            safety_reasons = _switch_safety_reasons(session, now=occurred_at)
-            if safety_reasons:
-                return StrategyActivationCycleResult(
-                    "DEFERRED",
-                    safety_reasons,
-                    strategy_version=str(active["version"]),
-                    trial_hash=(
-                        str(challenger["trial_hash"]) if challenger is not None
-                        else shadow.assessment.evidence_hash if shadow is not None else None
-                    ),
-                    assessment_status=(assessment.status if assessment else None),
-                )
-            if shadow is not None:
-                return _promote_shadow(
-                    session, active=active, shadow=shadow, now=occurred_at,
-                    assessment=assessment,
-                )
-            assert challenger is not None
-            return _promote(
-                session,
-                active=active,
-                challenger=challenger,
-                now=occurred_at,
+            return StrategyActivationCycleResult(
+                "IDLE",
+                reasons,
+                strategy_version=str(active["version"]),
+                assessment_status=(assessment.status if assessment else None),
+            )
+        if account_drawdown is None:
+            # Fail closed: never promote without drawdown evidence. A
+            # runtime freeze above still applies; exits are unaffected.
+            return StrategyActivationCycleResult(
+                "DEFERRED",
+                (paper_autopilot.ACCOUNT_DRAWDOWN_UNKNOWN_REASON,),
+                strategy_version=str(active["version"]),
+                assessment_status=(assessment.status if assessment else None),
+            )
+        # One promotion at a time: >= 10 closed sessions since the last one.
+        cooldown = paper_autopilot.promotion_cooldown_reasons(
+            _sessions_since_last_promotion(session, now=occurred_at)
+        )
+        if cooldown:
+            return StrategyActivationCycleResult(
+                "DEFERRED",
+                cooldown,
+                strategy_version=str(active["version"]),
+                assessment_status=(assessment.status if assessment else None),
+            )
+        safety_reasons = _switch_safety_reasons(session, now=occurred_at)
+        if safety_reasons:
+            return StrategyActivationCycleResult(
+                "DEFERRED",
+                safety_reasons,
+                strategy_version=str(active["version"]),
+                trial_hash=(
+                    str(challenger["trial_hash"]) if challenger is not None
+                    else shadow.assessment.evidence_hash if shadow is not None else None
+                ),
+                assessment_status=(assessment.status if assessment else None),
+            )
+        if shadow is not None:
+            return _promote_shadow(
+                session, active=active, shadow=shadow, now=occurred_at,
                 assessment=assessment,
             )
+        assert challenger is not None
+        return _promote(
+            session,
+            active=active,
+            challenger=challenger,
+            now=occurred_at,
+            assessment=assessment,
+        )
 
 
 def run_strategy_activation_cycle(
@@ -1426,6 +1467,12 @@ def runtime_guard_pause_active(now: datetime) -> bool:
     """W-36 B switch, keyed on the New York calendar date of the governor clock."""
     _require_aware(now)
     return now.astimezone(_NEW_YORK).date() >= RUNTIME_GUARD_PAUSE_EFFECTIVE_SESSION
+
+
+def checkpoint_kill_active(now: datetime) -> bool:
+    """W-47 switch, keyed on the New York calendar date of the governor clock."""
+    _require_aware(now)
+    return now.astimezone(_NEW_YORK).date() >= CHECKPOINT_KILL_EFFECTIVE_SESSION
 
 
 def _is_performance_trip(assessment: RuntimeAssessment) -> bool:
@@ -2598,3 +2645,171 @@ def _freeze(
         trial_hash=_optional_string(active["trial_hash"]),
         assessment_status=assessment_status,
     )
+
+
+def _checkpoint_kill_cycle(
+    session: Session, *, active: Mapping[str, Any], now: datetime,
+) -> tuple[StrategyActivationCycleResult | None, bool]:
+    """W-47 A4: the Kill 2 record step, then the kill and hard-freeze step.
+
+    Returns (result, incident_open). A None result is case (d): the caller runs
+    the cycle exactly as before. Runs inside the governor's two advisory locks.
+    """
+    record = checkpoint_kill.record_kill2(session, active=active, now=now)
+    incident_open = record.open_incident is not None
+    codes = tuple(str(code) for code in active.get("reason_codes") or ())
+    killed = active["action"] == "FROZEN" and checkpoint_kill.CHECKPOINT_KILL_2_REASON in codes
+    hard_frozen = active["action"] == "FROZEN" and paper_autopilot.HARD_FREEZE_REASON in codes
+    if record.breach is None and not killed:
+        return None, incident_open
+
+    def hard_due() -> bool:
+        # 14.1 item 1: a hard freeze already on the latest row is kept without
+        # recomputing its trigger; otherwise the same call as the unkilled cycle.
+        return paper_autopilot.hard_freeze_required(_account_drawdown(session, since=None))
+
+    if not killed:
+        assert record.breach is not None
+        extra = (
+            (paper_autopilot.HARD_FREEZE_REASON,) if hard_frozen or hard_due() else ()
+        )
+        return _checkpoint_kill(
+            session, rule=checkpoint_kill.KILL_RULE_2, active=active, breach=record.breach,
+            extra_codes=extra, now=now,
+        ), incident_open
+    if not hard_frozen and hard_due():
+        # Case (b): a hard freeze first arises after the kill. One combined row
+        # keeps the kill identity; _freeze with only the hard-freeze code would
+        # make a row without the kill codes the latest.
+        combined = (*checkpoint_kill.KILL_CODES, paper_autopilot.HARD_FREEZE_REASON)
+        kill_row_id = str(active["activation_event_id"])
+        _retire_unsubmitted_plans(
+            session, strategy_version_id=active["strategy_version_id"],
+            action=checkpoint_kill.RETIRED_PLAN_AUDIT_ACTION, reason_codes=combined, now=now,
+        )
+        combined_id = _append_activation(
+            session,
+            strategy_version_id=active["strategy_version_id"],
+            prior_strategy_version_id=active["prior_strategy_version_id"],
+            trial_id=active["trial_id"],
+            action="FROZEN",
+            reason_codes=combined,
+            paper_authority=False,
+            now=now,
+            identity_suffix=f"checkpoint-kill-hard-freeze:{kill_row_id}",
+        )
+        _append_audit(
+            session, action=checkpoint_kill.KILL_HARD_FREEZE_AUDIT_ACTION,
+            entity_type="paper_strategy_activation", entity_id=combined_id,
+            event_data={
+                "rule": checkpoint_kill.KILL_RULE_2,
+                "breach_record_id": None if record.breach is None else str(record.breach["id"]),
+                "kill_activation_event_id": kill_row_id,
+                "reason_codes": list(combined),
+                "account_drawdown_hard_freeze": True,
+                "paper_authority": False, "live_authority": False,
+            },
+            idempotency_key=f"paper-checkpoint-kill-hard-freeze:{kill_row_id}", now=now,
+        )
+        return StrategyActivationCycleResult(
+            "COMPLETE", combined, action="FROZEN", strategy_version=str(active["version"]),
+            trial_hash=_optional_string(active["trial_hash"]),
+            assessment_status="ACCOUNT_DRAWDOWN",
+        ), incident_open
+    # Case (c): idle after the kill. The latest row alone decides, on a restart too.
+    return StrategyActivationCycleResult(
+        "DEFERRED",
+        (checkpoint_kill.CHAMPION_PAPER_IDLE_AFTER_KILL,
+         *((paper_autopilot.HARD_FREEZE_REASON,) if hard_frozen else ())),
+        action="FROZEN", strategy_version=str(active["version"]),
+        trial_hash=_optional_string(active["trial_hash"]),
+    ), incident_open
+
+
+def _checkpoint_kill(
+    session: Session,
+    *,
+    rule: str,
+    active: Mapping[str, Any],
+    breach: Mapping[str, Any],
+    extra_codes: tuple[str, ...],
+    now: datetime,
+) -> StrategyActivationCycleResult:
+    """CP1-4 items 1-3: zero budget, no new entries, unsubmitted plans retired.
+
+    A sibling of ``_freeze``. The codes come from KILL_CODES and the hard-freeze
+    code only, never from ``active``: a kill row on top of a W-36 B pause carries
+    no pause or third-trip code, so no automatic resume path can lift it and the
+    trip count never sees it. Open positions keep their GTC stops and exits.
+    """
+    if rule != checkpoint_kill.KILL_RULE_2:
+        raise ValueError("Only the Kill 2 procedure is agreed (Q7).")
+    codes = (*checkpoint_kill.KILL_CODES, *extra_codes)
+    # A4a item 4: the outstanding ENTRY commitments of the version at detection.
+    outstanding = checkpoint_kill.outstanding_entries(
+        checkpoint_kill.session_runner(session),
+        strategy_version_id=active["strategy_version_id"],
+    )
+    _retire_unsubmitted_plans(
+        session, strategy_version_id=active["strategy_version_id"],
+        action=checkpoint_kill.RETIRED_PLAN_AUDIT_ACTION, reason_codes=codes, now=now,
+    )
+    kill_id = _append_activation(
+        session,
+        strategy_version_id=active["strategy_version_id"],
+        prior_strategy_version_id=active["prior_strategy_version_id"],
+        trial_id=active["trial_id"],
+        action="FROZEN",
+        reason_codes=codes,
+        paper_authority=False,
+        now=now,
+        identity_suffix=f"checkpoint-kill:{breach['id']}",
+    )
+    _append_audit(
+        session, action=checkpoint_kill.KILL_RECORDED_AUDIT_ACTION,
+        entity_type="paper_strategy_activation", entity_id=kill_id,
+        event_data={
+            "rule": rule,
+            "policy_version": checkpoint_kill.KILL2_POLICY_VERSION,
+            "breach_record_id": str(breach["id"]),
+            "evidence_hash": breach["evidence_hash"],
+            "triggering_trade_count": int(breach["triggering_trade_count"]),
+            "triggering_plan_id": str(breach["triggering_plan_id"]),
+            "triggering_closed_at": _iso(breach["triggering_closed_at"]),
+            "triggering_strategy_version_id": str(breach["triggering_strategy_version_id"]),
+            "cumulative_r": str(breach["cumulative_r"]),
+            "average_r": str(breach["average_r"]),
+            "breach_detected_at": _iso(breach["detected_at"]),
+            "kill_recorded_at": now.astimezone(UTC).isoformat(),
+            "active_strategy_version_id": str(active["strategy_version_id"]),
+            "active_strategy_version": str(active["version"]),
+            "active_parameter_hash": str(active["parameter_hash"]),
+            "active_activation_event_id": str(active["activation_event_id"]),
+            "active_reason_codes": [str(code) for code in active.get("reason_codes") or ()],
+            "reason_codes": list(codes),
+            "outstanding_entries_at_detection": {
+                "count": outstanding["count"], "by_class": outstanding["by_class"],
+                "entries": [
+                    {key: entry[key] for key in (
+                        "order_intent_id", "trade_plan_id", "execution_state",
+                        "latest_attempt_event", "entry_class")}
+                    for entry in outstanding["entries"]
+                ],
+                "note": "A detection snapshot; it does not establish the eventual "
+                        "late-fill count.",
+            },
+            "paper_authority": False, "live_authority": False,
+        },
+        idempotency_key=f"paper-checkpoint-kill:{breach['id']}", now=now,
+    )
+    return StrategyActivationCycleResult(
+        "COMPLETE", codes, action="FROZEN", strategy_version=str(active["version"]),
+        trial_hash=_optional_string(active["trial_hash"]),
+        assessment_status="CHECKPOINT_KILL",
+    )
+
+
+def _iso(value: object) -> str:
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).isoformat()
+    return str(value)
