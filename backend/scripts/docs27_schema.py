@@ -1,4 +1,4 @@
-"""docs/27 stop-distance learning study: export contract ``docs27-export-v2``.
+"""docs/27 stop-distance learning study: export contract ``docs27-export-v3``.
 
 The one contract between the coordinator's (not yet written) docs/27 export query and
 ``scripts.docs27_analysis``. The analysis refuses anything else. Standard library only (plus the
@@ -19,6 +19,13 @@ Specification
   (nonblocking, B3); ``outcomes.jsonl`` ``source_bar_hashes`` non-null (B3); the new metadata
   projection ``outcome_meta.jsonl`` (B4); the ``outcome_states.jsonl`` verification columns
   (B3); the manifest may omit the return-bearing files (B4).
+* GPT implementation review round 2 (B3 chronology; Part B rulings P3 and P5). v3 changes
+  against v2: ``outcome_states.jsonl`` gains ``split_coverage_scope`` (P3: an explicit
+  ``FULL_SYMBOL_HISTORY`` scope meets the start-of-coverage requirement of an unfiltered
+  lookup) and ``signal_bar_lineage_hashes`` (P5: the signal bar's original hash and its recorded
+  revisions); a MATURED state recorded, or an outcome created, before the New York date on
+  which one of its source bars was first stored is INVALID (B3 chronology, enforced in
+  ``scripts.docs27_analysis.observe``).
 
 Columns marked **"defined by W-47 Part B, names proposed here"** come from Part B tables or from
 ``S/research_completeness.py`` (``STUDY_SESSION_COMPLETENESS_SQL``), neither of which exists at
@@ -40,7 +47,7 @@ Manifest (``manifest.json``)
 One JSON object with exactly these keys::
 
     {
-      "schema_version": "docs27-export-v2",
+      "schema_version": "docs27-export-v3",
       "snapshot_utc": "<timestamp: the repeatable-read snapshot time>",
       "planned_extraction_utc": "<timestamp or null>",
       "query_commit": "<40 lowercase hex: the export query commit>",
@@ -108,9 +115,9 @@ from scripts.cp13_schema import (
     sha256_file,
 )
 
-SCHEMA_VERSION = "docs27-export-v2"
+SCHEMA_VERSION = "docs27-export-v3"
 MANIFEST_NAME = "manifest.json"
-REGISTRATION_VERSION = "docs27-registration-v2"
+REGISTRATION_VERSION = "docs27-registration-v3"
 PENDING = "pending registration"
 
 # Registered design constants of docs/27 (section 1 items 3, 5, 6, 8, 9; section 2; 3.1 (c)).
@@ -148,6 +155,10 @@ PLAN_STATES = (
     "UNAVAILABLE",
 )
 RELEASE_SOURCES = ("paper_universe_releases", "paper_research_universe_evidence")
+# P3: the one explicit split-lookup coverage scope (an unfiltered provider lookup returns every
+# split on record for the symbol, so its coverage has no start date).
+FULL_SYMBOL_HISTORY = "FULL_SYMBOL_HISTORY"
+SPLIT_COVERAGE_SCOPES = (FULL_SYMBOL_HISTORY,)
 CUT_MODES = ("PUBLICATION", "EVALUATION_ONLY")
 
 PART_B = "defined by W-47 Part B, names proposed here"
@@ -369,7 +380,9 @@ _register(
                 True,
                 note="the last element of decision_snapshot->'bar_content_hashes' (the"
                 " evaluation's signal-session input bar); null when absent. Where non-null it"
-                " must equal the first element of the outcome's source_bar_hashes (B3)",
+                " must be in the state's signal_bar_lineage_hashes, whose first element is the"
+                " first element of the outcome's source_bar_hashes (B3, P5): the evaluation may"
+                " have hashed a recorded revision of the original bar",
             ),
             _c(
                 "priority",
@@ -491,11 +504,22 @@ _register(
                 " contract is established (B-4, F5); MATURED needs exactly true; " + PART_B,
             ),
             _c(
+                "split_coverage_scope",
+                "text",
+                True,
+                note="FULL_SYMBOL_HISTORY or null (P3). FULL_SYMBOL_HISTORY: the lookup was"
+                " unfiltered and F5 establishes complete unfiltered coverage of the symbol's"
+                " split history, which meets the start-of-coverage requirement without a"
+                " split_coverage_from date. Any other value is a schema error; " + PART_B,
+            ),
+            _c(
                 "split_coverage_from",
                 "date",
                 True,
-                note="first date the verified split coverage spans; MATURED needs it on or"
-                " before the signal session; " + PART_B,
+                note="first date the verified split coverage spans. MATURED needs it on or"
+                " before the signal session, or null with split_coverage_scope"
+                " FULL_SYMBOL_HISTORY (a date given with that scope must still be on or before"
+                " the signal session); null with a null scope is INVALID; " + PART_B,
             ),
             _c(
                 "split_coverage_through",
@@ -544,6 +568,18 @@ _register(
                 " entries equal to outcome_meta.jsonl's; " + PART_B,
             ),
             _c(
+                "signal_bar_lineage_hashes",
+                "sha256_list",
+                True,
+                note="P5: the raw_content_hash lineage of the signal-session bar of the same"
+                " instrument, session, provider and basis, recorded up to evidence_cutoff, in"
+                " recording order: element 0 the original stored bar's hash (the outcome's"
+                " first source_bar_hashes entry), later elements its recorded revisions. Where"
+                " the evaluation's signal_bar_hash is non-null, a MATURED row needs a non-empty"
+                " lineage without repeats, element 0 equal to source_bar_hashes[0], and the"
+                " evaluation's hash in it; otherwise INVALID; " + PART_B,
+            ),
+            _c(
                 "close_revision_count",
                 "int",
                 True,
@@ -563,7 +599,9 @@ _register(
                 "recorded_at",
                 "timestamp",
                 note="when the state was written; at or before the manifest's snapshot_utc, and"
-                " for MATURED at or after the horizon session's close_at",
+                " for MATURED at or after the horizon session's close_at, with neither its New"
+                " York date nor that of the outcome's created_at before bars_first_stored_through"
+                " (B3 chronology: an outcome cannot predate a source bar's first storage)",
             ),
         ),
         sort_key=("evaluation_id", "horizon_sessions"),
@@ -621,6 +659,7 @@ ENUMS: dict[tuple[str, str], tuple[str, ...]] = {
     ("sessions.jsonl", "release_source"): RELEASE_SOURCES,
     ("outcome_states.jsonl", "state"): OUTCOME_STATE_VALUES,
     ("outcome_states.jsonl", "reason"): UNAVAILABLE_REASONS,
+    ("outcome_states.jsonl", "split_coverage_scope"): SPLIT_COVERAGE_SCOPES,
     ("plans.jsonl", "plan_state"): PLAN_STATES,
 }
 

@@ -137,7 +137,7 @@ class S:
 
 def registration(**over: Any) -> dict[str, Any]:
     data = {
-        "registration_version": "docs27-registration-v2",
+        "registration_version": "docs27-registration-v3",
         "registration_commit": "e" * 40,
         "strategy_id": IDENTITY[0],
         "strategy_version": IDENTITY[1],
@@ -324,6 +324,7 @@ class Export:
             "adjustment_basis": BASIS,
             "split_lookup_id": uid("split-lookup", symbol),
             "split_lookup_verified": True,
+            "split_coverage_scope": None,
             "split_coverage_from": day.isoformat(),
             "split_coverage_through": horizon_day.isoformat(),
             "bars_first_stored_from": day.isoformat(),
@@ -331,6 +332,7 @@ class Export:
             "required_coverage_through": horizon_day.isoformat(),
             "adjustment_vintage_verified": True,
             "source_bar_hashes": bar_hashes(symbol, day, horizon),
+            "signal_bar_lineage_hashes": [bar_hash(symbol, day)],
             "close_revision_count": 0,
             "evidence_cutoff": ts(horizon_day, 22),
             "deployed_revision_at_materialisation": MATERIALISATION_REVISION,
@@ -1570,16 +1572,133 @@ def test_b3_late_intermediate_backfill_pushes_the_requirement_out(tmp_path: Path
     understated = mutate_state(D0, "F", 10, bars_first_stored_through=late)
     results = Export().sessions_result(tmp_path / "b", mutate=understated)
     assert observation(results, 1, "F") == da.Observation(da.INVALID, da.O_REQUIRED_UNDERSTATED)
-    covered = mutate_state(
-        D0,
-        "F",
-        10,
-        bars_first_stored_through=late,
-        required_coverage_through=late,
-        split_coverage_through=late,
+    # v3 (GPT round 2, B3): the v2 "covered" case kept recorded_at, evidence_cutoff and
+    # created_at at the horizon session while the latest first-stored date is session 13. That
+    # chronology is impossible, so it is now a negative case.
+    contradictory = late_backfill(D0, "F")
+    results = Export().sessions_result(tmp_path / "c", mutate=contradictory)
+    assert observation(results, 1, "F") == da.Observation(da.INVALID, da.O_FIRST_STORED)
+    assert not results[0].usable and results[0].reasons == [da.R_OUTCOME]
+    # Timestamped at the actual late materialisation (both outcome projections and the state).
+    covered = late_backfill(D0, "F", retime_state=True, retime_outcome=True)
+    results = Export().sessions_result(tmp_path / "d", mutate=covered)
+    assert observation(results, 1, "F") == da.Observation(da.PRESENT, None, Fraction("0.01"))
+    assert results[0].usable
+
+
+def late_backfill(
+    day: date,
+    symbol: str,
+    steps: int = 13,
+    *,
+    retime_state: bool = False,
+    retime_outcome: bool = False,
+    at: str | None = None,
+) -> Any:
+    """A ten-session outcome whose latest source bar was first stored ``steps`` sessions after
+    the signal (coverage and requirement pushed out to match). ``retime_state`` moves the
+    state's recorded_at and evidence_cutoff, ``retime_outcome`` the created_at of both outcome
+    projections, to ``at`` (default 22:00 UTC on that late session)."""
+    late_day = after(day, steps)
+    late, stamp = late_day.isoformat(), at or ts(late_day, 22)
+    eid = uid(day, symbol, *IDENTITY)
+
+    def mutate(files: dict[str, list[dict[str, Any]]]) -> None:
+        for name in ("outcome_states.jsonl", "outcome_meta.jsonl", "outcomes.jsonl"):
+            rows = [
+                r for r in files[name] if r["evaluation_id"] == eid and r["horizon_sessions"] == 10
+            ]
+            assert len(rows) == 1
+            row = rows[0]
+            if name == "outcome_states.jsonl":
+                row["bars_first_stored_through"] = late
+                row["required_coverage_through"] = late
+                row["split_coverage_through"] = late
+                if retime_state:
+                    row["recorded_at"] = row["evidence_cutoff"] = stamp
+            elif retime_outcome:
+                row["created_at"] = stamp
+
+    return mutate
+
+
+@pytest.mark.parametrize(
+    ("retime_state", "retime_outcome", "at", "expected"),
+    [
+        (False, False, None, da.Observation(da.INVALID, da.O_FIRST_STORED)),
+        (True, False, None, da.Observation(da.INVALID, da.O_FIRST_STORED)),  # outcome too early
+        (False, True, None, da.Observation(da.INVALID, da.O_FIRST_STORED)),  # state too early
+        (True, True, None, da.Observation(da.PRESENT, None, Fraction("0.01"))),
+        # 03:00 UTC on the late session is still the previous New York date: too early
+        (True, True, "late-03", da.Observation(da.INVALID, da.O_FIRST_STORED)),
+        # 05:00 UTC on the late session is 00:00 New York on that date: the boundary passes
+        (True, True, "late-05", da.Observation(da.PRESENT, None, Fraction("0.01"))),
+    ],
+)
+def test_b3_round2_outcome_cannot_predate_a_source_bar(
+    tmp_path: Path,
+    retime_state: bool,
+    retime_outcome: bool,
+    at: str | None,
+    expected: da.Observation,
+) -> None:
+    late_day = after(D0, 13)
+    stamp = None if at is None else ts(late_day, int(at.split("-")[1]))
+    mutate = late_backfill(
+        D0, "F", retime_state=retime_state, retime_outcome=retime_outcome, at=stamp
     )
-    results = Export().sessions_result(tmp_path / "c", mutate=covered)
-    assert observation(results, 1, "F").state == da.PRESENT and results[0].usable
+    results = Export().sessions_result(tmp_path, mutate=mutate)
+    assert observation(results, 1, "F") == expected
+    assert results[0].usable is (expected.state == da.PRESENT)
+
+
+def test_b3_round2_reproduction_fortieth_session(tmp_path: Path) -> None:
+    """GPT round 2 reproduction: a primary-group (narrowest) observation of the fortieth
+    session whose latest first-stored date is session 13 while its outcome and state remain
+    recorded at session 10. v2 read 40 usable sessions and LEARNING SIGNAL."""
+    day = WINDOW[39]
+    contradictory = late_backfill(day, "A")
+    result = run_full(forty(), tmp_path / "bad", mutate=contradictory)
+    primary = result["primary"]
+    assert (primary["usable_sessions"], primary["classification"]) == (39, da.INCOMPLETE)
+    assert result["coverage"]["sessions"][39]["ten_session_outcome_states_by_group"]["group_0"] == {
+        "PRESENT": 1,
+        f"INVALID:{da.O_FIRST_STORED}": 1,
+    }
+    # coverage mode reads the same metadata and reaches the same count
+    directory = forty().write(tmp_path / "bad-cov", mutate=contradictory)
+    assert run_coverage(directory, tmp_path / "bad-cov-out")["coverage"]["usable_sessions"] == 39
+    # the correctly timestamped late backfill stays eligible
+    retimed = late_backfill(day, "A", retime_state=True, retime_outcome=True)
+    primary = run_full(forty(), tmp_path / "good", mutate=retimed)["primary"]
+    assert (primary["usable_sessions"], primary["classification"]) == (40, da.LEARNING_SIGNAL)
+    # the moved timestamps still respect the snapshot gate (created_at, recorded_at <= snapshot)
+    files = forty().rows()
+    retimed(files)
+    eid = uid(day, "A", *IDENTITY)
+    snapshot = datetime.fromisoformat(ts(MATURITY, 23))
+    for name, stamp in (
+        ("outcome_states.jsonl", "recorded_at"),
+        ("outcome_meta.jsonl", "created_at"),
+        ("outcomes.jsonl", "created_at"),
+    ):
+        row = next(
+            r for r in files[name] if r["evaluation_id"] == eid and r["horizon_sessions"] == 10
+        )
+        assert row[stamp] == ts(after(day, 13), 22)
+        assert datetime.fromisoformat(row[stamp]) <= snapshot
+
+
+def test_b3_round2_late_materialisation_after_the_snapshot_is_a_data_fault(
+    tmp_path: Path,
+) -> None:
+    """A late backfill materialised after the snapshot cannot be retimed into the export."""
+    day = WINDOW[125]  # 13 sessions later lies after the maturity session's snapshot
+    for name, state_moved in (("state", True), ("outcome", False)):
+        mutate = late_backfill(day, "A", retime_state=state_moved, retime_outcome=not state_moved)
+        directory = Export().write(tmp_path / name, mutate=mutate)
+        with pytest.raises(ds.ExportError, match="after the snapshot"):
+            run_coverage(directory, tmp_path / f"{name}-out")
 
 
 def test_b3_ordinary_close_correction_stays_present_with_stored_value(tmp_path: Path) -> None:
@@ -1610,6 +1729,284 @@ def test_b3_unavailable_keeps_reason_whatever_its_verification_columns(tmp_path:
     assert observation(results, 1, "A") == da.Observation(
         da.UNAVAILABLE, "SPLIT_COVERAGE_INCOMPLETE"
     )
+
+
+# ================================== round 2: P3 split-lookup coverage scope (FULL_SYMBOL_HISTORY)
+
+
+FULL = ds.FULL_SYMBOL_HISTORY
+
+
+@pytest.mark.parametrize(
+    ("changes", "expected"),
+    [
+        # unfiltered lookup, explicit scope, no start date: meets the start requirement
+        ({"split_coverage_scope": FULL, "split_coverage_from": None}, None),
+        # explicit scope with a consistent start date
+        ({"split_coverage_scope": FULL}, None),
+        # explicit scope contradicted by a start after the signal session
+        (
+            {"split_coverage_scope": FULL, "split_coverage_from": after(D0, 1).isoformat()},
+            da.O_COVERAGE_START,
+        ),
+        # no start and no scope: missing evidence, never a pass
+        ({"split_coverage_scope": None, "split_coverage_from": None}, da.O_EVIDENCE_MISSING),
+        # the coverage-through requirement is unchanged under the scope
+        (
+            {
+                "split_coverage_scope": FULL,
+                "split_coverage_from": None,
+                "split_coverage_through": after(D0, 9).isoformat(),
+            },
+            da.O_COVERAGE_SHORT,
+        ),
+        (
+            {
+                "split_coverage_scope": FULL,
+                "split_coverage_from": None,
+                "split_coverage_through": None,
+            },
+            da.O_EVIDENCE_MISSING,
+        ),
+        # a verified lookup is still required under the scope
+        (
+            {
+                "split_coverage_scope": FULL,
+                "split_coverage_from": None,
+                "split_lookup_verified": False,
+            },
+            da.O_LOOKUP_UNVERIFIED,
+        ),
+        (
+            {
+                "split_coverage_scope": FULL,
+                "split_coverage_from": None,
+                "split_lookup_verified": None,
+            },
+            da.O_LOOKUP_UNVERIFIED,
+        ),
+    ],
+)
+def test_p3_split_coverage_scope(
+    tmp_path: Path, changes: dict[str, Any], expected: str | None
+) -> None:
+    results = Export().sessions_result(tmp_path, mutate=mutate_state(D0, "F", 10, **changes))
+    if expected is None:
+        assert observation(results, 1, "F") == da.Observation(da.PRESENT, None, Fraction("0.01"))
+        assert results[0].usable
+    else:
+        assert observation(results, 1, "F") == da.Observation(da.INVALID, expected)
+        assert results[0].reasons == [da.R_OUTCOME]
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("split_coverage_scope", "PARTIAL_HISTORY"),
+        ("split_coverage_scope", "full_symbol_history"),
+        ("split_coverage_scope", ""),
+        ("split_coverage_scope", 1),
+        ("split_coverage_scope", True),
+        ("signal_bar_lineage_hashes", "a" * 64),
+        ("signal_bar_lineage_hashes", ["A" * 64]),
+        ("signal_bar_lineage_hashes", [None]),
+        ("signal_bar_lineage_hashes", {"0": "a" * 64}),
+    ],
+)
+def test_round2_new_columns_wrong_type_or_value_is_a_schema_error(
+    tmp_path: Path, column: str, value: Any
+) -> None:
+    """Wrong types and unknown scope values stop both reads, as for every other column; the
+    UNAVAILABLE row chosen here shows a stored reason does not shield a malformed column."""
+    export = Export()
+    cands = six()
+    cands[0].outcomes[10] = ("UNAVAILABLE", "SPLIT_COVERAGE_FAILED")
+    export.sessions[D0] = S(candidates=cands)
+    for target in ("A", "F"):  # an UNAVAILABLE row, then a MATURED row
+        mutate = mutate_state(D0, target, 10, **{column: value})
+        directory = export.write(tmp_path / target, mutate=mutate)
+        _main_stops(directory, tmp_path / f"{target}-out")
+        _main_stops(directory, tmp_path / f"{target}-out2", "--coverage-only")
+
+
+def test_round2_new_columns_are_in_the_contract() -> None:
+    described = {entry["file"]: entry for entry in ds.describe()}
+    columns = {c["name"]: c for c in described["outcome_states.jsonl"]["columns"]}
+    assert columns["split_coverage_scope"]["kind"] == "text"
+    assert columns["split_coverage_scope"]["nullable"] is True
+    assert columns["split_coverage_scope"]["enum"] == ["FULL_SYMBOL_HISTORY"]
+    assert columns["signal_bar_lineage_hashes"]["kind"] == "sha256_list"
+    assert columns["signal_bar_lineage_hashes"]["nullable"] is True
+    assert ds.SCHEMA_VERSION == "docs27-export-v3"
+    assert ds.REGISTRATION_VERSION == "docs27-registration-v3"
+    assert "outcome_states.jsonl" in ds.COVERAGE_FILES
+
+
+# ========================================== round 2: P5 signal-bar lineage
+
+
+def revised_hash(symbol: str, day: date, k: int = 1) -> str:
+    return hashlib.sha256(f"bar-revision-{k}:{symbol}:{day.isoformat()}".encode()).hexdigest()
+
+
+def signal_lineage(
+    day: date,
+    symbol: str,
+    *,
+    evaluation_hash: Any = ...,
+    lineage: Any = ...,
+    horizons: tuple[int, ...] = (1, 3, 5, 10),
+) -> Any:
+    """Set the evaluation's signal_bar_hash and/or the lineage on the named horizons' states."""
+    eid = uid(day, symbol, *IDENTITY)
+
+    def mutate(files: dict[str, list[dict[str, Any]]]) -> None:
+        if evaluation_hash is not ...:
+            row = next(r for r in files["evaluations.jsonl"] if r["evaluation_id"] == eid)
+            row["signal_bar_hash"] = evaluation_hash
+        if lineage is not ...:
+            for row in files["outcome_states.jsonl"]:
+                if row["evaluation_id"] == eid and row["horizon_sessions"] in horizons:
+                    row["signal_bar_lineage_hashes"] = lineage
+
+    return mutate
+
+
+def test_p5_original_hash_is_present_and_not_counted(tmp_path: Path) -> None:
+    results = Export().sessions_result(tmp_path)
+    f = observation(results, 1, "F")
+    assert f == da.Observation(da.PRESENT, None, Fraction("0.01"))
+    assert f.revised_signal_payload is False
+    assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 0
+
+
+def test_p5_recorded_revision_is_present_and_counted_once(tmp_path: Path) -> None:
+    original, revised = bar_hash("F", D0), revised_hash("F", D0)
+    mutate = signal_lineage(D0, "F", evaluation_hash=revised, lineage=[original, revised])
+    results = Export().sessions_result(tmp_path / "a", mutate=mutate)
+    f = next(c for c in results[0].candidates if c.symbol == "F")
+    for horizon in (1, 3, 5, 10):  # four horizons, one evaluation
+        assert f.observations[horizon] == da.Observation(
+            da.PRESENT, None, Fraction("0.01"), revised_signal_payload=True
+        )
+    assert results[0].usable and results[0].difference == Fraction("0.02")
+    assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 1
+    # a later revision in a longer lineage counts the same way
+    later = revised_hash("F", D0, 2)
+    mutate = signal_lineage(D0, "F", evaluation_hash=later, lineage=[original, revised, later])
+    results = Export().sessions_result(tmp_path / "b", mutate=mutate)
+    assert observation(results, 1, "F").revised_signal_payload is True
+    assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 1
+    # the evaluation on the original hash with a revision on record: present, not counted
+    mutate = signal_lineage(D0, "F", lineage=[original, revised])
+    results = Export().sessions_result(tmp_path / "c", mutate=mutate)
+    assert observation(results, 1, "F") == da.Observation(da.PRESENT, None, Fraction("0.01"))
+    assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 0
+
+
+@pytest.mark.parametrize(
+    ("evaluation_hash", "lineage", "reason"),
+    [
+        # in neither the original nor a recorded revision
+        ("revision-2", ["original", "revision-1"], da.O_SIGNAL_BAR_MISMATCH),
+        # lineage missing or empty
+        ("original", None, da.O_SIGNAL_LINEAGE_MISSING),
+        ("original", [], da.O_SIGNAL_LINEAGE_MISSING),
+        ("revision-1", None, da.O_SIGNAL_LINEAGE_MISSING),
+        # element 0 is not the outcome's first source-bar hash
+        ("revision-1", ["revision-1"], da.O_SIGNAL_LINEAGE_NOT_ORIGINAL),
+        ("revision-1", ["revision-1", "original"], da.O_SIGNAL_LINEAGE_NOT_ORIGINAL),
+        ("original", ["other-symbol"], da.O_SIGNAL_LINEAGE_NOT_ORIGINAL),
+        # a repeated hash
+        ("original", ["original", "original"], da.O_SIGNAL_LINEAGE_DUPLICATE),
+        ("revision-1", ["original", "revision-1", "revision-1"], da.O_SIGNAL_LINEAGE_DUPLICATE),
+    ],
+)
+def test_p5_lineage_faults_are_invalid(
+    tmp_path: Path, evaluation_hash: str, lineage: list[str] | None, reason: str
+) -> None:
+    names = {
+        "original": bar_hash("F", D0),
+        "revision-1": revised_hash("F", D0, 1),
+        "revision-2": revised_hash("F", D0, 2),
+        "other-symbol": bar_hash("E", D0),
+    }
+    mutate = signal_lineage(
+        D0,
+        "F",
+        evaluation_hash=names[evaluation_hash],
+        lineage=None if lineage is None else [names[n] for n in lineage],
+    )
+    results = Export().sessions_result(tmp_path, mutate=mutate)
+    assert observation(results, 1, "F") == da.Observation(da.INVALID, reason)
+    assert not results[0].usable and results[0].reasons == [da.R_OUTCOME]
+    assert results[1].usable
+    assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 0
+
+
+@pytest.mark.parametrize("lineage", [None, [], ["e" * 64, "e" * 64]])
+def test_p5_null_evaluation_hash_keeps_v2_behaviour(tmp_path: Path, lineage: Any) -> None:
+    """Nothing to compare: as in v2 the observation is PRESENT, whatever the lineage holds."""
+    mutate = signal_lineage(D0, "F", evaluation_hash=None, lineage=lineage)
+    results = Export().sessions_result(tmp_path, mutate=mutate)
+    assert observation(results, 1, "F") == da.Observation(da.PRESENT, None, Fraction("0.01"))
+    assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 0
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"signal_bar_lineage_hashes": None},
+        {"signal_bar_lineage_hashes": []},
+        {"signal_bar_lineage_hashes": ["e" * 64, "e" * 64]},
+        {"signal_bar_lineage_hashes": [revised_hash("A", D0)]},
+        {"split_coverage_scope": None, "split_coverage_from": None},
+        {"split_coverage_scope": FULL, "split_coverage_from": after(D0, 3).isoformat()},
+        {"bars_first_stored_through": after(D0, 13).isoformat()},
+    ],
+)
+def test_round2_unavailable_keeps_stored_reason_whatever_the_new_fields(
+    tmp_path: Path, changes: dict[str, Any]
+) -> None:
+    export = Export()
+    cands = six()
+    cands[0].outcomes[10] = ("UNAVAILABLE", "SPLIT_COVERAGE_FAILED")
+    export.sessions[D0] = S(candidates=cands)
+    results = export.sessions_result(tmp_path, mutate=mutate_state(D0, "A", 10, **changes))
+    assert observation(results, 1, "A") == da.Observation(da.UNAVAILABLE, "SPLIT_COVERAGE_FAILED")
+
+
+def test_p5_revised_payload_count_in_both_modes(tmp_path: Path) -> None:
+    """The count is a coverage count: the same in coverage mode and the terminal read, with no
+    price or return attached; coverage mode still opens only COVERAGE_FILES."""
+    export = forty()
+    mutates = [
+        signal_lineage(
+            WINDOW[k],
+            symbol,
+            evaluation_hash=revised_hash(symbol, WINDOW[k]),
+            lineage=[bar_hash(symbol, WINDOW[k]), revised_hash(symbol, WINDOW[k])],
+        )
+        for k, symbol in ((0, "A"), (0, "C"), (7, "F"), (50, "B"))  # 50: a five-candidate day
+    ]
+
+    def mutate(files: dict[str, list[dict[str, Any]]]) -> None:
+        for m in mutates:
+            m(files)
+
+    directory = export.write(tmp_path / "export", mutate=mutate)
+    full = da.run(directory, directory / "registration.json", tmp_path / "o1", coverage_only=False)
+    full_result = json.loads(full[0].read_text())
+    _garble_return_bearing(directory)
+    cov_result = run_coverage(directory, tmp_path / "o2")
+    # three grouped evaluations (the middle-group C included); the ungrouped day is not observed
+    assert full_result["coverage"]["evaluations_with_revised_signal_payload"] == 3
+    assert cov_result["coverage"]["evaluations_with_revised_signal_payload"] == 3
+    assert full_result["primary"]["usable_sessions"] == 40
+    assert set(cov_result["provenance"]["files_opened"]) == set(ds.COVERAGE_FILES)
+    assert "evaluations with revised signal payload: 3" in full[1].read_text()
+    for key in ("usable_sessions", "sessions_by_primary_reason", "grouped_sessions"):
+        assert cov_result["coverage"][key] == full_result["coverage"][key]
 
 
 # ========================================== B4: coverage mode reads no return-bearing row

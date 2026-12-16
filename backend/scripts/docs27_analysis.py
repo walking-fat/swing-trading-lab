@@ -4,9 +4,10 @@ Specification: ``docs/27-stop-distance-learning-study.md`` sections 1 (items 1-9
 (analysis fixtures 1, 2, 6, 7, 8 and the release half of 9), 3.5, 4, 4.1 and 5; the W-47 design
 note's appendix, B-3/F3, B-4, 12.3, 13.2, 13.3 item 3 and 14.1 items 3, 4 and 6; GPT's
 implementation review round 1 (``docs/reviews/2026-12-15-docs27-analysis-build.md`` section 6,
-B1 to B4). Input: the export described in ``scripts.docs27_schema`` plus a registration (pins)
-JSON. Any manifest, hash, schema, duplicate-row or cross-file fault stops the run before any
-output exists (nonzero exit).
+B1 to B4) and round 2 (the B3 chronology correction; Part B rulings P3 and P5). Input: the
+export described in ``scripts.docs27_schema`` plus a registration (pins) JSON. Any manifest,
+hash, schema, duplicate-row or cross-file fault stops the run before any output exists (nonzero
+exit).
 
     python -m scripts.docs27_analysis --export DIR --registration PINS --out DIR
     python -m scripts.docs27_analysis --coverage-only --export DIR --registration PINS --out DIR
@@ -186,6 +187,11 @@ O_WRONG_SIGNAL = "WRONG_SIGNAL_SESSION"
 O_WRONG_MATURITY = "WRONG_MATURITY_SESSION"
 O_BAR_MISMATCH = "SOURCE_BAR_EVIDENCE_MISMATCH"
 O_SIGNAL_BAR_MISMATCH = "SIGNAL_BAR_MISMATCH"
+# P5: the signal-bar lineage is null or empty; repeats a hash; or its element 0 is not the
+# outcome's original signal-bar hash.
+O_SIGNAL_LINEAGE_MISSING = "SIGNAL_LINEAGE_MISSING"
+O_SIGNAL_LINEAGE_DUPLICATE = "SIGNAL_LINEAGE_DUPLICATE"
+O_SIGNAL_LINEAGE_NOT_ORIGINAL = "SIGNAL_LINEAGE_NOT_ORIGINAL"
 
 
 # ============================================================================ registration
@@ -451,6 +457,9 @@ class Observation:
     state: str
     reason: str | None = None
     value: Fraction | None = None
+    # P5: PRESENT on an evaluation that hashed a recorded revision of the original signal bar
+    # (its signal_bar_hash is in the lineage but is not element 0). Counted, never valued.
+    revised_signal_payload: bool = False
 
 
 def _verification_fault(
@@ -462,8 +471,9 @@ def _verification_fault(
     PRESENT needs: a split-lookup identity; affirmative lookup and vintage verification;
     first-stored dates consistent with the window; ``required_coverage_through`` on or after
     both the horizon session and the latest first-stored date; split coverage from on or before
-    the signal session through at least that requirement; horizon + 1 source-bar hashes; and a
-    state recorded no earlier than the horizon session's close.
+    the signal session (or, with a null start, the explicit ``FULL_SYMBOL_HISTORY`` scope of an
+    unfiltered lookup, P3) through at least that requirement; horizon + 1 source-bar hashes; and
+    a state recorded no earlier than the horizon session's close.
     """
     if state["split_lookup_id"] is None:
         return O_LOOKUP_MISSING
@@ -471,8 +481,12 @@ def _verification_fault(
         return O_LOOKUP_UNVERIFIED
     if state["adjustment_vintage_verified"] is not True:
         return O_VINTAGE_UNVERIFIED
+    # P3: a null coverage start is evidence only under the explicit full-history scope; with a
+    # null scope it is missing evidence, never a pass.
+    full_history = state["split_coverage_scope"] == ds.FULL_SYMBOL_HISTORY
+    if state["split_coverage_from"] is None and not full_history:
+        return O_EVIDENCE_MISSING
     needed = (
-        "split_coverage_from",
         "split_coverage_through",
         "bars_first_stored_from",
         "bars_first_stored_through",
@@ -495,7 +509,9 @@ def _verification_fault(
     required = state["required_coverage_through"]
     if required < horizon_session or required < first_through:
         return O_REQUIRED_UNDERSTATED
-    if state["split_coverage_from"] > signal:
+    # A start date is checked whatever the scope: FULL_SYMBOL_HISTORY with a start after the
+    # signal session is a contradiction.
+    if state["split_coverage_from"] is not None and state["split_coverage_from"] > signal:
         return O_COVERAGE_START
     if state["split_coverage_through"] < required:
         return O_COVERAGE_SHORT
@@ -522,7 +538,10 @@ def observe(
     Only an outcome on the exact registered maturity session counts: an outcome observed through
     any other session (the eleventh, say) is INVALID and never substitutes. A MATURED state is
     PRESENT only with a verified materialisation revision (B2) and affirmative, consistent
-    adjustment evidence (B3); otherwise INVALID with its reason.
+    adjustment evidence (B3); otherwise INVALID with its reason. Round 2: neither the state nor
+    the outcome may predate the latest first-stored date of a source bar, and an evaluation's
+    signal-bar hash must lie in the state's signal-bar lineage, whose element 0 is the outcome's
+    original signal-bar hash (P5).
     """
     signal = evaluation["signal_session"]
     expected = calendar.after(signal, horizon)
@@ -553,6 +572,13 @@ def observe(
         return Observation(INVALID, fault)
     if outcome is None:
         return Observation(INVALID, O_NO_OUTCOME)
+    # B3 chronology (round 2): an outcome and its verification state cannot have been recorded
+    # before the New York date on which one of its source bars was first stored.
+    if (
+        state["bars_first_stored_through"]
+        > min(state["recorded_at"], outcome["created_at"]).astimezone(NEW_YORK).date()
+    ):
+        return Observation(INVALID, O_FIRST_STORED)
     if outcome["basis"] != OUTCOME_BASIS:
         return Observation(INVALID, O_WRONG_BASIS)
     if outcome["signal_session"] != signal:
@@ -562,9 +588,20 @@ def observe(
     if outcome["source_bar_hashes"] != state["source_bar_hashes"]:
         return Observation(INVALID, O_BAR_MISMATCH)
     signal_bar = evaluation["signal_bar_hash"]
-    if signal_bar is not None and state["source_bar_hashes"][0] != signal_bar:
+    if signal_bar is None:  # nothing to compare (as in v2): the lineage is not examined
+        return Observation(PRESENT, None, value)
+    # P5: the outcome rests on the original stored signal bar (lineage element 0); the
+    # evaluation may have hashed that bar or one of its recorded revisions.
+    lineage = state["signal_bar_lineage_hashes"]
+    if not lineage:
+        return Observation(INVALID, O_SIGNAL_LINEAGE_MISSING)
+    if len(set(lineage)) != len(lineage):
+        return Observation(INVALID, O_SIGNAL_LINEAGE_DUPLICATE)
+    if lineage[0] != state["source_bar_hashes"][0]:
+        return Observation(INVALID, O_SIGNAL_LINEAGE_NOT_ORIGINAL)
+    if signal_bar not in lineage:
         return Observation(INVALID, O_SIGNAL_BAR_MISMATCH)
-    return Observation(PRESENT, None, value)
+    return Observation(PRESENT, None, value, revised_signal_payload=signal_bar != lineage[0])
 
 
 # ================================================================================= sessions
@@ -1446,6 +1483,14 @@ def coverage(results: Sequence[SessionResult]) -> dict[str, Any]:
         ),
         "grouped_sessions": sum(1 for s in results if s.grouped),
         "usable_sessions": sum(1 for s in results if s.usable),
+        # P5: grouped candidates with a PRESENT observation at any horizon resting on a recorded
+        # revision of the signal bar; each evaluation once, however many horizons it has.
+        "evaluations_with_revised_signal_payload": sum(
+            1
+            for s in results
+            for c in s.candidates
+            if any(o.revised_signal_payload for o in c.observations.values())
+        ),
         "sessions_by_primary_reason": dict(
             sorted(Counter(s.primary_reason or "USABLE" for s in results).items())
         ),
@@ -1652,6 +1697,8 @@ def render_text(result: Mapping[str, Any]) -> str:
         f"  sessions in export: {cov['sessions_in_export']}",
         f"  grouped sessions: {cov['grouped_sessions']}",
         f"  usable sessions: {cov['usable_sessions']}",
+        "  evaluations with revised signal payload:"
+        f" {cov['evaluations_with_revised_signal_payload']}",
         f"  sessions by primary reason: {json.dumps(cov['sessions_by_primary_reason'])}",
         f"  by operating state: {json.dumps(cov['coverage_by_operating_state'], sort_keys=True)}",
         "",
