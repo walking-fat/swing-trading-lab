@@ -540,8 +540,8 @@ def observe(
     PRESENT only with a verified materialisation revision (B2) and affirmative, consistent
     adjustment evidence (B3); otherwise INVALID with its reason. Round 2: neither the state nor
     the outcome may predate the latest first-stored date of a source bar, and an evaluation's
-    signal-bar hash must lie in the state's signal-bar lineage, whose element 0 is the outcome's
-    original signal-bar hash (P5).
+    signal-bar hash must be non-null and lie in the state's signal-bar lineage, whose element 0
+    is the outcome's original signal-bar hash (P5).
     """
     signal = evaluation["signal_session"]
     expected = calendar.after(signal, horizon)
@@ -588,10 +588,10 @@ def observe(
     if outcome["source_bar_hashes"] != state["source_bar_hashes"]:
         return Observation(INVALID, O_BAR_MISMATCH)
     signal_bar = evaluation["signal_bar_hash"]
-    if signal_bar is None:  # nothing to compare (as in v2): the lineage is not examined
-        return Observation(PRESENT, None, value)
     # P5: the outcome rests on the original stored signal bar (lineage element 0); the
-    # evaluation may have hashed that bar or one of its recorded revisions.
+    # evaluation may have hashed that bar or one of its recorded revisions. A null evaluation
+    # hash is not exempt: the lineage is still checked, and the null is never a member of it
+    # (lineage elements are sha256 strings), so it is SIGNAL_BAR_MISMATCH.
     lineage = state["signal_bar_lineage_hashes"]
     if not lineage:
         return Observation(INVALID, O_SIGNAL_LINEAGE_MISSING)
@@ -1483,8 +1483,8 @@ def coverage(results: Sequence[SessionResult]) -> dict[str, Any]:
         ),
         "grouped_sessions": sum(1 for s in results if s.grouped),
         "usable_sessions": sum(1 for s in results if s.usable),
-        # P5: grouped candidates with a PRESENT observation at any horizon resting on a recorded
-        # revision of the signal bar; each evaluation once, however many horizons it has.
+        # P5: grouped evaluations with at least one PRESENT outcome on a revised signal payload
+        # (a recorded revision of the signal bar); each evaluation once, however many horizons.
         "evaluations_with_revised_signal_payload": sum(
             1
             for s in results
@@ -1697,7 +1697,7 @@ def render_text(result: Mapping[str, Any]) -> str:
         f"  sessions in export: {cov['sessions_in_export']}",
         f"  grouped sessions: {cov['grouped_sessions']}",
         f"  usable sessions: {cov['usable_sessions']}",
-        "  evaluations with revised signal payload:"
+        "  grouped evaluations with at least one PRESENT outcome on a revised signal payload:"
         f" {cov['evaluations_with_revised_signal_payload']}",
         f"  sessions by primary reason: {json.dumps(cov['sessions_by_primary_reason'])}",
         f"  by operating state: {json.dumps(cov['coverage_by_operating_state'], sort_keys=True)}",

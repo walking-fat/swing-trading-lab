@@ -379,10 +379,12 @@ _register(
                 "sha256",
                 True,
                 note="the last element of decision_snapshot->'bar_content_hashes' (the"
-                " evaluation's signal-session input bar); null when absent. Where non-null it"
-                " must be in the state's signal_bar_lineage_hashes, whose first element is the"
-                " first element of the outcome's source_bar_hashes (B3, P5): the evaluation may"
-                " have hashed a recorded revision of the original bar",
+                " evaluation's signal-session input bar); null when absent. A MATURED"
+                " observation needs it non-null and in the state's signal_bar_lineage_hashes,"
+                " whose first element is the first element of the outcome's source_bar_hashes"
+                " (B3, P5): the evaluation may have hashed a recorded revision of the original"
+                " bar. A null is representable here and INVALID at analysis"
+                " (SIGNAL_BAR_MISMATCH), not a schema error",
             ),
             _c(
                 "priority",
@@ -574,10 +576,11 @@ _register(
                 note="P5: the raw_content_hash lineage of the signal-session bar of the same"
                 " instrument, session, provider and basis, recorded up to evidence_cutoff, in"
                 " recording order: element 0 the original stored bar's hash (the outcome's"
-                " first source_bar_hashes entry), later elements its recorded revisions. Where"
-                " the evaluation's signal_bar_hash is non-null, a MATURED row needs a non-empty"
-                " lineage without repeats, element 0 equal to source_bar_hashes[0], and the"
-                " evaluation's hash in it; otherwise INVALID; " + PART_B,
+                " first source_bar_hashes entry), later elements its recorded revisions. A"
+                " MATURED row needs a non-empty lineage without repeats, element 0 equal to"
+                " source_bar_hashes[0], and the evaluation's signal_bar_hash non-null and in"
+                " it; otherwise INVALID. A null lineage is representable here and INVALID at"
+                " analysis, not a schema error; " + PART_B,
             ),
             _c(
                 "close_revision_count",

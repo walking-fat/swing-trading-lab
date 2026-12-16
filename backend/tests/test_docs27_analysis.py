@@ -1548,17 +1548,21 @@ def test_b3_missing_or_contradictory_verification_is_invalid(
     assert results[1].usable
 
 
-def test_b3_signal_bar_must_match_the_evaluation_where_both_exist(tmp_path: Path) -> None:
+def test_b3_signal_bar_must_be_present_and_match_the_evaluation(tmp_path: Path) -> None:
     def wrong_signal_bar(files: dict[str, list[dict[str, Any]]]) -> None:
         for row in files["evaluations.jsonl"]:
             if row["signal_session"] == D0.isoformat() and row["symbol"] == "F":
                 row["signal_bar_hash"] = bar_hash("F", WINDOW[1])
             if row["signal_session"] == WINDOW[1].isoformat() and row["symbol"] == "F":
-                row["signal_bar_hash"] = None  # absent on the evaluation: nothing to compare
+                row["signal_bar_hash"] = None  # absent on the evaluation: membership unproven
 
     results = Export().sessions_result(tmp_path, mutate=wrong_signal_bar)
     assert observation(results, 1, "F") == da.Observation(da.INVALID, da.O_SIGNAL_BAR_MISMATCH)
-    assert results[1].usable
+    # GPT round 3 (P5): a null evaluation hash is no longer exempt from the lineage check
+    assert observation(results, 2, "F") == da.Observation(da.INVALID, da.O_SIGNAL_BAR_MISMATCH)
+    assert not results[0].usable and results[0].reasons == [da.R_OUTCOME]
+    assert not results[1].usable and results[1].reasons == [da.R_OUTCOME]
+    assert results[2].usable
 
 
 def test_b3_late_intermediate_backfill_pushes_the_requirement_out(tmp_path: Path) -> None:
@@ -1944,13 +1948,61 @@ def test_p5_lineage_faults_are_invalid(
     assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 0
 
 
-@pytest.mark.parametrize("lineage", [None, [], ["e" * 64, "e" * 64]])
-def test_p5_null_evaluation_hash_keeps_v2_behaviour(tmp_path: Path, lineage: Any) -> None:
-    """Nothing to compare: as in v2 the observation is PRESENT, whatever the lineage holds."""
+@pytest.mark.parametrize(
+    ("lineage", "reason"),
+    [
+        # otherwise valid lineage (the fixture's [original]; and with a recorded revision)
+        (..., da.O_SIGNAL_BAR_MISMATCH),
+        (["original", "revision-1"], da.O_SIGNAL_BAR_MISMATCH),
+        # missing or empty lineage
+        (None, da.O_SIGNAL_LINEAGE_MISSING),
+        ([], da.O_SIGNAL_LINEAGE_MISSING),
+        # a repeated hash
+        (["original", "original"], da.O_SIGNAL_LINEAGE_DUPLICATE),
+        (["e", "e"], da.O_SIGNAL_LINEAGE_DUPLICATE),
+    ],
+)
+def test_p5_null_evaluation_hash_is_invalid(tmp_path: Path, lineage: Any, reason: str) -> None:
+    """GPT round 3 (P5): a null evaluation hash cannot be shown to lie in the recorded lineage,
+    so it is INVALID; the lineage is still examined first, so its own faults are reported."""
+    names = {
+        "original": bar_hash("F", D0),
+        "revision-1": revised_hash("F", D0, 1),
+        "e": "e" * 64,
+    }
+    if isinstance(lineage, list):
+        lineage = [names[n] for n in lineage]
     mutate = signal_lineage(D0, "F", evaluation_hash=None, lineage=lineage)
     results = Export().sessions_result(tmp_path, mutate=mutate)
-    assert observation(results, 1, "F") == da.Observation(da.PRESENT, None, Fraction("0.01"))
+    f = next(c for c in results[0].candidates if c.symbol == "F")
+    for horizon in (1, 3, 5, 10):
+        assert f.observations[horizon] == da.Observation(da.INVALID, reason)
+    assert not results[0].usable and results[0].reasons == [da.R_OUTCOME]
+    assert results[1].usable
     assert da.coverage(results)["evaluations_with_revised_signal_payload"] == 0
+
+
+def test_p5_round3_reproduction_null_evaluation_hash_fortieth_session(tmp_path: Path) -> None:
+    """GPT round 3 reproduction: a primary-group (narrowest) candidate of the fortieth session
+    whose evaluation signal_bar_hash is null. v3 admitted it unexamined and read 40 usable
+    sessions and LEARNING SIGNAL."""
+    day = WINDOW[39]
+    mutate = signal_lineage(day, "A", evaluation_hash=None)
+    result = run_full(forty(), tmp_path / "bad", mutate=mutate)
+    primary = result["primary"]
+    assert (primary["usable_sessions"], primary["classification"]) == (39, da.INCOMPLETE)
+    assert result["coverage"]["sessions"][39]["ten_session_outcome_states_by_group"]["group_0"] == {
+        "PRESENT": 1,
+        f"INVALID:{da.O_SIGNAL_BAR_MISMATCH}": 1,
+    }
+    assert result["coverage"]["evaluations_with_revised_signal_payload"] == 0
+    # coverage mode reads the same metadata and reaches the same count
+    directory = forty().write(tmp_path / "bad-cov", mutate=mutate)
+    assert run_coverage(directory, tmp_path / "bad-cov-out")["coverage"]["usable_sessions"] == 39
+    # the evaluation's hash restored: forty usable sessions again
+    restored = signal_lineage(day, "A", evaluation_hash=bar_hash("A", day))
+    primary = run_full(forty(), tmp_path / "good", mutate=restored)["primary"]
+    assert (primary["usable_sessions"], primary["classification"]) == (40, da.LEARNING_SIGNAL)
 
 
 @pytest.mark.parametrize(
@@ -1973,6 +2025,21 @@ def test_round2_unavailable_keeps_stored_reason_whatever_the_new_fields(
     cands[0].outcomes[10] = ("UNAVAILABLE", "SPLIT_COVERAGE_FAILED")
     export.sessions[D0] = S(candidates=cands)
     results = export.sessions_result(tmp_path, mutate=mutate_state(D0, "A", 10, **changes))
+    assert observation(results, 1, "A") == da.Observation(da.UNAVAILABLE, "SPLIT_COVERAGE_FAILED")
+
+
+@pytest.mark.parametrize("lineage", [..., None, [], ["e" * 64, "e" * 64]])
+def test_p5_unavailable_keeps_stored_reason_with_null_evaluation_hash(
+    tmp_path: Path, lineage: Any
+) -> None:
+    """The null evaluation hash is checked only on MATURED rows: an UNAVAILABLE row keeps its
+    stored reason, whatever its lineage holds."""
+    export = Export()
+    cands = six()
+    cands[0].outcomes[10] = ("UNAVAILABLE", "SPLIT_COVERAGE_FAILED")
+    export.sessions[D0] = S(candidates=cands)
+    mutate = signal_lineage(D0, "A", evaluation_hash=None, lineage=lineage, horizons=(10,))
+    results = export.sessions_result(tmp_path, mutate=mutate)
     assert observation(results, 1, "A") == da.Observation(da.UNAVAILABLE, "SPLIT_COVERAGE_FAILED")
 
 
@@ -2004,7 +2071,10 @@ def test_p5_revised_payload_count_in_both_modes(tmp_path: Path) -> None:
     assert cov_result["coverage"]["evaluations_with_revised_signal_payload"] == 3
     assert full_result["primary"]["usable_sessions"] == 40
     assert set(cov_result["provenance"]["files_opened"]) == set(ds.COVERAGE_FILES)
-    assert "evaluations with revised signal payload: 3" in full[1].read_text()
+    assert (
+        "grouped evaluations with at least one PRESENT outcome on a revised signal payload: 3"
+        in full[1].read_text()
+    )
     for key in ("usable_sessions", "sessions_by_primary_reason", "grouped_sessions"):
         assert cov_result["coverage"][key] == full_result["coverage"][key]
 
