@@ -35,7 +35,6 @@ Run from the main checkout on `main`:
 **Never touch**
 - `.env*`, `.claude/settings.local.json`, `backend/.running-freeze.txt` (release tooling reads it).
 - `backups/` entries cited by any doc, including `archive-tags-*.bundle`, `core-data`, `overlays`, `sector-data`, `sector-rotation`, `etf-data`, `etf-trend`, `t9-*`.
-- Docker image tag `swing-trading-assistant-test:c2-registration` (C2 registration image): never remove, re-tag or `docker system prune -a` while C2 is open (board).
 - `deployed/*` tags, `origin/main`, history (no rewrite, no force-push).
 - Anything on the Paper host. This skill is local only.
 
