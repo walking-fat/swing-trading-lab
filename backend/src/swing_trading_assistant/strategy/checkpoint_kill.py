@@ -12,11 +12,18 @@ evaluated from n = 1 on every cycle; a breach at n is ``n >= 100`` and the
 cumulative mean strictly below -0.10 R, in full precision. From the first gap on,
 every reading is UNKNOWN, never PASS.
 
+Kill 3 (docs/reviews/2026-12-15-kill3-procedure.md, K3-1 to K3-10, owner line of
+2026-12-15) is read on the same population, at the 150th eligible close and after
+every later one: a breach at n is ``n >= 150`` and the cumulative mean at or below
+zero (equality triggers), compared exactly. It has its own reading kinds
+(READING_150, READING_150_UNKNOWN), policy version, reason code, readings, gap
+incidents and findings; one mechanism (``KillRule``) serves both rules.
+
 This module holds the pure evaluator, the population loader (a query runner, so
 the governor, the scorecard and the read-only render script share one SQL), and
 the append-only journal writes of ``paper_checkpoint_kill_assessments``
-(migration 0051). It never changes authority itself: the governor appends the
-kill row (``promotion._checkpoint_kill``).
+(migrations 0051 and 0052). It never changes authority itself: the governor
+appends the kill row (``promotion._checkpoint_kill``).
 """
 
 from __future__ import annotations
@@ -24,7 +31,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
 from decimal import Decimal, InvalidOperation
@@ -38,21 +45,32 @@ from swing_trading_assistant.paper_performance import (
 from swing_trading_assistant.scorecard import (
     AVERAGE_R_FLOOR,
     AVERAGE_R_FLOOR_TRADES,
+    NO_EDGE_TRADES,
 )
 
 QueryRunner = Callable[[str, Mapping[str, Any]], list[dict[str, Any]]]
 
 KILL_RULE_2 = "DOCS19_KILL_2"
 KILL2_POLICY_VERSION = "cp1-4-kill2-v1"
-# The reason codes of a kill row (A4). The first code is what every reader keys on.
+KILL_RULE_3 = "DOCS19_KILL_3"
+KILL3_POLICY_VERSION = "k3-kill3-v1"
+# The reason codes of a kill row (A4, K3-5). Each rule has its own reason code; every
+# authority reader treats either one as sufficient to enforce the killed state (K3-8).
 CHECKPOINT_KILL_2_REASON = "CHECKPOINT_KILL_2_AVERAGE_R_BELOW_FLOOR"
+CHECKPOINT_KILL_3_REASON = "CHECKPOINT_KILL_3_AVERAGE_R_NOT_POSITIVE"
+CHECKPOINT_KILL_REASONS = (CHECKPOINT_KILL_2_REASON, CHECKPOINT_KILL_3_REASON)
 CHAMPION_PAPER_IDLE_AFTER_KILL = "CHAMPION_PAPER_IDLE_AFTER_KILL"
 KILL_CODES = (CHECKPOINT_KILL_2_REASON, CHAMPION_PAPER_IDLE_AFTER_KILL)
+KILL3_CODES = (CHECKPOINT_KILL_3_REASON, CHAMPION_PAPER_IDLE_AFTER_KILL)
 # Reported in the governor cycle result while an unresolved UNKNOWN incident is open.
 KILL2_UNKNOWN_INCIDENT_OPEN = "CHECKPOINT_KILL_2_UNKNOWN_INCIDENT_OPEN"
+KILL3_UNKNOWN_INCIDENT_OPEN = "CHECKPOINT_KILL_3_UNKNOWN_INCIDENT_OPEN"
 # Audit actions written with a kill row and with a combined kill + hard-freeze row.
 KILL_RECORDED_AUDIT_ACTION = "PAPER_CHECKPOINT_KILL_RECORDED"
 KILL_HARD_FREEZE_AUDIT_ACTION = "PAPER_CHECKPOINT_KILL_HARD_FREEZE_RECORDED"
+# K3-8: a later first breach of the other rule on an already killed version is
+# linked to the original kill activation; it writes no activation.
+KILL_BREACH_LINKED_AUDIT_ACTION = "PAPER_CHECKPOINT_KILL_BREACH_LINKED"
 RETIRED_PLAN_AUDIT_ACTION = "PAPER_TRADE_PLAN_CANCELED_FOR_CHECKPOINT_KILL"
 
 # Per-plan evidence codes (Q1). PAPER_PERFORMANCE_* come from paper_performance.
@@ -62,12 +80,77 @@ KILL2_UNSUPPORTED_FILL_EVIDENCE = "KILL2_UNSUPPORTED_FILL_EVIDENCE"
 
 KIND_READING_100 = "READING_100"
 KIND_READING_100_UNKNOWN = "READING_100_UNKNOWN"
+KIND_READING_150 = "READING_150"
+KIND_READING_150_UNKNOWN = "READING_150_UNKNOWN"
 KIND_BREACH = "BREACH"
 KIND_GAP_OPENED = "GAP_OPENED"
 KIND_GAP_RESOLVED = "GAP_RESOLVED"
 KIND_FINDING = "RECONCILIATION_FINDING"
 
 PASS, BREACH, UNKNOWN, BELOW_THRESHOLD = "PASS", "BREACH", "UNKNOWN", "BELOW_THRESHOLD"
+
+
+@dataclass(frozen=True, slots=True)
+class KillRule:
+    """One registered docs/19 kill rule, read on the Kill 2 population (K3-1)."""
+
+    rule: str
+    policy_version: str
+    key_prefix: str
+    label: str
+    threshold: int
+    floor: Decimal
+    # Kill 2 is strictly below its floor; Kill 3 at or below zero (K3-3).
+    inclusive: bool
+    reading_kind: str
+    reading_unknown_kind: str
+    reason_code: str
+    incident_open_code: str
+
+    def breaches(self, cumulative: Decimal, n: int) -> bool:
+        """At n >= threshold, the cumulative sum against floor * n: exact, never rounded."""
+        if n < self.threshold:
+            return False
+        limit = self.floor * n
+        return cumulative <= limit if self.inclusive else cumulative < limit
+
+
+KILL2 = KillRule(
+    rule=KILL_RULE_2, policy_version=KILL2_POLICY_VERSION, key_prefix="kill2",
+    label="Kill 2", threshold=AVERAGE_R_FLOOR_TRADES, floor=AVERAGE_R_FLOOR,
+    inclusive=False, reading_kind=KIND_READING_100,
+    reading_unknown_kind=KIND_READING_100_UNKNOWN, reason_code=CHECKPOINT_KILL_2_REASON,
+    incident_open_code=KILL2_UNKNOWN_INCIDENT_OPEN,
+)
+KILL3 = KillRule(
+    rule=KILL_RULE_3, policy_version=KILL3_POLICY_VERSION, key_prefix="kill3",
+    label="Kill 3", threshold=NO_EDGE_TRADES, floor=Decimal("0"),
+    inclusive=True, reading_kind=KIND_READING_150,
+    reading_unknown_kind=KIND_READING_150_UNKNOWN, reason_code=CHECKPOINT_KILL_3_REASON,
+    incident_open_code=KILL3_UNKNOWN_INCIDENT_OPEN,
+)
+# In reason-code order: a kill row lists its rule codes in this order.
+RULES = (KILL2, KILL3)
+RULES_BY_NAME = {rule.rule: rule for rule in RULES}
+RULES_BY_REASON = {rule.reason_code: rule for rule in RULES}
+
+
+def is_kill_row(action: object, reason_codes: Iterable[object] | None) -> bool:
+    """K3-8: either checkpoint-kill reason code on a FROZEN row is the killed state."""
+    codes = {str(code) for code in reason_codes or ()}
+    return action == "FROZEN" and bool(codes & set(CHECKPOINT_KILL_REASONS))
+
+
+def killed_rules(reason_codes: Iterable[object] | None) -> tuple[KillRule, ...]:
+    codes = {str(code) for code in reason_codes or ()}
+    return tuple(rule for rule in RULES if rule.reason_code in codes)
+
+
+def kill_codes(rules: Iterable[KillRule]) -> tuple[str, ...]:
+    """The kill-row codes for these rules: their reason codes in order, then idle."""
+    names = {rule.rule for rule in rules}
+    return (*(rule.reason_code for rule in RULES if rule.rule in names),
+            CHAMPION_PAPER_IDLE_AFTER_KILL)
 
 KILL_RECORD_NAMESPACE = uuid.UUID("5d0f3a52-1c47-4c6e-9b1e-47a0c4d2e801")
 _EXIT_PURPOSES = frozenset({
@@ -110,7 +193,7 @@ ORDER BY closed.closed_at, plan.id, fill.executed_at NULLS LAST, fill.id NULLS L
 """
 
 STORED_RECORDS_SQL = """
-SELECT CAST(id AS text) AS id, kind, status, triggering_trade_count,
+SELECT CAST(id AS text) AS id, rule, policy_version, kind, status, triggering_trade_count,
        CAST(triggering_plan_id AS text) AS triggering_plan_id, triggering_closed_at,
        CAST(triggering_strategy_version_id AS text) AS triggering_strategy_version_id,
        detected_at, evidence_hash, cumulative_r, average_r, unknown_reasons,
@@ -168,25 +251,47 @@ class Gap:
 
 
 @dataclass(frozen=True, slots=True)
-class Kill2Assessment:
+class KillAssessment:
+    """One rule's walk. ``reading`` is the resolved reading at the rule's threshold
+    (100 for Kill 2, 150 for Kill 3), ``reading_unknown`` the UNKNOWN one."""
+
     rows: tuple[Kill2Row, ...]
     closed_count: int
     first_gap: Gap | None
-    reading_100: Reading | None
-    reading_100_unknown: Reading | None
+    reading: Reading | None
+    reading_unknown: Reading | None
     first_breach: Reading | None
     latest: Reading | None
     current: str
     unknown_reasons: tuple[Mapping[str, Any], ...] = field(default=())
+    rule: str = KILL_RULE_2
+
+    @property
+    def reading_100(self) -> Reading | None:
+        """Kill 2's name for ``reading``."""
+        return self.reading
+
+    @property
+    def reading_100_unknown(self) -> Reading | None:
+        """Kill 2's name for ``reading_unknown``."""
+        return self.reading_unknown
 
     def prefix_hash(self, n: int) -> str:
-        return evidence_hash(self.rows[:n])
+        return evidence_hash(self.rows[:n], policy=RULES_BY_NAME[self.rule].policy_version)
 
 
-def canonical_evidence(rows: Sequence[Kill2Row]) -> dict[str, Any]:
-    """F1: ordered plan ids, close times and values; a missing R is never zero."""
+Kill2Assessment = KillAssessment
+
+
+def canonical_evidence(
+    rows: Sequence[Kill2Row], *, policy: str = KILL2_POLICY_VERSION,
+) -> dict[str, Any]:
+    """F1: ordered plan ids, close times and values; a missing R is never zero.
+
+    The policy version is the rule's own, so each rule has its own evidence identity.
+    """
     return {
-        "policy": KILL2_POLICY_VERSION,
+        "policy": policy,
         "rows": [
             [
                 row.plan_id,
@@ -198,8 +303,8 @@ def canonical_evidence(rows: Sequence[Kill2Row]) -> dict[str, Any]:
     }
 
 
-def evidence_hash(rows: Sequence[Kill2Row]) -> str:
-    return _hash_json(canonical_evidence(rows))
+def evidence_hash(rows: Sequence[Kill2Row], *, policy: str = KILL2_POLICY_VERSION) -> str:
+    return _hash_json(canonical_evidence(rows, policy=policy))
 
 
 def order_rows(rows: Sequence[Kill2Row]) -> tuple[Kill2Row, ...]:
@@ -210,11 +315,26 @@ def order_rows(rows: Sequence[Kill2Row]) -> tuple[Kill2Row, ...]:
 
 
 def breaches(cumulative: Decimal, n: int) -> bool:
-    """Strictly below the floor at n >= 100; compared exactly, never rounded."""
+    """Kill 2: strictly below the floor at n >= 100; compared exactly, never rounded."""
     return n >= AVERAGE_R_FLOOR_TRADES and cumulative < AVERAGE_R_FLOOR * n
 
 
-def assess_kill2(rows: Sequence[Kill2Row]) -> Kill2Assessment:
+def breaches_kill3(cumulative: Decimal, n: int) -> bool:
+    """Kill 3 (K3-3): mean at or below zero at n >= 150; equality triggers, exact."""
+    return KILL3.breaches(cumulative, n)
+
+
+def assess_kill2(rows: Sequence[Kill2Row]) -> KillAssessment:
+    return assess(rows, rule=KILL2)
+
+
+def assess_kill3(rows: Sequence[Kill2Row]) -> KillAssessment:
+    return assess(rows, rule=KILL3)
+
+
+def assess(rows: Sequence[Kill2Row], *, rule: KillRule) -> KillAssessment:
+    """Every complete prefix from n = 1 (Q2, K3-2); the first breach before the
+    first gap is the record (K3-4); from the first gap on, UNKNOWN, never PASS."""
     ordered = order_rows(rows)
     closed_count = len(ordered)
     gap_index = next((index for index, row in enumerate(ordered) if row.r is None), None)
@@ -229,28 +349,29 @@ def assess_kill2(rows: Sequence[Kill2Row]) -> Kill2Assessment:
     complete = closed_count if gap_index is None else gap_index
     cumulative = Decimal("0")
     first_breach: Reading | None = None
-    reading_100: Reading | None = None
+    threshold_reading: Reading | None = None
     latest: Reading | None = None
+    policy = rule.policy_version
     for index in range(complete):
         n = index + 1
         value = ordered[index].r
         assert value is not None
         cumulative += value
-        status = BREACH if breaches(cumulative, n) else PASS
-        if n in (AVERAGE_R_FLOOR_TRADES, complete) or (
+        status = BREACH if rule.breaches(cumulative, n) else PASS
+        if n in (rule.threshold, complete) or (
             status == BREACH and first_breach is None
         ):
-            reading = _reading(ordered, n, cumulative, status)
-            if n == AVERAGE_R_FLOOR_TRADES:
-                reading_100 = reading
+            reading = _reading(ordered, n, cumulative, status, policy)
+            if n == rule.threshold:
+                threshold_reading = reading
             if status == BREACH and first_breach is None:
                 first_breach = reading
             if n == complete:
                 latest = reading
-    reading_100_unknown = None
-    if reading_100 is None and closed_count >= AVERAGE_R_FLOOR_TRADES:
-        reading_100_unknown = _reading(ordered, AVERAGE_R_FLOOR_TRADES, None, UNKNOWN)
-    if closed_count < AVERAGE_R_FLOOR_TRADES:
+    reading_unknown = None
+    if threshold_reading is None and closed_count >= rule.threshold:
+        reading_unknown = _reading(ordered, rule.threshold, None, UNKNOWN, policy)
+    if closed_count < rule.threshold:
         current = BELOW_THRESHOLD
     elif first_breach is not None:
         current = BREACH
@@ -258,12 +379,12 @@ def assess_kill2(rows: Sequence[Kill2Row]) -> Kill2Assessment:
         current = UNKNOWN
     else:
         current = PASS
-    return Kill2Assessment(
+    return KillAssessment(
         rows=ordered,
         closed_count=closed_count,
         first_gap=first_gap,
-        reading_100=reading_100,
-        reading_100_unknown=reading_100_unknown,
+        reading=threshold_reading,
+        reading_unknown=reading_unknown,
         first_breach=first_breach,
         latest=latest,
         current=current,
@@ -272,11 +393,13 @@ def assess_kill2(rows: Sequence[Kill2Row]) -> Kill2Assessment:
              "reasons": sorted(set(row.reasons))}
             for position, row in missing
         ),
+        rule=rule.rule,
     )
 
 
 def _reading(
     ordered: Sequence[Kill2Row], n: int, cumulative: Decimal | None, status: str,
+    policy: str = KILL2_POLICY_VERSION,
 ) -> Reading:
     row = ordered[n - 1]
     return Reading(
@@ -284,7 +407,7 @@ def _reading(
         strategy_version_id=row.strategy_version_id,
         cumulative_r=cumulative,
         average_r=None if cumulative is None else cumulative / Decimal(n),
-        evidence_hash=evidence_hash(ordered[:n]),
+        evidence_hash=evidence_hash(ordered[:n], policy=policy),
         status=status,
     )
 
@@ -391,19 +514,22 @@ def session_runner(session: Any) -> QueryRunner:
 
 
 # ---------------------------------------------------------------------------
-# Append-only journal (migration 0051)
+# Append-only journal (migrations 0051 and 0052)
 
 
 @dataclass(frozen=True, slots=True)
-class Kill2RecordResult:
-    assessment: Kill2Assessment
+class KillRecordResult:
+    assessment: KillAssessment
     breach: Mapping[str, Any] | None
     open_incident: Mapping[str, Any] | None
     written: tuple[str, ...]
 
 
-def stored_records(run: QueryRunner) -> list[dict[str, Any]]:
-    return run(STORED_RECORDS_SQL, {"rule": KILL_RULE_2})
+Kill2RecordResult = KillRecordResult
+
+
+def stored_records(run: QueryRunner, *, rule: str = KILL_RULE_2) -> list[dict[str, Any]]:
+    return run(STORED_RECORDS_SQL, {"rule": rule})
 
 
 def open_incident(records: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | None:
@@ -415,45 +541,67 @@ def open_incident(records: Sequence[Mapping[str, Any]]) -> Mapping[str, Any] | N
 
 def record_kill2(
     session: Any, *, active: Mapping[str, Any], now: datetime,
-) -> Kill2RecordResult:
-    """The governor's Kill 2 record step (A4 steps 1-5). Writes evidence rows only.
+    population: Kill2Population | None = None,
+) -> KillRecordResult:
+    """The governor's Kill 2 record step (A4 steps 1-5). Writes evidence rows only."""
+    return record_kill(session, rule=KILL2, active=active, now=now, population=population)
 
-    Runs inside the governor's two advisory locks, so one writer at a time.
+
+def record_kill3(
+    session: Any, *, active: Mapping[str, Any], now: datetime,
+    population: Kill2Population | None = None,
+) -> KillRecordResult:
+    """The governor's Kill 3 record step (K3-2, K3-4, K3-7, K3-10), as for Kill 2."""
+    return record_kill(session, rule=KILL3, active=active, now=now, population=population)
+
+
+def record_kill(
+    session: Any, *, rule: KillRule, active: Mapping[str, Any], now: datetime,
+    population: Kill2Population | None = None,
+) -> KillRecordResult:
+    """One rule's record step (A4 steps 1-5). Writes that rule's evidence rows only.
+
+    Runs inside the governor's two advisory locks, so one writer at a time. Each
+    rule keeps its own readings, gap incidents and findings (K3-8); the population
+    is shared (K3-1) and may be passed in so the cycle loads it once.
     """
     run = session_runner(session)
-    population = load_kill2_population(run, as_of=now)
-    assessment = assess_kill2(population.rows)
-    records = stored_records(run)
+    if population is None:
+        population = load_kill2_population(run, as_of=now)
+    assessment = assess(population.rows, rule=rule)
+    records = stored_records(run, rule=rule.rule)
     by_kind: dict[str, list[dict[str, Any]]] = {}
     for record in records:
         by_kind.setdefault(str(record["kind"]), []).append(record)
     written: list[str] = []
 
     def insert(**values: Any) -> dict[str, Any] | None:
-        row = _insert_record(session, active=active, now=now, **values)
+        row = _insert_record(session, rule=rule, active=active, now=now, **values)
         if row is not None:
             records.append(row)
             by_kind.setdefault(str(row["kind"]), []).append(row)
             written.append(str(row["kind"]))
         return row
 
-    threshold = assessment.closed_count >= AVERAGE_R_FLOOR_TRADES
-    # Step 2: the 100-trade reading. READING_100 is written once, only resolved.
-    # A later READING_100_UNKNOWN is still written after a resolved READING_100
-    # (W-47 B2): a late-journaled earlier close can put missing evidence into
-    # the first 100, and that distinct unknown evidence must be recorded.
+    prefix = rule.key_prefix
+    threshold = assessment.closed_count >= rule.threshold
+    # Step 2: the threshold reading (100 for Kill 2, 150 for Kill 3). The resolved
+    # reading is written once, only resolved. A later UNKNOWN reading is still
+    # written after a resolved one (W-47 B2): a late-journaled earlier close can put
+    # missing evidence into the first n, and that distinct unknown evidence must be
+    # recorded.
     if threshold:
-        if assessment.reading_100 is not None and not by_kind.get(KIND_READING_100):
-            insert(kind=KIND_READING_100, reading=assessment.reading_100,
-                   status=assessment.reading_100.status, unknown_reasons=(),
-                   key=f"kill2:{KIND_READING_100}")
-        elif assessment.reading_100_unknown is not None:
-            unknown = assessment.reading_100_unknown
+        if assessment.reading is not None and not by_kind.get(rule.reading_kind):
+            insert(kind=rule.reading_kind, reading=assessment.reading,
+                   status=assessment.reading.status, unknown_reasons=(),
+                   key=f"{prefix}:{rule.reading_kind}")
+        elif assessment.reading_unknown is not None:
+            unknown = assessment.reading_unknown
             if not any(row["evidence_hash"] == unknown.evidence_hash
-                       for row in by_kind.get(KIND_READING_100_UNKNOWN, ())):
-                insert(kind=KIND_READING_100_UNKNOWN, reading=unknown, status=UNKNOWN,
-                       unknown_reasons=_reasons_through(assessment, AVERAGE_R_FLOOR_TRADES),
-                       key=f"kill2:{KIND_READING_100_UNKNOWN}:{unknown.evidence_hash}")
+                       for row in by_kind.get(rule.reading_unknown_kind, ())):
+                insert(kind=rule.reading_unknown_kind, reading=unknown, status=UNKNOWN,
+                       unknown_reasons=_reasons_through(assessment, rule.threshold),
+                       key=f"{prefix}:{rule.reading_unknown_kind}:{unknown.evidence_hash}")
     # Step 3: gap incidents, one open at a time.
     incident = open_incident(records)
     gap = assessment.first_gap
@@ -467,27 +615,27 @@ def record_kill2(
         )
         insert(kind=KIND_GAP_OPENED, reading=gap_reading, status=UNKNOWN,
                unknown_reasons=assessment.unknown_reasons,
-               key=f"kill2:{KIND_GAP_OPENED}:{gap.plan_id}:{earlier}")
+               key=f"{prefix}:{KIND_GAP_OPENED}:{gap.plan_id}:{earlier}")
     elif incident is not None and gap is None and assessment.closed_count:
         last = assessment.latest
         assert last is not None
         insert(kind=KIND_GAP_RESOLVED, reading=last, status=last.status if
                assessment.first_breach is None else BREACH, unknown_reasons=(),
                resolves_id=incident["id"],
-               key=f"kill2:{KIND_GAP_RESOLVED}:{incident['id']}")
+               key=f"{prefix}:{KIND_GAP_RESOLVED}:{incident['id']}")
     # Step 4: the first breach, at most one row ever (partial unique index).
     if assessment.first_breach is not None and not by_kind.get(KIND_BREACH):
         insert(kind=KIND_BREACH, reading=assessment.first_breach, status=BREACH,
-               unknown_reasons=(), key=f"kill2:{KIND_BREACH}")
+               unknown_reasons=(), key=f"{prefix}:{KIND_BREACH}")
     # Step 5 (F2): stored prefix hashes against the fresh sequence.
-    for kind in (KIND_READING_100, KIND_BREACH):
+    for kind in (rule.reading_kind, KIND_BREACH):
         for stored in by_kind.get(kind, ())[:1]:
             count = int(stored["triggering_trade_count"])
             fresh = assessment.prefix_hash(count) if assessment.closed_count >= count else (
-                evidence_hash(assessment.rows))
+                evidence_hash(assessment.rows, policy=rule.policy_version))
             if fresh == stored["evidence_hash"]:
                 continue
-            key = f"kill2:FINDING:{stored['id']}:{fresh}"
+            key = f"{prefix}:FINDING:{stored['id']}:{fresh}"
             if any(row["idempotency_key"] == key for row in by_kind.get(KIND_FINDING, ())):
                 continue
             stored_breach = next(iter(by_kind.get(KIND_BREACH, ())), None)
@@ -518,13 +666,13 @@ def record_kill2(
             insert(kind=KIND_FINDING, reading=finding_reading,
                    status=finding_reading.status, unknown_reasons=(),
                    resolves_id=stored["id"], finding=finding, key=key)
-    return Kill2RecordResult(
+    return KillRecordResult(
         assessment=assessment, breach=next(iter(by_kind.get(KIND_BREACH, ())), None),
         open_incident=open_incident(records), written=tuple(written),
     )
 
 
-def _reasons_through(assessment: Kill2Assessment, n: int) -> tuple[Mapping[str, Any], ...]:
+def _reasons_through(assessment: KillAssessment, n: int) -> tuple[Mapping[str, Any], ...]:
     return tuple(item for item in assessment.unknown_reasons if int(item["position"]) <= n)
 
 
@@ -543,12 +691,13 @@ def _insert_record(
     session: Any, *, active: Mapping[str, Any], now: datetime, kind: str, reading: Reading,
     status: str, unknown_reasons: Sequence[Mapping[str, Any]], key: str,
     resolves_id: object | None = None, finding: Mapping[str, Any] | None = None,
+    rule: KillRule = KILL2,
 ) -> dict[str, Any] | None:
     from sqlalchemy import text
 
     record_id = uuid.uuid5(KILL_RECORD_NAMESPACE, key)
     values = {
-        "id": record_id, "rule": KILL_RULE_2, "policy_version": KILL2_POLICY_VERSION,
+        "id": record_id, "rule": rule.rule, "policy_version": rule.policy_version,
         "kind": kind, "count": reading.n, "plan_id": uuid.UUID(reading.plan_id),
         "closed_at": reading.closed_at.astimezone(UTC),
         "triggering_version": uuid.UUID(reading.strategy_version_id),
@@ -584,7 +733,8 @@ def _insert_record(
     if inserted is None:
         return None
     return {
-        "id": str(record_id), "kind": kind, "status": status,
+        "id": str(record_id), "rule": rule.rule, "policy_version": rule.policy_version,
+        "kind": kind, "status": status,
         "triggering_trade_count": reading.n, "triggering_plan_id": reading.plan_id,
         "triggering_closed_at": reading.closed_at.astimezone(UTC),
         "triggering_strategy_version_id": reading.strategy_version_id,

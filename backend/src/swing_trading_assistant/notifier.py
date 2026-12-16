@@ -1560,7 +1560,7 @@ def render_strategy_activation_email(row: Mapping[str, Any]) -> tuple[str, str, 
     ):
         return _render_owner_reactivation_email(row, version=version)
     if isinstance(reasons, Sequence) and not isinstance(reasons, (str, bytes)):
-        if action == "FROZEN" and checkpoint_kill.CHECKPOINT_KILL_2_REASON in reasons:
+        if checkpoint_kill.is_kill_row(action, reasons):
             return _render_checkpoint_kill_email(row, version=version, reasons=reasons)
         if action == "FROZEN" and RUNTIME_GUARD_TIMED_PAUSE in reasons:
             return _render_guard_pause_email(row, version=version)
@@ -1627,7 +1627,10 @@ def _render_owner_reactivation_email(
 def _render_checkpoint_kill_email(
     row: Mapping[str, Any], *, version: str, reasons: Sequence[object],
 ) -> tuple[str, str, str]:
-    """W-47 A5: a CP1-4 kill row (or a combined kill + hard-freeze row) is a freeze."""
+    """W-47 A5, K3-5: a kill row (or a combined kill + hard-freeze row) is a freeze.
+
+    The wording is rule-specific: Kill 2, Kill 3, or both found in one assessment.
+    """
     value = row.get("checkpoint_kill_event")
     if isinstance(value, str):
         try:
@@ -1636,12 +1639,46 @@ def _render_checkpoint_kill_email(
             value = None
     event: Mapping[str, Any] = value if isinstance(value, Mapping) else {}
     hard = HARD_FREEZE_REASON in reasons
-    count = event.get("triggering_trade_count")
-    try:
-        cumulative = f"{Decimal(str(event.get('cumulative_r'))):+.4f} R"
-        average = f"{Decimal(str(event.get('average_r'))):+.4f} R"
-    except (ArithmeticError, ValueError):
-        cumulative = average = "see the kill record"
+    rules = checkpoint_kill.killed_rules(str(code) for code in reasons)
+    records = event.get("breach_records")
+    by_rule: dict[str, Mapping[str, Any]] = {}
+    if isinstance(records, list):
+        by_rule = {str(item.get("rule")): item for item in records if isinstance(item, Mapping)}
+    elif event:
+        by_rule = {str(event.get("rule") or checkpoint_kill.KILL_RULE_2): event}
+    rule_text = {
+        checkpoint_kill.KILL_RULE_2: (
+            "the CP1-4 Kill 2 rule: the cumulative average realized R fell strictly "
+            "below -0.10 R"),
+        checkpoint_kill.KILL_RULE_3: (
+            "the Kill 3 rule: the cumulative average realized R was at or below 0 R"),
+    }
+
+    def at_trade(rule: checkpoint_kill.KillRule) -> str:
+        count = by_rule.get(rule.rule, {}).get("triggering_trade_count")
+        return f"closed trade {count if type(count) is int else 'n/a'}"
+
+    def figures(rule: checkpoint_kill.KillRule) -> str:
+        facts = by_rule.get(rule.rule, {})
+        try:
+            cumulative = f"{Decimal(str(facts.get('cumulative_r'))):+.4f} R"
+            average = f"{Decimal(str(facts.get('average_r'))):+.4f} R"
+        except (ArithmeticError, ValueError):
+            cumulative = average = "see the kill record"
+        return f"cumulative R {cumulative}; average R {average}"
+
+    if len(rules) > 1:
+        first = (
+            f"Paper strategy {version} is KILLED by both average-R kill rules in the same "
+            "assessment: "
+            + "; ".join(f"{rule.label} at {at_trade(rule)}" for rule in rules) + "."
+        )
+        numbers = "; ".join(f"{rule.label} {figures(rule)}" for rule in rules)
+    else:
+        rule = rules[0] if rules else checkpoint_kill.KILL2
+        first = (f"Paper strategy {version} is KILLED by {rule_text[rule.rule]} at "
+                 f"{at_trade(rule)}.")
+        numbers = figures(rule)[0].upper() + figures(rule)[1:]
     outstanding = event.get("outstanding_entries_at_detection")
     outstanding = outstanding if isinstance(outstanding, Mapping) else {}
     by_class = outstanding.get("by_class")
@@ -1650,10 +1687,8 @@ def _render_checkpoint_kill_email(
         if isinstance(by_class, Mapping) and by_class else "none"
     )
     lines = [
-        f"Paper strategy {version} is KILLED by the CP1-4 Kill 2 rule: the cumulative "
-        f"average realized R fell strictly below -0.10 R at closed trade "
-        f"{count if type(count) is int else 'n/a'}.",
-        f"Cumulative R {cumulative}; average R {average} (full precision in the record).",
+        first,
+        f"{numbers} (full precision in the record).",
         "Paper stays idle until a separately registered and approved replacement.",
         "Open positions keep their exits and stops; no forced liquidation.",
         f"Outstanding entries at detection: {outstanding.get('count', 'n/a')} ({classes}); "
@@ -1666,8 +1701,9 @@ def _render_checkpoint_kill_email(
         f"When: {row['occurred_at']}",
         "Paper authority: FROZEN (killed); real-account authority: DISABLED",
     ]
+    labels = " + ".join(rule.label for rule in rules) or "Kill 2"
     subject = (
-        f"{SHORT_SUBJECT_PREFIX} Strategy KILLED (Kill 2"
+        f"{SHORT_SUBJECT_PREFIX} Strategy KILLED ({labels}"
         + (" + account hard freeze" if hard else "") + f"): {version}"
     )
     return subject, "\n".join(lines[:ACTIVATION_MAX_LINES]), "P1"
