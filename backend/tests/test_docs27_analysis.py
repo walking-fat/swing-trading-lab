@@ -1,8 +1,10 @@
 """docs/27 stop-distance learning study: analysis code on synthetic exports only.
 
 Test names carry the docs/27 section 3.3 fixture number where one applies
-(``test_fixture01_*`` .. ``test_fixture09_*``); the rest name the rule they pin. Every row is
-built here: synthetic symbols, synthetic prices, no database, no network, no real export.
+(``test_fixture01_*`` .. ``test_fixture09_*``), or GPT's implementation review round 1 finding
+(``test_b1_*`` .. ``test_b4_*``, ``docs/reviews/2026-12-15-docs27-analysis-build.md`` section 6);
+the rest name the rule they pin. Every row is built here: synthetic symbols, synthetic prices,
+no database, no network, no real export.
 """
 
 from __future__ import annotations
@@ -15,7 +17,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 from fractions import Fraction
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -31,7 +33,8 @@ from swing_trading_assistant.strategy.evidence_stats import (
 
 
 def _weekdays(start: date, count: int) -> list[date]:
-    out, day = [], start
+    out: list[date] = []
+    day = start
     while len(out) < count:
         if day.weekday() < 5:
             out.append(day)
@@ -39,7 +42,7 @@ def _weekdays(start: date, count: int) -> list[date]:
     return out
 
 
-DATES = _weekdays(date(2027, 1, 4), 126 + 12)
+DATES = _weekdays(date(2027, 1, 4), 126 + 14)
 WINDOW = DATES[:126]
 MATURITY = DATES[125 + 10]
 IDENTITY = ("champion-v1", "research-conditional-hold-v1", "p" * 16, "c" * 16)
@@ -53,6 +56,11 @@ EXCLUSION = {
     "reason_code": "BENCHMARK_OR_SENSOR_SYMBOL_EXCLUDED",
     "effective_signal_session": "2026-10-05",
 }
+CRITERION = "synthetic-cut-complete-after-maturation-upkeep-v1"
+SIGNAL_REVISION = "rev-a"
+MATERIALISATION_REVISION = "rev-b"
+QUERY_BLOB = "1" * 40
+COMPLETENESS_BLOB = "b" * 40
 
 
 def uid(*parts: object) -> str:
@@ -65,6 +73,21 @@ def ts(day: date, hour: int = 21) -> str:
 
 def after(day: date, steps: int) -> date:
     return DATES[DATES.index(day) + steps]
+
+
+def bar_hash(symbol: str, day: date) -> str:
+    return hashlib.sha256(f"bar:{symbol}:{day.isoformat()}".encode()).hexdigest()
+
+
+def bar_hashes(symbol: str, day: date, steps: int) -> list[str]:
+    return [bar_hash(symbol, after(day, k)) for k in range(steps + 1)]
+
+
+def pins(**over: str) -> dict[str, str]:
+    actual = {name: da.git_blob_id(path) for name, path in da.implementation_files().items()}
+    data = {**actual, "completeness_module": COMPLETENESS_BLOB, "export_query": QUERY_BLOB}
+    data.update(over)
+    return data
 
 
 @dataclass
@@ -86,7 +109,7 @@ class C:
     priority_stop_distance: str | None = None
     identity: tuple[str, str, str, str] = IDENTITY
     atr14: str = "2"
-    signal_close: str = "100"
+    signal_close: str | None = "100"
     pullback_low: str = "97"
     excess: str = "0.01"
     sector: str | None = "Technology"
@@ -114,7 +137,7 @@ class S:
 
 def registration(**over: Any) -> dict[str, Any]:
     data = {
-        "registration_version": "docs27-registration-v1",
+        "registration_version": "docs27-registration-v2",
         "registration_commit": "e" * 40,
         "strategy_id": IDENTITY[0],
         "strategy_version": IDENTITY[1],
@@ -126,6 +149,14 @@ def registration(**over: Any) -> dict[str, Any]:
         "adjustment_basis": BASIS,
         "window_first_signal_session": WINDOW[0].isoformat(),
         "terminal_data_cut": {"cut_id": "terminal", "cut_session": MATURITY.isoformat()},
+        "cut_completion_criterion": CRITERION,
+        "equivalent_revisions": {
+            "signal": {SIGNAL_REVISION: "docs/reviews/synthetic-assessment-signal-a"},
+            "materialisation": {
+                MATERIALISATION_REVISION: "docs/reviews/synthetic-assessment-materialisation-b"
+            },
+        },
+        "implementation_pins": pins(),
     }
     data.update(over)
     return data
@@ -139,6 +170,11 @@ class Export:
         self.terminal = True
         self.registration = registration()
         self.qqq: dict[date, str | None] = {d: str(300 + i) for i, d in enumerate(DATES)}
+        self.snapshot: str | None = None  # default: 23:00 UTC on the cut session
+        self.completion: Any = "default"  # default: maturation completed 22:00 UTC on the cut
+        self.calendar_sessions: int | None = None  # an interim prefix of DATES
+        self.query_blob = QUERY_BLOB
+        self.omit: set[str] = set()  # files neither written nor listed in the manifest
 
     # ------------------------------------------------------------------ rows
     def _evaluation(self, day: date, c: C | None, symbol: str, status: str) -> dict[str, Any]:
@@ -171,6 +207,7 @@ class Export:
             "pullback_low": c.pullback_low if c else None,
             "atr14": c.atr14 if c else None,
             "signal_close": c.signal_close if c else "50",
+            "signal_bar_hash": bar_hash(symbol, day),
             "priority": priority,
             "universe_version": f"{POLICY}:{DECISION_HASH[:12]}",
             "universe_bucket": c.tier if c else "core",
@@ -188,11 +225,16 @@ class Export:
             "rejection_reasons": [] if c else ["NO_SETUP"],
         }
 
+    def calendar_dates(self) -> list[date]:
+        return DATES if self.calendar_sessions is None else DATES[: self.calendar_sessions]
+
     def rows(self) -> dict[str, list[dict[str, Any]]]:
         files: dict[str, list[dict[str, Any]]] = {name: [] for name in ds.FILES}
-        for day in DATES:
+        for day in self.calendar_dates():
             position = WINDOW.index(day) + 1 if day in WINDOW else None
-            files["calendar.jsonl"].append({"session_date": day.isoformat(), "position": position})
+            files["calendar.jsonl"].append(
+                {"session_date": day.isoformat(), "position": position, "close_at": ts(day)}
+            )
             files["qqq_closes.jsonl"].append(
                 {
                     "session_date": day.isoformat(),
@@ -217,7 +259,7 @@ class Export:
                 "activation_event_id": "act-1",
                 "activation_reason_codes": [],
                 "cut_mode": "PUBLICATION",
-                "deployed_revision_at_signal": "rev-a",
+                "deployed_revision_at_signal": SIGNAL_REVISION,
                 "cut_provenance_demonstrated": True,
                 "release_source": "paper_universe_releases",
                 "release_policy_version": POLICY,
@@ -230,7 +272,7 @@ class Export:
                 "quarantined_member_count": 0,
                 "study_session_complete": True,
                 "completeness_failures": [],
-                "completeness_module_blob": "b" * 40,
+                "completeness_module_blob": COMPLETENESS_BLOB,
             }
             session.update(spec.overrides)
             files["sessions.jsonl"].append(session)
@@ -259,26 +301,40 @@ class Export:
                     }
                 )
                 for horizon, spec_value in c.outcomes.items():
-                    self._outcome(files, eid, day, horizon, spec_value)
+                    self._outcome(files, eid, c.symbol, day, horizon, spec_value)
         return files
 
     def _outcome(
-        self, files: dict[str, list[dict[str, Any]]], eid: str, day: date, horizon: int, value: Any
+        self,
+        files: dict[str, list[dict[str, Any]]],
+        eid: str,
+        symbol: str,
+        day: date,
+        horizon: int,
+        value: Any,
     ) -> None:
         if value is None or after(day, horizon) > self.cut:
             return
+        horizon_day = after(day, horizon)
         state = {
             "evaluation_id": eid,
             "horizon_sessions": horizon,
             "state": "MATURED",
             "reason": None,
             "adjustment_basis": BASIS,
-            "split_lookup_id": "lookup",
-            "split_coverage_through": after(day, horizon).isoformat(),
+            "split_lookup_id": uid("split-lookup", symbol),
+            "split_lookup_verified": True,
+            "split_coverage_from": day.isoformat(),
+            "split_coverage_through": horizon_day.isoformat(),
+            "bars_first_stored_from": day.isoformat(),
+            "bars_first_stored_through": horizon_day.isoformat(),
+            "required_coverage_through": horizon_day.isoformat(),
+            "adjustment_vintage_verified": True,
+            "source_bar_hashes": bar_hashes(symbol, day, horizon),
             "close_revision_count": 0,
-            "evidence_cutoff": ts(self.cut),
-            "deployed_revision_at_materialisation": "rev-b",
-            "recorded_at": ts(after(day, horizon), 22),
+            "evidence_cutoff": ts(horizon_day, 22),
+            "deployed_revision_at_materialisation": MATERIALISATION_REVISION,
+            "recorded_at": ts(horizon_day, 22),
         }
         steps = horizon
         if isinstance(value, tuple) and value[0] == "UNAVAILABLE":
@@ -289,23 +345,37 @@ class Export:
         if isinstance(value, tuple) and value[0] == "THROUGH":
             _, steps, value = value
         files["outcome_states.jsonl"].append(state)
+        meta = {
+            "outcome_id": uid("outcome", eid, horizon),
+            "evaluation_id": eid,
+            "horizon_sessions": horizon,
+            "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
+            "signal_session": day.isoformat(),
+            "observed_through_session": after(day, steps).isoformat(),
+            "created_at": ts(after(day, steps), 22),
+            "source_bar_hashes": bar_hashes(symbol, day, steps),
+        }
+        files["outcome_meta.jsonl"].append(meta)
         files["outcomes.jsonl"].append(
             {
-                "outcome_id": uid("outcome", eid, horizon),
-                "evaluation_id": eid,
-                "horizon_sessions": horizon,
-                "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
-                "signal_session": day.isoformat(),
-                "observed_through_session": after(day, steps).isoformat(),
+                **meta,
                 "signal_close": "100",
                 "horizon_close": str(Decimal(100) * (1 + Decimal(value))),
                 "close_return": value,
-                "created_at": ts(after(day, steps), 22),
-                "source_bar_hashes": None,
             }
         )
 
     # ------------------------------------------------------------------ files
+    def manifest_extras(self) -> dict[str, Any]:
+        completion = self.completion
+        if completion == "default":
+            completion = {"criterion": CRITERION, "maturation_completed_utc": ts(self.cut, 22)}
+        return {
+            "snapshot_utc": self.snapshot or ts(self.cut, 23),
+            "export_query_blob": self.query_blob,
+            "completion": completion,
+        }
+
     def write(self, directory: Path, *, mutate: Any = None) -> Path:
         directory.mkdir(parents=True, exist_ok=True)
         files = self.rows()
@@ -313,20 +383,25 @@ class Export:
             mutate(files)
         manifest_files = {}
         for name, rows in files.items():
+            if name in self.omit:
+                continue
             spec = ds.FILES[name]
-            rows = sorted(rows, key=lambda r, k=spec.sort_key: tuple(r[c] for c in k))
+            rows = sorted(rows, key=lambda r: tuple(r[c] for c in spec.sort_key))
             data = "".join(json.dumps(r, sort_keys=True) + "\n" for r in rows).encode()
             (directory / name).write_bytes(data)
             manifest_files[name] = {"sha256": hashlib.sha256(data).hexdigest(), "rows": len(rows)}
+        extras = self.manifest_extras()
         manifest = {
             "schema_version": ds.SCHEMA_VERSION,
-            "snapshot_utc": ts(self.cut, 23),
+            "snapshot_utc": extras["snapshot_utc"],
             "planned_extraction_utc": None,
             "query_commit": "f" * 40,
+            "export_query_blob": extras["export_query_blob"],
             "data_cut": {
                 "cut_id": self.cut_id,
                 "cut_session": self.cut.isoformat(),
                 "terminal": self.terminal,
+                "completion": extras["completion"],
             },
             "files": manifest_files,
         }
@@ -334,28 +409,65 @@ class Export:
         (directory / "registration.json").write_text(json.dumps(self.registration))
         return directory
 
-    def load(self, tmp: Path) -> tuple[da.Calendar, dict[str, Any], da.Registration]:
-        directory = self.write(tmp / "export")
+    def load(
+        self, tmp: Path, *, mutate: Any = None
+    ) -> tuple[da.Calendar, dict[str, Any], da.Registration]:
+        directory = self.write(tmp / "export", mutate=mutate)
         manifest, files = ds.load_export(directory, ds.ALL_FILES)
         reg = da.load_registration(directory / "registration.json")
         calendar = da.validate_export(manifest, files, reg, full=False)
         return calendar, files, reg
 
-    def sessions_result(self, tmp: Path, *, with_values: bool = True) -> list[da.SessionResult]:
-        calendar, files, reg = self.load(tmp)
+    def sessions_result(
+        self, tmp: Path, *, with_values: bool = True, mutate: Any = None
+    ) -> list[da.SessionResult]:
+        calendar, files, reg = self.load(tmp, mutate=mutate)
         return da.build_sessions(calendar, files, reg, with_values=with_values)
 
 
-def run_full(export: Export, tmp: Path) -> dict[str, Any]:
-    directory = export.write(tmp / "export")
+def run_full(export: Export, tmp: Path, *, mutate: Any = None) -> dict[str, Any]:
+    directory = export.write(tmp / "export", mutate=mutate)
     json_path, _ = da.run(
         directory, directory / "registration.json", tmp / "out", coverage_only=False
     )
-    return json.loads(json_path.read_text())
+    return cast(dict[str, Any], json.loads(json_path.read_text()))
+
+
+def run_coverage(directory: Path, out: Path) -> dict[str, Any]:
+    json_path, _ = da.run(directory, directory / "registration.json", out, coverage_only=True)
+    return cast(dict[str, Any], json.loads(json_path.read_text()))
 
 
 def first(results: list[da.SessionResult]) -> da.SessionResult:
     return results[0]
+
+
+def forty() -> Export:
+    """Forty usable sessions (positions 1..40), constant difference 0.02: a LEARNING SIGNAL."""
+    export = Export()
+    for k, day in enumerate(WINDOW):
+        export.sessions[day] = S(candidates=six() if k < 40 else six()[:5])
+    return export
+
+
+def mutate_state(day: date, symbol: str, horizon: int, **changes: Any) -> Any:
+    eid = uid(day, symbol, *IDENTITY)
+
+    def mutate(files: dict[str, list[dict[str, Any]]]) -> None:
+        rows = [
+            r
+            for r in files["outcome_states.jsonl"]
+            if r["evaluation_id"] == eid and r["horizon_sessions"] == horizon
+        ]
+        assert len(rows) == 1
+        rows[0].update(changes)
+
+    return mutate
+
+
+def observation(results: list[da.SessionResult], position: int, symbol: str) -> da.Observation:
+    s = results[position - 1]
+    return next(c for c in s.candidates if c.symbol == symbol).observations[10]
 
 
 # ============================================================ docs/27 section 3.3 fixtures
@@ -587,14 +699,16 @@ def test_full_read_is_deterministic(tmp_path: Path) -> None:
 def reference_bound(values: list[Fraction | None], observed: Fraction) -> tuple[int, Fraction]:
     """Independent few-line reimplementation through resample_indices."""
     plan = circular_block_plan(126, 21, resamples=10_000, seed=61022026)
-    defined, undefined = [], 0
+    defined: list[Fraction] = []
+    undefined = 0
     for r in range(plan.resamples):
-        picked = [values[i] for i in resample_indices(plan, r) if values[i] is not None]
+        picked = [v for i in resample_indices(plan, r) if (v := values[i]) is not None]
         if picked:
             defined.append(sum(picked, Fraction(0)) / len(picked))
         else:
             undefined += 1
-    return undefined, 2 * observed - nearest_rank_quantile(defined, Fraction(95, 100))
+    quantile = nearest_rank_quantile(cast("list[float]", defined), Fraction(95, 100))
+    return undefined, 2 * observed - Fraction(quantile)
 
 
 def test_bootstrap_plan_is_six_blocks_of_21_and_reproducible() -> None:
@@ -860,6 +974,7 @@ def test_matured_state_with_null_or_wrong_basis_is_invalid(
     [
         ({"deployed_revision_at_signal": None}, [da.R_CUT_MARKER]),
         ({"cut_provenance_demonstrated": None}, [da.R_CUT_PROVENANCE]),
+        ({"cut_mode": None}, [da.R_CUT_MARKER]),
         ({"cut_provenance_demonstrated": False}, [da.R_CUT_PROVENANCE]),
         (
             {
@@ -1054,7 +1169,7 @@ def _rewrite(directory: Path, name: str, transform: Any) -> None:
             lambda b: b.replace(b'"entry_trigger": "100"', b'"entry_trigger": 100', 1),
         ),
         ("sessions.jsonl", lambda b: b.replace(b'"ACTIVE"', b'"RUNNING"', 1)),
-        ("outcomes.jsonl", lambda b: b.split(b"\n")[0] + b"\n" + b),  # duplicate row
+        ("outcome_meta.jsonl", lambda b: b.split(b"\n")[0] + b"\n" + b),  # duplicate row
         ("outcome_states.jsonl", lambda b: b.replace(b'"adjustment_basis": ', b'"basis": ', 1)),
     ],
 )
@@ -1065,6 +1180,14 @@ def test_schema_violation_stops_and_writes_nothing(
     _rewrite(directory, name, transform)
     _main_stops(directory, tmp_path / "out")
     _main_stops(directory, tmp_path / "out2", "--coverage-only")
+
+
+def test_return_bearing_schema_violation_stops_only_the_terminal_read(tmp_path: Path) -> None:
+    """B4: coverage mode never parses outcomes.jsonl, so its faults stop only the full read."""
+    directory = Export().write(tmp_path / "export")
+    _rewrite(directory, "outcomes.jsonl", lambda b: b.split(b"\n")[0] + b"\n" + b)
+    _main_stops(directory, tmp_path / "out")
+    assert run_coverage(directory, tmp_path / "out2")["coverage"]["usable_sessions"] == 126
 
 
 def test_cross_file_fault_stops(tmp_path: Path) -> None:
@@ -1087,3 +1210,625 @@ def test_schema_describe_lists_every_file_and_part_b_columns() -> None:
     assert set(described) == set(ds.FILES)
     notes = " ".join(c["note"] for c in described["sessions.jsonl"]["columns"])
     assert ds.PART_B in notes
+
+
+# ================================================= B1: terminal cut completion (GPT round 1)
+
+
+def _garble_return_bearing(directory: Path) -> None:
+    """Replace the return-bearing files with garbage (manifest hashes then no longer match)."""
+    for name in ds.RETURN_BEARING_FILES:
+        (directory / name).write_text("garbage, never to be opened\n")
+
+
+def test_b1_reproduction_snapshot_before_registered_cut_refused(tmp_path: Path) -> None:
+    """GPT's reproduction: 40 usable sessions, the registered cut is the maturity session, but
+    the snapshot was taken three sessions earlier. v1 classified LEARNING SIGNAL."""
+    good = run_full(forty(), tmp_path / "good")["primary"]
+    assert (good["usable_sessions"], good["classification"]) == (40, da.LEARNING_SIGNAL)
+    export = forty()
+    export.snapshot = ts(DATES[132], 23)
+    export.completion = {"criterion": CRITERION, "maturation_completed_utc": ts(DATES[132], 22)}
+    directory = export.write(tmp_path / "export")
+    _garble_return_bearing(directory)  # refused before a return-bearing file is opened
+    with pytest.raises(da.RefusedError, match="SNAPSHOT_BEFORE_CUT_CLOSE"):
+        da.run(directory, directory / "registration.json", tmp_path / "out", coverage_only=False)
+    assert not (tmp_path / "out").exists()
+
+
+def test_b1_preceding_session_as_cut_refused(tmp_path: Path) -> None:
+    export = forty()
+    export.cut = DATES[134]  # the session before the maturity session
+    export.registration = registration(
+        terminal_data_cut={"cut_id": "terminal", "cut_session": DATES[134].isoformat()}
+    )
+    directory = export.write(tmp_path / "export")
+    _garble_return_bearing(directory)
+    with pytest.raises(da.RefusedError, match="tenth session"):
+        da.run(directory, directory / "registration.json", tmp_path / "out", coverage_only=False)
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "completion", "match"),
+    [
+        # the correct cut date, but the snapshot before that session's close
+        (
+            ts(MATURITY, 20),
+            {"criterion": CRITERION, "maturation_completed_utc": ts(MATURITY, 20)},
+            "SNAPSHOT_BEFORE_CUT_CLOSE",
+        ),
+        # maturation step "completed" before the cut session closed
+        (
+            ts(MATURITY, 23),
+            {"criterion": CRITERION, "maturation_completed_utc": ts(MATURITY, 20)},
+            "MATURATION_COMPLETED_BEFORE_CUT_CLOSE",
+        ),
+        # snapshot after the close but before the maturation step completed
+        (
+            ts(MATURITY, 22),
+            {"criterion": CRITERION, "maturation_completed_utc": ts(MATURITY, 23)},
+            "SNAPSHOT_BEFORE_MATURATION_COMPLETED",
+        ),
+        # no completion evidence at all
+        (ts(MATURITY, 23), None, "no completion evidence"),
+        # evidence under another criterion than the one frozen at registration
+        (
+            ts(MATURITY, 23),
+            {"criterion": "other", "maturation_completed_utc": ts(MATURITY, 22)},
+            "registered criterion",
+        ),
+    ],
+)
+def test_b1_cut_not_complete_at_snapshot_refused(
+    tmp_path: Path, snapshot: str, completion: Any, match: str
+) -> None:
+    export = forty()
+    export.snapshot, export.completion = snapshot, completion
+    directory = export.write(tmp_path / "export")
+    _garble_return_bearing(directory)
+    with pytest.raises(da.RefusedError, match=match):
+        da.run(directory, directory / "registration.json", tmp_path / "out", coverage_only=False)
+    assert not (tmp_path / "out").exists()
+
+
+def test_b1_completed_cut_with_missing_outcomes_is_accepted(tmp_path: Path) -> None:
+    """Missing outcomes never delay the cut: the completed cut is read as it stands."""
+    export = forty()
+    late = six()
+    late[5].outcomes = {}  # widest member of the 41st session: no outcome at the cut
+    export.sessions[WINDOW[40]] = S(candidates=late)
+    unavailable = six()
+    unavailable[0].outcomes[10] = ("UNAVAILABLE", "MISSING_HORIZON_BAR")
+    export.sessions[WINDOW[125]] = S(candidates=unavailable)
+    export.completion = {"criterion": CRITERION, "maturation_completed_utc": ts(MATURITY, 22)}
+    export.snapshot = ts(MATURITY, 22)  # boundary: completion == snapshot
+    result = run_full(export, tmp_path)
+    assert result["primary"]["usable_sessions"] == 40
+    assert result["primary"]["classification"] == da.LEARNING_SIGNAL
+    assert result["coverage"]["cut_completion"] == "COMPLETE"
+    assert result["coverage"]["sessions"][40]["primary_reason"] == da.R_OUTCOME
+
+
+def test_b1_coverage_reports_completion_status(tmp_path: Path) -> None:
+    export = Export()
+    export.cut, export.cut_id, export.terminal = WINDOW[30], "interim", False
+    export.completion = None
+    directory = export.write(tmp_path / "export")
+    assert run_coverage(directory, tmp_path / "out")["coverage"]["cut_completion"] == (
+        "NO_COMPLETION_EVIDENCE"
+    )
+
+
+def test_b1_calendar_close_at_must_be_on_its_new_york_date(tmp_path: Path) -> None:
+    def shift(files: dict[str, list[dict[str, Any]]]) -> None:
+        files["calendar.jsonl"][3]["close_at"] = ts(DATES[3] + timedelta(days=1), 5)
+
+    directory = Export().write(tmp_path / "export", mutate=shift)
+    _main_stops(directory, tmp_path / "out", "--coverage-only")
+
+
+# ======================================== B2: implementation equivalence enforced (GPT round 1)
+
+
+def test_b2_reproduction_missing_materialisation_revision(tmp_path: Path) -> None:
+    """GPT's reproduction: removing the materialisation revision from a primary-group outcome
+    of the fortieth session. v1 counted it as UNKNOWN and still found 40 usable sessions."""
+    mutate = mutate_state(WINDOW[39], "A", 10, deployed_revision_at_materialisation=None)
+    primary = run_full(forty(), tmp_path, mutate=mutate)["primary"]
+    assert primary["usable_sessions"] == 39
+    assert primary["classification"] == da.INCOMPLETE
+    results = forty().sessions_result(tmp_path / "s", mutate=mutate)
+    assert observation(results, 40, "A") == da.Observation(da.INVALID, da.O_REVISION)
+    assert results[39].reasons == [da.R_OUTCOME]
+
+
+@pytest.mark.parametrize("revision", ["rev-unlisted", "UNKNOWN", SIGNAL_REVISION])
+def test_b2_unverified_materialisation_revision_is_not_present(
+    tmp_path: Path, revision: str
+) -> None:
+    """Absent from equivalent_revisions.materialisation: unverified. A revision documented only
+    on the signal side does not verify a materialisation (the two stay distinct)."""
+    mutate = mutate_state(WINDOW[0], "F", 10, deployed_revision_at_materialisation=revision)
+    results = Export().sessions_result(tmp_path, mutate=mutate)
+    assert observation(results, 1, "F") == da.Observation(da.INVALID, da.O_REVISION)
+    assert not results[0].usable
+
+
+def test_b2_unverified_materialisation_revision_on_unavailable_state_keeps_reason(
+    tmp_path: Path,
+) -> None:
+    export = Export()
+    cands = six()
+    cands[0].outcomes[10] = ("UNAVAILABLE", "SPLIT_IN_WINDOW")
+    export.sessions[WINDOW[0]] = S(candidates=cands)
+    mutate = mutate_state(WINDOW[0], "A", 10, deployed_revision_at_materialisation=None)
+    results = export.sessions_result(tmp_path, mutate=mutate)
+    assert observation(results, 1, "A") == da.Observation(da.UNAVAILABLE, "SPLIT_IN_WINDOW")
+
+
+@pytest.mark.parametrize("revision", ["rev-unlisted", "UNKNOWN", MATERIALISATION_REVISION])
+def test_b2_unverified_signal_revision_makes_session_unavailable(
+    tmp_path: Path, revision: str
+) -> None:
+    export = Export()
+    export.sessions[WINDOW[0]] = S(overrides={"deployed_revision_at_signal": revision})
+    results = export.sessions_result(tmp_path)
+    assert results[0].reasons == [da.R_SIGNAL_REVISION]
+    assert not results[0].grouped and results[1].usable
+    assert da.R_SIGNAL_REVISION in da.STRUCTURAL_REASONS
+
+
+def test_b2_unrelated_deployment_with_documented_equivalence_stays_eligible(
+    tmp_path: Path,
+) -> None:
+    export = forty()
+    export.registration = registration(
+        equivalent_revisions={
+            "signal": {SIGNAL_REVISION: "assessment-a", "rev-c": "assessment-c-signal"},
+            "materialisation": {
+                MATERIALISATION_REVISION: "assessment-b",
+                "rev-c": "assessment-c-outcome",
+            },
+        }
+    )
+    for day in WINDOW[20:40]:
+        export.sessions[day].overrides = {"deployed_revision_at_signal": "rev-c"}
+
+    def later_materialisation(files: dict[str, list[dict[str, Any]]]) -> None:
+        for row in files["outcome_states.jsonl"]:
+            if row["recorded_at"] >= ts(WINDOW[30]):
+                row["deployed_revision_at_materialisation"] = "rev-c"
+
+    result = run_full(export, tmp_path, mutate=later_materialisation)
+    assert result["primary"]["usable_sessions"] == 40
+    assert result["primary"]["classification"] == da.LEARNING_SIGNAL
+    revisions = result["coverage"]["deployed_revisions_at_signal"]
+    assert revisions["rev-c"] == {"sessions": 20, "equivalence_documented": True}
+    assert result["coverage"]["deployed_revisions_at_materialisation"]["rev-c"][
+        "equivalence_documented"
+    ]
+
+
+@pytest.mark.parametrize(
+    "revisions",
+    [
+        {"signal": {"UNKNOWN": "x"}, "materialisation": {}},
+        {"signal": {"rev-a": ""}, "materialisation": {}},
+        {"signal": {"rev-a": "pending registration"}, "materialisation": {}},
+        {"signal": {}},
+        {"signal": [], "materialisation": {}},
+    ],
+)
+def test_b2_registration_rejects_malformed_equivalence_map(tmp_path: Path, revisions: Any) -> None:
+    path = tmp_path / "registration.json"
+    path.write_text(json.dumps(registration(equivalent_revisions=revisions)))
+    with pytest.raises(ds.ExportError, match="equivalent_revisions"):
+        da.load_registration(path)
+
+
+@pytest.mark.parametrize(
+    "implementation",
+    [
+        {k: v for k, v in pins().items() if k != "export_query"},
+        {**pins(), "extra_module": "2" * 40},
+        {**pins(), "evidence_stats": "pending registration"},
+    ],
+)
+def test_b2_registration_rejects_malformed_pins(tmp_path: Path, implementation: Any) -> None:
+    path = tmp_path / "registration.json"
+    path.write_text(json.dumps(registration(implementation_pins=implementation)))
+    with pytest.raises(ds.ExportError, match="implementation_pins"):
+        da.load_registration(path)
+
+
+def test_b2_git_blob_id_matches_git(tmp_path: Path) -> None:
+    path = tmp_path / "hello"
+    path.write_bytes(b"hello\n")
+    assert da.git_blob_id(path) == "ce013625030ba8dba906f756967f9e9ca394464a"
+
+
+@pytest.mark.parametrize("name", ["evidence_stats", "docs27_analysis", "docs27_schema"])
+def test_b2_executed_code_must_match_its_pin(tmp_path: Path, name: str) -> None:
+    export = Export()
+    export.registration = registration(implementation_pins=pins(**{name: "0" * 40}))
+    directory = export.write(tmp_path / "export")
+    with pytest.raises(da.RefusedError, match=name):
+        da.run(directory, directory / "registration.json", tmp_path / "out", coverage_only=False)
+    if name in da.COVERAGE_SELF_CHECK:
+        with pytest.raises(da.RefusedError, match=name):
+            run_coverage(directory, tmp_path / "out2")
+    else:  # the bootstrap is not executed by coverage mode: reported, not refused
+        checks = run_coverage(directory, tmp_path / "out2")["coverage"]["implementation_checks"]
+        assert checks["executed"][name]["match"] is False
+        assert checks["executed"]["docs27_analysis"]["match"] is True
+
+
+def test_b2_export_query_and_completeness_module_pins(tmp_path: Path) -> None:
+    export = Export()
+    export.query_blob = "3" * 40
+    directory = export.write(tmp_path / "a")
+    with pytest.raises(da.RefusedError, match="export query"):
+        da.run(directory, directory / "registration.json", tmp_path / "o1", coverage_only=False)
+    checks = run_coverage(directory, tmp_path / "o2")["coverage"]["implementation_checks"]
+    assert checks["export_query"]["match"] is False
+
+    export = Export()
+    export.sessions[WINDOW[7]].overrides = {"completeness_module_blob": "4" * 40}
+    directory = export.write(tmp_path / "b")
+    _garble_return_bearing(directory)
+    with pytest.raises(da.RefusedError, match="pinned module"):
+        da.run(directory, directory / "registration.json", tmp_path / "o3", coverage_only=False)
+    checks = run_coverage(directory, tmp_path / "o4")["coverage"]["implementation_checks"]
+    assert checks["completeness_module"] == {
+        "pinned": COMPLETENESS_BLOB,
+        "sessions_matching": 125,
+        "sessions_not_matching": 1,
+    }
+
+
+# ===================================== B3: adjustment evidence verified, not labelled (GPT round 1)
+
+
+def test_b3_reproduction_null_lookup_and_short_coverage(tmp_path: Path) -> None:
+    """GPT's reproduction: a primary MATURED row with no split lookup and verified coverage
+    ending one session before the horizon. v1 accepted it on its basis label."""
+    day = WINDOW[39]
+    mutate = mutate_state(
+        day, "F", 10, split_lookup_id=None, split_coverage_through=after(day, 9).isoformat()
+    )
+    primary = run_full(forty(), tmp_path, mutate=mutate)["primary"]
+    assert (primary["usable_sessions"], primary["classification"]) == (39, da.INCOMPLETE)
+    results = forty().sessions_result(tmp_path / "s", mutate=mutate)
+    assert observation(results, 40, "F") == da.Observation(da.INVALID, da.O_LOOKUP_MISSING)
+    # the lookup alone restored: the short coverage still refuses it
+    only_short = mutate_state(day, "F", 10, split_coverage_through=after(day, 9).isoformat())
+    results = forty().sessions_result(tmp_path / "t", mutate=only_short)
+    assert observation(results, 40, "F") == da.Observation(da.INVALID, da.O_COVERAGE_SHORT)
+
+
+D0 = WINDOW[0]
+
+
+@pytest.mark.parametrize(
+    ("changes", "reason"),
+    [
+        ({"split_lookup_id": None}, da.O_LOOKUP_MISSING),
+        ({"split_lookup_verified": None}, da.O_LOOKUP_UNVERIFIED),
+        ({"split_lookup_verified": False}, da.O_LOOKUP_UNVERIFIED),
+        ({"adjustment_vintage_verified": None}, da.O_VINTAGE_UNVERIFIED),
+        ({"adjustment_vintage_verified": False}, da.O_VINTAGE_UNVERIFIED),
+        ({"split_coverage_from": None}, da.O_EVIDENCE_MISSING),
+        ({"split_coverage_through": None}, da.O_EVIDENCE_MISSING),
+        ({"bars_first_stored_from": None}, da.O_EVIDENCE_MISSING),
+        ({"bars_first_stored_through": None}, da.O_EVIDENCE_MISSING),
+        ({"required_coverage_through": None}, da.O_EVIDENCE_MISSING),
+        ({"source_bar_hashes": None}, da.O_EVIDENCE_MISSING),
+        ({"close_revision_count": None}, da.O_EVIDENCE_MISSING),
+        ({"evidence_cutoff": None}, da.O_EVIDENCE_MISSING),
+        ({"close_revision_count": -1}, da.O_REVISION_COUNT),
+        ({"source_bar_hashes": bar_hashes("F", D0, 9)}, da.O_BAR_EVIDENCE_INCOMPLETE),
+        # a first-stored date before the signal session, or a latest one before the horizon
+        ({"bars_first_stored_from": after(D0, 0).replace(day=1).isoformat()}, da.O_FIRST_STORED),
+        ({"bars_first_stored_through": after(D0, 9).isoformat()}, da.O_FIRST_STORED),
+        ({"required_coverage_through": after(D0, 9).isoformat()}, da.O_REQUIRED_UNDERSTATED),
+        ({"split_coverage_from": after(D0, 1).isoformat()}, da.O_COVERAGE_START),
+        ({"split_coverage_through": after(D0, 9).isoformat()}, da.O_COVERAGE_SHORT),
+        ({"recorded_at": ts(after(D0, 10), 20)}, da.O_RECORDED_EARLY),
+        ({"source_bar_hashes": bar_hashes("E", D0, 10)}, da.O_BAR_MISMATCH),
+    ],
+)
+def test_b3_missing_or_contradictory_verification_is_invalid(
+    tmp_path: Path, changes: dict[str, Any], reason: str
+) -> None:
+    results = Export().sessions_result(tmp_path, mutate=mutate_state(D0, "F", 10, **changes))
+    assert observation(results, 1, "F") == da.Observation(da.INVALID, reason)
+    assert not results[0].usable and results[0].reasons == [da.R_OUTCOME]
+    assert results[1].usable
+
+
+def test_b3_signal_bar_must_match_the_evaluation_where_both_exist(tmp_path: Path) -> None:
+    def wrong_signal_bar(files: dict[str, list[dict[str, Any]]]) -> None:
+        for row in files["evaluations.jsonl"]:
+            if row["signal_session"] == D0.isoformat() and row["symbol"] == "F":
+                row["signal_bar_hash"] = bar_hash("F", WINDOW[1])
+            if row["signal_session"] == WINDOW[1].isoformat() and row["symbol"] == "F":
+                row["signal_bar_hash"] = None  # absent on the evaluation: nothing to compare
+
+    results = Export().sessions_result(tmp_path, mutate=wrong_signal_bar)
+    assert observation(results, 1, "F") == da.Observation(da.INVALID, da.O_SIGNAL_BAR_MISMATCH)
+    assert results[1].usable
+
+
+def test_b3_late_intermediate_backfill_pushes_the_requirement_out(tmp_path: Path) -> None:
+    """W-47 14.1 item 3: a bar first stored after the horizon moves the required coverage."""
+    late = after(D0, 13).isoformat()
+    insufficient = mutate_state(
+        D0, "F", 10, bars_first_stored_through=late, required_coverage_through=late
+    )
+    results = Export().sessions_result(tmp_path / "a", mutate=insufficient)
+    assert observation(results, 1, "F") == da.Observation(da.INVALID, da.O_COVERAGE_SHORT)
+    understated = mutate_state(D0, "F", 10, bars_first_stored_through=late)
+    results = Export().sessions_result(tmp_path / "b", mutate=understated)
+    assert observation(results, 1, "F") == da.Observation(da.INVALID, da.O_REQUIRED_UNDERSTATED)
+    covered = mutate_state(
+        D0,
+        "F",
+        10,
+        bars_first_stored_through=late,
+        required_coverage_through=late,
+        split_coverage_through=late,
+    )
+    results = Export().sessions_result(tmp_path / "c", mutate=covered)
+    assert observation(results, 1, "F").state == da.PRESENT and results[0].usable
+
+
+def test_b3_ordinary_close_correction_stays_present_with_stored_value(tmp_path: Path) -> None:
+    corrected = mutate_state(D0, "F", 10, close_revision_count=3)
+    results = Export().sessions_result(tmp_path / "a", mutate=corrected)
+    f = observation(results, 1, "F")
+    assert f == da.Observation(da.PRESENT, None, Fraction("0.01"))  # stored value, unchanged
+    assert results[0].usable and results[0].difference == Fraction("0.02")
+
+
+def test_b3_unavailable_keeps_reason_whatever_its_verification_columns(tmp_path: Path) -> None:
+    export = Export()
+    cands = six()
+    cands[0].outcomes[10] = ("UNAVAILABLE", "SPLIT_COVERAGE_INCOMPLETE")
+    export.sessions[D0] = S(candidates=cands)
+    mutate = mutate_state(
+        D0,
+        "A",
+        10,
+        split_lookup_id=None,
+        split_lookup_verified=False,
+        adjustment_vintage_verified=None,
+        split_coverage_through=None,
+        source_bar_hashes=None,
+        adjustment_basis=None,
+    )
+    results = export.sessions_result(tmp_path, mutate=mutate)
+    assert observation(results, 1, "A") == da.Observation(
+        da.UNAVAILABLE, "SPLIT_COVERAGE_INCOMPLETE"
+    )
+
+
+# ========================================== B4: coverage mode reads no return-bearing row
+
+
+def _interim() -> Export:
+    export = Export()
+    export.cut, export.cut_id, export.terminal = WINDOW[60], "interim-60", False
+    export.registration = registration(terminal_data_cut=None)
+    return export
+
+
+def test_b4_coverage_without_return_bearing_files(tmp_path: Path) -> None:
+    reference = run_coverage(_interim().write(tmp_path / "ref"), tmp_path / "o0")
+    # (1) not written and not listed in the manifest
+    export = _interim()
+    export.omit = set(ds.RETURN_BEARING_FILES)
+    absent = run_coverage(export.write(tmp_path / "absent"), tmp_path / "o1")
+    # (2) listed in the manifest, absent on disk
+    directory = _interim().write(tmp_path / "deleted")
+    for name in ds.RETURN_BEARING_FILES:
+        (directory / name).unlink()
+    deleted = run_coverage(directory, tmp_path / "o2")
+    # (3) present but garbage, so the manifest hashes do not match: never even hashed
+    directory = _interim().write(tmp_path / "garbage")
+    _garble_return_bearing(directory)
+    garbage = run_coverage(directory, tmp_path / "o3")
+    # (4) unreadable (a directory where the file should be)
+    directory = _interim().write(tmp_path / "unreadable")
+    for name in ds.RETURN_BEARING_FILES:
+        (directory / name).unlink()
+        (directory / name).mkdir()
+    unreadable = run_coverage(directory, tmp_path / "o4")
+    for result in (absent, deleted, garbage, unreadable):
+        assert result["coverage"] == reference["coverage"]
+        assert set(result["provenance"]["files_opened"]) == set(ds.COVERAGE_FILES)
+    assert reference["coverage"]["usable_sessions"] == 51
+
+
+def test_b4_terminal_read_needs_every_return_bearing_file(tmp_path: Path) -> None:
+    export = Export()
+    export.omit = {"plans.jsonl"}
+    directory = export.write(tmp_path / "export")
+    with pytest.raises(ds.ExportError, match="plans.jsonl: not listed"):
+        da.run(directory, directory / "registration.json", tmp_path / "out", coverage_only=False)
+
+
+def _meta_fault(kind: str) -> Any:
+    eid = uid(D0, "A", *IDENTITY)
+
+    def mutate(files: dict[str, list[dict[str, Any]]]) -> None:
+        meta = files["outcome_meta.jsonl"]
+        row = next(r for r in meta if r["evaluation_id"] == eid and r["horizon_sessions"] == 10)
+        if kind == "drop":
+            meta.remove(row)
+        elif kind == "extra":
+            files["outcomes.jsonl"].remove(
+                next(
+                    r
+                    for r in files["outcomes.jsonl"]
+                    if r["evaluation_id"] == eid and r["horizon_sessions"] == 10
+                )
+            )
+        elif kind == "created":
+            row["created_at"] = ts(after(D0, 10), 23)
+        else:
+            row["source_bar_hashes"] = bar_hashes("B", D0, 10)
+
+    return mutate
+
+
+@pytest.mark.parametrize("kind", ["drop", "extra", "created", "hashes"])
+def test_b4_projection_disagreeing_with_outcomes_is_a_data_fault(tmp_path: Path, kind: str) -> None:
+    directory = Export().write(tmp_path / "export", mutate=_meta_fault(kind))
+    with pytest.raises(ds.ExportError, match="outcome_meta.jsonl"):
+        da.run(directory, directory / "registration.json", tmp_path / "out", coverage_only=False)
+    assert not (tmp_path / "out").exists()
+
+
+def test_b4_projection_carries_no_price_or_return() -> None:
+    described = {entry["file"]: entry for entry in ds.describe()}
+    meta = {c["name"] for c in described["outcome_meta.jsonl"]["columns"]}
+    outcome = {c["name"] for c in described["outcomes.jsonl"]["columns"]}
+    assert meta < outcome
+    assert outcome - meta == {"signal_close", "horizon_close", "close_return"}
+    for name in ds.COVERAGE_FILES:
+        assert described[name]["return_bearing"] is False
+        columns = {c["name"] for c in described[name]["columns"]}
+        assert not columns & {"close_return", "horizon_close", "realized_r", "close"}, name
+    assert {n for n, e in described.items() if e["return_bearing"]} == set(ds.RETURN_BEARING_FILES)
+
+
+# ============================================================ interim calendar prefix
+
+
+def _prefix(k: int, cut: date) -> Export:
+    export = Export()
+    export.calendar_sessions = k
+    export.cut, export.cut_id, export.terminal = cut, "interim", False
+    export.registration = registration(terminal_data_cut=None)
+    export.omit = set(ds.RETURN_BEARING_FILES)
+    return export
+
+
+def test_interim_calendar_prefix_is_accepted_by_coverage_only(tmp_path: Path) -> None:
+    result = run_coverage(_prefix(42, WINDOW[30]).write(tmp_path / "export"), tmp_path / "out")
+    cov = result["coverage"]
+    assert cov["calendar_sessions_supplied"] == 42
+    assert cov["sessions_not_yet_scheduled"] == 126 - 42
+    assert cov["sessions_by_primary_reason"][da.R_NOT_SCHEDULED] == 84
+    assert cov["sessions_by_primary_reason"][da.R_AFTER_CUT] == 42 - 31
+    assert cov["usable_sessions"] == 31 - 10  # tenth session after 21..31 lies beyond the cut
+    assert cov["sessions"][125]["signal_session"] is None
+    # a horizon beyond the supplied calendar is immature, never invented
+    states = cov["sessions"][30]["ten_session_outcome_states_by_group"]["group_0"]
+    assert states == {da.IMMATURE: 2}
+
+
+def test_interim_calendar_prefix_refused_by_the_terminal_read(tmp_path: Path) -> None:
+    export = _prefix(42, WINDOW[30])
+    export.omit = set()
+    export.terminal, export.cut_id = True, "terminal"
+    export.registration = registration(
+        terminal_data_cut={"cut_id": "terminal", "cut_session": WINDOW[30].isoformat()}
+    )
+    directory = export.write(tmp_path / "export")
+    _garble_return_bearing(directory)
+    with pytest.raises(da.RefusedError, match="calendar"):
+        da.run(directory, directory / "registration.json", tmp_path / "out", coverage_only=False)
+
+
+@pytest.mark.parametrize("fault", ["cut_outside", "gap"])
+def test_interim_calendar_prefix_must_be_contiguous_and_hold_the_cut(
+    tmp_path: Path, fault: str
+) -> None:
+    export = _prefix(20, WINDOW[10])
+
+    def mutate(files: dict[str, list[dict[str, Any]]]) -> None:
+        if fault == "gap":
+            files["calendar.jsonl"].pop(5)
+        else:
+            files["calendar.jsonl"][:] = files["calendar.jsonl"][:8]
+
+    directory = export.write(tmp_path / "export", mutate=mutate)
+    _main_stops(directory, tmp_path / "out", "--coverage-only")
+
+
+# =============================================== signal close (nonblocking) and adversarial
+
+
+def test_signal_close_missing_excludes_member_from_atr_characteristic(tmp_path: Path) -> None:
+    export = Export()
+    cands = six()
+    cands[0].signal_close = None
+    export.sessions[WINDOW[0]] = S(candidates=cands)
+    chars = run_full(export, tmp_path)["descriptive"]["characteristics"]
+    g0 = chars["atr14_over_signal_close"]["group_0"]
+    assert g0["members_without_value"] == 1
+    assert g0["mean_of_session_means"] == "0.020000000000000"
+
+
+@pytest.mark.parametrize(
+    ("name", "field_name"),
+    [("outcome_states.jsonl", "recorded_at"), ("outcome_meta.jsonl", "created_at")],
+)
+def test_adversarial_row_stamped_after_the_snapshot_is_a_data_fault(
+    tmp_path: Path, name: str, field_name: str
+) -> None:
+    def late(files: dict[str, list[dict[str, Any]]]) -> None:
+        files[name][0][field_name] = ts(MATURITY + timedelta(days=30))
+
+    directory = Export().write(tmp_path / "export", mutate=late)
+    _main_stops(directory, tmp_path / "out", "--coverage-only")
+
+
+def test_adversarial_completion_criterion_pin_cannot_be_pending(tmp_path: Path) -> None:
+    path = tmp_path / "registration.json"
+    path.write_text(json.dumps(registration(cut_completion_criterion="pending registration")))
+    with pytest.raises(ds.ExportError, match="cut_completion_criterion"):
+        da.load_registration(path)
+
+
+def test_adversarial_outcome_row_for_an_immature_horizon_is_invalid(tmp_path: Path) -> None:
+    export = _interim()
+    export.omit = set()
+
+    def premature(files: dict[str, list[dict[str, Any]]]) -> None:
+        row = next(
+            r
+            for r in files["outcome_meta.jsonl"]
+            if r["evaluation_id"] == uid(WINDOW[1], "A", *IDENTITY) and r["horizon_sessions"] == 10
+        )
+        clone = {**row, "evaluation_id": uid(WINDOW[55], "A", *IDENTITY)}
+        files["outcome_meta.jsonl"].append(clone)
+
+    results = export.sessions_result(tmp_path, with_values=False, mutate=premature)
+    assert observation(results, 56, "A") == da.Observation(da.INVALID, "ROW_FOR_IMMATURE_HORIZON")
+
+
+def test_adversarial_manifest_may_not_list_unknown_files(tmp_path: Path) -> None:
+    directory = Export().write(tmp_path / "export")
+    manifest = json.loads((directory / ds.MANIFEST_NAME).read_text())
+    manifest["files"]["extra.jsonl"] = {"sha256": "0" * 64, "rows": 0}
+    (directory / ds.MANIFEST_NAME).write_text(json.dumps(manifest))
+    _main_stops(directory, tmp_path / "out", "--coverage-only")
+
+
+def test_adversarial_close_at_before_any_possible_close_is_a_data_fault(tmp_path: Path) -> None:
+    """A close_at labelled at 10:00 New York on the cut session would let a snapshot taken
+    before the real close pass the completion chain."""
+
+    def early(files: dict[str, list[dict[str, Any]]]) -> None:
+        row = next(r for r in files["calendar.jsonl"] if r["session_date"] == MATURITY.isoformat())
+        row["close_at"] = ts(MATURITY, 14)  # 10:00 New York (EDT)
+
+    export = forty()
+    export.snapshot = ts(MATURITY, 15)
+    export.completion = {"criterion": CRITERION, "maturation_completed_utc": ts(MATURITY, 15)}
+    directory = export.write(tmp_path / "export", mutate=early)
+    _main_stops(directory, tmp_path / "out")
+    # 13:00 New York (an early-close day) is a possible close
+    assert da.EARLIEST_CLOSE_HOUR == 13

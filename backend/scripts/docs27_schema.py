@@ -1,4 +1,4 @@
-"""docs/27 stop-distance learning study: export contract ``docs27-export-v1``.
+"""docs/27 stop-distance learning study: export contract ``docs27-export-v2``.
 
 The one contract between the coordinator's (not yet written) docs/27 export query and
 ``scripts.docs27_analysis``. The analysis refuses anything else. Standard library only (plus the
@@ -10,7 +10,15 @@ Specification
 * ``docs/27-stop-distance-learning-study.md`` sections 1, 2, 3.1, 3.3, 3.5, 4, 4.1 and 5.
 * ``docs/reviews/2026-12-14-w47-kill-record-design.md``: the appendix (starting schema and the
   docs/27 additions, GPT's text in 12.3 replacing 11.3), B-2 (cut marker), B-3/F3 (the study
-  completeness path), B-4 (outcome states), 13.3 item 3 and 14.1 items 3 and 6.
+  completeness path), B-4 (outcome states), 12.3 F4/F5, 13.3 item 3 and 14.1 items 3, 4 and 6.
+* ``docs/reviews/2026-12-15-docs27-analysis-build.md`` section 6 (GPT implementation review
+  round 1: B1 to B4 and the nonblocking notes). v2 changes against v1: the manifest's
+  ``export_query_blob`` and ``data_cut.completion`` (B1, B2); ``calendar.jsonl`` ``close_at``
+  and interim prefixes (B1, nonblocking); ``sessions.jsonl`` ``completeness_module_blob``
+  non-null (B2); ``evaluations.jsonl`` ``signal_close`` redefined and ``signal_bar_hash`` added
+  (nonblocking, B3); ``outcomes.jsonl`` ``source_bar_hashes`` non-null (B3); the new metadata
+  projection ``outcome_meta.jsonl`` (B4); the ``outcome_states.jsonl`` verification columns
+  (B3); the manifest may omit the return-bearing files (B4).
 
 Columns marked **"defined by W-47 Part B, names proposed here"** come from Part B tables or from
 ``S/research_completeness.py`` (``STUDY_SESSION_COMPLETENESS_SQL``), neither of which exists at
@@ -32,20 +40,49 @@ Manifest (``manifest.json``)
 One JSON object with exactly these keys::
 
     {
-      "schema_version": "docs27-export-v1",
+      "schema_version": "docs27-export-v2",
       "snapshot_utc": "<timestamp: the repeatable-read snapshot time>",
       "planned_extraction_utc": "<timestamp or null>",
       "query_commit": "<40 lowercase hex: the export query commit>",
+      "export_query_blob": "<40 lowercase hex: git blob of the export query file that ran>",
       "data_cut": {
         "cut_id": "<text: the predeclared data cut's identifier>",
         "cut_session": "<date: the last completed market session the export covers>",
-        "terminal": <bool: true only for the registered terminal cut (docs/27 section 3.1)>
+        "terminal": <bool: true only for the registered terminal cut (docs/27 section 3.1)>,
+        "completion": null or {
+          "criterion": "<text: the cut-completion criterion identifier>",
+          "maturation_completed_utc": "<timestamp: when the predeclared maturation step for
+                                        the cut session completed>"
+        }
       },
       "files": {"<file name>": {"sha256": "<sha256 of the bytes>", "rows": <int>}, ...}
     }
 
-``files`` lists every file below exactly once. Every file's SHA-256 and row count is verified
-before any file is parsed.
+``data_cut.completion`` is the cut-completion evidence (B1). The terminal read requires it,
+requires ``criterion`` to equal the registration's ``cut_completion_criterion`` (frozen at
+registration) and requires ``close_at(cut_session) <= maturation_completed_utc <=
+snapshot_utc``, all checked before any return-bearing file is opened. Missing outcomes never
+delay the cut (docs/27 3.1). How the maturation step records its completion time: defined by
+W-47 Part B, names proposed here.
+
+``files`` lists every ``COVERAGE_FILES`` file and may list any other file below, each once. A
+read verifies the SHA-256 and row count of exactly the files it opens, before parsing any of
+them, and never opens, hashes or parses another file. An interim export may omit the
+return-bearing files (``RETURN_BEARING_FILES``); the terminal export lists every file.
+
+Return-bearing files and the metadata projection (B4)
+-----------------------------------------------------
+``outcomes.jsonl`` (closes and returns), ``qqq_closes.jsonl`` (QQQ prices) and ``plans.jsonl``
+(realized R) are return-bearing. Coverage-only mode never opens them; it reads the metadata
+projection ``outcome_meta.jsonl`` (no price, return or R), which the terminal read cross-checks
+row for row against ``outcomes.jsonl`` (any disagreement is a data fault).
+
+``evaluations.jsonl`` carries signal-time values only: the stored candidate prices, ATR14, the
+stored latest close and the stored backward-looking 20-session excess return, all fixed at the
+signal cut. It holds no forward price, forward return, outcome or realized R, so it is not
+return-bearing. Coverage mode reads it for grouping (``entry_trigger``, ``initial_stop``,
+``symbol``) and for the identity, universe, exclusion and status checks; it never reads
+``maximum_entry``, ``pullback_low``, ``atr14``, ``signal_close``, ``priority`` or ``sector``.
 
 Registration (``--registration``, not part of the export)
 ---------------------------------------------------------
@@ -71,9 +108,9 @@ from scripts.cp13_schema import (
     sha256_file,
 )
 
-SCHEMA_VERSION = "docs27-export-v1"
+SCHEMA_VERSION = "docs27-export-v2"
 MANIFEST_NAME = "manifest.json"
-REGISTRATION_VERSION = "docs27-registration-v1"
+REGISTRATION_VERSION = "docs27-registration-v2"
 PENDING = "pending registration"
 
 # Registered design constants of docs/27 (section 1 items 3, 5, 6, 8, 9; section 2; 3.1 (c)).
@@ -141,11 +178,22 @@ _register(
         source="market_sessions",
         rows="every scheduled market session from the registered first signal session through"
         " the later of the data cut session and the tenth session after the 126th signal"
-        " session (where market_sessions holds it): the first 126 rows carry positions 1..126"
-        " (the fixed study calendar, docs/27 section 1 item 8), later rows position null",
+        " session, where market_sessions holds it: the first 126 rows carry positions 1..126"
+        " (the fixed study calendar, docs/27 section 1 item 8), later rows position null. An"
+        " interim export made while market_sessions does not yet hold the 126th session (the"
+        " planner schedules about 60 calendar days ahead) supplies the verified prefix it"
+        " holds: positions 1..k, k < 126, contiguous from the registered first session, the"
+        " data cut among them, no later row. The terminal read requires the complete calendar",
         columns=(
             _c("session_date", "date", note="market_sessions.session_date (exchange-local date)"),
             _c("position", "int", True, note="1..126 for the window's signal sessions; else null"),
+            _c(
+                "close_at",
+                "timestamp",
+                note="market_sessions.close_at (B1): the session's scheduled close; its New York"
+                " date must equal session_date and its New York time be no earlier than 13:00"
+                " (the early-close time), strictly increasing over the file",
+            ),
         ),
         sort_key=("session_date",),
         unique=True,
@@ -178,7 +226,9 @@ _register(
                 True,
                 note="planner deployed revision on the immutable evaluation-cut marker (13.3"
                 " item 3, 14.1 item 6); null when no marker, and the session is then"
-                " unavailable (CUT_MARKER_MISSING; docs/27 sections 4 and 4.1); " + PART_B,
+                " unavailable (CUT_MARKER_MISSING; docs/27 sections 4 and 4.1). A non-null"
+                " revision must also be listed in the registration's"
+                " equivalent_revisions.signal (B2), else SIGNAL_REVISION_UNVERIFIED; " + PART_B,
             ),
             _c(
                 "cut_provenance_demonstrated",
@@ -240,8 +290,10 @@ _register(
             _c(
                 "completeness_module_blob",
                 "text",
-                True,
-                note="git blob of S/research_completeness.py used by the export; " + PART_B,
+                note="git blob of S/research_completeness.py that produced this row's verdict"
+                " (every row, a session without a release too). The terminal read requires it"
+                " to equal the registration's implementation_pins.completeness_module on every"
+                " row (B2); coverage mode counts mismatches; " + PART_B,
             ),
         ),
         sort_key=("signal_session",),
@@ -272,7 +324,8 @@ _register(
         source="strategy_evaluations (Champion Paper, any identity), decision_snapshot",
         rows="every Champion Paper evaluation of each window session on or before the cut, under"
         " any strategy identity, candidates and noncandidates alike (completeness evidence,"
-        " 12.3)",
+        " 12.3). Signal-time values only (no forward price, return, outcome or R): not"
+        " return-bearing",
         columns=(
             _c("evaluation_id", "uuid"),
             _c("signal_session", "date", note="E.signal_session"),
@@ -305,10 +358,18 @@ _register(
                 "signal_close",
                 "decimal",
                 True,
-                note="daily_bars.close of the evaluation's signal-session bar (provider massive,"
-                " split-adjusted-dividend-unadjusted, VALID, complete): the bar whose"
-                " raw_content_hash is the last element of decision_snapshot->'bar_content_hashes';"
-                " null when that bar cannot be matched",
+                note="the stored features->'universe'->>'latest_close' of the evaluation where"
+                " attributable (S/workflows/champion_daily.py, universe snapshot: the close of"
+                " the evaluation's own last input bar); null when absent. Used only for the ATR14"
+                " characteristic; a null excludes the member from it and is counted",
+            ),
+            _c(
+                "signal_bar_hash",
+                "sha256",
+                True,
+                note="the last element of decision_snapshot->'bar_content_hashes' (the"
+                " evaluation's signal-session input bar); null when absent. Where non-null it"
+                " must equal the first element of the outcome's source_bar_hashes (B3)",
             ),
             _c(
                 "priority",
@@ -345,24 +406,49 @@ _register(
     )
 )
 
+_SOURCE_BAR_HASHES_NOTE = (
+    "shadow_candidate_outcomes.source_bar_hashes as stored (S/persistence/champion.py,"
+    " persist_matured_shadow_outcomes): the signal-session bar's raw_content_hash first, then"
+    " the raw_content_hash of each following session's bar through the horizon, horizon + 1"
+    " entries"
+)
+_OUTCOME_META_COLUMNS = (
+    _c("outcome_id", "text"),
+    _c("evaluation_id", "uuid"),
+    _c("horizon_sessions", "int"),
+    _c("basis", "text"),
+    _c("signal_session", "date"),
+    _c("observed_through_session", "date"),
+    _c("created_at", "timestamp"),
+    _c("source_bar_hashes", "sha256_list", note=_SOURCE_BAR_HASHES_NOTE),
+)
+
 _register(
     FileSpec(
         name="outcomes.jsonl",
         source="shadow_candidate_outcomes",
-        rows="every stored outcome row (horizons 1, 3, 5, 10) of an evaluations.jsonl row",
+        rows="every stored outcome row (horizons 1, 3, 5, 10) of an evaluations.jsonl row."
+        " RETURN-BEARING: never opened by coverage-only mode",
         columns=(
-            _c("outcome_id", "text"),
-            _c("evaluation_id", "uuid"),
-            _c("horizon_sessions", "int"),
-            _c("basis", "text"),
-            _c("signal_session", "date"),
-            _c("observed_through_session", "date"),
+            *_OUTCOME_META_COLUMNS,
             _c("signal_close", "decimal"),
             _c("horizon_close", "decimal"),
             _c("close_return", "decimal"),
-            _c("created_at", "timestamp"),
-            _c("source_bar_hashes", "sha256_list", True),
         ),
+        sort_key=("evaluation_id", "horizon_sessions"),
+        unique=True,
+    )
+)
+
+_register(
+    FileSpec(
+        name="outcome_meta.jsonl",
+        source="shadow_candidate_outcomes (metadata projection, B4)",
+        rows="exactly one row per outcomes.jsonl row, with that row's identity, horizon, basis,"
+        " signal and maturity dates, creation time and source-bar hashes, equal column for"
+        " column (the terminal read cross-checks it). No close, return, excursion or other"
+        " price: this is what coverage-only mode reads for outcome presence",
+        columns=_OUTCOME_META_COLUMNS,
         sort_key=("evaluation_id", "horizon_sessions"),
         unique=True,
     )
@@ -372,7 +458,11 @@ _register(
     FileSpec(
         name="outcome_states.jsonl",
         source="shadow_candidate_outcome_states (B-4)",
-        rows="every terminal state row of an evaluations.jsonl row; " + PART_B,
+        rows="every terminal state row of an evaluations.jsonl row; " + PART_B + ". A MATURED"
+        " row is a PRESENT observation only with affirmative verification evidence (B3; W-47"
+        " 12.3 F4/F5, 13.2, 14.1 items 3 and 4); missing or contradictory evidence makes it"
+        " INVALID with an explicit reason. An UNAVAILABLE row keeps its stored reason whatever"
+        " its other columns hold",
         columns=(
             _c("evaluation_id", "uuid"),
             _c("horizon_sessions", "int"),
@@ -387,17 +477,94 @@ _register(
                 " UNAVAILABLE: may be null (basis unverified or absent); the stored reason is"
                 " kept whatever this value is",
             ),
-            _c("split_lookup_id", "text", True),
-            _c("split_coverage_through", "date", True),
-            _c("close_revision_count", "int", True),
+            _c(
+                "split_lookup_id",
+                "text",
+                True,
+                note="identity of the stored dated split lookup used (F4); MATURED needs it",
+            ),
+            _c(
+                "split_lookup_verified",
+                "bool",
+                True,
+                note="the lookup read every page and the provider's valid empty-response"
+                " contract is established (B-4, F5); MATURED needs exactly true; " + PART_B,
+            ),
+            _c(
+                "split_coverage_from",
+                "date",
+                True,
+                note="first date the verified split coverage spans; MATURED needs it on or"
+                " before the signal session; " + PART_B,
+            ),
+            _c(
+                "split_coverage_through",
+                "date",
+                True,
+                note="last date the verified split coverage spans; MATURED needs it on or after"
+                " required_coverage_through",
+            ),
+            _c(
+                "bars_first_stored_from",
+                "date",
+                True,
+                note="earliest New York date of daily_bars.ingested_at over every stored bar from"
+                " the signal session through the horizon session (13.2, 14.1 item 3); MATURED"
+                " needs it, on or after the signal session; " + PART_B,
+            ),
+            _c(
+                "bars_first_stored_through",
+                "date",
+                True,
+                note="latest such New York date (a late intermediate backfill pushes it out);"
+                " MATURED needs it; " + PART_B,
+            ),
+            _c(
+                "required_coverage_through",
+                "date",
+                True,
+                note="max(horizon session, bars_first_stored_through) as Part B derived it from"
+                " all window bars (14.1 item 3, condition 3); MATURED needs it, and the analysis"
+                " checks it is on or after both; " + PART_B,
+            ),
+            _c(
+                "adjustment_vintage_verified",
+                "bool",
+                True,
+                note="Part B's adjustment-vintage verification result: no split in"
+                " (signal, horizon] and none in (earliest, latest first-stored date], on"
+                " verified coverage (14.1 item 3). MATURED needs exactly true; " + PART_B,
+            ),
+            _c(
+                "source_bar_hashes",
+                "sha256_list",
+                True,
+                note="the source-bar hashes the state was verified on, in the same order as"
+                " the outcome's (" + _SOURCE_BAR_HASHES_NOTE + "); MATURED needs horizon + 1"
+                " entries equal to outcome_meta.jsonl's; " + PART_B,
+            ),
+            _c(
+                "close_revision_count",
+                "int",
+                True,
+                note="later versions changing the close (F4); never changes the outcome; MATURED"
+                " needs a non-negative value",
+            ),
             _c("evidence_cutoff", "timestamp", True),
             _c(
                 "deployed_revision_at_materialisation",
                 "text",
                 True,
-                note="deployed revision when the state was written (13.3 item 3)",
+                note="deployed revision when the state was written (13.3 item 3). A MATURED row"
+                " needs it listed in the registration's equivalent_revisions.materialisation"
+                " (B2), else the observation is INVALID (MATERIALISATION_REVISION_UNVERIFIED)",
             ),
-            _c("recorded_at", "timestamp"),
+            _c(
+                "recorded_at",
+                "timestamp",
+                note="when the state was written; at or before the manifest's snapshot_utc, and"
+                " for MATURED at or after the horizon session's close_at",
+            ),
         ),
         sort_key=("evaluation_id", "horizon_sessions"),
         unique=True,
@@ -408,7 +575,8 @@ _register(
     FileSpec(
         name="qqq_closes.jsonl",
         source="daily_bars (QQQ, massive, split-adjusted-dividend-unadjusted, VALID, complete)",
-        rows="one row per calendar.jsonl session; close null where no such bar is stored",
+        rows="one row per calendar.jsonl session; close null where no such bar is stored."
+        " RETURN-BEARING: never opened by coverage-only mode",
         columns=(
             _c("session_date", "date"),
             _c("close", "decimal", True),
@@ -424,7 +592,8 @@ _register(
     FileSpec(
         name="plans.jsonl",
         source="trade_plans and the Paper lifecycle; plan-state mapping " + PART_B,
-        rows="one row per evaluations.jsonl row with candidate_present true",
+        rows="one row per evaluations.jsonl row with candidate_present true. RETURN-BEARING"
+        " (realized R): never opened by coverage-only mode",
         columns=(
             _c("evaluation_id", "uuid"),
             _c(
@@ -455,19 +624,32 @@ ENUMS: dict[tuple[str, str], tuple[str, ...]] = {
     ("plans.jsonl", "plan_state"): PLAN_STATES,
 }
 
-# Files a coverage-only run opens (docs/27 section 5): no QQQ prices, no plans.
+# Files a coverage-only run opens (docs/27 section 5): no outcome price or return, no QQQ
+# price, no plan or realized R (B4).
 COVERAGE_FILES = (
     "calendar.jsonl",
     "sessions.jsonl",
     "members.jsonl",
     "evaluations.jsonl",
-    "outcomes.jsonl",
+    "outcome_meta.jsonl",
     "outcome_states.jsonl",
 )
+RETURN_BEARING_FILES = ("outcomes.jsonl", "qqq_closes.jsonl", "plans.jsonl")
 ALL_FILES = tuple(FILES)
+if set(COVERAGE_FILES) | set(RETURN_BEARING_FILES) != set(ALL_FILES) or set(COVERAGE_FILES) & set(
+    RETURN_BEARING_FILES
+):
+    raise AssertionError("every file is either a coverage file or return-bearing")
+
+# Names of the implementation pins (B2). The first four are the files the analysis imports and
+# runs; it computes their git blobs itself. The last two are compared with what the export
+# reports (sessions.jsonl completeness_module_blob, the manifest's export_query_blob).
+SELF_CHECKED_PINS = ("docs27_analysis", "docs27_schema", "cp13_schema", "evidence_stats")
+REPORTED_PINS = ("completeness_module", "export_query")
+IMPLEMENTATION_PIN_KEYS = SELF_CHECKED_PINS + REPORTED_PINS
 
 REGISTRATION_KEYS = {
-    "registration_version": "docs27-registration-v1",
+    "registration_version": REGISTRATION_VERSION,
     "registration_commit": "40 lowercase hex: the signed registration commit",
     "strategy_id": "text pin (4.2)",
     "strategy_version": "text pin",
@@ -480,10 +662,30 @@ REGISTRATION_KEYS = {
     "adjustment_basis": "text pin: the bar basis of a valid outcome",
     "window_first_signal_session": "date: position 1 of the fixed calendar",
     "terminal_data_cut": "{cut_id, cut_session (date)} or null before it is declared",
+    "cut_completion_criterion": "text pin (B1): the identifier of the cut-completion criterion"
+    " frozen at registration; the terminal manifest's data_cut.completion.criterion must equal"
+    " it",
+    "equivalent_revisions": "{signal: {revision: assessment reference}, materialisation:"
+    " {revision: assessment reference}} (B2; docs/27 4.1). The registered revision is listed"
+    " like any other; a revision absent from the relevant map is unverified. The two maps are"
+    " separate: a signal-side assessment never verifies a materialisation",
+    "implementation_pins": "{" + ", ".join(IMPLEMENTATION_PIN_KEYS) + "}: 40-hex git blob ids"
+    " (B2; docs/27 4.2). The analysis verifies the first four against the files it runs, the"
+    " completeness module against every sessions.jsonl row and the export query against the"
+    " manifest",
 }
 
 
 Row = dict[str, Any]
+
+
+def is_commit(value: Any) -> bool:
+    """40 lowercase hex (a commit or a git blob id)."""
+    return (
+        isinstance(value, str)
+        and len(value) == 40
+        and all(ch in "0123456789abcdef" for ch in value)
+    )
 
 
 def load_manifest(export_dir: Path) -> dict[str, Any]:
@@ -497,6 +699,7 @@ def load_manifest(export_dir: Path) -> dict[str, Any]:
         "snapshot_utc",
         "planned_extraction_utc",
         "query_commit",
+        "export_query_blob",
         "data_cut",
         "files",
     }
@@ -514,24 +717,56 @@ def load_manifest(export_dir: Path) -> dict[str, Any]:
     except ValueError as error:
         raise ExportError(f"{MANIFEST_NAME}: {error}") from error
     commit = manifest["query_commit"]
-    if not _is_commit(commit):
+    if not is_commit(commit):
         raise ExportError(f"{MANIFEST_NAME}: query_commit must be 40 lowercase hex")
+    if not is_commit(manifest["export_query_blob"]):
+        raise ExportError(f"{MANIFEST_NAME}: export_query_blob must be 40 lowercase hex")
     cut = manifest["data_cut"]
     if (
         not isinstance(cut, dict)
-        or set(cut) != {"cut_id", "cut_session", "terminal"}
+        or set(cut) != {"cut_id", "cut_session", "terminal", "completion"}
         or not isinstance(cut["cut_id"], str)
         or not cut["cut_id"]
         or not isinstance(cut["terminal"], bool)
     ):
-        raise ExportError(f"{MANIFEST_NAME}: data_cut must be {{cut_id, cut_session, terminal}}")
+        raise ExportError(
+            f"{MANIFEST_NAME}: data_cut must be {{cut_id, cut_session, terminal, completion}}"
+        )
     try:
         cut_session = parse_date(cut["cut_session"])
     except ValueError as error:
         raise ExportError(f"{MANIFEST_NAME}: data_cut.cut_session: {error}") from error
+    completion = cut["completion"]
+    parsed_completion: dict[str, Any] | None = None
+    if completion is not None:
+        if (
+            not isinstance(completion, dict)
+            or set(completion) != {"criterion", "maturation_completed_utc"}
+            or not isinstance(completion["criterion"], str)
+            or not completion["criterion"]
+        ):
+            raise ExportError(
+                f"{MANIFEST_NAME}: data_cut.completion must be null or"
+                " {criterion, maturation_completed_utc}"
+            )
+        try:
+            completed = parse_timestamp(completion["maturation_completed_utc"])
+        except ValueError as error:
+            raise ExportError(f"{MANIFEST_NAME}: data_cut.completion: {error}") from error
+        parsed_completion = {
+            "criterion": completion["criterion"],
+            "maturation_completed_utc": completed,
+        }
     files = manifest["files"]
-    if not isinstance(files, dict) or set(files) != set(FILES):
-        raise ExportError(f"{MANIFEST_NAME}: files must list exactly {sorted(FILES)}")
+    if (
+        not isinstance(files, dict)
+        or not set(COVERAGE_FILES) <= set(files)
+        or not set(files) <= set(FILES)
+    ):
+        raise ExportError(
+            f"{MANIFEST_NAME}: files must list every one of {sorted(COVERAGE_FILES)} and"
+            f" nothing outside {sorted(FILES)}"
+        )
     for name, entry in files.items():
         if (
             not isinstance(entry, dict)
@@ -549,21 +784,15 @@ def load_manifest(export_dir: Path) -> dict[str, Any]:
         "snapshot_utc": snapshot,
         "planned_extraction_utc": planned,
         "query_commit": commit,
+        "export_query_blob": manifest["export_query_blob"],
         "data_cut": {
             "cut_id": cut["cut_id"],
             "cut_session": cut_session,
             "terminal": cut["terminal"],
+            "completion": parsed_completion,
         },
         "files": {name: dict(entry) for name, entry in sorted(files.items())},
     }
-
-
-def _is_commit(value: Any) -> bool:
-    return (
-        isinstance(value, str)
-        and len(value) == 40
-        and all(ch in "0123456789abcdef" for ch in value)
-    )
 
 
 def _read_lines(path: Path, name: str) -> list[bytes]:
@@ -622,28 +851,39 @@ def parse_rows(spec: FileSpec, lines: Sequence[bytes]) -> list[Row]:
     return rows
 
 
-def load_export(
-    export_dir: Path, names: Sequence[str]
-) -> tuple[dict[str, Any], dict[str, list[Row]]]:
-    """Verify every named file's SHA-256 and row count, then parse and validate them all.
+def load_files(
+    export_dir: Path, manifest: Mapping[str, Any], names: Sequence[str]
+) -> dict[str, list[Row]]:
+    """Verify the named files' SHA-256 and row counts, then parse and validate them.
 
-    Nothing is parsed until every named file's bytes match the manifest; unnamed files are
-    never opened.
+    Nothing is parsed until every named file's bytes match the manifest; a file not named is
+    never opened, hashed or parsed.
     """
-    manifest = load_manifest(export_dir)
     raw: dict[str, list[bytes]] = {}
     for name in names:
+        if name not in FILES:
+            raise AssertionError(name)
+        entry = manifest["files"].get(name)
+        if entry is None:
+            raise ExportError(f"{name}: not listed in the manifest")
         path = export_dir / name
         if not path.is_file():
             raise ExportError(f"{name}: missing")
-        entry = manifest["files"][name]
         if sha256_file(path) != entry["sha256"]:
             raise ExportError(f"{name}: SHA-256 does not match the manifest")
         lines = _read_lines(path, name)
         if len(lines) != entry["rows"]:
             raise ExportError(f"{name}: row count {len(lines)} != manifest {entry['rows']}")
         raw[name] = lines
-    return manifest, {name: parse_rows(FILES[name], raw[name]) for name in names}
+    return {name: parse_rows(FILES[name], raw[name]) for name in names}
+
+
+def load_export(
+    export_dir: Path, names: Sequence[str]
+) -> tuple[dict[str, Any], dict[str, list[Row]]]:
+    """The manifest, then ``load_files`` for the named files only."""
+    manifest = load_manifest(export_dir)
+    return manifest, load_files(export_dir, manifest, names)
 
 
 def describe() -> list[Mapping[str, Any]]:
@@ -655,6 +895,7 @@ def describe() -> list[Mapping[str, Any]]:
             "rows": spec.rows,
             "sort_key": list(spec.sort_key),
             "unique": spec.unique,
+            "return_bearing": spec.name in RETURN_BEARING_FILES,
             "columns": [
                 {
                     "name": c.name,
