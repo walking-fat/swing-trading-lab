@@ -6,6 +6,7 @@ temporary directory. No market data file under ``backups/`` is opened.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import random
@@ -487,8 +488,13 @@ def test_admission_mode_failed_admission_is_recorded_as_a_data_fault(tmp_path: P
 
 def test_pinned_constants_are_complete_and_match_the_admission_record() -> None:
     """docs/26 section 4 step 6: the pins equal the retained admission record, value for value."""
-    record = json.loads((Path(__file__).resolve().parents[2] / "docs" / "reviews" / "data"
-                         / "2026-12-16-c2-data-admission.json").read_text())
+    # A byte-identical copy of docs/reviews/data/2026-12-16-c2-data-admission.json, kept
+    # beside the tests because the test image holds backend/ only. Its SHA-256 is the one
+    # docs/26 section 2.2 records for the admission record.
+    path = Path(__file__).resolve().parent / "fixtures" / "c2-data-admission-2026-12-16.json"
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+        "91fd87f5d016befd8bead77e85b22a905646e0d4086753e330b78323bb44634d")
+    record = json.loads(path.read_text())
     assert record["status"] == "ADMITTED"
     assert tuple(et.PINNED_INPUT_SHA256) == et.INPUT_FILES
     assert {n: v["sha256"] for n, v in record["inputs"].items()} == et.PINNED_INPUT_SHA256
