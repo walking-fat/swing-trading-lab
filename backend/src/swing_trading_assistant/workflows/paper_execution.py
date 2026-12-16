@@ -472,6 +472,45 @@ def _entry_recovery_dispatch_matches(
     return False
 
 
+def _entry_lookup_reconcile_pair(
+    execution: PaperExecution,
+    dispatches: tuple[JournaledDispatch, ...],
+) -> JournaledDispatch | None:
+    """W-47 B1: the RECONCILE of the one recoverable entry pair, else None.
+
+    A SENT entry whose lookup failed records UNKNOWN and journals a RECONCILE;
+    if that lookup fails too, both stay outstanding. Only exactly this pair is
+    recognised: one lookup-only SUBMIT_ENTRY plus one RECONCILE, for the same
+    client-order identity, on an execution still SUBMISSION_UNCERTAIN with no
+    broker order. Each dispatch must already have passed the individual
+    validation. Every other combination with an entry dispatch stays refused.
+    """
+    if len(dispatches) != 2:
+        return None
+    entries = [d for d in dispatches if d.command.kind is CommandKind.SUBMIT_ENTRY]
+    reconciles = [d for d in dispatches if d.command.kind is CommandKind.RECONCILE]
+    if len(entries) != 1 or len(reconciles) != 1:
+        return None
+    entry, reconcile = entries[0], reconciles[0]
+    if not entry.requires_lookup or entry.should_dispatch:
+        return None
+    if not (reconcile.requires_lookup or reconcile.should_dispatch):
+        return None
+    client_order_id = execution.client_order_id
+    if not (
+        execution.state is PaperExecutionState.SUBMISSION_UNCERTAIN
+        and execution.broker_order_id is None
+        and execution.filled_quantity == 0
+        and client_order_id_for(entry.command.idempotency_key) == client_order_id
+        and reconcile.command.lookup_client_order_id == client_order_id
+        and reconcile.command.idempotency_key == f"reconcile:{client_order_id}"
+        and reconcile.command.quantity == entry.command.quantity
+        == execution.requested_quantity
+    ):
+        return None
+    return reconcile
+
+
 def _unsent_entry_abandon_reason(
     plan: PaperTradePlan, dispatch: JournaledDispatch, now: datetime,
     *, authority_killed: Callable[[], bool] | None = None,
@@ -727,6 +766,11 @@ class PaperExecutionWorkflow:
             for dispatch in dispatches
             if dispatch.command.kind is CommandKind.ENSURE_PROTECTIVE_STOP
         )
+        lookup_pair_reconcile = (
+            _entry_lookup_reconcile_pair(execution, dispatches)
+            if entry_dispatches
+            else None
+        )
         if (
             len(dispatch_ids) != len(dispatches)
             or len(idempotency_keys) != len(dispatches)
@@ -734,7 +778,11 @@ class PaperExecutionWorkflow:
                 not _entry_recovery_dispatch_matches(plan, execution, dispatch)
                 for dispatch in dispatches
             )
-            or (entry_dispatches and len(dispatches) != 1)
+            or (
+                entry_dispatches
+                and len(dispatches) != 1
+                and lookup_pair_reconcile is None
+            )
             or protection_quantity
             > execution.filled_quantity - execution.protected_quantity
         ):
@@ -750,7 +798,13 @@ class PaperExecutionWorkflow:
             return self._result(plan, execution, eligibility, now, 0)
 
         entry_submission_attempted = False
-        if entry_dispatches:
+        if lookup_pair_reconcile is not None:
+            # W-47 B1: one read-only lookup through the RECONCILE; the entry is
+            # never resubmitted. LOOKUP_ACKNOWLEDGED resolves its UNKNOWN attempt.
+            execution, broker_calls = self._dispatch_uncertain_lookup(
+                plan, execution, lookup_pair_reconcile, now
+            )
+        elif entry_dispatches:
             dispatch = entry_dispatches[0]
             if dispatch.requires_lookup:
                 execution, broker_calls = self._lookup_entry_after_sent(

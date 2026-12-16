@@ -12,6 +12,7 @@ from swing_trading_assistant.brokers import (
     AlpacaPaperOrder,
     AlpacaPaperOrderNotFound,
     AlpacaPaperPosition,
+    AlpacaPositionSide,
     PaperOrderRequest,
     PaperOrderSide,
     client_order_id_for,
@@ -1555,3 +1556,182 @@ def test_w47_kill_reason_joins_both_abandon_vocabularies() -> None:
 
     assert ENTRY_AUTHORITY_KILLED in UNSENT_ENTRY_ABANDON_REASONS
     assert ENTRY_AUTHORITY_KILLED in ENTRY_UNSENT_ABANDON_REASONS
+
+
+# --- W-47 B1: the failed-lookup pair (lookup-only SUBMIT_ENTRY + its RECONCILE) ---
+
+
+def _uncertain_pair(
+    plan: PaperTradePlan,
+    *,
+    entry_lookup: bool = True,
+    reconcile_client_id: str | None = None,
+    reconcile_quantity: int | None = None,
+    state: PaperExecutionState = PaperExecutionState.SUBMISSION_UNCERTAIN,
+) -> tuple[PaperExecution, JournaledDispatch, JournaledDispatch]:
+    execution = replace(
+        new_paper_execution(plan), state=state, submission_requested=True,
+        risk_increase_frozen=state is PaperExecutionState.SUBMISSION_UNCERTAIN,
+    )
+    entry_command = ExecutionCommand(
+        CommandKind.SUBMIT_ENTRY, f"paper-entry:{plan.decision_hash}", plan.quantity,
+        maximum_limit_price=plan.maximum_entry, order_type="LIMIT", time_in_force="DAY",
+    )
+    client_id = reconcile_client_id or execution.client_order_id
+    reconcile_command = ExecutionCommand(
+        CommandKind.RECONCILE, f"reconcile:{client_id}",
+        reconcile_quantity if reconcile_quantity is not None else execution.requested_quantity,
+        lookup_client_order_id=client_id,
+    )
+    entry = JournaledDispatch(
+        "entry-sent", entry_command, not entry_lookup, True, True, True, entry_lookup,
+    )
+    reconcile = JournaledDispatch(
+        "reconcile-unresolved", reconcile_command, False, True, True, True, True,
+    )
+    return execution, entry, reconcile
+
+
+def _recover_pair(
+    workflow: PaperExecutionWorkflow,
+    plan: PaperTradePlan,
+    execution: PaperExecution,
+    dispatches: tuple[JournaledDispatch, ...],
+):  # type: ignore[no-untyped-def]
+    return workflow.recover_entry_dispatches(
+        plan=plan, execution=execution, dispatches=dispatches, gates=_open_gates(),
+        approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=NOW,
+        regular_session_open=True,
+    )
+
+
+def test_w47_b1_failed_lookup_pair_reconciles_to_terminal_without_resubmit() -> None:
+    plan = _plan()
+    execution, entry, reconcile = _uncertain_pair(plan)
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    broker.lookup_order = _alpaca_order(execution, status="expired")
+
+    result = _recover_pair(workflow, plan, execution, (entry, reconcile))
+
+    assert result.execution.state is PaperExecutionState.EXPIRED
+    assert "ENTRY_RECOVERY_DISPATCH_INVALID" not in result.execution.discrepancy_codes
+    assert not broker.submissions
+    assert not any(event.startswith("journal:sent") for event in events)
+    assert events.count(f"broker:lookup:{execution.client_order_id}") == 1
+    assert result.broker_calls == 1
+    assert [(o["dispatch_id"], o["outcome"]) for o in journal.outcomes] == [
+        ("reconcile-unresolved", DispatchOutcome.LOOKUP_ACKNOWLEDGED),
+    ]
+    assert result.entry_submission_attempted is False
+
+
+def test_w47_b1_failed_lookup_pair_recognises_a_late_fill_and_protects_it() -> None:
+    plan = _plan()
+    execution, entry, reconcile = _uncertain_pair(plan)
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    broker.lookup_order = _alpaca_order(
+        execution, status="filled", filled=str(execution.requested_quantity),
+    )
+    broker.positions = (AlpacaPaperPosition(
+        asset_id="asset-test", symbol=plan.symbol,
+        quantity=Decimal(execution.requested_quantity),
+        available_quantity=Decimal(execution.requested_quantity),
+        side=AlpacaPositionSide.LONG, average_entry_price=Decimal("100.00"),
+        current_price=Decimal("100.00"),
+        market_value=Decimal("100.00") * execution.requested_quantity,
+    ),)
+
+    result = _recover_pair(workflow, plan, execution, (entry, reconcile))
+
+    # A fill seen while risk is frozen quarantines with a protection-recoverable
+    # code (existing domain rule); the guarded stop is still placed at once.
+    assert result.execution.state is PaperExecutionState.QUARANTINED
+    assert result.execution.discrepancy_codes == ("FILL_INCREASED_WHILE_RISK_FROZEN",)
+    assert result.execution.filled_quantity == execution.requested_quantity
+    assert result.execution.protected_quantity == execution.requested_quantity
+    assert [order.side for order in broker.submissions] == [PaperOrderSide.SELL]
+    assert broker.submissions[0].stop_price == plan.initial_stop
+    assert events.count(f"broker:lookup:{execution.client_order_id}") == 1
+    assert journal.outcomes[0]["dispatch_id"] == "reconcile-unresolved"
+    assert journal.outcomes[0]["outcome"] is DispatchOutcome.LOOKUP_ACKNOWLEDGED
+
+
+def test_w47_b1_pair_whose_lookup_fails_again_stays_recoverable() -> None:
+    plan = _plan()
+    execution, entry, reconcile = _uncertain_pair(plan)
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    broker.lookup_error = True
+
+    result = _recover_pair(workflow, plan, execution, (entry, reconcile))
+
+    assert result.execution == execution  # not quarantined; retried next cycle
+    assert not broker.submissions and result.broker_calls == 1
+    assert [(o["dispatch_id"], o["outcome"]) for o in journal.outcomes] == [
+        ("reconcile-unresolved", DispatchOutcome.LOOKUP_UNRESOLVED),
+    ]
+
+
+def _two_entries(plan, execution, entry, reconcile):  # type: ignore[no-untyped-def]
+    second = replace(entry, dispatch_id="entry-second")
+    return execution, (entry, second)
+
+
+def _foreign_reconcile(plan, execution, entry, reconcile):  # type: ignore[no-untyped-def]
+    _, _, foreign = _uncertain_pair(plan, reconcile_client_id="paper-other-client-id")
+    return execution, (entry, foreign)
+
+
+def _unsent_entry_with_reconcile(plan, execution, entry, reconcile):  # type: ignore[no-untyped-def]
+    pending, unsent, matching = _uncertain_pair(
+        plan, entry_lookup=False, state=PaperExecutionState.SUBMISSION_PENDING,
+    )
+    return pending, (unsent, matching)
+
+
+def _pair_on_pending_execution(plan, execution, entry, reconcile):  # type: ignore[no-untyped-def]
+    pending, sent, matching = _uncertain_pair(
+        plan, state=PaperExecutionState.SUBMISSION_PENDING,
+    )
+    return pending, (sent, matching)
+
+
+def _partial_reconcile(plan, execution, entry, reconcile):  # type: ignore[no-untyped-def]
+    _, _, smaller = _uncertain_pair(plan, reconcile_quantity=plan.quantity - 1)
+    return execution, (entry, smaller)
+
+
+def _pair_plus_a_second_reconcile(plan, execution, entry, reconcile):  # type: ignore[no-untyped-def]
+    extra = replace(reconcile, dispatch_id="reconcile-extra")
+    return execution, (entry, reconcile, extra)
+
+
+@pytest.mark.parametrize(
+    "combine",
+    [
+        _two_entries,
+        _foreign_reconcile,
+        _unsent_entry_with_reconcile,
+        _pair_on_pending_execution,
+        _partial_reconcile,
+        _pair_plus_a_second_reconcile,
+    ],
+)
+def test_w47_b1_other_entry_combinations_still_quarantine(combine) -> None:  # type: ignore[no-untyped-def]
+    plan = _plan()
+    execution, entry, reconcile = _uncertain_pair(plan)
+    execution, dispatches = combine(plan, execution, entry, reconcile)
+    events: list[str] = []
+    workflow, journal, broker = _workflow(events)
+    broker.lookup_order = _alpaca_order(execution, status="expired")
+
+    result = _recover_pair(workflow, plan, execution, dispatches)
+
+    assert result.execution.state is PaperExecutionState.QUARANTINED
+    assert result.execution.discrepancy_codes == ("ENTRY_RECOVERY_DISPATCH_INVALID",)
+    assert result.broker_calls == 0
+    assert not broker.submissions
+    assert not any(event.startswith("broker:") for event in events)
+    assert journal.outcomes == []
