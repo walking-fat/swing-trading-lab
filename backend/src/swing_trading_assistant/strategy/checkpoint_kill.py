@@ -439,8 +439,11 @@ def record_kill2(
 
     threshold = assessment.closed_count >= AVERAGE_R_FLOOR_TRADES
     # Step 2: the 100-trade reading. READING_100 is written once, only resolved.
-    if threshold and not by_kind.get(KIND_READING_100):
-        if assessment.reading_100 is not None:
+    # A later READING_100_UNKNOWN is still written after a resolved READING_100
+    # (W-47 B2): a late-journaled earlier close can put missing evidence into
+    # the first 100, and that distinct unknown evidence must be recorded.
+    if threshold:
+        if assessment.reading_100 is not None and not by_kind.get(KIND_READING_100):
             insert(kind=KIND_READING_100, reading=assessment.reading_100,
                    status=assessment.reading_100.status, unknown_reasons=(),
                    key=f"kill2:{KIND_READING_100}")

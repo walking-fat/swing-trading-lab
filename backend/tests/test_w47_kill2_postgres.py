@@ -770,3 +770,62 @@ def test_k31_late_close_with_an_earlier_time_is_a_finding(
         assert _latest(connection)["reason_codes"] == list(ck.KILL_CODES)
         PostgresPaperStrategyGovernor(factory).reconcile(now=T0 + timedelta(days=4))
         assert len(_records(connection, ck.KIND_FINDING)) == 2  # idempotent
+
+
+# --- k30/k31 combined (W-47 B2): a PASS at 100, then a late earlier close with no R -----
+
+
+def test_k30_k31_pass_at_100_then_a_late_earlier_close_without_r_is_recorded_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with _kill_release(monkeypatch) as (connection, factory, governor, active):
+        plans = _Plans(connection, active["strategy_version_id"])
+        plans.add([Decimal("0.1")] * 100)
+        governor.reconcile(now=T0 + timedelta(days=2))
+        [reading] = _records(connection, ck.KIND_READING_100)
+        assert reading["status"] == "PASS"
+        assert not _records(connection, ck.KIND_READING_100_UNKNOWN)
+        # Journaled after the later closes, with an earlier close time and no exit fill:
+        # the missing R now sits at position 1 of the first 100.
+        [late] = plans.add([None], version_id=active["prior_strategy_version_id"],
+                           closed_at=T0 + timedelta(minutes=30))
+        PostgresPaperStrategyGovernor(factory).reconcile(now=T0 + timedelta(days=3))
+        [unknown] = _records(connection, ck.KIND_READING_100_UNKNOWN)
+        assert unknown["status"] == "UNKNOWN" and unknown["triggering_trade_count"] == 100
+        assert unknown["average_r"] is None and unknown["cumulative_r"] is None
+        assert unknown["idempotency_key"] == (
+            f"kill2:{ck.KIND_READING_100_UNKNOWN}:{unknown['evidence_hash']}")
+        assert [item["plan_id"] for item in unknown["unknown_reasons"]] == [str(late)]
+        [incident] = _records(connection, ck.KIND_GAP_OPENED)
+        assert incident["triggering_plan_id"] == late
+        assert incident["triggering_trade_count"] == 1
+        [finding] = _records(connection, ck.KIND_FINDING)
+        assert finding["resolves_id"] == reading["id"]
+        assert finding["evidence_hash"] == unknown["evidence_hash"]
+        assert finding["finding"]["reconstructed_plan_ids"][0] == str(late)
+        assert _records(connection, ck.KIND_READING_100) == [reading]
+        # Restart with the same evidence: nothing new, no duplicate UNKNOWN.
+        before = _records(connection)
+        PostgresPaperStrategyGovernor(factory).reconcile(now=T0 + timedelta(days=4))
+        assert _records(connection) == before
+        # Resolution: the re-walk resolves the incident and checks the fresh prefix again.
+        plans.exit_fill(late, Decimal("0.1"))
+        PostgresPaperStrategyGovernor(factory).reconcile(now=T0 + timedelta(days=5))
+        assert _records(connection, ck.KIND_READING_100) == [reading]
+        assert _records(connection, ck.KIND_READING_100_UNKNOWN) == [unknown]
+        assert _records(connection, ck.KIND_GAP_OPENED) == [incident]
+        [resolved] = _records(connection, ck.KIND_GAP_RESOLVED)
+        assert resolved["resolves_id"] == incident["id"]
+        assert resolved["status"] == "PASS" and resolved["triggering_trade_count"] == 101
+        findings = _records(connection, ck.KIND_FINDING)
+        assert findings[0] == finding and len(findings) == 2
+        fresh = findings[1]
+        assert fresh["resolves_id"] == reading["id"]
+        assert fresh["evidence_hash"] not in {reading["evidence_hash"],
+                                              unknown["evidence_hash"]}
+        assert fresh["finding"]["reconstructed_plan_ids"][0] == str(late)
+        assert not _records(connection, ck.KIND_BREACH)
+        # A further restart after resolution writes nothing.
+        settled = _records(connection)
+        PostgresPaperStrategyGovernor(factory).reconcile(now=T0 + timedelta(days=6))
+        assert _records(connection) == settled
