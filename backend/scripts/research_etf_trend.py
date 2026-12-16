@@ -92,26 +92,134 @@ NEW_FILES = tuple(f"{t}.json" for t in NEW_FUNDS)  # in --etfs
 INPUT_FILES = CORE_FILES + SECTOR_FILES + NEW_FILES  # the twenty pinned inputs (section 2)
 assert sorted((*SECTOR_FUNDS, *NEW_FUNDS, QQQ, SPY)) == sorted(FUNDS)
 
-# docs/26 section 4: pinned at registration, not by this build. Unless every value is set and
-# matches, run mode refuses to compute anything (item 18, as docs/25 items 13 and 15).
-PINNED_INPUT_SHA256: dict[str, str | None] = {name: None for name in INPUT_FILES}
+# docs/26 section 4 step 6: PINNED on 2026-12-16 UTC from the admission record
+# docs/reviews/data/2026-12-16-c2-data-admission.json (SHA-256 91fd87f5...4634d; docs/26
+# section 2.2). Run mode stops unless every value matches (item 18, as docs/25 items 13 and 15).
+PINNED_INPUT_SHA256: dict[str, str | None] = {
+    "QQQ.json": "efe3cd121f31164b9c096f99480942cce7178b620fd5da711ca644cbd90041fc",
+    "SPY.json": "b44a0bfb4bb5ce84a01a1f1397f776a8577a016c82ce97d92e26751fbcba53f8",
+    "DTB3.csv": "03ec32ba6230e1349f4062a0999a45722059afa2dbb78e7a5170b77e450a67b9",
+    "XLB.json": "9f78c6c65c7ff2ed7f0dbcd7f75532bf3cead2a6516c6c4ffdae22d90993a46c",
+    "XLE.json": "f5fec7d5db931d076003dde25e266872816d554ce7cb94743a8e4fbc84b864e7",
+    "XLF.json": "8e9ee23de0648f0fa15cdee6760c66bbdeab51b57bb19702a220353450e460f8",
+    "XLI.json": "b65014b3dab5ebf6c4116f78cefab41b546c6da6fc9cb1728430f18a5e3e2dfb",
+    "XLK.json": "138c5706c01503688a49f8c9086294f4388e35fe3a6d2a53f90247226af3c0dc",
+    "XLP.json": "dc698fc500bdf7661d6cf19b28d660499beea562643f79162afb2adf28b5debb",
+    "XLU.json": "271808124ba0070c28b8654f8f0a6cd1523b46537ded6975f7b30f01338fa115",
+    "XLV.json": "0e447c35d92e727a0b2d0ab1f3fe1fc3f2b58c689cd8066901a2ca373ed1b3a4",
+    "XLY.json": "3ab79124c827f714eae9a8ea236a5d114dd4b4b31fc9c61a9ff7bd65e28d6afa",
+    "DIA.json": "0c286b345e39d80f2ff2457125fb4e7de4725ec1b52e8e0aa9a1e8d3154dd821",
+    "IWM.json": "c5d35e310cd94929505e84ff44a486039051ee7f42c1d2ef32be47831dc6f379",
+    "EFA.json": "9f1827723d9de31183fd504ab3937497a39ad4a8cf2b1f216b4f60a66a87d6a9",
+    "EEM.json": "93f9619d39b4321bf280b76844b89aedf2637178031aabc3915e6e427fa2c76e",
+    "TLT.json": "053fca090bd3d1f3f754526e7ed26c611a1e078a79959b68bd8649c505ade859",
+    "IEF.json": "6e1f4a4bb02a04d10eb70679d59d8f8a4fcc1951e48730590a6a02fde23a1285",
+    "LQD.json": "9176675e56d07ee0cdfa8ad027ec566de270107706692be5597f2ec94c89a9e5",
+    "IYR.json": "04cc2f96ec7b4cdb1919913171faae456124f052b7b7cea791ec04d0fb9ea8ae",
+}
+assert tuple(PINNED_INPUT_SHA256) == INPUT_FILES
 PINNED_CODE_BLOBS: dict[str, str | None] = {
-    "backend/scripts/research_a2.py": None,
-    "backend/src/swing_trading_assistant/strategy/core_satellite.py": None,
-    "backend/scripts/research_overlays.py": None,
-    "backend/scripts/core_accumulation_backtest.py": None,
-    "backend/src/swing_trading_assistant/total_return.py": None,
-    "backend/src/swing_trading_assistant/strategy/capital_eligibility.py": None,
-    "backend/scripts/research_sector_rotation.py": None,
+    "backend/scripts/research_a2.py":
+        "a28b50c3dfeabe0a69915f4771cee31e26a0bd05",
+    "backend/src/swing_trading_assistant/strategy/core_satellite.py":
+        "5fbb87be318d35b1c6f0c1bd8b9f33bfc3bc805f",
+    "backend/scripts/research_overlays.py":
+        "9d9665e729a593377d5a756087523dd49eac022f",
+    "backend/scripts/core_accumulation_backtest.py":
+        "c92dafd927a02353f4e59b858ee1ca13dc5f5b41",
+    "backend/src/swing_trading_assistant/total_return.py":
+        "0ad67b932961847117962f7043226c4097c10188",
+    "backend/src/swing_trading_assistant/strategy/capital_eligibility.py":
+        "d251b48b6ed7d81f683ddbd1fc2d105bb528dd7c",
+    "backend/scripts/research_sector_rotation.py":
+        "7efa96d78617627f257c0b1487d3b1023ecc85ee",
 }
 # docs/26 section 2: frozen before signing, from the admission run. Run mode stops unless the
-# rebuilt figures equal these (and refuses while any is unset).
+# rebuilt figures equal these.
 PINNED_ADMISSION: dict[str, Any] = {
-    "session_list_sha256": None,
-    "performance_first": None,
-    "performance_sessions": None,
-    "performance_daily_intervals": None,
-    "coverage": None,  # fund -> the COVERAGE_FIGURES below
+    "session_list_sha256":
+        "06f8fe72efb46e57ef352b31b609236c0dd80c8336464c48973cf6934c2f17fc",
+    "performance_first": "2004-01-02",
+    "performance_sessions": 4532,
+    "performance_daily_intervals": 4531,
+    "coverage": {  # fund -> the COVERAGE_FIGURES below
+        "SPY": {"first_observed_session": "1999-03-01",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "QQQ": {"first_observed_session": "1999-03-10",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "DIA": {"first_observed_session": "1998-12-01",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "IWM": {"first_observed_session": "2000-05-26",
+                "first_grid_session": "2000-05-26",
+                "required_grid_sessions": 5435,
+                "first_eligible_session": "2001-03-14"},
+        "EFA": {"first_observed_session": "2001-08-27",
+                "first_grid_session": "2001-08-27",
+                "required_grid_sessions": 5120,
+                "first_eligible_session": "2002-06-19"},
+        "EEM": {"first_observed_session": "2003-04-14",
+                "first_grid_session": "2003-04-14",
+                "required_grid_sessions": 4714,
+                "first_eligible_session": "2004-01-29"},
+        "XLB": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLE": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLF": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLI": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLK": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLP": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLU": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLV": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "XLY": {"first_observed_session": "1998-12-22",
+                "first_grid_session": "1999-03-10",
+                "required_grid_sessions": 5743,
+                "first_eligible_session": "1999-12-22"},
+        "TLT": {"first_observed_session": "2002-07-30",
+                "first_grid_session": "2002-07-30",
+                "required_grid_sessions": 4892,
+                "first_eligible_session": "2003-05-15"},
+        "IEF": {"first_observed_session": "2002-07-30",
+                "first_grid_session": "2002-07-30",
+                "required_grid_sessions": 4892,
+                "first_eligible_session": "2003-05-15"},
+        "LQD": {"first_observed_session": "2002-07-30",
+                "first_grid_session": "2002-07-30",
+                "required_grid_sessions": 4892,
+                "first_eligible_session": "2003-05-15"},
+        "IYR": {"first_observed_session": "2000-06-19",
+                "first_grid_session": "2000-06-19",
+                "required_grid_sessions": 5420,
+                "first_eligible_session": "2001-04-04"},
+    },
 }
 COVERAGE_FIGURES = ("first_observed_session", "first_grid_session", "required_grid_sessions",
                     "first_eligible_session")

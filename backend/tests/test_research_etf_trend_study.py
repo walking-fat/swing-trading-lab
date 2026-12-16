@@ -485,12 +485,20 @@ def test_admission_mode_failed_admission_is_recorded_as_a_data_fault(tmp_path: P
 # --------------------------------------------------------------------------- pinning (18)
 
 
-def test_pinned_values_are_unset_until_registration() -> None:
-    assert set(et.PINNED_INPUT_SHA256) == set(et.INPUT_FILES)
-    assert all(v is None for v in et.PINNED_INPUT_SHA256.values())
-    assert all(v is None for v in et.PINNED_CODE_BLOBS.values())
-    assert all(v is None for v in et.PINNED_ADMISSION.values())
+def test_pinned_constants_are_complete_and_match_the_admission_record() -> None:
+    """docs/26 section 4 step 6: the pins equal the retained admission record, value for value."""
+    record = json.loads((Path(__file__).resolve().parents[2] / "docs" / "reviews" / "data"
+                         / "2026-12-16-c2-data-admission.json").read_text())
+    assert record["status"] == "ADMITTED"
+    assert tuple(et.PINNED_INPUT_SHA256) == et.INPUT_FILES
+    assert {n: v["sha256"] for n, v in record["inputs"].items()} == et.PINNED_INPUT_SHA256
+    assert all(re.fullmatch(r"[0-9a-f]{64}", v or "") for v in et.PINNED_INPUT_SHA256.values())
     assert set(et.PINNED_CODE_BLOBS) == set(et.code_paths())
+    assert {n: record["code_blobs"][n] for n in et.PINNED_CODE_BLOBS} == et.PINNED_CODE_BLOBS
+    # the executed dependencies are the pinned ones
+    assert et.verify_code_blobs(et.PINNED_CODE_BLOBS) == et.PINNED_CODE_BLOBS
+    assert record["frozen_figures_for_pinning"] == et.PINNED_ADMISSION
+    assert set(et.PINNED_ADMISSION["coverage"]) == set(et.FUNDS)
 
 
 def test_pinning_unset_or_wrong_values_stop_before_any_result(
@@ -531,18 +539,19 @@ def test_pinning_unset_or_wrong_values_stop_before_any_result(
     assert "curves" not in rec
 
 
-def test_pinning_cli_refuses_with_the_unset_constants(tmp_path: Path,
-                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pinning_cli_refuses_synthetic_files_against_the_pinned_constants(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     dirs = _write(tmp_path, _spec())
     monkeypatch.setattr(et, "load_and_check", lambda *_a, **_k: (_ for _ in ()).throw(
         AssertionError("data read")))
     with pytest.raises(SystemExit) as stop:
         et.main(["--data", str(dirs[0]), "--sectors", str(dirs[1]), "--etfs", str(dirs[2]),
                  "--out", str(tmp_path / "o.json")])
-    assert re.fullmatch(r".*: pinned code blob is unset; refusing to compute anything",
-                        str(stop.value.code))
+    assert re.fullmatch(r"QQQ\.json: SHA-256 [0-9a-f]{64} differs from the pinned value "
+                        + et.PINNED_INPUT_SHA256["QQQ.json"], str(stop.value.code))
     rec = json.loads((tmp_path / "o.json").read_text())
     assert rec["status"] == "STOPPED" and rec["stage"] == "pinning"
+    assert "curves" not in rec
     with pytest.raises(SystemExit) as usage:
         et.main(["--data", "d", "--sectors", "s", "--etfs", "e", "--out", "x", "--admit"])
     assert usage.value.code == 2
