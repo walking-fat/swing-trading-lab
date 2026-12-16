@@ -34,7 +34,7 @@ Run from the main checkout on `main`:
 
 **Never touch**
 - `.env*`, `.claude/settings.local.json`, `backend/.running-freeze.txt` (release tooling reads it).
-- `backups/` entries cited by any doc, including `archive-tags-*.bundle`, `core-data`, `overlays`, `sector-data`, `sector-rotation`, `t9-*`.
+- `backups/` entries cited by any doc, including `archive-tags-*.bundle`, `core-data`, `overlays`, `sector-data`, `sector-rotation`, `etf-data`, `t9-*`.
 - `deployed/*` tags, `origin/main`, history (no rewrite, no force-push).
 - Anything on the Paper host. This skill is local only.
 
