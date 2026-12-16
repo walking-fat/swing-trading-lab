@@ -30,8 +30,13 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def _append_kill(session: Session, *, at: datetime) -> datetime:
-    """A kill row on top of the harness's latest activation, as the governor writes it."""
+def _append_kill(
+    session: Session, *, at: datetime, codes: tuple[str, ...] = ck.KILL_CODES,
+) -> datetime:
+    """A kill row on top of the harness's latest activation, as the governor writes it.
+
+    ``codes`` is a Kill 2 (default) or Kill 3 kill row (K3-8: either is sufficient).
+    """
     active = promotion._latest_activation(session)
     assert active is not None
     occurred = max(at, active["occurred_at"] + timedelta(seconds=1))
@@ -41,7 +46,7 @@ def _append_kill(session: Session, *, at: datetime) -> datetime:
     promotion._append_activation(
         session, strategy_version_id=active["strategy_version_id"],
         prior_strategy_version_id=active["prior_strategy_version_id"],
-        trial_id=active["trial_id"], action="FROZEN", reason_codes=ck.KILL_CODES,
+        trial_id=active["trial_id"], action="FROZEN", reason_codes=codes,
         paper_authority=False, now=occurred, identity_suffix=f"w47-test-kill:{uuid.uuid4()}",
     )
     return occurred
@@ -118,56 +123,60 @@ def assert_postgres_w47_kill_entries(factory, connection, plan, portfolio_id, no
             approval=ExecutionApproval(ApprovalStatus.NOT_REQUIRED), now=at,
         )
 
-    # k40: claim committed, then the kill, then the dispatch reaches SENT.
-    with connection.begin_nested() as k40:
-        with rollback_factory.begin() as session:
-            killed_at = _append_kill(session, at=now + timedelta(seconds=1))
-        assert journal.entry_authority_killed()
-        with pytest.raises(EntryAuthorityKilledBeforeSent):
-            journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=killed_at)
-        assert attempts() == []  # nothing written
-        assert report()["by_class"] == {"UNSENT_RESERVATION": 1}
-        broker = _Broker()
-        workflow = PaperExecutionWorkflow(
-            journal=journal, quote_source=_NoQuotes(), broker=broker, clock=lambda: killed_at,
-        )
-        abandoned, _calls, done = workflow._abandon_unsent_entry(
-            plan, execution, dispatch, ENTRY_AUTHORITY_KILLED,
-        )
-        assert done and abandoned.state is PaperExecutionState.REJECTED
-        assert broker.lookups == [client_id] and not broker.submissions
-        assert attempts() == ["ABANDONED"]
-        data = connection.execute(text(
-            "SELECT event_data FROM paper_order_attempt_events WHERE attempt_id=:id"
-        ), {"id": ids["attempt_id"]}).scalar_one()
-        assert data["reason"] == ENTRY_AUTHORITY_KILLED
-        assert data["broker_lookup"] == {"client_order_id": client_id, "result": "NOT_FOUND"}
-        assert report()["count"] == 0  # a recorded terminal state
-        k40.rollback()
-    assert attempts() == []
+    # k40 and k41 under a Kill 2 kill row, then under a Kill 3 kill row (K3-5, K3-8:
+    # the SENT refusal and the recovery abandon key on either kill code).
+    for codes in (ck.KILL_CODES, ck.KILL3_CODES):
+        # k40: claim committed, then the kill, then the dispatch reaches SENT.
+        with connection.begin_nested() as k40:
+            with rollback_factory.begin() as session:
+                killed_at = _append_kill(session, at=now + timedelta(seconds=1), codes=codes)
+            assert journal.entry_authority_killed()
+            with pytest.raises(EntryAuthorityKilledBeforeSent):
+                journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=killed_at)
+            assert attempts() == []  # nothing written
+            assert report()["by_class"] == {"UNSENT_RESERVATION": 1}
+            broker = _Broker()
+            workflow = PaperExecutionWorkflow(
+                journal=journal, quote_source=_NoQuotes(), broker=broker,
+                clock=lambda killed_at=killed_at: killed_at,
+            )
+            abandoned, _calls, done = workflow._abandon_unsent_entry(
+                plan, execution, dispatch, ENTRY_AUTHORITY_KILLED,
+            )
+            assert done and abandoned.state is PaperExecutionState.REJECTED
+            assert broker.lookups == [client_id] and not broker.submissions
+            assert attempts() == ["ABANDONED"]
+            data = connection.execute(text(
+                "SELECT event_data FROM paper_order_attempt_events WHERE attempt_id=:id"
+            ), {"id": ids["attempt_id"]}).scalar_one()
+            assert data["reason"] == ENTRY_AUTHORITY_KILLED
+            assert data["broker_lookup"] == {"client_order_id": client_id, "result": "NOT_FOUND"}
+            assert report()["count"] == 0  # a recorded terminal state
+            k40.rollback()
+        assert attempts() == []
 
-    # k41: crash after PREPARED, then the kill, then a restart: recovery abandons.
-    with connection.begin_nested() as k41:
-        with rollback_factory.begin() as session:
-            killed_at = _append_kill(session, at=now + timedelta(seconds=1))
-        failing = _Broker()
-        failing.get_order_by_client_order_id = _raise_unavailable  # type: ignore[method-assign]
-        _workflow, pending = recover(killed_at + timedelta(seconds=30), failing)
-        assert pending.execution.state is PaperExecutionState.SUBMISSION_PENDING
-        assert attempts() == [] and not failing.submissions
-        with pytest.raises(EntryAuthorityKilledBeforeSent):  # still refused next cycle
-            journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=killed_at)
-        broker = _Broker()
-        _workflow, result = recover(killed_at + timedelta(seconds=60), broker)
-        assert result.execution.state is PaperExecutionState.REJECTED
-        assert broker.lookups == [client_id] and not broker.submissions
-        assert not result.entry_submission_attempted
-        assert attempts() == ["ABANDONED"]
-        assert connection.execute(text(
-            "SELECT event_data->>'reason' FROM paper_order_attempt_events WHERE attempt_id=:id"
-        ), {"id": ids["attempt_id"]}).scalar_one() == ENTRY_AUTHORITY_KILLED
-        k41.rollback()
-    assert attempts() == []
+        # k41: crash after PREPARED, then the kill, then a restart: recovery abandons.
+        with connection.begin_nested() as k41:
+            with rollback_factory.begin() as session:
+                killed_at = _append_kill(session, at=now + timedelta(seconds=1), codes=codes)
+            failing = _Broker()
+            failing.get_order_by_client_order_id = _raise_unavailable  # type: ignore[method-assign]
+            _workflow, pending = recover(killed_at + timedelta(seconds=30), failing)
+            assert pending.execution.state is PaperExecutionState.SUBMISSION_PENDING
+            assert attempts() == [] and not failing.submissions
+            with pytest.raises(EntryAuthorityKilledBeforeSent):  # still refused next cycle
+                journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=killed_at)
+            broker = _Broker()
+            _workflow, result = recover(killed_at + timedelta(seconds=60), broker)
+            assert result.execution.state is PaperExecutionState.REJECTED
+            assert broker.lookups == [client_id] and not broker.submissions
+            assert not result.entry_submission_attempted
+            assert attempts() == ["ABANDONED"]
+            assert connection.execute(text(
+                "SELECT event_data->>'reason' FROM paper_order_attempt_events WHERE attempt_id=:id"
+            ), {"id": ids["attempt_id"]}).scalar_one() == ENTRY_AUTHORITY_KILLED
+            k41.rollback()
+        assert attempts() == []
 
     def outstanding_kinds() -> list[str]:
         batch = PostgresPaperRecoveryAdapter(repository).recoverable_work(

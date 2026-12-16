@@ -1,14 +1,17 @@
-"""Read-only render of the CP1-4 Kill 2 record (W-47 Part A). Never writes, never mails.
+"""Read-only render of the Kill 2 and Kill 3 records (W-47 Part A, K3). Never writes or mails.
 
 Usage (from backend/):
 
     python -m scripts.render_kill_assessment --database-url "$DATABASE_URL"
     python -m scripts.render_kill_assessment --psql-command "ssh swing-paper ... psql -qAt ..."
 
-Prints the stored ``paper_checkpoint_kill_assessments`` rows, open UNKNOWN incidents
-with their escalation deadline (two completed market sessions from detection), the
-reconciliation findings, a fresh ``assess_kill2`` reading (labelled NOT STORED), and
-the A4a outstanding-entry report: the detection snapshot, entries still unresolved,
+Prints, for each rule (CP1-4 Kill 2, then Kill 3 of
+docs/reviews/2026-12-15-kill3-procedure.md), the stored
+``paper_checkpoint_kill_assessments`` rows, open UNKNOWN incidents with their
+escalation deadline (two completed market sessions from detection), the
+reconciliation findings and a fresh reading (labelled NOT STORED); then the kill
+activations with the breach records they carry or link (K3-8), and the A4a
+outstanding-entry report: the detection snapshot, entries still unresolved,
 every later entry fill with executed_at and observed_at apart, and the time each
 entry reached a terminal state. Every query runs in a read-only transaction.
 """
@@ -32,17 +35,32 @@ SELECT CAST(activation.id AS text) AS activation_event_id, activation.occurred_a
 FROM paper_strategy_activation_events activation
 JOIN audit_events audit ON audit.entity_id = activation.id
 WHERE audit.action IN ('PAPER_CHECKPOINT_KILL_RECORDED',
-                       'PAPER_CHECKPOINT_KILL_HARD_FREEZE_RECORDED')
+                       'PAPER_CHECKPOINT_KILL_HARD_FREEZE_RECORDED',
+                       'PAPER_CHECKPOINT_KILL_BREACH_LINKED')
 ORDER BY activation.occurred_at, activation.id
 """
 
 
 def render(run: ck.QueryRunner, *, now: datetime) -> str:
-    lines: list[str] = [f"CP1-4 Kill 2 record ({ck.KILL2_POLICY_VERSION}), rendered "
-                        f"{now.astimezone(UTC).isoformat()} (UTC). Read-only."]
-    records = ck.stored_records(run)
-    lines.append("")
-    lines.append(f"Stored rows: {len(records)}")
+    lines: list[str] = [
+        "Checkpoint kill record (" + ", ".join(
+            f"{rule.label} {rule.policy_version}" for rule in ck.RULES)
+        + f"), rendered {now.astimezone(UTC).isoformat()} (UTC). Read-only."]
+    population = ck.load_kill2_population(run, as_of=now)
+    for rule in ck.RULES:
+        lines.extend(_rule_report(run, rule, population, now=now))
+    lines.extend(_kill_report(run))
+    lines.extend(_entry_report(run))
+    return "\n".join(lines) + "\n"
+
+
+def _rule_report(
+    run: ck.QueryRunner, rule: ck.KillRule, population: ck.Kill2Population, *, now: datetime,
+) -> list[str]:
+    """One rule's own rows, incident, findings and fresh walk (K3-8)."""
+    records = ck.stored_records(run, rule=rule.rule)
+    lines = ["", f"== {rule.label} ({rule.rule}, {rule.policy_version}) ==",
+             f"Stored rows: {len(records)}"]
     for row in records:
         lines.append(
             f"  {row['kind']:<22} {row['status']:<7} n={row['triggering_trade_count']} "
@@ -50,10 +68,10 @@ def render(run: ck.QueryRunner, *, now: datetime) -> str:
             f"detected_at={_iso(row['detected_at'])} cum={row['cumulative_r']} "
             f"avg={row['average_r']} hash={str(row['evidence_hash'])[:16]} id={row['id']}"
         )
-        if row["kind"] in {ck.KIND_READING_100, ck.KIND_READING_100_UNKNOWN}:
+        if row["kind"] in {rule.reading_kind, rule.reading_unknown_kind}:
             deadline = ck.reading_report_deadline(run, detected_at=row["detected_at"])
-            lines.append(f"    report the 100-trade reading by {_iso(deadline)} (one market "
-                         "session from detection)")
+            lines.append(f"    report the {rule.threshold}-trade reading by {_iso(deadline)} "
+                         "(one market session from detection)")
         if row["kind"] == ck.KIND_FINDING:
             lines.append(f"    finding: {json.dumps(_json(row['finding']), sort_keys=True)}")
     incident = ck.open_incident(records)
@@ -71,8 +89,7 @@ def render(run: ck.QueryRunner, *, now: datetime) -> str:
         for item in _json(incident["unknown_reasons"]) or ():
             lines.append(f"    position {item.get('position')}: plan {item.get('plan_id')} "
                          f"{', '.join(item.get('reasons') or ())}")
-    population = ck.load_kill2_population(run, as_of=now)
-    fresh = ck.assess_kill2(population.rows)
+    fresh = ck.assess(population.rows, rule=rule)
     lines.append("")
     lines.append("Fresh reading (NOT STORED; computed now from the journal):")
     lines.append(f"  eligible closes {fresh.closed_count}; never-filled excluded "
@@ -80,11 +97,11 @@ def render(run: ck.QueryRunner, *, now: datetime) -> str:
     if fresh.latest is not None:
         lines.append(f"  latest complete n={fresh.latest.n} cum={fresh.latest.cumulative_r} "
                      f"avg={fresh.latest.average_r}")
-    if fresh.reading_100 is not None:
-        lines.append(f"  100-trade reading {fresh.reading_100.status} "
-                     f"avg={fresh.reading_100.average_r}")
-    elif fresh.reading_100_unknown is not None:
-        lines.append("  100-trade reading UNKNOWN")
+    if fresh.reading is not None:
+        lines.append(f"  {rule.threshold}-trade reading {fresh.reading.status} "
+                     f"avg={fresh.reading.average_r}")
+    elif fresh.reading_unknown is not None:
+        lines.append(f"  {rule.threshold}-trade reading UNKNOWN")
     if fresh.first_breach is not None:
         lines.append(f"  first breach n={fresh.first_breach.n} plan={fresh.first_breach.plan_id} "
                      f"avg={fresh.first_breach.average_r}")
@@ -92,8 +109,34 @@ def render(run: ck.QueryRunner, *, now: datetime) -> str:
         lines.append(f"  first gap at {fresh.first_gap.position} plan={fresh.first_gap.plan_id} "
                      f"{', '.join(fresh.first_gap.reasons)}; missing "
                      f"{len(fresh.first_gap.missing_plan_ids)}")
-    lines.extend(_entry_report(run))
-    return "\n".join(lines) + "\n"
+    return lines
+
+
+def _kill_report(run: ck.QueryRunner) -> list[str]:
+    """The kill activations and the breach records each one carries or links (K3-8)."""
+    lines = ["", "Kill activations:"]
+    rows = run(KILL_EVENT_SQL, {})
+    if not rows:
+        lines.append("  none")
+    for row in rows:
+        data = _json(row["event_data"]) or {}
+        if row["action"] == ck.KILL_BREACH_LINKED_AUDIT_ACTION:
+            lines.append(
+                f"  {data.get('rule')} breach {data.get('breach_record_id')} "
+                f"(n={data.get('triggering_trade_count')}, avg={data.get('average_r')}) "
+                f"LINKED to kill {data.get('kill_activation_event_id')}; no activation "
+                "appended")
+            continue
+        records = data.get("breach_records") or (
+            [data] if data.get("breach_record_id") else [])
+        lines.append(
+            f"  {row['action']} activation {row['activation_event_id']} at "
+            f"{_iso(row['occurred_at'])} codes {', '.join(_json(row['reason_codes']) or ())}")
+        for record in records:
+            lines.append(f"    {record.get('rule')} breach {record.get('breach_record_id')} "
+                         f"n={record.get('triggering_trade_count')} "
+                         f"avg={record.get('average_r')}")
+    return lines
 
 
 def _entry_report(run: ck.QueryRunner) -> list[str]:

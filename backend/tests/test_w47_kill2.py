@@ -344,10 +344,20 @@ BREACH_ROW = {"id": str(uuid.UUID(int=0xB1)), "evidence_hash": "e" * 64,
 @pytest.fixture
 def governor_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     state: dict[str, Any] = {"breach": None, "incident": None, "drawdown": D("0.01"),
-                             "drawdown_calls": 0, "appended": [], "audits": [], "retired": []}
+                             "drawdown_calls": 0, "appended": [], "audits": [], "retired": [],
+                             "breach3": None, "incident3": None, "prior_kill": None,
+                             "original_kill": None}
 
-    def record(session: object, *, active: object, now: datetime) -> ck.Kill2RecordResult:
+    def record(session: object, *, active: object, now: datetime,
+               population: object = None) -> ck.Kill2RecordResult:
         return ck.Kill2RecordResult(ck.assess_kill2(()), state["breach"], state["incident"], ())
+
+    def record3(session: object, *, active: object, now: datetime,
+                population: object = None) -> ck.KillRecordResult:
+        return ck.KillRecordResult(ck.assess_kill3(()), state["breach3"], state["incident3"], ())
+
+    def kill_activation(session: object, *, strategy_version_id: object = None) -> object:
+        return state["prior_kill"] if strategy_version_id is None else state["original_kill"]
 
     def drawdown(session: object, *, since: object) -> Decimal | None:
         state["drawdown_calls"] += 1
@@ -358,6 +368,10 @@ def governor_fakes(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         return uuid.uuid5(uuid.NAMESPACE_URL, values["identity_suffix"])
 
     monkeypatch.setattr(ck, "record_kill2", record)
+    monkeypatch.setattr(ck, "record_kill3", record3)
+    monkeypatch.setattr(ck, "load_kill2_population",
+                        lambda run, *, as_of: ck.Kill2Population(()))
+    monkeypatch.setattr(promotion, "_checkpoint_kill_activation", kill_activation)
     monkeypatch.setattr(ck, "outstanding_entries",
                         lambda run, *, strategy_version_id: {"count": 0, "by_class": {},
                                                               "entries": []})

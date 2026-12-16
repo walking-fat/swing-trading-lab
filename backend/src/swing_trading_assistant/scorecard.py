@@ -616,24 +616,45 @@ def _trade_flag(
     return SafetyFlag(name, breach(average), inputs, rule)
 
 
-def _kill2_flag(trades: Mapping[str, Any] | None) -> SafetyFlag:
-    """Kill 2 (CP1-4): a first breach, persisted or found in this walk, stays TRUE
-    after the latest average recovers; otherwise the latest-average rule, with a
-    gap or an unreadable breach record at or above 100 trades UNKNOWN."""
-    breach = None if trades is None else trades.get("breach")
-    if isinstance(breach, Mapping):
-        inputs = {"closed_trades": int(breach["n"]), "minimum_trades": AVERAGE_R_FLOOR_TRADES,
-                  "average_r": str(breach["average_r"]), "first_breach": dict(breach),
+def _stored_breach_flag(
+    name: str, rule: str, trades: Mapping[str, Any] | None, *, minimum: int,
+    breach: Callable[[Decimal], bool], breach_key: str, known_key: str,
+) -> SafetyFlag:
+    """A first breach, persisted or found in this walk, stays TRUE after the latest
+    average recovers; otherwise the latest-average rule, with a gap or an unreadable
+    breach record at or above ``minimum`` trades UNKNOWN (W-47, K3-8)."""
+    first = None if trades is None else trades.get(breach_key)
+    if isinstance(first, Mapping):
+        inputs = {"closed_trades": int(first["n"]), "minimum_trades": minimum,
+                  "average_r": str(first["average_r"]), "first_breach": dict(first),
                   "closed_trades_now": None if trades is None else trades.get("closed")}
-        return SafetyFlag("average_r_below_floor", True, inputs, RULE_AVERAGE_R)
-    flag = _trade_flag("average_r_below_floor", RULE_AVERAGE_R, trades,
-                       minimum=AVERAGE_R_FLOOR_TRADES, breach=lambda r: r < AVERAGE_R_FLOOR)
+        return SafetyFlag(name, True, inputs, rule)
+    flag = _trade_flag(name, rule, trades, minimum=minimum, breach=breach)
     if (
-        trades is not None and trades.get("breach_record_known") is False
-        and flag.triggered is False and int(trades["closed"]) >= AVERAGE_R_FLOOR_TRADES
+        trades is not None and trades.get(known_key) is False
+        and flag.triggered is False and int(trades["closed"]) >= minimum
     ):
         return SafetyFlag(flag.name, None, flag.inputs, flag.rule)
     return flag
+
+
+def _kill2_flag(trades: Mapping[str, Any] | None) -> SafetyFlag:
+    """Kill 2 (CP1-4): the stored or freshly found first breach, else the latest average."""
+    return _stored_breach_flag(
+        "average_r_below_floor", RULE_AVERAGE_R, trades, minimum=AVERAGE_R_FLOOR_TRADES,
+        breach=lambda r: r < AVERAGE_R_FLOOR, breach_key="breach",
+        known_key="breach_record_known",
+    )
+
+
+def _kill3_flag(trades: Mapping[str, Any] | None) -> SafetyFlag:
+    """Kill 3 (K3-4, K3-8): its own stored or freshly found first breach, shown even
+    after the average recovers; never inferred from Kill 2 or from an activation."""
+    return _stored_breach_flag(
+        "no_edge_after_many_trades", RULE_NO_EDGE, trades, minimum=NO_EDGE_TRADES,
+        breach=lambda r: r <= 0, breach_key="kill3_breach",
+        known_key="kill3_breach_record_known",
+    )
 
 
 def safety_flags(
@@ -675,8 +696,7 @@ def safety_flags(
     return SafetyFlags(
         SafetyFlag("behind_qqq_two_checkpoints", behind, behind_inputs, RULE_BEHIND),
         _kill2_flag(trades),
-        _trade_flag("no_edge_after_many_trades", RULE_NO_EDGE, trades,
-                    minimum=NO_EDGE_TRADES, breach=lambda r: r <= 0),
+        _kill3_flag(trades),
         SafetyFlag("drawdown_excess_vs_qqq",
                    None if excess is None else excess > DRAWDOWN_EXCESS_POINTS,
                    drawdown_inputs, RULE_DRAWDOWN),
@@ -1156,18 +1176,59 @@ SELECT triggering_trade_count, CAST(triggering_plan_id AS text) AS triggering_pl
 FROM paper_checkpoint_kill_assessments
 WHERE rule = 'DOCS19_KILL_2' AND kind = 'BREACH' AND detected_at <= CAST(:as_of AS timestamptz)
 """
+KILL3_STORED_BREACH_SQL = """
+SELECT triggering_trade_count, CAST(triggering_plan_id AS text) AS triggering_plan_id,
+       triggering_closed_at, detected_at, cumulative_r, average_r, evidence_hash
+FROM paper_checkpoint_kill_assessments
+WHERE rule = 'DOCS19_KILL_3' AND kind = 'BREACH' AND detected_at <= CAST(:as_of AS timestamptz)
+"""
+
+
+def _stored_breach(
+    run: QueryRunner, sql: str, as_of: datetime,
+) -> tuple[dict[str, Any] | None, bool]:
+    """(the persisted first breach or None, whether the record could be read)."""
+    try:
+        rows = run(sql, {"as_of": as_of})
+        if not rows:
+            return None, True
+        row = rows[0]
+        return {
+            "n": int(row["triggering_trade_count"]),
+            "plan_id": str(row["triggering_plan_id"]),
+            "closed_at": str(row["triggering_closed_at"]),
+            "detected_at": str(row["detected_at"]),
+            "cumulative_r": str(row["cumulative_r"]),
+            "average_r": str(row["average_r"]),
+            "evidence_hash": str(row["evidence_hash"]),
+            "recorded": True,
+        }, True
+    except Exception:  # an unreadable record is UNKNOWN, not "no breach"
+        return None, False
+
+
+def _fresh_breach(reading: Any) -> dict[str, Any] | None:
+    if reading is None:
+        return None
+    return {
+        "n": reading.n, "plan_id": reading.plan_id, "closed_at": reading.closed_at.isoformat(),
+        "cumulative_r": str(reading.cumulative_r), "average_r": str(reading.average_r),
+        "evidence_hash": reading.evidence_hash, "recorded": False,
+    }
 
 
 def kill2_trade_summary(run: QueryRunner, as_of: datetime) -> dict[str, Any] | None:
     """Kill 2 and Kill 3 inputs from the Kill 2 population (``closed``, ``average_r``).
 
     ``average_r`` is the latest complete cumulative mean, None from the first gap
-    on (UNKNOWN, never PASS). ``breach`` is the persisted first breach, else the
-    first breach of this reading's walk: either one is shown even when the latest
-    average has recovered. None when the population cannot be read (UNKNOWN).
+    on (UNKNOWN, never PASS). ``breach`` (Kill 2) and ``kill3_breach`` (Kill 3) are
+    each rule's persisted first breach, else the first breach of that rule's own
+    walk: either one is shown even when the latest average has recovered (K3-8).
+    None when the population cannot be read (UNKNOWN).
     """
     from swing_trading_assistant.strategy.checkpoint_kill import (
         assess_kill2,
+        assess_kill3,
         load_kill2_population,
     )
 
@@ -1176,30 +1237,11 @@ def kill2_trade_summary(run: QueryRunner, as_of: datetime) -> dict[str, Any] | N
     except Exception:  # read-only evidence: degrade to UNKNOWN, never fail the email
         return None
     assessment = assess_kill2(population.rows)
-    stored: dict[str, Any] | None = None
-    stored_known = True
-    try:
-        rows = run(KILL2_STORED_BREACH_SQL, {"as_of": as_of})
-        if rows:
-            row = rows[0]
-            stored = {
-                "n": int(row["triggering_trade_count"]),
-                "plan_id": str(row["triggering_plan_id"]),
-                "closed_at": str(row["triggering_closed_at"]),
-                "detected_at": str(row["detected_at"]),
-                "cumulative_r": str(row["cumulative_r"]),
-                "average_r": str(row["average_r"]),
-                "evidence_hash": str(row["evidence_hash"]),
-                "recorded": True,
-            }
-    except Exception:  # an unreadable record is UNKNOWN, not "no breach"
-        stored_known = False
-    fresh = assessment.first_breach
-    breach = stored or (None if fresh is None else {
-        "n": fresh.n, "plan_id": fresh.plan_id, "closed_at": fresh.closed_at.isoformat(),
-        "cumulative_r": str(fresh.cumulative_r), "average_r": str(fresh.average_r),
-        "evidence_hash": fresh.evidence_hash, "recorded": False,
-    })
+    kill3 = assess_kill3(population.rows)
+    stored, stored_known = _stored_breach(run, KILL2_STORED_BREACH_SQL, as_of)
+    stored3, stored3_known = _stored_breach(run, KILL3_STORED_BREACH_SQL, as_of)
+    breach = stored or _fresh_breach(assessment.first_breach)
+    kill3_breach = stored3 or _fresh_breach(kill3.first_breach)
     latest = assessment.latest
     return {
         "closed": assessment.closed_count,
@@ -1214,6 +1256,8 @@ def kill2_trade_summary(run: QueryRunner, as_of: datetime) -> dict[str, Any] | N
         "never_filled_excluded": len(population.never_filled),
         "breach": breach,
         "breach_record_known": stored_known,
+        "kill3_breach": kill3_breach,
+        "kill3_breach_record_known": stored3_known,
     }
 
 
@@ -1302,6 +1346,9 @@ def _flag_line(flag: SafetyFlag) -> str:
         return (f"Stop rule: after {inputs['closed_trades']} closed trades the average trade "
                 f"lost {abs(Decimal(inputs['average_r'])):.2f} times its planned risk "
                 "(worse than the 0.10 limit).")
+    if flag.name == "no_edge_after_many_trades" and "first_breach" in inputs:
+        return (f"Stop rule: at closed trade {inputs['closed_trades']} the average trade had "
+                "not made money (average R at or below zero); later trades do not erase it.")
     if flag.name == "no_edge_after_many_trades":
         return (f"Stop rule: {inputs['closed_trades']} trades closed and the average trade "
                 "has not made money.")

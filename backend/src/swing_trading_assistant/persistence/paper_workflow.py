@@ -1934,17 +1934,25 @@ def _safe_asdict(value: object) -> dict[str, object]:
 
 
 def _latest_authority_killed(session: Session) -> bool:
-    """W-47 A4a: read under the portfolio lock that the governor's kill row takes."""
+    """W-47 A4a: read under the portfolio lock that the governor's kill row takes.
+
+    K3-8: either checkpoint-kill reason code (Kill 2 or Kill 3) is sufficient.
+    """
     # Imported here: checkpoint_kill reads the scorecard, which imports persistence.
-    from swing_trading_assistant.strategy.checkpoint_kill import CHECKPOINT_KILL_2_REASON
+    from swing_trading_assistant.strategy.checkpoint_kill import (
+        CHECKPOINT_KILL_2_REASON,
+        CHECKPOINT_KILL_3_REASON,
+    )
 
     return bool(session.execute(
         text(
-            "SELECT COALESCE((SELECT reason_codes @> CAST(:code AS jsonb) "
+            "SELECT COALESCE((SELECT reason_codes @> CAST(:kill2 AS jsonb) "
+            "OR reason_codes @> CAST(:kill3 AS jsonb) "
             "FROM paper_strategy_activation_events "
             "ORDER BY occurred_at DESC, id DESC LIMIT 1), false)"
         ),
-        {"code": f'["{CHECKPOINT_KILL_2_REASON}"]'},
+        {"kill2": f'["{CHECKPOINT_KILL_2_REASON}"]',
+         "kill3": f'["{CHECKPOINT_KILL_3_REASON}"]'},
     ).scalar_one())
 
 

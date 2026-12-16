@@ -564,6 +564,28 @@ CHECKPOINT_KILL_NOTE = (
     "registered and approved replacement. Later trades never erase the recorded breach."
 )
 
+# K3-5: a Kill 3 kill row, and a row killed by both rules in the same assessment.
+CHECKPOINT_KILL_3_NOTE = (
+    "This is a checkpoint kill under the no-edge kill rule: after at least one hundred "
+    "and fifty closed trades the cumulative average realized R was at or below zero. "
+    "The strategy is idle: no new trade plans are published and no new entries are "
+    "started, and an entry that had not been sent is never sent. Open positions keep "
+    "their stops and planned exits. No automatic path lifts a kill and the owner "
+    "re-activation tool refuses it; Paper stays idle until a separately registered and "
+    "approved replacement. Later trades never erase the recorded breach."
+)
+CHECKPOINT_KILL_BOTH_NOTE = (
+    "This is a checkpoint kill under both average-R kill rules, found in the same "
+    "assessment: the cumulative average realized R fell strictly below minus one tenth "
+    "of the planned risk after at least one hundred closed trades, and was at or below "
+    "zero after at least one hundred and fifty. The strategy is idle: no new trade plans "
+    "are published and no new entries are started, and an entry that had not been sent "
+    "is never sent. Open positions keep their stops and planned exits. No automatic path "
+    "lifts a kill and the owner re-activation tool refuses it; Paper stays idle until a "
+    "separately registered and approved replacement. Later trades never erase the "
+    "recorded breaches."
+)
+
 
 def _freeze_facts(
     latest: Mapping[str, Any] | None, *, now: datetime | None = None
@@ -579,9 +601,16 @@ def _freeze_facts(
 
     codes = latest["reason_codes"]
     hard = isinstance(codes, list) and paper_autopilot.HARD_FREEZE_REASON in codes
-    if isinstance(codes, list) and checkpoint_kill.CHECKPOINT_KILL_2_REASON in codes:
+    if isinstance(codes, list) and checkpoint_kill.is_kill_row(latest["action"], codes):
+        # K3-8: either kill code is the killed state; the note stays rule-specific.
+        rules = {rule.rule for rule in checkpoint_kill.killed_rules(codes)}
+        note = (
+            CHECKPOINT_KILL_BOTH_NOTE if len(rules) > 1
+            else CHECKPOINT_KILL_3_NOTE if checkpoint_kill.KILL_RULE_3 in rules
+            else CHECKPOINT_KILL_NOTE
+        )
         return {
-            "frozen_note": CHECKPOINT_KILL_NOTE,
+            "frozen_note": note,
             "idle_after_kill": True,
             **({"hard_freeze_note": HARD_FREEZE_NOTE} if hard else {}),
             "governor_reason_while_frozen": checkpoint_kill.CHAMPION_PAPER_IDLE_AFTER_KILL,

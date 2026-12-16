@@ -6,7 +6,7 @@ import hashlib
 import json
 import uuid
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
@@ -316,9 +316,10 @@ class PostgresPaperStrategyGovernor:
             freeze_reasons = tuple(str(code) for code in active.get("reason_codes") or ())
             # W-47 (Q4): a checkpoint kill is never re-activated by this tool; the
             # hard-freeze refusal stays independent, so a combined row gives both.
+            # K3-5, K3-8: a Kill 3 row is refused as a Kill 2 row is.
             refusals = tuple(
                 code for condition, code in (
-                    (checkpoint_kill.CHECKPOINT_KILL_2_REASON in freeze_reasons,
+                    (checkpoint_kill.is_kill_row(active["action"], freeze_reasons),
                      REACTIVATION_CHECKPOINT_KILL),
                     (paper_autopilot.HARD_FREEZE_REASON in freeze_reasons,
                      REACTIVATION_HARD_FREEZE),
@@ -412,23 +413,20 @@ class PostgresPaperStrategyGovernor:
                 return StrategyActivationCycleResult("IDLE", ("NO_PAPER_STRATEGY_AUTHORITY",))
             _validate_active_identity(active)
 
-            incident_open = False
+            incident_codes: tuple[str, ...] = ()
             if checkpoint_kill_active(occurred_at):
-                # W-47: Kill 2 before the hard-freeze early return and before any
-                # W-36 B pause or resume decision (CP1-4 item 6).
-                killed, incident_open = _checkpoint_kill_cycle(
+                # W-47: Kill 2 and Kill 3 before the hard-freeze early return and
+                # before any W-36 B pause or resume decision (CP1-4 item 6, K3-5).
+                killed, incident_codes = _checkpoint_kill_cycle(
                     session, active=active, now=occurred_at,
                 )
                 if killed is not None:
                     return killed
             result = self._reconcile_unkilled(session, active=active, occurred_at=occurred_at)
-            if incident_open and checkpoint_kill.KILL2_UNKNOWN_INCIDENT_OPEN not in (
-                result.reason_codes
-            ):
-                # Visible in the governor cycle report until resolved (Q2).
-                result = replace(result, reason_codes=(
-                    *result.reason_codes, checkpoint_kill.KILL2_UNKNOWN_INCIDENT_OPEN,
-                ))
+            missing = tuple(code for code in incident_codes if code not in result.reason_codes)
+            if missing:
+                # Visible in the governor cycle report until resolved (Q2, K3-7).
+                result = replace(result, reason_codes=(*result.reason_codes, *missing))
             return result
 
     def _reconcile_unkilled(
@@ -2649,19 +2647,35 @@ def _freeze(
 
 def _checkpoint_kill_cycle(
     session: Session, *, active: Mapping[str, Any], now: datetime,
-) -> tuple[StrategyActivationCycleResult | None, bool]:
-    """W-47 A4: the Kill 2 record step, then the kill and hard-freeze step.
+) -> tuple[StrategyActivationCycleResult | None, tuple[str, ...]]:
+    """W-47 A4 and K3-8: the Kill 2 and Kill 3 record steps, then the kill and
+    hard-freeze step.
 
-    Returns (result, incident_open). A None result is case (d): the caller runs
-    the cycle exactly as before. Runs inside the governor's two advisory locks.
+    Returns (result, open-incident codes). A None result is case (d): the caller
+    runs the cycle exactly as before. Runs inside the governor's two advisory locks.
+    Each rule evaluates every complete prefix and keeps its own records; the
+    version is killed once (one kill activation per version, enforced here).
     """
-    record = checkpoint_kill.record_kill2(session, active=active, now=now)
-    incident_open = record.open_incident is not None
+    population = checkpoint_kill.load_kill2_population(
+        checkpoint_kill.session_runner(session), as_of=now,
+    )
+    records = (
+        (checkpoint_kill.KILL2, checkpoint_kill.record_kill2(
+            session, active=active, now=now, population=population)),
+        (checkpoint_kill.KILL3, checkpoint_kill.record_kill3(
+            session, active=active, now=now, population=population)),
+    )
+    incident_codes = tuple(
+        rule.incident_open_code for rule, record in records if record.open_incident is not None
+    )
     codes = tuple(str(code) for code in active.get("reason_codes") or ())
-    killed = active["action"] == "FROZEN" and checkpoint_kill.CHECKPOINT_KILL_2_REASON in codes
+    killed = checkpoint_kill.is_kill_row(active["action"], codes)
     hard_frozen = active["action"] == "FROZEN" and paper_autopilot.HARD_FREEZE_REASON in codes
-    if record.breach is None and not killed:
-        return None, incident_open
+    breached = tuple(
+        (rule, record.breach) for rule, record in records if record.breach is not None
+    )
+    if not breached and not killed:
+        return None, incident_codes
 
     def hard_due() -> bool:
         # 14.1 item 1: a hard freeze already on the latest row is kept without
@@ -2669,20 +2683,45 @@ def _checkpoint_kill_cycle(
         return paper_autopilot.hard_freeze_required(_account_drawdown(session, since=None))
 
     if not killed:
-        assert record.breach is not None
+        # K3-8: one kill activation per version. Distinct breach ids give distinct
+        # activation keys, so this is checked explicitly: with any kill activation
+        # already in the journal, a breach never writes a second one. (A latest
+        # row that is not a kill row after a kill is a replacement, which has no
+        # agreed design: W-47 section 16.)
+        prior = _checkpoint_kill_activation(session)
+        if prior is not None:
+            raise RuntimeError(
+                "A checkpoint kill activation already exists "
+                f"({prior['id']}); one kill per version, and replacement after a "
+                "kill is not supported."
+            )
         extra = (
             (paper_autopilot.HARD_FREEZE_REASON,) if hard_frozen or hard_due() else ()
         )
         return _checkpoint_kill(
-            session, rule=checkpoint_kill.KILL_RULE_2, active=active, breach=record.breach,
-            extra_codes=extra, now=now,
-        ), incident_open
+            session, breaches=breached, active=active, extra_codes=extra, now=now,
+        ), incident_codes
+    # Killed. K3-8: a later first breach of the other rule is linked to the
+    # original kill activation; no activation, no state change, the active
+    # identity stored at detection on the breach row is left as it is.
+    original = _checkpoint_kill_activation(
+        session, strategy_version_id=active["strategy_version_id"],
+    ) or {"id": active["activation_event_id"], "reason_codes": list(codes)}
+    original_rules = checkpoint_kill.killed_rules(original["reason_codes"])
+    for rule, breach in breached:
+        if rule not in original_rules:
+            _link_checkpoint_kill_breach(
+                session, rule=rule, breach=breach, kill=original, active=active, now=now,
+            )
+    kill_rules = checkpoint_kill.killed_rules(codes)
     if not hard_frozen and hard_due():
         # Case (b): a hard freeze first arises after the kill. One combined row
-        # keeps the kill identity; _freeze with only the hard-freeze code would
-        # make a row without the kill codes the latest.
-        combined = (*checkpoint_kill.KILL_CODES, paper_autopilot.HARD_FREEZE_REASON)
+        # keeps the kill identity (the kill row's own rule codes); _freeze with only
+        # the hard-freeze code would make a row without the kill codes the latest.
+        combined = (*checkpoint_kill.kill_codes(kill_rules), paper_autopilot.HARD_FREEZE_REASON)
         kill_row_id = str(active["activation_event_id"])
+        breach_ids = {rule.rule: str(breach["id"]) for rule, breach in breached}
+        primary = kill_rules[0]
         _retire_unsubmitted_plans(
             session, strategy_version_id=active["strategy_version_id"],
             action=checkpoint_kill.RETIRED_PLAN_AUDIT_ACTION, reason_codes=combined, now=now,
@@ -2702,8 +2741,12 @@ def _checkpoint_kill_cycle(
             session, action=checkpoint_kill.KILL_HARD_FREEZE_AUDIT_ACTION,
             entity_type="paper_strategy_activation", entity_id=combined_id,
             event_data={
-                "rule": checkpoint_kill.KILL_RULE_2,
-                "breach_record_id": None if record.breach is None else str(record.breach["id"]),
+                "rule": primary.rule,
+                "breach_record_id": breach_ids.get(primary.rule),
+                "rules": [rule.rule for rule in kill_rules],
+                "breach_record_ids": {
+                    rule.rule: breach_ids.get(rule.rule) for rule in kill_rules
+                },
                 "kill_activation_event_id": kill_row_id,
                 "reason_codes": list(combined),
                 "account_drawdown_hard_freeze": True,
@@ -2715,7 +2758,7 @@ def _checkpoint_kill_cycle(
             "COMPLETE", combined, action="FROZEN", strategy_version=str(active["version"]),
             trial_hash=_optional_string(active["trial_hash"]),
             assessment_status="ACCOUNT_DRAWDOWN",
-        ), incident_open
+        ), incident_codes
     # Case (c): idle after the kill. The latest row alone decides, on a restart too.
     return StrategyActivationCycleResult(
         "DEFERRED",
@@ -2723,28 +2766,117 @@ def _checkpoint_kill_cycle(
          *((paper_autopilot.HARD_FREEZE_REASON,) if hard_frozen else ())),
         action="FROZEN", strategy_version=str(active["version"]),
         trial_hash=_optional_string(active["trial_hash"]),
-    ), incident_open
+    ), incident_codes
+
+
+def _checkpoint_kill_activation(
+    session: Session, *, strategy_version_id: object | None = None,
+) -> dict[str, Any] | None:
+    """The first kill activation (either rule's code), of one version or of any."""
+    row = session.execute(
+        text(
+            """
+            SELECT id, strategy_version_id, reason_codes, occurred_at
+            FROM paper_strategy_activation_events
+            WHERE action = 'FROZEN'
+              AND (reason_codes @> CAST(:kill2 AS jsonb)
+                   OR reason_codes @> CAST(:kill3 AS jsonb))
+              AND (CAST(:strategy_version_id AS uuid) IS NULL
+                   OR strategy_version_id = CAST(:strategy_version_id AS uuid))
+            ORDER BY occurred_at, id
+            LIMIT 1
+            """
+        ),
+        {
+            "kill2": _json([checkpoint_kill.CHECKPOINT_KILL_2_REASON]),
+            "kill3": _json([checkpoint_kill.CHECKPOINT_KILL_3_REASON]),
+            "strategy_version_id": (
+                None if strategy_version_id is None else str(strategy_version_id)
+            ),
+        },
+    ).mappings().one_or_none()
+    return None if row is None else dict(row)
+
+
+def _breach_facts(rule: checkpoint_kill.KillRule, breach: Mapping[str, Any]) -> dict[str, Any]:
+    """One rule's breach record, as the kill and link audits carry it (K3-8)."""
+    return {
+        "rule": rule.rule,
+        "policy_version": rule.policy_version,
+        "breach_record_id": str(breach["id"]),
+        "evidence_hash": breach["evidence_hash"],
+        "triggering_trade_count": int(breach["triggering_trade_count"]),
+        "triggering_plan_id": str(breach["triggering_plan_id"]),
+        "triggering_closed_at": _iso(breach["triggering_closed_at"]),
+        "triggering_strategy_version_id": str(breach["triggering_strategy_version_id"]),
+        "cumulative_r": str(breach["cumulative_r"]),
+        "average_r": str(breach["average_r"]),
+        "breach_detected_at": _iso(breach["detected_at"]),
+        # The active identity stored on the breach row at detection (Q6).
+        "breach_activation_event_id": (
+            None if breach.get("activation_event_id") is None
+            else str(breach["activation_event_id"])
+        ),
+    }
+
+
+def _link_checkpoint_kill_breach(
+    session: Session,
+    *,
+    rule: checkpoint_kill.KillRule,
+    breach: Mapping[str, Any],
+    kill: Mapping[str, Any],
+    active: Mapping[str, Any],
+    now: datetime,
+) -> None:
+    """K3-8: a later first breach of the other rule on an already killed version.
+
+    Its breach record is already written by its own record step; this links it to
+    the original kill activation in the audit trail. No activation is appended, so
+    nothing changes state and the first kill cannot be softened. Idempotent.
+    """
+    kill_id = str(kill["id"])
+    _append_audit(
+        session, action=checkpoint_kill.KILL_BREACH_LINKED_AUDIT_ACTION,
+        entity_type="paper_strategy_activation", entity_id=kill_id,
+        event_data={
+            **_breach_facts(rule, breach),
+            "kill_activation_event_id": kill_id,
+            "kill_reason_codes": [str(code) for code in kill.get("reason_codes") or ()],
+            "latest_activation_event_id": str(active["activation_event_id"]),
+            "linked_at": now.astimezone(UTC).isoformat(),
+            "activation_appended": False,
+            "paper_authority": False, "live_authority": False,
+        },
+        idempotency_key=f"paper-checkpoint-kill-breach-link:{breach['id']}", now=now,
+    )
 
 
 def _checkpoint_kill(
     session: Session,
     *,
-    rule: str,
+    breaches: Sequence[tuple[checkpoint_kill.KillRule, Mapping[str, Any]]],
     active: Mapping[str, Any],
-    breach: Mapping[str, Any],
     extra_codes: tuple[str, ...],
     now: datetime,
 ) -> StrategyActivationCycleResult:
-    """CP1-4 items 1-3: zero budget, no new entries, unsubmitted plans retired.
+    """CP1-4 items 1-3 (K3-5): zero budget, no new entries, unsubmitted plans retired.
 
-    A sibling of ``_freeze``. The codes come from KILL_CODES and the hard-freeze
-    code only, never from ``active``: a kill row on top of a W-36 B pause carries
-    no pause or third-trip code, so no automatic resume path can lift it and the
-    trip count never sees it. Open positions keep their GTC stops and exits.
+    A sibling of ``_freeze``. The codes are the breached rules' kill codes and the
+    hard-freeze code only, never from ``active``: a kill row on top of a W-36 B pause
+    carries no pause or third-trip code, so no automatic resume path can lift it and
+    the trip count never sees it. Open positions keep their GTC stops and exits.
+    ``breaches`` holds each rule whose first breach this assessment found: two
+    rules breaching in the same assessment give one activation carrying both
+    reason codes, and its audit identifies both breach records (K3-8).
     """
-    if rule != checkpoint_kill.KILL_RULE_2:
-        raise ValueError("Only the Kill 2 procedure is agreed (Q7).")
-    codes = (*checkpoint_kill.KILL_CODES, *extra_codes)
+    if not breaches:
+        raise ValueError("A checkpoint kill needs a breach record.")
+    ordered = sorted(breaches, key=lambda item: checkpoint_kill.RULES.index(item[0]))
+    rules = tuple(rule for rule, _ in ordered)
+    codes = (*checkpoint_kill.kill_codes(rules), *extra_codes)
+    primary_rule, primary = ordered[0]
+    identity = ":".join(str(breach["id"]) for _, breach in ordered)
     # A4a item 4: the outstanding ENTRY commitments of the version at detection.
     outstanding = checkpoint_kill.outstanding_entries(
         checkpoint_kill.session_runner(session),
@@ -2763,23 +2895,17 @@ def _checkpoint_kill(
         reason_codes=codes,
         paper_authority=False,
         now=now,
-        identity_suffix=f"checkpoint-kill:{breach['id']}",
+        identity_suffix=f"checkpoint-kill:{identity}",
     )
+    facts = _breach_facts(primary_rule, primary)
     _append_audit(
         session, action=checkpoint_kill.KILL_RECORDED_AUDIT_ACTION,
         entity_type="paper_strategy_activation", entity_id=kill_id,
         event_data={
-            "rule": rule,
-            "policy_version": checkpoint_kill.KILL2_POLICY_VERSION,
-            "breach_record_id": str(breach["id"]),
-            "evidence_hash": breach["evidence_hash"],
-            "triggering_trade_count": int(breach["triggering_trade_count"]),
-            "triggering_plan_id": str(breach["triggering_plan_id"]),
-            "triggering_closed_at": _iso(breach["triggering_closed_at"]),
-            "triggering_strategy_version_id": str(breach["triggering_strategy_version_id"]),
-            "cumulative_r": str(breach["cumulative_r"]),
-            "average_r": str(breach["average_r"]),
-            "breach_detected_at": _iso(breach["detected_at"]),
+            **{key: value for key, value in facts.items()
+               if key != "breach_activation_event_id"},
+            "rules": [rule.rule for rule in rules],
+            "breach_records": [_breach_facts(rule, breach) for rule, breach in ordered],
             "kill_recorded_at": now.astimezone(UTC).isoformat(),
             "active_strategy_version_id": str(active["strategy_version_id"]),
             "active_strategy_version": str(active["version"]),
@@ -2800,7 +2926,7 @@ def _checkpoint_kill(
             },
             "paper_authority": False, "live_authority": False,
         },
-        idempotency_key=f"paper-checkpoint-kill:{breach['id']}", now=now,
+        idempotency_key=f"paper-checkpoint-kill:{identity}", now=now,
     )
     return StrategyActivationCycleResult(
         "COMPLETE", codes, action="FROZEN", strategy_version=str(active["version"]),
