@@ -89,6 +89,7 @@ R_MEMBERSHIP = "RELEASE_MEMBERSHIP_UNVERIFIED"
 R_RESEARCH = "RESEARCH_POPULATION_INCOMPLETE"
 R_MODULE = "STUDY_COMPLETENESS_FAILED"
 R_COMPLETENESS_EVIDENCE = "COMPLETENESS_EVIDENCE_INCONSISTENT"
+R_CUT_MARKER = "CUT_MARKER_MISSING"
 R_CUT_PROVENANCE = "CUT_PROVENANCE_UNDEMONSTRATED"
 R_QUARANTINED = "QUARANTINED_MEMBER"
 R_IDENTITY = "IDENTITY_MISMATCH"
@@ -113,6 +114,7 @@ REASON_ORDER = (
     R_RESEARCH,
     R_MODULE,
     R_COMPLETENESS_EVIDENCE,
+    R_CUT_MARKER,
     R_CUT_PROVENANCE,
     R_QUARANTINED,
     R_IDENTITY,
@@ -292,14 +294,15 @@ def observe(
         if outcome is None:
             return Observation(NO_STATE, "UNKNOWN")
         return Observation(INVALID, "OUTCOME_WITHOUT_STATE")
-    if state["adjustment_basis"] != registration.adjustment_basis:
-        return Observation(INVALID, "ADJUSTMENT_BASIS_MISMATCH")
     if state["state"] == "UNAVAILABLE":
+        # Q13/F4: the stored reason is kept whatever the basis (it may be unverified or null).
         if outcome is not None:
             return Observation(INVALID, "OUTCOME_WITH_UNAVAILABLE_STATE")
         if state["reason"] is None:
             return Observation(INVALID, "UNAVAILABLE_WITHOUT_REASON")
         return Observation(UNAVAILABLE, state["reason"])
+    if state["adjustment_basis"] != registration.adjustment_basis:  # MATURED: null or wrong
+        return Observation(INVALID, "ADJUSTMENT_BASIS_MISMATCH")
     if state["reason"] is not None:
         return Observation(INVALID, "MATURED_WITH_REASON")
     if outcome is None:
@@ -417,7 +420,11 @@ def _session_reasons(
         or (session["release_source"] is None and members)
     ):
         reasons.add(R_COMPLETENESS_EVIDENCE)
-    if session["cut_provenance_demonstrated"] is False:
+    # docs/27 sections 4 and 4.1, W-47 14.1 item 6: the deployed revision at signal must be on
+    # the immutable cut marker and the cut's provenance demonstrated; otherwise unavailable.
+    if session["deployed_revision_at_signal"] is None:
+        reasons.add(R_CUT_MARKER)
+    if session["cut_provenance_demonstrated"] is not True:
         reasons.add(R_CUT_PROVENANCE)
     if session["quarantined_member_count"] > 0:
         reasons.add(R_QUARANTINED)

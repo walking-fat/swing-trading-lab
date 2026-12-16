@@ -804,6 +804,86 @@ def test_universe_version_and_exclusion_checks(tmp_path: Path) -> None:
     assert results[4].reasons == [da.R_ORIGIN]
 
 
+def _set_state_basis(symbol: str, horizon: int, basis: str | None) -> Any:
+    eid = uid(WINDOW[0], symbol, *IDENTITY)
+
+    def mutate(files: dict[str, list[dict[str, Any]]]) -> None:
+        rows = [
+            r
+            for r in files["outcome_states.jsonl"]
+            if r["evaluation_id"] == eid and r["horizon_sessions"] == horizon
+        ]
+        assert len(rows) == 1
+        rows[0]["adjustment_basis"] = basis
+
+    return mutate
+
+
+def _results(export: Export, tmp: Path, mutate: Any) -> list[da.SessionResult]:
+    directory = export.write(tmp / "export", mutate=mutate)
+    manifest, files = ds.load_export(directory, ds.ALL_FILES)
+    reg = da.load_registration(directory / "registration.json")
+    calendar = da.validate_export(manifest, files, reg, full=False)
+    return da.build_sessions(calendar, files, reg, with_values=True)
+
+
+@pytest.mark.parametrize("basis", [None, "unadjusted", BASIS])
+def test_unavailable_state_keeps_stored_reason_whatever_its_basis(
+    tmp_path: Path, basis: str | None
+) -> None:
+    export = Export()
+    cands = six()
+    cands[0].outcomes[10] = ("UNAVAILABLE", "ADJUSTMENT_BASIS_UNVERIFIED")
+    export.sessions[WINDOW[0]] = S(candidates=cands)
+    s = _results(export, tmp_path, _set_state_basis("A", 10, basis))[0]
+    a = next(c for c in s.candidates if c.symbol == "A")
+    assert a.observations[10] == da.Observation(da.UNAVAILABLE, "ADJUSTMENT_BASIS_UNVERIFIED")
+    row = da.coverage([s])["sessions"][0]
+    assert row["ten_session_outcome_states_by_group"]["group_0"] == {
+        "PRESENT": 1,
+        "UNAVAILABLE:ADJUSTMENT_BASIS_UNVERIFIED": 1,
+    }
+
+
+@pytest.mark.parametrize("basis", [None, "unadjusted"])
+def test_matured_state_with_null_or_wrong_basis_is_invalid(
+    tmp_path: Path, basis: str | None
+) -> None:
+    s = _results(Export(), tmp_path, _set_state_basis("F", 10, basis))[0]
+    f = next(c for c in s.candidates if c.symbol == "F")
+    assert f.observations[10] == da.Observation(da.INVALID, "ADJUSTMENT_BASIS_MISMATCH")
+    assert not s.usable and s.reasons == [da.R_OUTCOME]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "reasons"),
+    [
+        ({"deployed_revision_at_signal": None}, [da.R_CUT_MARKER]),
+        ({"cut_provenance_demonstrated": None}, [da.R_CUT_PROVENANCE]),
+        ({"cut_provenance_demonstrated": False}, [da.R_CUT_PROVENANCE]),
+        (
+            {
+                "deployed_revision_at_signal": None,
+                "cut_provenance_demonstrated": None,
+                "cut_mode": None,
+            },
+            [da.R_CUT_MARKER, da.R_CUT_PROVENANCE],
+        ),
+    ],
+)
+def test_cut_marker_missing_or_provenance_not_true_is_unavailable(
+    tmp_path: Path, overrides: dict[str, Any], reasons: list[str]
+) -> None:
+    export = Export()
+    export.sessions[WINDOW[0]] = S(overrides=overrides)
+    results = export.sessions_result(tmp_path)
+    assert results[0].reasons == reasons
+    assert not results[0].usable and not results[0].grouped
+    assert results[1].usable
+    assert da.R_CUT_MARKER in da.STRUCTURAL_REASONS
+    assert da.REASON_ORDER.index(da.R_CUT_MARKER) + 1 == da.REASON_ORDER.index(da.R_CUT_PROVENANCE)
+
+
 def test_release_policy_and_cut_provenance(tmp_path: Path) -> None:
     export = Export()
     export.sessions[WINDOW[0]] = S(overrides={"release_policy_version": "other-policy"})

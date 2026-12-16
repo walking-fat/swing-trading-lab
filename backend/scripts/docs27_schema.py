@@ -177,7 +177,8 @@ _register(
                 "text",
                 True,
                 note="planner deployed revision on the immutable evaluation-cut marker (13.3"
-                " item 3, 14.1 item 6); null (UNKNOWN) when no marker; " + PART_B,
+                " item 3, 14.1 item 6); null when no marker, and the session is then"
+                " unavailable (CUT_MARKER_MISSING; docs/27 sections 4 and 4.1); " + PART_B,
             ),
             _c(
                 "cut_provenance_demonstrated",
@@ -185,7 +186,8 @@ _register(
                 True,
                 note="false when a partly completed cut spans two deployments and its"
                 " provenance is not demonstrable under docs/27 4.1 (14.1 item 6): the session is"
-                " then unavailable; null when no marker; " + PART_B,
+                " then unavailable; anything but true (false or null) makes the session"
+                " unavailable; " + PART_B,
             ),
             _c(
                 "release_source",
@@ -379,7 +381,11 @@ _register(
             _c(
                 "adjustment_basis",
                 "text",
-                note="bar adjustment basis the state was verified on; compared with the pin",
+                True,
+                note="bar adjustment basis the state was verified on. MATURED: required and"
+                " equal to the registered pin, else the observation is INVALID (null or wrong)."
+                " UNAVAILABLE: may be null (basis unverified or absent); the stored reason is"
+                " kept whatever this value is",
             ),
             _c("split_lookup_id", "text", True),
             _c("split_coverage_through", "date", True),
