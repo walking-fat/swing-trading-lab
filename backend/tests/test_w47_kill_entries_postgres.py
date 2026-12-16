@@ -1,6 +1,6 @@
 """W-47 Part A, Q5 fixtures on PostgreSQL: no entry crosses SENT under a killed authority.
 
-k40, k41 and k43 run inside the real claim harness
+k40, k41, k43 and k43b run inside the real claim harness
 (``test_entry_claim_postgres.assert_real_research_plan_claim``), rolled back, through
 ``assert_postgres_w47_kill_entries``. k42 and k44 race or exercise the SENT boundary on
 committed rows in a disposable schema. Every case asserts that nothing crosses SENT
@@ -105,10 +105,10 @@ def assert_postgres_w47_kill_entries(factory, connection, plan, portfolio_id, no
         PaperCyclePreflight(reason_codes=("ENTRY_RECOVERY_CONTEXT_UNAVAILABLE",)),
     )
 
-    def recover(at: datetime, broker: _Broker):  # type: ignore[no-untyped-def]
+    def recover(at: datetime, broker: _Broker, dispatches: int = 1):  # type: ignore[no-untyped-def]
         batch = PostgresPaperRecoveryAdapter(repository).recoverable_work(now=at)
         work = [item for item in batch.work_items if item.plan.decision_hash == plan.decision_hash]
-        assert len(work) == 1 and len(work[0].recovery_dispatches) == 1
+        assert len(work) == 1 and len(work[0].recovery_dispatches) == dispatches
         workflow = PaperExecutionWorkflow(
             journal=journal, quote_source=_NoQuotes(), broker=broker, clock=lambda: at,
         )
@@ -169,8 +169,21 @@ def assert_postgres_w47_kill_entries(factory, connection, plan, portfolio_id, no
         k41.rollback()
     assert attempts() == []
 
-    # k43: SENT before the kill, no ACK. The replay is lookup-only, never a POST.
-    with connection.begin_nested() as k43:
+    def outstanding_kinds() -> list[str]:
+        batch = PostgresPaperRecoveryAdapter(repository).recoverable_work(
+            now=now + timedelta(days=1))
+        return sorted(
+            dispatch.command.kind.value
+            for item in batch.work_items if item.plan.decision_hash == plan.decision_hash
+            for dispatch in item.recovery_dispatches
+        )
+
+    def sent_entry_then_two_failed_lookups() -> datetime:
+        """SENT before the kill, no ACK; the lookup fails, then its RECONCILE fails.
+
+        The failed-lookup journal is kept (W-47 B1): both the lookup-only entry and
+        its RECONCILE stay outstanding into the next recovery cycles.
+        """
         assert journal.mark_dispatch_sent(dispatch_id=dispatch.dispatch_id, sent_at=now)
         with rollback_factory.begin() as session:
             killed_at = _append_kill(session, at=now + timedelta(seconds=1))
@@ -178,22 +191,66 @@ def assert_postgres_w47_kill_entries(factory, connection, plan, portfolio_id, no
             dispatch_id=dispatch.dispatch_id, sent_at=killed_at)
         assert attempts() == ["SENT"]
         assert report()["by_class"] == {"SENT": 1}
-        with connection.begin_nested() as unresolved_rollback:
-            unavailable = _Broker()
-            unavailable.get_order_by_client_order_id = (  # type: ignore[method-assign]
-                _raise_unavailable)
-            _workflow, unresolved = recover(killed_at + timedelta(seconds=30), unavailable)
-            assert not unavailable.submissions
-            assert unresolved.execution.state is PaperExecutionState.SUBMISSION_UNCERTAIN
-            assert report()["by_class"] == {"AMBIGUOUS": 1}  # listed until terminal
-            unresolved_rollback.rollback()
+        unavailable = _Broker()
+        unavailable.get_order_by_client_order_id = (  # type: ignore[method-assign]
+            _raise_unavailable)
+        _workflow, unresolved = recover(killed_at + timedelta(seconds=30), unavailable)
+        assert not unavailable.submissions
+        assert unresolved.execution.state is PaperExecutionState.SUBMISSION_UNCERTAIN
+        assert attempts() == ["SENT", "UNKNOWN"]
+        assert report()["by_class"] == {"AMBIGUOUS": 1}  # listed until terminal
+        assert outstanding_kinds() == ["RECONCILE", "SUBMIT_ENTRY"]
+        # B1: the next cycle, broker still down, recovers the pair and does not
+        # quarantine it; one lookup, no POST.
+        calls: list[str] = []
+
+        def still_unavailable(client_order_id: str) -> AlpacaPaperOrder:
+            calls.append(client_order_id)
+            return _raise_unavailable(client_order_id)
+
+        unavailable.get_order_by_client_order_id = (  # type: ignore[method-assign]
+            still_unavailable)
+        _workflow, retried = recover(killed_at + timedelta(minutes=5), unavailable, 2)
+        assert calls == [client_id] and not unavailable.submissions
+        assert retried.execution.state is PaperExecutionState.SUBMISSION_UNCERTAIN
+        assert "ENTRY_RECOVERY_DISPATCH_INVALID" not in retried.execution.discrepancy_codes
+        assert report()["by_class"] == {"AMBIGUOUS": 1}
+        assert outstanding_kinds() == ["RECONCILE", "SUBMIT_ENTRY"]
+        return killed_at
+
+    # k43: SENT before the kill, two failed lookups, then the broker reports EXPIRED.
+    with connection.begin_nested() as k43:
+        killed_at = sent_entry_then_two_failed_lookups()
         expired = _Broker(_order(plan, client_id, now, status="expired"))
-        _workflow, terminal = recover(killed_at + timedelta(hours=8), expired)
-        assert not expired.submissions
+        _workflow, terminal = recover(killed_at + timedelta(hours=8), expired, 2)
+        assert expired.lookups == [client_id] and not expired.submissions
+        assert terminal.broker_calls == 1
         assert terminal.execution.state is PaperExecutionState.EXPIRED
-        assert report()["count"] == 0
-        assert "SENT" in attempts() and attempts().count("SENT") == 1
+        assert not terminal.execution.discrepancy_codes
+        assert report()["count"] == 0  # removed from the unresolved report
+        assert outstanding_kinds() == []
+        assert attempts() == ["SENT", "UNKNOWN", "LOOKUP_CONFIRMED_ORDER"]
+        assert attempts().count("SENT") == 1  # the one original SENT, no second POST
         k43.rollback()
+    assert attempts() == []
+
+    # k43b: the same pair, but the broker reports a late FILL: recognised and protected.
+    with connection.begin_nested() as k43b:
+        killed_at = sent_entry_then_two_failed_lookups()
+        filled = _FillBroker(_order(plan, client_id, now, status="filled"), plan)
+        _workflow, late = recover(killed_at + timedelta(hours=1), filled, 2)
+        assert filled.lookups == [client_id]
+        assert [request.side for request in filled.submissions] == [PaperOrderSide.SELL]
+        assert filled.submissions[0].stop_price == plan.initial_stop
+        assert late.execution.filled_quantity == plan.quantity
+        assert late.execution.protected_quantity == plan.quantity
+        assert late.execution.discrepancy_codes == ("FILL_INCREASED_WHILE_RISK_FROZEN",)
+        # No longer AMBIGUOUS; a fill seen under the risk freeze stays listed as
+        # QUARANTINED (existing domain rule), now protected, for the owner.
+        assert report()["by_class"] == {"QUARANTINED": 1}
+        assert outstanding_kinds() == []
+        assert attempts() == ["SENT", "UNKNOWN", "LOOKUP_CONFIRMED_ORDER"]
+        k43b.rollback()
     assert attempts() == []
 
 
@@ -206,13 +263,53 @@ def _raise_unavailable(client_order_id: str) -> AlpacaPaperOrder:
 def _order(plan, client_id: str, now: datetime, *, status: str) -> AlpacaPaperOrder:  # type: ignore[no-untyped-def]
     return AlpacaPaperOrder(
         broker_order_id=str(uuid.uuid4()), client_order_id=client_id, symbol=plan.symbol,
-        quantity=Decimal(plan.quantity), filled_quantity=Decimal(0), side=PaperOrderSide.BUY,
+        quantity=Decimal(plan.quantity),
+        filled_quantity=Decimal(plan.quantity if status == "filled" else 0),
+        side=PaperOrderSide.BUY,
         order_type="limit", time_in_force="day", status=status,
         limit_price=plan.maximum_entry, stop_price=None,
         submitted_at=now.astimezone(UTC).isoformat(),
-        filled_at=None,
+        filled_at=None if status != "filled" else (now + timedelta(minutes=1)).isoformat(),
         canceled_at=None if status != "expired" else (now + timedelta(hours=7)).isoformat(),
     )
+
+
+class _FillBroker(_Broker):
+    """B1 late fill: the entry is FILLED; positions match; a protective stop is accepted."""
+
+    def __init__(self, order: AlpacaPaperOrder, plan) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(order)
+        self.plan = plan
+
+    def submit_order(self, request: Any) -> AlpacaPaperOrder:
+        from swing_trading_assistant.brokers import client_order_id_for
+
+        self.submissions.append(request)
+        assert request.side is PaperOrderSide.SELL, "the entry is never re-posted"
+        return AlpacaPaperOrder(
+            broker_order_id=str(uuid.uuid4()),
+            client_order_id=client_order_id_for(request.idempotency_key),
+            symbol=request.symbol, quantity=Decimal(request.quantity),
+            filled_quantity=Decimal(0), side=PaperOrderSide.SELL, order_type="stop",
+            time_in_force="gtc", status="accepted", limit_price=None,
+            stop_price=request.stop_price, submitted_at=datetime.now(UTC).isoformat(),
+            filled_at=None, canceled_at=None,
+        )
+
+    def list_positions(self) -> tuple[Any, ...]:
+        from swing_trading_assistant.brokers import AlpacaPaperPosition, AlpacaPositionSide
+
+        quantity = Decimal(self.plan.quantity)
+        return (AlpacaPaperPosition(
+            asset_id=str(uuid.uuid4()), symbol=self.plan.symbol, quantity=quantity,
+            available_quantity=quantity, side=AlpacaPositionSide.LONG,
+            average_entry_price=self.plan.maximum_entry,
+            current_price=self.plan.maximum_entry,
+            market_value=self.plan.maximum_entry * quantity,
+        ),)
+
+    def list_orders(self, **values: object) -> tuple[AlpacaPaperOrder, ...]:
+        return ()
 
 
 # --- k42, k44: the SENT boundary on committed rows, in a disposable schema ------------
