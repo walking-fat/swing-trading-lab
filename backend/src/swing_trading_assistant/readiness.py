@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from swing_trading_assistant.config import Settings
 
-ALEMBIC_HEAD = "0051_checkpoint_kill_record"
+ALEMBIC_HEAD = "0052_checkpoint_kill3_record"
 
 
 @dataclass(frozen=True, slots=True)
