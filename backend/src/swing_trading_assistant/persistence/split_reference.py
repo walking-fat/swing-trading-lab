@@ -114,7 +114,7 @@ def record_split_lookup(
         and all(_page_has_results_list(page) for page in pages)
     )
     verified = outcome == "OK" and all_pages_read and established
-    lookup_id = _id(f"split-lookup:{normalized}:{retrieved_at.isoformat()}")
+    lookup_id = uuid.uuid4()  # one row per provider read, never merged
     with factory.begin() as session:
         session.execute(text("""
             INSERT INTO split_reference_lookups

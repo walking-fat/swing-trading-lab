@@ -1,0 +1,713 @@
+"""W-47 Part B on PostgreSQL: the evaluation-only cut, its release and its readers.
+
+docs/reviews/2026-12-14-w47-kill-record-design.md B3 fixture map (docs/27 section 3.3),
+sections 18.8 and 19.5/19.9.6. Every fixture rolls back; each pins Part B's switch to the
+real signal session 2026-11-27 (w47b_support). The persistence fixtures run through the
+real ``persist_evaluation_only`` path. Fixture 10's invariant (no activation row, plan,
+order intent or publication release written by Part B) is asserted in every test that
+runs the evaluation-only path.
+"""
+
+from __future__ import annotations
+
+import uuid
+from dataclasses import replace
+
+import pytest
+from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError, IntegrityError
+from w47b_support import (
+    CUT,
+    HISTORY,
+    KILL,
+    SIGNAL,
+    counts,
+    database,
+    freeze,
+    postgres,
+    run_evaluation_only,
+    seed_baseline,
+    source,
+    switch_on,
+)
+
+from swing_trading_assistant.evaluation_only import (
+    CUT_MODE_EVALUATION_ONLY,
+    CUT_MODE_PUBLICATION,
+    ENTRY_AUTHORITY_DISABLED,
+    SourceIdentity,
+)
+from swing_trading_assistant.paper_universe import (
+    LEGACY_PAPER_UNIVERSE_POLICY,
+    build_evidence_snapshot,
+    build_paper_research_universe,
+)
+from swing_trading_assistant.paper_worker_runtime import plan_contract_authority_is_valid
+from swing_trading_assistant.persistence import PostgresChampionRepository
+from swing_trading_assistant.persistence import evaluation_cut as cuts
+from swing_trading_assistant.plan_only_state import CHAMPION_OUTPUT_VERIFIED
+from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
+from swing_trading_assistant.strategy.release import BASELINE_RELEASE
+
+pytestmark = postgres
+
+IDENTITY = SourceIdentity.for_release(BASELINE_RELEASE, SIGNAL)
+
+
+def _evaluations(connection):  # type: ignore[no-untyped-def]
+    return {
+        row["symbol"]: row for row in connection.execute(text("""
+            SELECT instrument.symbol, evaluation.status, evaluation.decision_snapshot
+            FROM strategy_evaluations evaluation
+            JOIN instruments instrument ON instrument.id = evaluation.instrument_id
+            WHERE evaluation.signal_session = :session
+        """), {"session": SIGNAL}).mappings()
+    }
+
+
+# --- fixture 10: no authority is created ------------------------------------------------
+
+
+def test_b10_no_authority_created(monkeypatch: pytest.MonkeyPatch) -> None:
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        before = counts(connection)
+        summary = run_evaluation_only(
+            factory, activation_event_id=frozen, symbols=("CAND", "FLAT"),
+            feed=source(("CAND",), ("FLAT",)),
+        )
+        assert summary.published_plan_hashes == () and summary.published_plan_hash is None
+        assert counts(connection) == before
+        rows = _evaluations(connection)
+        assert rows["CAND"]["status"] == ENTRY_AUTHORITY_DISABLED
+        assert rows["FLAT"]["status"] == "REJECTED"
+        selection = rows["CAND"]["decision_snapshot"]["portfolio_selection"]
+        assert selection["selected"] is False
+        assert selection["reason_codes"][-1] == ENTRY_AUTHORITY_DISABLED
+        # No plan exists, so no plan contract can be valid.
+        assert connection.execute(text("SELECT count(*) FROM signals")).scalar_one() == 1
+        assert PostgresChampionRepository(factory).evaluation_only_output_status(
+            signal_session=SIGNAL, symbols=("CAND", "FLAT"),
+        ) == CHAMPION_OUTPUT_VERIFIED
+        # The ordinary publication verifier is unchanged and does not accept these rows.
+        assert PostgresChampionRepository(factory).champion_output_status(
+            signal_session=SIGNAL, symbols=("CAND", "FLAT"),
+        ) != CHAMPION_OUTPUT_VERIFIED
+
+
+def test_b10_persist_evaluation_only_refuses_plan_and_foreign_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        repository = PostgresChampionRepository(factory)
+        with pytest.raises(ValueError, match="never publishes"):
+            repository.persist_evaluation_only(
+                symbol="X", sessions=HISTORY, bars=(), provider_response=None,  # type: ignore[arg-type]
+                evaluation=None, regime=None, evaluation_status=ENTRY_AUTHORITY_DISABLED,  # type: ignore[arg-type]
+                plan=object(), recorded_at=CUT, activation_event_id=frozen,  # type: ignore[arg-type]
+            )
+        # The wrapper's activation row is not the latest FROZEN row: refused, nothing written.
+        before = counts(connection)
+        with pytest.raises(ValueError, match="FROZEN activation does not bind"):
+            run_evaluation_only(
+                factory, activation_event_id=uuid.uuid4(), symbols=("CAND",),
+                feed=source(("CAND",)),
+            )
+        # A latest row that grants authority again (a resume) refuses too.
+        resumed = PostgresPaperStrategyAuthority(factory)
+        from w47b_support import activation
+
+        activation(connection, action="PROMOTED", reasons=("TEST_RESUME",),
+                   paper_authority=True, at=CUT - timedelta_minutes(1))
+        assert resumed.evaluation_release() is None
+        with pytest.raises(ValueError, match="FROZEN activation does not bind"):
+            run_evaluation_only(
+                factory, activation_event_id=frozen, symbols=("CAND",), feed=source(("CAND",)),
+            )
+        after = counts(connection)
+        assert after["trade_plans"] == before["trade_plans"]
+        assert after["strategy_versions"] == before["strategy_versions"]
+        assert connection.execute(text(
+            "SELECT count(*) FROM strategy_evaluations")).scalar_one() == 0
+
+
+def timedelta_minutes(value: int):  # type: ignore[no-untyped-def]
+    from datetime import timedelta
+
+    return timedelta(minutes=value)
+
+
+def test_b10_evaluation_release_reads_the_frozen_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        authority = PostgresPaperStrategyAuthority(factory)
+        assert authority.evaluation_release() is None  # active: nothing to evaluate
+        frozen = freeze(connection, reasons=KILL)
+        reading = authority.evaluation_release()
+        assert reading is not None
+        assert reading.release == BASELINE_RELEASE
+        assert reading.activation_event_id == frozen
+        assert reading.entry_authority is False
+        assert reading.reason_codes == KILL
+        with pytest.raises(ValueError):
+            replace(reading, entry_authority=True)
+
+
+def test_b10_static_wrapper_is_not_authority() -> None:
+    """EvaluationOnlyRelease is not accepted where a StrategyRelease grants authority."""
+    import inspect
+
+    from swing_trading_assistant.strategy import promotion
+    from swing_trading_assistant.strategy.activation import EvaluationOnlyRelease
+
+    assert not issubclass(EvaluationOnlyRelease, type(BASELINE_RELEASE))
+    for function in (plan_contract_authority_is_valid,
+                     promotion.PostgresPaperStrategyGovernor.reconcile):
+        source_text = inspect.getsource(function)
+        assert "EvaluationOnlyRelease" not in source_text
+        assert "evaluation_release" not in source_text
+
+
+# --- Q11: one authoritative cut per identity and session (b10b, b10c, b10d) ---------------
+
+
+def test_b10b_freeze_inside_a_publication_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        repository = PostgresChampionRepository(factory)
+        repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_PUBLICATION, activation_event_id=None,
+            reserved_at=CUT,
+        )
+        frozen = freeze(connection, at=CUT + timedelta_minutes(1))
+        with pytest.raises(cuts.CutModeConflict):
+            repository.reserve_evaluation_cut(
+                signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY,
+                activation_event_id=frozen, reserved_at=CUT + timedelta_minutes(2),
+            )
+        modes = connection.execute(text(
+            "SELECT mode FROM evaluation_cut_markers")).scalars().all()
+        assert modes == [CUT_MODE_PUBLICATION]
+
+
+def test_b10c_resume_inside_an_evaluation_only_cut(monkeypatch: pytest.MonkeyPatch) -> None:
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        repository = PostgresChampionRepository(factory)
+        repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY,
+            activation_event_id=frozen, reserved_at=CUT,
+        )
+        run_evaluation_only(factory, activation_event_id=frozen, symbols=("CAND",),
+                            feed=source(("CAND",)))
+        with pytest.raises(cuts.CutModeConflict):
+            repository.reserve_evaluation_cut(
+                signal_session=SIGNAL, mode=CUT_MODE_PUBLICATION, activation_event_id=None,
+                reserved_at=CUT + timedelta_minutes(5),
+            )
+        assert _evaluations(connection)["CAND"]["status"] == ENTRY_AUTHORITY_DISABLED
+        assert counts(connection)["trade_plans"] == 0
+
+
+def test_b10d_partial_cut_restart_keeps_one_population(monkeypatch: pytest.MonkeyPatch) -> None:
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        repository = PostgresChampionRepository(factory)
+        first = repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY,
+            activation_event_id=frozen, reserved_at=CUT,
+        )
+        # A crash after one symbol: only CAND is durable.
+        run_evaluation_only(factory, activation_event_id=frozen, symbols=("CAND",),
+                            feed=source(("CAND",)))
+        stored = _evaluations(connection)["CAND"]["decision_snapshot"]
+        assert repository.evaluation_only_output_status(
+            signal_session=SIGNAL, symbols=("CAND", "FLAT")) != CHAMPION_OUTPUT_VERIFIED
+        again = repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY,
+            activation_event_id=frozen, reserved_at=CUT + timedelta_minutes(15),
+        )
+        assert again == first  # the marker is never replaced (14.1 item 6)
+        run_evaluation_only(factory, activation_event_id=frozen, symbols=("CAND", "FLAT"),
+                            feed=source(("CAND",), ("FLAT",)),
+                            now=CUT + timedelta_minutes(15))
+        rows = _evaluations(connection)
+        assert rows["CAND"]["decision_snapshot"] == stored  # the first cut is never overwritten
+        assert set(rows) == {"CAND", "FLAT"}
+        assert connection.execute(text(
+            "SELECT count(*) FROM evaluation_cut_markers")).scalar_one() == 1
+        assert counts(connection)["trade_plans"] == 0
+
+
+# --- section 19: bindings, identity and coexistence (b13*) --------------------------------
+
+
+def _evidence_universe(symbols: tuple[str, ...] = ("CAND", "FLAT")):  # type: ignore[no-untyped-def]
+    return build_paper_research_universe(
+        signal_session=SIGNAL, base_universe_version="core-test-v1", core_symbols=symbols,
+        core_buckets=tuple((symbol, "core_technology") for symbol in symbols),
+        dynamic_candidates=(), policy=LEGACY_PAPER_UNIVERSE_POLICY,
+    )
+
+
+def _write_evidence(factory, marker, *, symbols=("CAND", "FLAT"), policy_version=None):  # type: ignore[no-untyped-def]
+    import hashlib
+    import json
+
+    universe = _evidence_universe(symbols)
+    snapshot = build_evidence_snapshot(
+        universe.selection_snapshot, activation_event_id=str(marker.activation_event_id),
+        source_identity=marker.identity.as_json(),
+    )
+    digest = hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    with factory.begin() as session:
+        cuts.publication_lock(session, SIGNAL)
+        return cuts.write_evidence_release(
+            session, marker=marker, policy_version=policy_version or universe.policy_version,
+            base_universe_version="core-test-v1", target_size=universe.target_size,
+            core_count=universe.core_count, dynamic_count=universe.dynamic_count,
+            decision_hash=digest, selection_snapshot=snapshot,
+            complete=universe.nomination_coverage_complete, recorded_at=CUT,
+        ), digest
+
+
+def _insert_publication_release(connection, *, symbols=("CAND", "FLAT")):  # type: ignore[no-untyped-def]
+    import hashlib
+    import json
+
+    universe = _evidence_universe(symbols)
+    snapshot = dict(universe.selection_snapshot)
+    digest = hashlib.sha256(
+        json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    release_id = uuid.uuid4()
+    connection.execute(text("""
+        INSERT INTO paper_universe_releases
+          (id, policy_version, signal_session, base_universe_version, target_size,
+           core_count, dynamic_count, decision_hash, selection_snapshot, paper_authority,
+           live_authority, complete, operational_usable, created_at)
+        VALUES (:id, :policy, :session, 'core-test-v1', 100, :core, 0, :hash,
+                CAST(:snapshot AS jsonb), true, false, true, true, :at)
+    """), {"id": release_id, "policy": universe.policy_version, "session": SIGNAL,
+           "core": len(symbols), "hash": digest, "snapshot": json.dumps(snapshot), "at": CUT})
+    return release_id, digest
+
+
+def _publication_marker(factory, identity):  # type: ignore[no-untyped-def]
+    with factory.begin() as session:
+        return cuts.reserve_marker(
+            session, identity=identity, signal_session=SIGNAL, mode=CUT_MODE_PUBLICATION,
+            deployed_revision=None, activation_event_id=None, reserved_at=CUT,
+        )
+
+
+def _evidence_marker(factory, identity, frozen):  # type: ignore[no-untyped-def]
+    with factory.begin() as session:
+        return cuts.reserve_marker(
+            session, identity=identity, signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY,
+            deployed_revision=None, activation_event_id=frozen, reserved_at=CUT,
+        )
+
+
+OTHER = replace(IDENTITY, code_hash="f" * 64)
+
+
+def _resolve(factory, identity):  # type: ignore[no-untyped-def]
+    with factory() as session:
+        return cuts.resolve_bound_release(session, identity, SIGNAL)
+
+
+def test_b13a_two_identities_coexist(monkeypatch: pytest.MonkeyPatch) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        release_id, digest = _insert_publication_release(connection)
+        marker_x = _publication_marker(factory, OTHER)
+        with factory.begin() as session:
+            assert cuts.bind_release(
+                session, marker=marker_x, release_table="paper_universe_releases",
+                release_id=release_id, policy_version="paper-research-dynamic-100-v1",
+                decision_hash=digest, bound_at=CUT,
+            )
+        marker_y = _evidence_marker(factory, IDENTITY, frozen)
+        evidence_id, evidence_hash = _write_evidence(factory, marker_y)
+        x = _resolve(factory, OTHER)
+        y = _resolve(factory, IDENTITY)
+        assert x.status == cuts.RESOLVED and x.release["id"] == release_id
+        assert y.status == cuts.RESOLVED and y.release["id"] == evidence_id
+        assert y.release["decision_hash"] == evidence_hash
+
+
+def test_b13b_no_fallback_to_another_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        release_id, digest = _insert_publication_release(connection)
+        marker_x = _publication_marker(factory, OTHER)
+        with factory.begin() as session:
+            cuts.bind_release(
+                session, marker=marker_x, release_table="paper_universe_releases",
+                release_id=release_id, policy_version="paper-research-dynamic-100-v1",
+                decision_hash=digest, bound_at=CUT,
+            )
+        resolution = _resolve(factory, IDENTITY)
+        assert resolution.status == cuts.NO_RELEASE and resolution.release is None
+
+
+def test_b13c_same_identity_conflict_in_either_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        marker = _evidence_marker(factory, IDENTITY, frozen)
+        _write_evidence(factory, marker)
+        # A second evidence row of the same identity and session (another policy version).
+        connection.execute(text("""
+            INSERT INTO paper_research_universe_evidence
+            SELECT gen_random_uuid(), 'paper-research-dynamic-100-v2', signal_session,
+                   base_universe_version, target_size, core_count, dynamic_count,
+                   decision_hash,
+                   selection_snapshot || '{"selection_processing_complete": true,
+                     "nomination_coverage_complete": false,
+                     "unavailable_nominations": [{"symbol": "ZZZ"}]}'::jsonb,
+                   false, operational_usable, entry_authority_state, activation_event_id,
+                   strategy_id, strategy_version, parameter_hash, code_hash,
+                   source_universe_policy_version, created_at
+            FROM paper_research_universe_evidence
+        """))
+        assert _resolve(factory, IDENTITY).status == cuts.CONFLICT
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        release_id, digest = _insert_publication_release(connection)
+        marker = _publication_marker(factory, IDENTITY)
+        with factory.begin() as session:
+            cuts.bind_release(
+                session, marker=marker, release_table="paper_universe_releases",
+                release_id=release_id, policy_version="paper-research-dynamic-100-v1",
+                decision_hash=digest, bound_at=CUT,
+            )
+        # One row in each table for the same identity and session.
+        import hashlib
+        import json
+
+        universe = _evidence_universe()
+        snapshot = build_evidence_snapshot(
+            universe.selection_snapshot, activation_event_id=str(frozen),
+            source_identity=IDENTITY.as_json())
+        connection.execute(text("""
+            INSERT INTO paper_research_universe_evidence
+              (id, policy_version, signal_session, base_universe_version, target_size,
+               core_count, dynamic_count, decision_hash, selection_snapshot, complete,
+               operational_usable, entry_authority_state, activation_event_id, strategy_id,
+               strategy_version, parameter_hash, code_hash, source_universe_policy_version,
+               created_at)
+            VALUES (gen_random_uuid(), :policy, :session, 'core-test-v1', 100, 2, 0, :hash,
+                    CAST(:snapshot AS jsonb), true, true, 'DISABLED', :frozen, :strategy_id,
+                    :version, :parameter_hash, :code_hash, :source_policy, :at)
+        """), {"policy": universe.policy_version, "session": SIGNAL,
+               "hash": hashlib.sha256(json.dumps(snapshot, sort_keys=True,
+                                                 separators=(",", ":")).encode()).hexdigest(),
+               "snapshot": json.dumps(snapshot), "frozen": frozen,
+               "strategy_id": IDENTITY.strategy_id, "version": IDENTITY.version,
+               "parameter_hash": IDENTITY.parameter_hash, "code_hash": IDENTITY.code_hash,
+               "source_policy": IDENTITY.source_universe_policy_version, "at": CUT})
+        assert _resolve(factory, IDENTITY).status == cuts.CONFLICT
+
+
+def timedelta_days(value: int):  # type: ignore[no-untyped-def]
+    from datetime import timedelta
+
+    return timedelta(days=value)
+
+
+def test_b13d_unbound_publication_release_satisfies_no_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        _insert_publication_release(connection)
+        _publication_marker(factory, IDENTITY)
+        resolution = _resolve(factory, IDENTITY)
+        assert resolution.status == cuts.NO_RELEASE
+        assert resolution.reason == "RELEASE_BINDING_MISSING"
+
+
+def test_b13f_null_identity_field_cannot_be_stored() -> None:
+    with database() as (connection, _factory):
+        seed_baseline(connection)
+        for column in ("strategy_id", "strategy_version", "parameter_hash", "code_hash",
+                       "source_universe_policy_version"):
+            savepoint = connection.begin_nested()
+            values = {
+                "strategy_id": IDENTITY.strategy_id, "strategy_version": IDENTITY.version,
+                "parameter_hash": IDENTITY.parameter_hash, "code_hash": IDENTITY.code_hash,
+                "source_universe_policy_version": IDENTITY.source_universe_policy_version,
+            }
+            values[column] = None
+            with pytest.raises(IntegrityError):
+                connection.execute(text("""
+                    INSERT INTO evaluation_cut_markers
+                      (id, strategy_id, strategy_version, parameter_hash, code_hash,
+                       source_universe_policy_version, signal_session, mode, reserved_at)
+                    VALUES (gen_random_uuid(), :strategy_id, :strategy_version,
+                            :parameter_hash, :code_hash, :source_universe_policy_version,
+                            :session, 'PUBLICATION', :at)
+                """), {**values, "session": SIGNAL, "at": CUT})
+            savepoint.rollback()
+        savepoint = connection.begin_nested()
+        with pytest.raises(IntegrityError):
+            connection.execute(text("""
+                INSERT INTO paper_research_universe_evidence
+                  (id, policy_version, signal_session, base_universe_version, target_size,
+                   core_count, dynamic_count, decision_hash, selection_snapshot, complete,
+                   operational_usable, entry_authority_state, activation_event_id,
+                   strategy_id, strategy_version, parameter_hash, code_hash,
+                   source_universe_policy_version, created_at)
+                VALUES (gen_random_uuid(), 'paper-research-dynamic-100-v1', :session, 'v',
+                        100, 1, 0, :hash, '{"entry_authority_state": "DISABLED"}'::jsonb,
+                        true, true, 'DISABLED', NULL, :sid, :ver, :ph, :ch, :pol, :at)
+            """), {"session": SIGNAL, "hash": "a" * 64, "sid": IDENTITY.strategy_id,
+                   "ver": IDENTITY.version, "ph": IDENTITY.parameter_hash,
+                   "ch": IDENTITY.code_hash, "pol": IDENTITY.source_universe_policy_version,
+                   "at": CUT})
+        savepoint.rollback()
+
+
+def test_b13g_binding_table_unique_on_marker_and_release(monkeypatch: pytest.MonkeyPatch) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        release_id, digest = _insert_publication_release(connection)
+        marker_x = _publication_marker(factory, IDENTITY)
+        marker_y = _publication_marker(factory, OTHER)
+        with factory.begin() as session:
+            assert cuts.bind_release(
+                session, marker=marker_x, release_table="paper_universe_releases",
+                release_id=release_id, policy_version="paper-research-dynamic-100-v1",
+                decision_hash=digest, bound_at=CUT,
+            )
+        # A second marker naming the already bound release binds nothing.
+        with factory.begin() as session:
+            assert not cuts.bind_release(
+                session, marker=marker_y, release_table="paper_universe_releases",
+                release_id=release_id, policy_version="paper-research-dynamic-100-v1",
+                decision_hash=digest, bound_at=CUT,
+            )
+        assert _resolve(factory, OTHER).status == cuts.NO_RELEASE
+        # The two unique constraints, directly.
+        for values in (
+            {"marker": marker_x.id, "release": uuid.uuid4()},  # one binding per marker
+            {"marker": marker_y.id, "release": release_id},  # one marker per release
+        ):
+            savepoint = connection.begin_nested()
+            with pytest.raises(IntegrityError):
+                connection.execute(text("""
+                    INSERT INTO universe_release_bindings
+                      (id, marker_id, release_table, release_id, signal_session,
+                       policy_version, decision_hash, bound_at)
+                    VALUES (gen_random_uuid(), :marker, 'paper_universe_releases', :release,
+                            :session, 'paper-research-dynamic-100-v1', :hash, :at)
+                """), {**values, "session": SIGNAL, "hash": digest, "at": CUT})
+            savepoint.rollback()
+        # Append-only.
+        savepoint = connection.begin_nested()
+        with pytest.raises(DBAPIError):
+            connection.execute(text("DELETE FROM universe_release_bindings"))
+        savepoint.rollback()
+
+
+def test_b13i_unavailable_nomination_keeps_one_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An unavailable-coverage release (100-v2) stays attributable to the same identity."""
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        marker = _evidence_marker(factory, IDENTITY, frozen)
+        assert IDENTITY.source_universe_policy_version == "paper-research-dynamic-100-v1"
+        universe = build_paper_research_universe(
+            signal_session=SIGNAL, base_universe_version="core-test-v1",
+            core_symbols=("CAND",), core_buckets=(("CAND", "core_technology"),),
+            dynamic_candidates=(), policy=LEGACY_PAPER_UNIVERSE_POLICY,
+            unavailable_nominations=({
+                "symbol": "ZZZ", "reason": "PROFILE_UNAVAILABLE", "http_status": 404,
+                "nomination_id": str(uuid.uuid4()),
+            },),
+        )
+        assert universe.policy_version == "paper-research-dynamic-100-v2"
+        import hashlib
+        import json
+
+        snapshot = build_evidence_snapshot(
+            universe.selection_snapshot, activation_event_id=str(frozen),
+            source_identity=IDENTITY.as_json())
+        digest = hashlib.sha256(
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        with factory.begin() as session:
+            cuts.write_evidence_release(
+                session, marker=marker, policy_version=universe.policy_version,
+                base_universe_version="core-test-v1", target_size=100, core_count=1,
+                dynamic_count=0, decision_hash=digest, selection_snapshot=snapshot,
+                complete=False, recorded_at=CUT,
+            )
+        # A retry reserves the same marker: one reservation, one identity, no second cut.
+        again = _evidence_marker(factory, IDENTITY, frozen)
+        assert again.id == marker.id
+        resolution = _resolve(factory, IDENTITY)
+        assert resolution.status == cuts.RESOLVED
+        assert resolution.release["policy_version"] == "paper-research-dynamic-100-v2"
+        assert connection.execute(text(
+            "SELECT count(*) FROM evaluation_cut_markers")).scalar_one() == 1
+
+
+def test_b13j_crash_before_commit_leaves_no_release_and_no_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        marker = _evidence_marker(factory, IDENTITY, frozen)
+
+        class Crash(RuntimeError):
+            pass
+
+        original = cuts.bind_release
+
+        def crash(*args, **kwargs):  # type: ignore[no-untyped-def]
+            original(*args, **kwargs)
+            raise Crash
+
+        monkeypatch.setattr(cuts, "bind_release", crash)
+        with pytest.raises(Crash):
+            _write_evidence(factory, marker)
+        monkeypatch.setattr(cuts, "bind_release", original)
+        assert connection.execute(text(
+            "SELECT count(*) FROM paper_research_universe_evidence")).scalar_one() == 0
+        assert connection.execute(text(
+            "SELECT count(*) FROM universe_release_bindings")).scalar_one() == 0
+
+
+def test_b13k_restart_after_commit_reuses_only_its_own_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        marker = _evidence_marker(factory, IDENTITY, frozen)
+        first, digest = _write_evidence(factory, marker)
+        again, digest_again = _write_evidence(factory, marker)  # cold restart
+        assert (again, digest_again) == (first, digest)
+        assert connection.execute(text(
+            "SELECT count(*) FROM universe_release_bindings")).scalar_one() == 1
+        # A different release for the same marker is refused, never rebound.
+        with pytest.raises(RuntimeError, match="conflicted|already bound"):
+            _write_evidence(factory, marker, symbols=("CAND",))
+
+
+def test_b13l_concurrent_different_identity_publication(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A second identity's publication cut on a session that already has a publication
+    row binds nothing and its readers get no release (19.9.2; one row per session)."""
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        repository = PostgresChampionRepository(factory)
+        marker_x = repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_PUBLICATION, activation_event_id=None,
+            reserved_at=CUT,
+        )
+        universe = repository.resolve_paper_research_universe(
+            signal_session=SIGNAL, discovery_version="test", assessment_version="test",
+            base_universe_version="core-test-v1", core_symbols=("CAND", "FLAT"),
+            core_buckets=(("CAND", "core_technology"), ("FLAT", "core_technology")),
+            recorded_at=CUT, binding_marker=marker_x,
+        )
+        marker_y = _publication_marker(factory, OTHER)
+        other = PostgresChampionRepository(
+            factory, release=BASELINE_RELEASE,
+        ).resolve_paper_research_universe(
+            signal_session=SIGNAL, discovery_version="test", assessment_version="test",
+            base_universe_version="core-test-v1", core_symbols=("CAND", "FLAT"),
+            core_buckets=(("CAND", "core_technology"), ("FLAT", "core_technology")),
+            recorded_at=CUT, binding_marker=marker_y,
+        )
+        assert other.decision_hash == universe.decision_hash  # the one row, reread
+        assert _resolve(factory, IDENTITY).status == cuts.RESOLVED
+        assert _resolve(factory, OTHER).status == cuts.NO_RELEASE
+        assert connection.execute(text(
+            "SELECT count(*) FROM universe_release_bindings")).scalar_one() == 1
+
+
+def test_b13h_publication_state_survives_migration_0053() -> None:
+    """A live planner_runtime_state row keeps its four-field key and fields after 0053,
+    and the publication cut still reads it (19.9.7)."""
+    from datetime import timedelta
+
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy import create_engine
+
+    from swing_trading_assistant.plan_only_state import PlanOnlyRuntimeState
+
+    engine = create_engine(__import__("os").environ["DATABASE_URL"])
+    config = Config("alembic.ini")
+    key = None
+    try:
+        command.downgrade(config, "0052_checkpoint_kill3_record")
+        factory = sessionmaker_for(engine)
+        repository = PostgresChampionRepository(factory)
+        key = repository._planner_release_key()
+        state = PlanOnlyRuntimeState(
+            outcome="SUCCESS", updated_at=CUT, retry_after=CUT + timedelta(hours=4),
+            signal_session=SIGNAL, nomination_coverage_complete=True,
+        )
+        repository.persist_plan_only_runtime_state(state=state)
+        repository.record_plan_only_cut_started(signal_session=SIGNAL, started_at=CUT)
+        command.upgrade(config, "head")
+        assert repository.get_plan_only_runtime_state() == state
+        assert repository.get_plan_only_cut_times() == (SIGNAL, CUT, None)
+        with engine.connect() as connection:
+            assert connection.execute(text(
+                "SELECT release_key FROM planner_runtime_state")).scalars().all() == [key]
+    finally:
+        command.upgrade(config, "head")
+        with engine.begin() as connection:
+            connection.execute(text("DELETE FROM planner_runtime_state"))
+        engine.dispose()
+
+
+def sessionmaker_for(engine):  # type: ignore[no-untyped-def]
+    from sqlalchemy.orm import sessionmaker
+
+    return sessionmaker(bind=engine)
+
+
+def test_b13m_shadow_state_scoped_to_the_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Shadow attempts, completion and close of one identity never satisfy another's."""
+    switch_on(monkeypatch)
+    import swing_trading_assistant.paper_universe as paper_universe
+    from swing_trading_assistant.persistence import champion as champion_module
+
+    with database() as (connection, factory):
+        repository = PostgresChampionRepository(factory)
+        repository.record_shadow_planning_event(
+            signal_session=SIGNAL, event="STARTED", attempt=1, reason=None, occurred_at=CUT)
+        repository.record_shadow_planning_event(
+            signal_session=SIGNAL, event="COMPLETED", attempt=1, reason=None, occurred_at=CUT)
+        assert repository.shadow_planning_progress(signal_session=SIGNAL) == (1, "COMPLETE")
+        # The same four fields under another universe-policy family is another identity.
+        wide = paper_universe.WIDE_PAPER_UNIVERSE_POLICY
+        monkeypatch.setattr(champion_module.SourceIdentity, "for_release", classmethod(
+            lambda cls, release, session: cls(
+                release.strategy_id, release.version, release.parameter_hash,
+                release.code_hash, wide.complete_version)))
+        assert repository.shadow_planning_progress(signal_session=SIGNAL) == (0, None)
+        # Before the switch the four-field scope (and its attempts) is unchanged.
+        switch_on(monkeypatch, SIGNAL + timedelta_days(1))
+        assert repository.shadow_planning_progress(signal_session=SIGNAL) == (0, None)
+        connection.execute(text("SELECT 1"))

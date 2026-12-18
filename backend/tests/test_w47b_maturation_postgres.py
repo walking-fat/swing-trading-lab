@@ -1,0 +1,753 @@
+"""W-47 Part B on PostgreSQL: outcome states, split evidence, passes and forward bars.
+
+Fixtures b03-b03d, b04a, b05a, b11a-b11j and b12 of the B3 fixture map, the 18.8 fixtures
+1-6 and GPT's deadline-skip fixture (18.9). Real dates (w47b_support: signal session
+2026-11-27, the switch pinned to it). Every test rolls back.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import uuid
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from sqlalchemy import text
+from w47b_support import (
+    FUTURE,
+    KILL,
+    PAUSE,
+    SESSIONS,
+    SIGNAL,
+    VERSION_ID,
+    database,
+    freeze,
+    ny_noon,
+    postgres,
+    seed_baseline,
+    store_market_sessions,
+    switch_on,
+)
+
+from swing_trading_assistant import shadow_outcome_states as sos
+from swing_trading_assistant.deployed_revision import REVISION_ENVIRONMENT_KEY
+from swing_trading_assistant.history_backfill import (
+    HistoryBackfillConfig,
+    PostgresHistoryBackfillRepository,
+    run_history_backfill,
+)
+from swing_trading_assistant.persistence import PostgresChampionRepository
+from swing_trading_assistant.persistence import split_reference as sr
+from swing_trading_assistant.persistence.champion import _id
+from swing_trading_assistant.providers import MassiveDailyBarsResponse
+from swing_trading_assistant.providers.massive import MassiveError, MassiveReferencePages
+
+pytestmark = postgres
+
+H = {h: FUTURE[h - 1].session_date for h in (1, 3, 5, 10)}
+F = [session.session_date for session in FUTURE]
+REVISION = "a" * 40
+
+
+# --- seeding ------------------------------------------------------------------------------
+
+
+def _hash(*parts: object) -> str:
+    return hashlib.sha256(":".join(str(part) for part in parts).encode()).hexdigest()
+
+
+def _instrument(connection, symbol: str) -> uuid.UUID:  # type: ignore[no-untyped-def]
+    identifier = _id(f"instrument:{symbol}")
+    connection.execute(text("""
+        INSERT INTO instruments (id, symbol, asset_type, exchange, currency, is_active,
+                                 created_at)
+        VALUES (:id, :symbol, 'EQUITY_OR_ETF', 'US', 'USD', true, :at)
+        ON CONFLICT (symbol) DO NOTHING
+    """), {"id": identifier, "symbol": symbol, "at": ny_noon(SIGNAL)})
+    return identifier
+
+
+def _bar(connection, instrument, day: date, close: str, stored: datetime,  # type: ignore[no-untyped-def]
+         digest: str | None = None) -> str:
+    digest = digest or _hash(instrument, day, close)
+    value = Decimal(close)
+    connection.execute(text("""
+        INSERT INTO daily_bars
+          (id, instrument_id, session_date, open, high, low, close, volume, provider,
+           adjustment_basis, provider_timestamp, ingested_at, raw_content_hash,
+           quality_status, is_complete)
+        VALUES (:id, :instrument, :day, :v, :v, :v, :v, 1000000, 'massive',
+                'split-adjusted-dividend-unadjusted', :ts, :stored, :hash, 'VALID', true)
+    """), {"id": uuid.uuid4(), "instrument": instrument, "day": day, "v": value,
+           "ts": ny_noon(day), "stored": stored, "hash": digest})
+    return digest
+
+
+def _revision(connection, instrument, day: date, close: str, observed: datetime,  # type: ignore[no-untyped-def]
+              digest: str | None = None) -> str:
+    digest = digest or _hash("revision", instrument, day, close, observed)
+    payload = uuid.uuid4()
+    connection.execute(text("""
+        INSERT INTO raw_provider_payloads (id, provider, endpoint, content_hash, retrieved_at,
+                                           payload)
+        VALUES (:id, 'massive', '/v2/aggs/ticker', :hash, :at, '{}'::jsonb)
+    """), {"id": payload, "hash": _hash("payload", payload), "at": observed})
+    value = Decimal(close)
+    connection.execute(text("""
+        INSERT INTO daily_bar_revisions
+          (id, instrument_id, session_date, open, high, low, close, volume, provider,
+           adjustment_basis, provider_timestamp, raw_content_hash, raw_payload_id, observed_at)
+        VALUES (:id, :instrument, :day, :v, :v, :v, :v, 1000000, 'massive',
+                'split-adjusted-dividend-unadjusted', :ts, :hash, :payload, :observed)
+    """), {"id": uuid.uuid4(), "instrument": instrument, "day": day, "v": value,
+           "ts": ny_noon(day), "hash": digest, "payload": payload, "observed": observed})
+    return digest
+
+
+def _evaluation(connection, instrument, *, status: str = "ENTRY_AUTHORITY_DISABLED",  # type: ignore[no-untyped-def]
+                signal_bar_hash: str, signal_session: date = SIGNAL) -> uuid.UUID:
+    identifier = uuid.uuid4()
+    snapshot = {"status": status, "bar_content_hashes": [signal_bar_hash],
+                "candidate": None if status == "REJECTED" else {"entry_trigger": "101"}}
+    connection.execute(text("""
+        INSERT INTO strategy_evaluations
+          (id, instrument_id, strategy_version_id, signal_session, input_hash, decision_hash,
+           status, rejection_reasons, decision_snapshot, created_at)
+        VALUES (:id, :instrument, :version, :session, :input, :decision, :status, '[]'::jsonb,
+                CAST(:snapshot AS jsonb), :at)
+    """), {"id": identifier, "instrument": instrument, "version": VERSION_ID,
+           "session": signal_session, "input": _hash("input", identifier),
+           "decision": _hash("decision", identifier), "status": status,
+           "snapshot": json.dumps(snapshot), "at": ny_noon(signal_session)})
+    return identifier
+
+
+class Splits:
+    """A fake split-reference adapter (the MassiveReferencePages shape)."""
+
+    def __init__(self, dates: tuple[date, ...] = (), *, pages: int = 1, results_key: bool = True,
+                 fail: bool = False) -> None:
+        self.dates, self.pages, self.results_key, self.fail = dates, pages, results_key, fail
+        self.calls: list[str] = []
+
+    def reference_splits(self, symbol: str) -> MassiveReferencePages:
+        self.calls.append(symbol)
+        if self.fail:
+            raise MassiveError("Massive splits request failed with HTTP 503.")
+        records = [{"ticker": symbol, "execution_date": day.isoformat(), "split_from": 1,
+                    "split_to": 2} for day in self.dates]
+        raw_pages: list[dict[str, Any]] = []
+        for index in range(self.pages):
+            chunk = records if index == self.pages - 1 else []
+            page: dict[str, Any] = {"status": "OK"}
+            if self.results_key or chunk:
+                page["results"] = chunk
+            if index < self.pages - 1:
+                page["next_url"] = f"https://api.massive.com/v3/reference/splits?cursor={index}"
+            raw_pages.append(page)
+        return MassiveReferencePages(symbol, "/v3/reference/splits", tuple(records),
+                                     tuple(raw_pages))
+
+
+def _lookup(factory, symbol, instrument, splits, at: datetime, *, contract: bool = True):  # type: ignore[no-untyped-def]
+    return sr.record_split_lookup(factory, symbol=symbol, instrument_id=instrument,
+                                  source=splits, clock=lambda: at,
+                                  empty_contract_established=contract)
+
+
+def _window(  # type: ignore[no-untyped-def]
+    connection, symbol: str, closes: list[str], *, stored: dict[int, datetime] | None = None,
+    signal_close: str = "100",
+) -> tuple[uuid.UUID, uuid.UUID, str]:
+    """Signal bar plus ``closes`` for FUTURE[0..]; each stored on its own session's evening."""
+    instrument = _instrument(connection, symbol)
+    signal_hash = _bar(connection, instrument, SIGNAL, signal_close, ny_noon(SIGNAL)
+                       + timedelta(hours=5))
+    for index, close in enumerate(closes):
+        when = (stored or {}).get(index, ny_noon(F[index]) + timedelta(hours=5))
+        _bar(connection, instrument, F[index], close, when)
+    evaluation = _evaluation(connection, instrument, signal_bar_hash=signal_hash)
+    return instrument, evaluation, signal_hash
+
+
+def _states(connection, evaluation) -> dict[int, dict[str, Any]]:  # type: ignore[no-untyped-def]
+    return {
+        row["horizon_sessions"]: dict(row) for row in connection.execute(text("""
+            SELECT * FROM shadow_candidate_outcome_states WHERE evaluation_id = :id
+        """), {"id": evaluation}).mappings()
+    }
+
+
+def _outcomes(connection, evaluation) -> dict[int, dict[str, Any]]:  # type: ignore[no-untyped-def]
+    return {
+        row["horizon_sessions"]: dict(row) for row in connection.execute(text("""
+            SELECT * FROM shadow_candidate_outcomes WHERE evaluation_id = :id
+        """), {"id": evaluation}).mappings()
+    }
+
+
+def _mature(factory, at: datetime) -> tuple[int, int]:  # type: ignore[no-untyped-def]
+    return PostgresChampionRepository(factory)._mature(pass_clock_at=at)
+
+
+@pytest.fixture
+def db(monkeypatch: pytest.MonkeyPatch):  # type: ignore[no-untyped-def]
+    switch_on(monkeypatch)
+    monkeypatch.setenv(REVISION_ENVIRONMENT_KEY, REVISION)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        store_market_sessions(connection, SESSIONS)
+        yield connection, factory
+
+
+LATE = ny_noon(F[-1]) + timedelta(hours=6)  # every horizon closed, coverage reaches it
+TEN = ["100"] * 10
+
+
+# --- b11: splits never give a mixed-basis return ------------------------------------------
+
+
+def test_b11a_two_for_one_split_is_unavailable_never_minus_50(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "SPLT", ["100", "100"] + ["50"] * 8)
+    _lookup(factory, "SPLT", instrument, Splits((F[2],)), LATE)
+    _mature(factory, LATE)
+    states, outcomes = _states(connection, evaluation), _outcomes(connection, evaluation)
+    assert states[1]["state"] == "MATURED" and outcomes[1]["close_return"] == 0
+    for horizon in (3, 5, 10):
+        assert states[horizon]["state"] == "UNAVAILABLE"
+        assert states[horizon]["reason"] == "SPLIT_IN_WINDOW"
+        assert horizon not in outcomes
+    assert all(row["close_return"] != Decimal("-0.5") for row in outcomes.values())
+    snapshot = connection.execute(text(
+        "SELECT decision_snapshot FROM strategy_evaluations WHERE id = :id"),
+        {"id": evaluation}).scalar_one()
+    assert snapshot["candidate"] == {"entry_trigger": "101"}  # signal-time snapshot unchanged
+
+
+def test_b11b_reverse_split_never_plus_100(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "RVRS", ["100"] + ["200"] * 9)
+    _lookup(factory, "RVRS", instrument, Splits((F[1],)), LATE)
+    _mature(factory, LATE)
+    states, outcomes = _states(connection, evaluation), _outcomes(connection, evaluation)
+    assert {h: states[h]["reason"] for h in (3, 5, 10)} == dict.fromkeys(
+        (3, 5, 10), "SPLIT_IN_WINDOW")
+    assert all(row["close_return"] != Decimal("1") for row in outcomes.values())
+
+
+def test_b11c_split_with_genuine_move_is_neither_zero_nor_minus_45(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "MOVE", ["100"] + ["55"] * 9)
+    _lookup(factory, "MOVE", instrument, Splits((F[1],)), LATE)
+    _mature(factory, LATE)
+    outcomes = _outcomes(connection, evaluation)
+    assert set(outcomes) == {1}
+    assert all(row["close_return"] not in (Decimal("0"), Decimal("-0.45"))
+               for horizon, row in outcomes.items() if horizon > 1)
+    assert _states(connection, evaluation)[10]["reason"] == "SPLIT_IN_WINDOW"
+
+
+def test_b11d_ordinary_close_correction_keeps_the_stored_outcome(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "CORR", TEN)
+    _revision(connection, instrument, F[1], "101", ny_noon(F[3]))  # a later corrected close
+    _lookup(factory, "CORR", instrument, Splits(), LATE)
+    _mature(factory, LATE)
+    states, outcomes = _states(connection, evaluation), _outcomes(connection, evaluation)
+    assert {h: states[h]["state"] for h in (1, 3, 5, 10)} == dict.fromkeys(
+        (1, 3, 5, 10), "MATURED")
+    assert outcomes[3]["close_return"] == 0  # the stored daily_bars close, never the revision
+    assert states[1]["close_revision_count"] == 0
+    assert states[3]["close_revision_count"] == 1
+
+
+def test_b11e_original_only_bar_counts_zero(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "ORIG", TEN)
+    _lookup(factory, "ORIG", instrument, Splits(), LATE)
+    _mature(factory, LATE)
+    assert {row["close_revision_count"] for row in _states(connection, evaluation).values()} == {0}
+
+
+def test_b11f_first_revision_is_compared_with_the_daily_bars_original(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "REVS", TEN)
+    _revision(connection, instrument, F[0], "102", ny_noon(F[1]))  # changes the close: 1
+    _revision(connection, instrument, F[0], "102", ny_noon(F[2]),
+              digest=_hash("same close other payload"))  # same close: not counted
+    _revision(connection, instrument, F[0], "103", LATE + timedelta(days=1))  # after cutoff
+    _lookup(factory, "REVS", instrument, Splits(), LATE)
+    _mature(factory, LATE)
+    assert _states(connection, evaluation)[1]["close_revision_count"] == 1
+
+
+def test_b11g_split_on_the_signal_session_leaves_the_outcome_available(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "SIGS", TEN)
+    _lookup(factory, "SIGS", instrument, Splits((SIGNAL,)), LATE)
+    _mature(factory, LATE)
+    assert {row["state"] for row in _states(connection, evaluation).values()} == {"MATURED"}
+
+
+def test_b11h_split_on_the_horizon_session_is_in_window(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "HORZ", TEN)
+    _lookup(factory, "HORZ", instrument, Splits((H[1],)), LATE)
+    _mature(factory, LATE)
+    states = _states(connection, evaluation)
+    assert states[1]["reason"] == "SPLIT_IN_WINDOW"
+    assert states[10]["reason"] == "SPLIT_IN_WINDOW"
+
+
+def test_b11i_failed_or_incomplete_lookup_follows_the_retry_policy(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    failed_instrument, failed, _ = _window(connection, "FAIL", TEN)
+    incomplete_instrument, incomplete, _ = _window(connection, "INCP", TEN)
+    early = ny_noon(F[2]) + timedelta(hours=6)  # horizon 1 closed, < 3 sessions after it
+    _lookup(factory, "FAIL", failed_instrument, Splits(fail=True), early)
+    _lookup(factory, "INCP", incomplete_instrument, Splits(results_key=False), early,
+            contract=False)
+    _mature(factory, early)
+    assert _states(connection, failed) == {} and _states(connection, incomplete) == {}
+    # Three completed sessions after horizon 1: terminal with its own reason.
+    later = ny_noon(F[4]) + timedelta(hours=6)
+    _mature(factory, later)
+    assert _states(connection, failed)[1]["reason"] == "SPLIT_COVERAGE_FAILED"
+    assert _states(connection, incomplete)[1]["reason"] == "SPLIT_COVERAGE_INCOMPLETE"
+    assert 3 not in _states(connection, failed)  # horizon 3 still retried
+    # Unavailable is kept apart from immature, and maturation no longer targets it.
+    assert _outcomes(connection, failed) == {}
+    from swing_trading_assistant.persistence.champion import _MATURATION_CANDIDATES_SQL
+
+    targeted = connection.execute(text(_MATURATION_CANDIDATES_SQL)).mappings().all()
+    _mature(factory, LATE + timedelta(days=5))
+    targeted_after = {row["evaluation_id"] for row in connection.execute(
+        text(_MATURATION_CANDIDATES_SQL)).mappings()}
+    assert failed in {row["evaluation_id"] for row in targeted}
+    assert failed not in targeted_after and incomplete not in targeted_after
+
+
+def test_b11j_post_horizon_split_before_a_late_intermediate_backfill(db) -> None:  # type: ignore[no-untyped-def]
+    """Both endpoints stored before a split after the horizon; an intermediate bar first
+    stored after it: ADJUSTMENT_BASIS_UNVERIFIED (14.1 item 3, the added b11j case)."""
+    connection, factory = db
+    split_day = F[5]
+    late_store = ny_noon(F[6]) + timedelta(hours=5)
+    instrument, evaluation, _ = _window(connection, "LATE", TEN, stored={1: late_store})
+    _lookup(factory, "LATE", instrument, Splits((split_day,)), LATE)
+    _mature(factory, LATE)
+    states = _states(connection, evaluation)
+    assert states[1]["state"] == "MATURED"  # its window does not hold the late bar
+    assert states[3]["reason"] == "ADJUSTMENT_BASIS_UNVERIFIED"
+    assert states[3]["bars_first_stored_through"] == F[6]
+    assert states[10]["reason"] == "SPLIT_IN_WINDOW"  # the first condition takes precedence
+    assert 3 not in _outcomes(connection, evaluation)
+
+
+def test_unverified_lookups_fail_closed_before_f5(db) -> None:  # type: ignore[no-untyped-def]
+    """18.3: until F5 is recorded no lookup is verified, so every state is UNAVAILABLE."""
+    connection, factory = db
+    assert sr.F5_EMPTY_CONTRACT_ESTABLISHED is False
+    instrument, evaluation, _ = _window(connection, "PREF", TEN)
+    sr.record_split_lookup(factory, symbol="PREF", instrument_id=instrument, source=Splits(),
+                           clock=lambda: LATE)
+    _mature(factory, LATE)
+    assert {row["reason"] for row in _states(connection, evaluation).values()} == {
+        "SPLIT_COVERAGE_INCOMPLETE"}
+
+
+# --- b04a, b05a: a signal before the freeze matures during it -----------------------------
+
+
+@pytest.mark.parametrize("reasons", [(PAUSE,), KILL], ids=["b04a_pause", "b05a_kill"])
+def test_b04a_b05a_signal_before_freeze_matures_during_it(db, reasons, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    instrument = _instrument(connection, "PRE")
+    signal_hash = _bar(connection, instrument, SIGNAL, "100", ny_noon(SIGNAL))
+    for index in range(10):
+        _bar(connection, instrument, F[index], "110", ny_noon(F[index]) + timedelta(hours=5))
+    evaluation = _evaluation(connection, instrument, status="ACCEPTED",
+                             signal_bar_hash=signal_hash)
+    freeze(connection, reasons=reasons, at=ny_noon(F[1]))  # FROZEN at signal + 2
+    before = connection.execute(text(
+        "SELECT count(*) FROM paper_strategy_activation_events")).scalar_one()
+    record = PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=LATE, pass_kind="UPKEEP", refresh_targets=0,
+        refresh_failed_targets=0, clock=lambda: LATE,
+        split_source=Splits(),
+    )
+    assert record is not None
+    outcomes = _outcomes(connection, evaluation)
+    assert set(outcomes) == {1, 3, 5, 10}
+    assert outcomes[10]["close_return"] == Decimal("0.1")
+    assert connection.execute(text(
+        "SELECT count(*) FROM paper_strategy_activation_events")).scalar_one() == before
+
+
+def test_split_lookup_uses_the_pass_source_once_per_symbol(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    _window(connection, "ONCE", TEN)
+    splits = Splits()
+    record = PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=LATE, pass_kind="UPKEEP", refresh_targets=0,
+        refresh_failed_targets=0, clock=lambda: LATE, split_source=splits,
+    )
+    assert splits.calls == ["ONCE"]
+    assert record is not None and record.states_written == 4 and record.outcomes_written == 4
+    # A verified lookup reaching today is reused: no second provider call.
+    PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=LATE, pass_kind="UPKEEP", refresh_targets=0,
+        refresh_failed_targets=0, clock=lambda: LATE, split_source=splits,
+    )
+    assert splits.calls == ["ONCE"]
+
+
+# --- 18.8 item 4: the split lookup record --------------------------------------------------
+
+
+def test_18_8_4_split_lookup_storage(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument = _instrument(connection, "LKUP")
+
+    def lookup(splits, contract):  # type: ignore[no-untyped-def]
+        identifier = _lookup(factory, "LKUP", instrument, splits, LATE, contract=contract)
+        return dict(connection.execute(text(
+            "SELECT * FROM split_reference_lookups WHERE id = :id"),
+            {"id": identifier}).mappings().one())
+
+    verified = lookup(Splits((F[3],), pages=3), True)
+    assert verified["outcome"] == "OK" and verified["all_pages_read"]
+    assert verified["page_count"] == 3 and verified["record_count"] == 1
+    assert verified["coverage_scope"] == "FULL_SYMBOL_HISTORY"
+    assert verified["coverage_through"] == sos.new_york_date(LATE)
+    assert verified["request_params_sha256"] == sr.request_params_sha256("LKUP")
+    absent = lookup(Splits(results_key=False), True)  # an absent results field
+    assert absent["empty_contract_established"] is False and absent["coverage_scope"] is None
+    failed = lookup(Splits(fail=True), True)
+    assert failed["outcome"] == "FAILED" and failed["failure"] == "MassiveError"
+    events = connection.execute(text(
+        "SELECT execution_date FROM split_reference_events WHERE lookup_id = :id"),
+        {"id": verified["id"]}).scalars().all()
+    assert events == [F[3]]
+
+
+# --- 18.8 item 5: signal-bar lineage -------------------------------------------------------
+
+
+def test_18_8_5_signal_bar_lineage(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, original = _window(connection, "LINE", TEN)
+    first = _revision(connection, instrument, SIGNAL, "100.5", ny_noon(F[0]))
+    _revision(connection, instrument, SIGNAL, "100.7", LATE + timedelta(days=1))  # after cutoff
+    # The evaluation hashed the revision (it was recorded in the same transaction, 18.6).
+    connection.execute(text("""
+        UPDATE strategy_evaluations SET decision_snapshot =
+          jsonb_set(decision_snapshot, '{bar_content_hashes}', CAST(:hashes AS jsonb))
+        WHERE id = :id
+    """), {"hashes": json.dumps([first]), "id": evaluation})
+    _lookup(factory, "LINE", instrument, Splits(), LATE)
+    _mature(factory, LATE)
+    state = _states(connection, evaluation)[1]
+    assert state["signal_bar_lineage_hashes"] == [original, first]
+    assert state["source_bar_hashes"][0] == original
+    lineage, skipped = sos.signal_bar_lineage(
+        sos.BarVersion(Decimal(1), original, None),
+        [sos.BarVersion(Decimal(1), first, LATE, "a"), sos.BarVersion(Decimal(1), first, LATE,
+                                                                       "b")],
+        evidence_cutoff=LATE,
+    )
+    assert lineage == (original, first) and skipped == 1
+
+
+# --- 18.8 item 6: deployed revision --------------------------------------------------------
+
+
+@pytest.mark.parametrize("value,stored", [
+    (REVISION, REVISION), (None, None), ("not-a-revision", None), ("A" * 40, None),
+])
+def test_18_8_6_deployed_revision(db, monkeypatch, value, stored) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    if value is None:
+        monkeypatch.delenv(REVISION_ENVIRONMENT_KEY, raising=False)
+    else:
+        monkeypatch.setenv(REVISION_ENVIRONMENT_KEY, value)
+    instrument, evaluation, _ = _window(connection, "DREV", TEN)
+    _lookup(factory, "DREV", instrument, Splits(), LATE)
+    _mature(factory, LATE)
+    assert _states(connection, evaluation)[1]["deployed_revision_at_materialisation"] == stored
+
+
+# --- 18.8 items 1 and 2: pass rows and the cut-completion criterion -----------------------
+
+
+def _pass(factory, *, started: datetime, clock: datetime | None = None):  # type: ignore[no-untyped-def]
+    return PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=started, pass_kind="UPKEEP", refresh_targets=2,
+        refresh_failed_targets=1, clock=lambda: clock or started,
+    )
+
+
+def test_18_8_1_zero_write_pass_and_crash_before_the_pass_row(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    record = _pass(factory, started=LATE)
+    assert record is not None and record.outcomes_written == record.states_written == 0
+    rows = connection.execute(text("SELECT * FROM shadow_maturation_passes")).mappings().all()
+    assert len(rows) == 1 and rows[0]["refresh_failed_targets"] == 1
+    assert rows[0]["completed_session"] == F[-1]
+    repository = PostgresChampionRepository(factory)
+
+    def crash(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        raise RuntimeError("crash after the maturation commit")
+
+    original = repository._factory.begin
+    calls = {"n": 0}
+
+    def begin_then_crash():  # type: ignore[no-untyped-def]
+        calls["n"] += 1
+        if calls["n"] == 2:  # the pass-row transaction
+            raise RuntimeError("crash")
+        return original()
+
+    monkeypatch.setattr(repository._factory, "begin", begin_then_crash)
+    with pytest.raises(RuntimeError):
+        repository.run_maturation_pass(
+            refresh_started_at=LATE, pass_kind="UPKEEP", refresh_targets=0,
+            refresh_failed_targets=0, clock=lambda: LATE)
+    monkeypatch.setattr(repository._factory, "begin", original)
+    assert connection.execute(text(
+        "SELECT count(*) FROM shadow_maturation_passes")).scalar_one() == 1
+    _pass(factory, started=LATE + timedelta(minutes=30))  # the next upkeep writes it
+    assert connection.execute(text(
+        "SELECT count(*) FROM shadow_maturation_passes")).scalar_one() == 2
+
+
+def test_18_8_2_cut_completion_criterion(db) -> None:  # type: ignore[no-untyped-def]
+    from scripts.docs27_export import maturation_completion
+
+    connection, factory = db
+    cut = F[5]
+    close = FUTURE[5].close_at
+    assert maturation_completion(factory(), cut) is None  # no pass: no completion evidence
+    # Refresh started before the close, completed after it: never qualifies.
+    _pass(factory, started=close - timedelta(minutes=5), clock=close + timedelta(minutes=30))
+    with factory() as session:
+        assert maturation_completion(session, cut) is None
+    first = _pass(factory, started=close + timedelta(minutes=21),
+                  clock=close + timedelta(minutes=40))
+    _pass(factory, started=close + timedelta(hours=2))
+    with factory() as session:
+        completion = maturation_completion(session, cut)
+    assert completion == {
+        "criterion": "w47b-post-refresh-maturation-v1",
+        "maturation_completed_utc": first.completed_at.isoformat(),
+    }
+    # completed_session follows refresh_started_at, not a later clock.
+    assert first.completed_session == cut
+
+
+# --- 18.8 item 3 and 18.4: late materialisation and the chronology rule -------------------
+
+
+def test_18_8_3_late_backfill_is_materialised_at_its_real_time(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    backfilled = ny_noon(F[3]) + timedelta(days=2)  # F[0] first stored two days late
+    instrument, evaluation, _ = _window(connection, "BKFL", TEN, stored={0: backfilled})
+    _lookup(factory, "BKFL", instrument, Splits(), LATE)
+    early_now = ny_noon(F[1])  # the cycle's earlier now
+    assert _mature(factory, early_now) == (0, 0)  # 18.4 guard: nothing before first storage
+    _mature(factory, backfilled + timedelta(minutes=1))
+    state = _states(connection, evaluation)[1]
+    outcome = _outcomes(connection, evaluation)[1]
+    assert state["recorded_at"] == outcome["created_at"] == backfilled + timedelta(minutes=1)
+    assert state["bars_first_stored_through"] == sos.new_york_date(backfilled)
+    assert sos.new_york_date(state["recorded_at"]) >= state["bars_first_stored_through"]
+
+
+class _SessionCalendar:
+    def calendar(self, start, end):  # type: ignore[no-untyped-def]
+        return [{"date": s.session_date.isoformat(), "open": "09:30", "close": "16:00"}
+                for s in SESSIONS if start <= s.session_date <= end]
+
+
+class _Bars:
+    """A fake provider serving every synthetic session with one close."""
+
+    def __init__(self, close: str = "110") -> None:
+        self.close = Decimal(close)
+        self.requests: list[tuple[str, date, date]] = []
+
+    def daily_bars_response(self, symbol, start, end):  # type: ignore[no-untyped-def]
+        from test_champion_workflow import _raw
+
+        self.requests.append((symbol, start, end))
+        rows = tuple(_raw(s, self.close, self.close, self.close, self.close)
+                     for s in SESSIONS if start <= s.session_date <= end)
+        return MassiveDailyBarsResponse(symbol, "OK", rows, {"status": "OK",
+                                                              "results": list(rows)})
+
+
+def _backfill(factory, provider, *, now=LATE, monotonic=None):  # type: ignore[no-untyped-def]
+    values = {} if monotonic is None else {"monotonic": monotonic}
+    return run_history_backfill(
+        calendar_source=_SessionCalendar(), massive_factory=lambda: provider,
+        repository=PostgresHistoryBackfillRepository(factory), now=now,
+        config=HistoryBackfillConfig(symbols_per_cycle=1, max_seconds=600,
+                                     target_sessions=len(SESSIONS)),
+        **values,
+    )
+
+
+def _departed(connection, symbol: str) -> uuid.UUID:  # type: ignore[no-untyped-def]
+    """A setup-qualified candidate with only its history stored; in no later release."""
+    instrument = _instrument(connection, symbol)
+    for session in SESSIONS[:252]:
+        _bar(connection, instrument, session.session_date, "100",
+             session.close_at + timedelta(minutes=20))
+    signal_hash = connection.execute(text(
+        "SELECT raw_content_hash FROM daily_bars WHERE instrument_id = :i AND session_date = :d"),
+        {"i": instrument, "d": SIGNAL}).scalar_one()
+    return _evaluation(connection, instrument, signal_bar_hash=signal_hash)
+
+
+def test_b03_b12_departed_candidate_gets_ten_sessions_in_the_same_cycle(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Fixture 3: the pending-outcome target stores bars to session 10 and all four horizons
+    mature through the cut with no further signal session; b12: the bars fetched by this
+    cycle's refresh mature in this same cycle's second pass."""
+    connection, factory = db
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    evaluation = _departed(connection, "GONE")
+    provider = _Bars()
+    started = LATE
+    result = _backfill(factory, provider)
+    assert result.refresh_completed and result.pending_targets == 1
+    assert ("GONE", F[0], F[9]) in provider.requests
+    record = PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=started, pass_kind="CUT_SECOND_PASS",
+        refresh_targets=result.pending_targets, refresh_failed_targets=result.pending_failed,
+        clock=lambda: started + timedelta(minutes=1), split_source=Splits(),
+    )
+    outcomes = _outcomes(connection, evaluation)
+    assert set(outcomes) == {1, 3, 5, 10} and record is not None
+    assert {row["created_at"] for row in outcomes.values()} == {record.pass_clock_at}
+    assert outcomes[10]["observed_through_session"] == F[9]
+
+
+def test_b03_twin_without_part_b_stores_no_forward_bars(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """The control: before the switch no pending target exists, so a departed candidate
+    gets no forward bar (the fixture is load-bearing)."""
+    connection, factory = db
+    switch_on(monkeypatch, SIGNAL + timedelta(days=1))
+    evaluation = _departed(connection, "TWIN")
+    provider = _Bars()
+    result = _backfill(factory, provider)
+    assert result.pending_targets == 0
+    assert not any(request[0] == "TWIN" for request in provider.requests)
+    assert _outcomes(connection, evaluation) == {}
+
+
+def test_b03c_missing_intermediate_session_is_filled_by_a_bounded_request(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument = _instrument(connection, "HOLE")
+    signal_hash = _bar(connection, instrument, SIGNAL, "100", ny_noon(SIGNAL))
+    kept = {_bar(connection, instrument, F[0], "110", ny_noon(F[0]) + timedelta(hours=5)),
+            _bar(connection, instrument, F[2], "110", ny_noon(F[2]) + timedelta(hours=5))}
+    _evaluation(connection, instrument, signal_bar_hash=signal_hash)
+    provider = _Bars()
+    _backfill(factory, provider)
+    assert ("HOLE", F[1], F[1]) in provider.requests  # the gap only
+    rows = connection.execute(text("""
+        SELECT session_date, raw_content_hash FROM daily_bars WHERE instrument_id = :i
+        ORDER BY session_date
+    """), {"i": instrument}).mappings().all()
+    dates = [row["session_date"] for row in rows]
+    assert F[1] in dates and dates == sorted(set(dates))
+    assert kept <= {row["raw_content_hash"] for row in rows}  # stored bars never overwritten
+
+
+def test_deadline_skipped_pending_target_blocks_the_pass(db) -> None:  # type: ignore[no-untyped-def]
+    """GPT (18.9): a pending target skipped by the deadline means the refresh did not run
+    to its end (no shadow_maturation_passes row may follow); the result says so instead of
+    reading COMPLETE."""
+    connection, factory = db
+    _departed(connection, "SKIP")
+    ticks = iter([0.0] + [10_000.0] * 1000)
+    result = _backfill(factory, _Bars(), monotonic=lambda: next(ticks))
+    assert result.pending_targets == 1
+    assert result.pending_skipped == 1 and result.refresh_completed is False
+    assert connection.execute(text(
+        "SELECT count(*) FROM shadow_maturation_passes")).scalar_one() == 0
+
+
+# --- the v3 analysis reads what Part B wrote (18.8 items 3 and 6) ------------------------
+
+
+def _observe(factory, evaluation, signal_hash, horizon, tmp_path, *, materialisation=REVISION,  # type: ignore[no-untyped-def]
+             override=None):
+    from test_docs27_analysis import registration
+
+    from scripts import docs27_analysis as da
+    from scripts import docs27_schema as sc
+    from scripts.docs27_export import outcome_rows, render_file, state_rows
+
+    with factory() as session:
+        _outcomes_rows, meta = outcome_rows(session, [str(evaluation)])
+        states = state_rows(session, [str(evaluation)])
+    meta = [row for row in meta if row["horizon_sessions"] == horizon]
+    states = [row for row in states if row["horizon_sessions"] == horizon]
+    if override:
+        for row in (*meta, *states):
+            for key, value in override.items():
+                if key in row:
+                    row[key] = value
+    parsed_meta = sc.parse_rows(sc.FILES["outcome_meta.jsonl"],
+                                render_file("outcome_meta.jsonl", meta).splitlines())
+    parsed_states = sc.parse_rows(sc.FILES["outcome_states.jsonl"],
+                                  render_file("outcome_states.jsonl", states).splitlines())
+    data = registration(
+        window_first_signal_session=SIGNAL.isoformat(),
+        equivalent_revisions={"signal": {"s" * 40: "synthetic"},
+                              "materialisation": {materialisation: "synthetic"}},
+    )
+    path = tmp_path / "registration.json"
+    path.write_text(json.dumps(data))
+    reg = da.load_registration(path)
+    calendar_rows = [{"session_date": s.session_date, "position": i + 1, "close_at": s.close_at}
+                     for i, s in enumerate((SESSIONS[251], *FUTURE))]
+    calendar = da.Calendar(calendar_rows, reg, F[-1])
+    return da.observe({"signal_session": SIGNAL, "signal_bar_hash": signal_hash}, horizon,
+                      parsed_meta[0] if parsed_meta else None,
+                      parsed_states[0] if parsed_states else None, calendar, reg)
+
+
+def test_18_8_3_v3_reads_late_materialisation_present_and_early_stamps_invalid(  # type: ignore[no-untyped-def]
+    db, tmp_path,
+) -> None:
+    connection, factory = db
+    backfilled = ny_noon(F[3]) + timedelta(days=2)
+    instrument, evaluation, signal_hash = _window(connection, "LATR", TEN, stored={0: backfilled})
+    _lookup(factory, "LATR", instrument, Splits(), LATE)
+    _mature(factory, backfilled + timedelta(minutes=1))
+    present = _observe(factory, evaluation, signal_hash, 1, tmp_path)
+    assert present.state == "PRESENT", present
+    # The same rows stamped with the cycle's earlier now read INVALID.
+    early = ny_noon(F[1])
+    invalid = _observe(factory, evaluation, signal_hash, 1, tmp_path,
+                       override={"recorded_at": early, "created_at": early})
+    assert (invalid.state, invalid.reason) == ("INVALID", "FIRST_STORED_DATES_INCONSISTENT")
+
+
+def test_18_8_6_v3_reads_a_null_materialisation_revision_invalid(db, monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    monkeypatch.delenv(REVISION_ENVIRONMENT_KEY, raising=False)
+    instrument, evaluation, signal_hash = _window(connection, "NREV", TEN)
+    _lookup(factory, "NREV", instrument, Splits(), LATE)
+    _mature(factory, LATE)
+    observation = _observe(factory, evaluation, signal_hash, 1, tmp_path)
+    assert (observation.state, observation.reason) == (
+        "INVALID", "MATERIALISATION_REVISION_UNVERIFIED")

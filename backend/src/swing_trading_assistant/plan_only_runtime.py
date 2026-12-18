@@ -1266,17 +1266,18 @@ class ChampionPlanOnlyRunner:
             massive = self._massive_builder(
                 self._settings.massive_api_key or "", self._settings.massive_base_url
             )
-            evaluated = self._evaluation_only_population(
+            population = self._evaluation_only_population(
                 repository, frozen=frozen, marker=marker, history=history,
                 activation=activation, now=now, massive=massive,
             )
-            if evaluated is None:
+            if population is None:
                 # Discovery enrichment still pending: come back on the progress cadence.
                 repository.persist_evaluation_only_state(
                     identity=cadence_identity,
                     state=EvaluationOnlyState("PROGRESS", now, now + _PROGRESS_INTERVAL, None),
                 )
                 return PlanOnlyCycleResult(strategy_frozen=True)
+            evaluated, shadow_pending = population
             self._refresh_then_mature(
                 repository, alpaca, massive, now, signal_session=signal_session,
                 pass_kind="CUT_SECOND_PASS" if evaluated else "UPKEEP",
@@ -1284,6 +1285,7 @@ class ChampionPlanOnlyRunner:
             self._run_signal_loss_rollup(signal_session, now)
             self._record_evaluation_only_success(
                 repository, cadence_identity, now, signal_session, activation[0],
+                retry_soon=shadow_pending,
             )
             _LOGGER.info(
                 "EVALUATION_ONLY_CUT signal_session=%s evaluated=%d activation_event=%s; "
@@ -1306,13 +1308,16 @@ class ChampionPlanOnlyRunner:
 
     def _record_evaluation_only_success(
         self, repository: Any, identity: SourceIdentity, now: datetime, signal_session: date,
-        next_session: MarketSession,
+        next_session: MarketSession, *, retry_soon: bool = False,
     ) -> None:
+        """``retry_soon``: a Shadow attempt is pending, so come back on the failure
+        interval (the Shadow bound still applies; the population is never recomputed)."""
         repository.persist_evaluation_only_state(identity=identity, state=EvaluationOnlyState(
             "SUCCESS", now,
             _success_retry_after(
-                now, probe=_SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
-                next_session=next_session,
+                now,
+                probe=_FAILURE_RETRY_INTERVAL if retry_soon else _SUCCESS_PROBE_INTERVAL,
+                signal_session=signal_session, next_session=next_session,
             ),
             signal_session,
         ))
@@ -1321,11 +1326,11 @@ class ChampionPlanOnlyRunner:
         self, repository: Any, *, frozen: EvaluationOnlyRelease, marker: Any,
         history: tuple[MarketSession, ...], activation: tuple[MarketSession, MarketSession],
         now: datetime, massive: ClosableDailyBarsSource,
-    ) -> int | None:
+    ) -> tuple[int, bool] | None:
         """Universe, Champion evaluation (publish=False) and Shadow planning of the cut.
 
-        Returns the evaluations written this cycle, or None while discovery enrichment
-        is pending. An already verified evidence population is never
+        Returns (evaluations written this cycle, Shadow retry pending), or None while
+        discovery enrichment is pending. An already verified evidence population is never
         recomputed: the first cut is never overwritten (Q11).
         """
         release = frozen.release
@@ -1418,10 +1423,11 @@ class ChampionPlanOnlyRunner:
                 and universe.nomination_coverage_complete
             )
         )
+        shadow_pending = False
         if self._shadow_coordinator is not None and research_population:
             # Q10: an admitted generation keeps planning under the unchanged identity;
             # only the governor's promotion is blocked while FROZEN.
-            shadow_code, _pending = self._plan_shadow(
+            shadow_code, shadow_pending = self._plan_shadow(
                 repository, release=release, signal_session=signal_session, now=now,
                 inputs={
                     "symbols": target_symbols,
@@ -1437,7 +1443,7 @@ class ChampionPlanOnlyRunner:
             if shadow_code is not None:
                 _LOGGER.warning("EVALUATION_ONLY_SHADOW signal_session=%s code=%s",
                                 signal_session.isoformat(), shadow_code)
-        return evaluated
+        return evaluated, shadow_pending
 
     def _run_frozen_upkeep(self, now: datetime) -> PlanOnlyCycleResult:
         """Strategy frozen: publish nothing, keep release-independent upkeep running.
