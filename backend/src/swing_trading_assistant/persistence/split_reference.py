@@ -1,0 +1,202 @@
+"""W-47 Part B (18.3): dated split-reference lookups, stored with their request identity.
+
+One lookup is an unfiltered ``MassiveClient.reference_splits(symbol)`` read
+(``/v3/reference/splits``, fixed ``order/sort/limit``, no date filter), followed to the last
+page. A lookup is **verified** only when it succeeded, every page was read and the
+provider's valid empty-response contract is established (F5). Until the F5 adapter check is
+recorded, ``F5_EMPTY_CONTRACT_ESTABLISHED`` stays False, so every lookup is unverified and
+every outcome state is UNAVAILABLE with a coverage reason: the agreed fail-closed behaviour,
+not a defect. An absent ``results`` field never counts as an empty answer.
+
+Derivations (18.3): ``split_lookup_verified = outcome = OK AND all_pages_read AND
+empty_contract_established``; ``coverage_scope = FULL_SYMBOL_HISTORY`` and
+``coverage_through`` = New York date of ``retrieved_at`` exactly when verified;
+``split_coverage_from`` is never claimed (null with the scope, P3).
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import uuid
+from collections.abc import Callable, Mapping
+from datetime import UTC, date, datetime
+from decimal import Decimal, InvalidOperation
+from typing import Any, Protocol
+
+from sqlalchemy import text
+from sqlalchemy.orm import Session, sessionmaker
+
+from swing_trading_assistant.shadow_outcome_states import SplitLookupEvidence, new_york_date
+
+_LOGGER = logging.getLogger(__name__)
+_NAMESPACE = uuid.UUID("06d27229-0cf0-4fd0-8b02-04482d849c76")  # persistence.champion
+
+PROVIDER = "massive"
+ENDPOINT = "/v3/reference/splits"
+# The adapter's fixed parameters (S/providers/massive.py reference_splits): no date filter.
+REQUEST_PARAMS = {"order": "asc", "sort": "execution_date", "limit": 1000}
+FULL_SYMBOL_HISTORY = "FULL_SYMBOL_HISTORY"
+# Set True only by the reviewed change that records the F5 adapter check (B-4, 18.3).
+F5_EMPTY_CONTRACT_ESTABLISHED = False
+
+
+class SplitReferenceSource(Protocol):
+    def reference_splits(self, symbol: str) -> Any: ...
+
+
+def _id(name: str) -> uuid.UUID:
+    return uuid.uuid5(_NAMESPACE, name)
+
+
+def _sha256(value: object) -> str:
+    return hashlib.sha256(
+        json.dumps(value, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+
+def request_params_sha256(symbol: str) -> str:
+    return _sha256({"ticker": symbol.strip().upper(), **REQUEST_PARAMS})
+
+
+def _page_has_results_list(page: Mapping[str, Any]) -> bool:
+    return isinstance(page, Mapping) and isinstance(page.get("results"), list)
+
+
+def _events(results: tuple[Mapping[str, Any], ...]) -> list[dict[str, Any]]:
+    events: list[dict[str, Any]] = []
+    for record in results:
+        execution = date.fromisoformat(str(record["execution_date"]))
+        split_from = Decimal(str(record["split_from"]))
+        split_to = Decimal(str(record["split_to"]))
+        if not (split_from > 0 and split_to > 0):
+            raise ValueError("Split ratio is invalid.")
+        events.append({
+            "execution_date": execution, "split_from": split_from, "split_to": split_to,
+            "raw_record_sha256": _sha256(dict(record)),
+        })
+    return events
+
+
+def record_split_lookup(
+    factory: sessionmaker[Session],
+    *,
+    symbol: str,
+    instrument_id: uuid.UUID,
+    source: SplitReferenceSource,
+    clock: Callable[[], datetime],
+    empty_contract_established: bool | None = None,
+) -> uuid.UUID:
+    """Read the provider once and store the lookup (success or failure) in one transaction."""
+    normalized = symbol.strip().upper()
+    contract = (
+        F5_EMPTY_CONTRACT_ESTABLISHED
+        if empty_contract_established is None else empty_contract_established
+    )
+    outcome, failure, pages, results = "OK", None, (), ()
+    events: list[dict[str, Any]] = []
+    try:
+        response = source.reference_splits(normalized)
+        pages = tuple(response.raw_pages)
+        results = tuple(response.results)
+        if getattr(response, "complete", True) is not True or response.symbol != normalized:
+            raise ValueError("Split lookup is incomplete.")
+        events = _events(results)
+    except (KeyError, TypeError, ValueError, InvalidOperation) as error:
+        outcome, failure = "FAILED", f"RECORD_INVALID:{type(error).__name__}"
+    except Exception as error:  # an HTTP or adapter failure is evidence, never "no split"
+        outcome, failure = "FAILED", type(error).__name__
+    retrieved_at = clock().astimezone(UTC)
+    all_pages_read = outcome == "OK"
+    established = bool(
+        all_pages_read and contract and pages
+        and all(_page_has_results_list(page) for page in pages)
+    )
+    verified = outcome == "OK" and all_pages_read and established
+    lookup_id = _id(f"split-lookup:{normalized}:{retrieved_at.isoformat()}")
+    with factory.begin() as session:
+        session.execute(text("""
+            INSERT INTO split_reference_lookups
+              (id, symbol, instrument_id, provider, endpoint, request_params_sha256,
+               retrieved_at, page_count, record_count, all_pages_read,
+               empty_contract_established, outcome, coverage_scope, coverage_through,
+               raw_pages_sha256, failure)
+            VALUES (:id, :symbol, :instrument_id, :provider, :endpoint, :params,
+                    :retrieved_at, :page_count, :record_count, :all_pages_read,
+                    :established, :outcome, :scope, :through, :raw, :failure)
+        """), {
+            "id": lookup_id, "symbol": normalized, "instrument_id": instrument_id,
+            "provider": PROVIDER, "endpoint": ENDPOINT,
+            "params": request_params_sha256(normalized), "retrieved_at": retrieved_at,
+            "page_count": len(pages) if outcome == "OK" else 0,
+            "record_count": len(results) if outcome == "OK" else 0,
+            "all_pages_read": all_pages_read, "established": established,
+            "outcome": outcome,
+            "scope": FULL_SYMBOL_HISTORY if verified else None,
+            "through": new_york_date(retrieved_at) if verified else None,
+            "raw": _sha256(list(pages)) if outcome == "OK" else None,
+            "failure": failure,
+        })
+        for event in events if outcome == "OK" else ():
+            session.execute(text("""
+                INSERT INTO split_reference_events
+                  (id, lookup_id, execution_date, split_from, split_to, raw_record_sha256)
+                VALUES (:id, :lookup_id, :execution_date, :split_from, :split_to, :hash)
+                ON CONFLICT (lookup_id, raw_record_sha256) DO NOTHING
+            """), {
+                "id": _id(f"split-event:{lookup_id}:{event['raw_record_sha256']}"),
+                "lookup_id": lookup_id, "execution_date": event["execution_date"],
+                "split_from": event["split_from"], "split_to": event["split_to"],
+                "hash": event["raw_record_sha256"],
+            })
+    if outcome != "OK":
+        _LOGGER.warning("SPLIT_LOOKUP_FAILED symbol=%s failure=%s", normalized, failure)
+    return lookup_id
+
+
+_LOOKUP_COLUMNS = """
+    lookup.id, lookup.outcome, lookup.all_pages_read, lookup.empty_contract_established,
+    lookup.coverage_scope, lookup.coverage_through, lookup.retrieved_at
+"""
+
+
+def _evidence(session: Session, row: Mapping[Any, Any]) -> SplitLookupEvidence:
+    dates = session.execute(text("""
+        SELECT execution_date FROM split_reference_events WHERE lookup_id = :id
+        ORDER BY execution_date, id
+    """), {"id": row["id"]}).scalars().all()
+    return SplitLookupEvidence(
+        id=row["id"],
+        outcome=row["outcome"],
+        verified=bool(
+            row["outcome"] == "OK" and row["all_pages_read"]
+            and row["empty_contract_established"]
+        ),
+        coverage_scope=row["coverage_scope"],
+        coverage_through=row["coverage_through"],
+        execution_dates=tuple(dates),
+    )
+
+
+def covering_lookup(
+    session: Session, *, instrument_id: uuid.UUID, required_through: date,
+) -> SplitLookupEvidence | None:
+    """The earliest verified lookup whose coverage reaches ``required_through`` (18.3)."""
+    row = session.execute(text(f"""
+        SELECT {_LOOKUP_COLUMNS} FROM split_reference_lookups lookup
+        WHERE lookup.instrument_id = :instrument_id AND lookup.outcome = 'OK'
+          AND lookup.all_pages_read AND lookup.empty_contract_established
+          AND lookup.coverage_through >= :required
+        ORDER BY lookup.retrieved_at, lookup.id LIMIT 1
+    """), {"instrument_id": instrument_id, "required": required_through}).mappings().first()
+    return None if row is None else _evidence(session, row)
+
+
+def latest_lookup(session: Session, *, instrument_id: uuid.UUID) -> SplitLookupEvidence | None:
+    row = session.execute(text(f"""
+        SELECT {_LOOKUP_COLUMNS} FROM split_reference_lookups lookup
+        WHERE lookup.instrument_id = :instrument_id
+        ORDER BY lookup.retrieved_at DESC, lookup.id DESC LIMIT 1
+    """), {"instrument_id": instrument_id}).mappings().first()
+    return None if row is None else _evidence(session, row)

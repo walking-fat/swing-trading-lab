@@ -20,15 +20,24 @@ from typing import Any, Protocol, cast
 
 from sqlalchemy.exc import SQLAlchemyError
 
+import swing_trading_assistant.evaluation_only as evaluation_only_module
 from swing_trading_assistant.brokers.alpaca import AlpacaPaperClient
 from swing_trading_assistant.config import ConfigurationError, Settings
 from swing_trading_assistant.database import build_session_factory
+from swing_trading_assistant.evaluation_only import (
+    CUT_MODE_CONFLICT,
+    CUT_MODE_EVALUATION_ONLY,
+    CUT_MODE_PUBLICATION,
+    SourceIdentity,
+    evaluation_only_effective,
+)
 from swing_trading_assistant.event_context_repository import (
     EventContextPlanner,
     PostgresEventContextRepository,
 )
 from swing_trading_assistant.history_backfill import (
     HistoryBackfillConfig,
+    HistoryBackfillResult,
     HistoryBackfillRunner,
     PostgresHistoryBackfillRepository,
 )
@@ -45,6 +54,10 @@ from swing_trading_assistant.paper_universe import (
     paper_universe_policy,
 )
 from swing_trading_assistant.persistence import PostgresChampionRepository
+from swing_trading_assistant.persistence.evaluation_cut import (
+    CutModeConflict,
+    EvaluationOnlyState,
+)
 from swing_trading_assistant.plan_only_state import (
     CHAMPION_CONFLICT_AFTER_PUBLICATION,
     CHAMPION_OUTPUT_LATER_CONFLICT,
@@ -70,8 +83,10 @@ from swing_trading_assistant.sector_classification import (
     SpdrHoldingsClient,
     holdings_url,
 )
+from swing_trading_assistant.shadow_outcome_states import new_york_date
 from swing_trading_assistant.signal_loss import SignalLossRollup
 from swing_trading_assistant.strategy.activation import (
+    EvaluationOnlyRelease,
     PaperStrategyAuthorityFrozen,
     PostgresPaperStrategyAuthority,
 )
@@ -139,7 +154,7 @@ _SHADOW_PLANNING_MAX_ATTEMPTS = 3
 class _ShadowSessionState:
     """Process-local Shadow planning progress for one release and signal session."""
 
-    key: tuple[str, str, str, date]
+    key: tuple[object, ...]
     inputs: Mapping[str, Any]
     deadline: datetime
     champion_conflict: bool
@@ -230,7 +245,7 @@ class ProcessLocalPlanOnlyCadence:
             return True
 
     def shadow_session(
-        self, key: tuple[str, str, str, date],
+        self, key: tuple[object, ...],
     ) -> _ShadowSessionState | None:
         with self._lock:
             state = self._shadow_session
@@ -365,6 +380,7 @@ class ChampionWorkflowRunner(Protocol):
         held_symbols: frozenset[str] = ...,
         holdings_policy: HoldingsPolicyGate | None = ...,
         universe_sectors: Mapping[str, SectorClassification] | None = ...,
+        publish: bool = ...,
     ) -> ChampionRunSummary: ...
 
 
@@ -675,6 +691,22 @@ class ChampionPlanOnlyRunner:
             # provider activation sessions before every durable/cached completion
             # exit, so a cold retry can repair previously missing calendar evidence.
             repository.persist_activation_calendar(sessions=activation, recorded_at=now)
+            # W-47 Part B (Q11; 19.9.2): one authoritative cut per full source identity
+            # and session across both modes, reserved before any cut work.
+            cut_marker = None
+            if evaluation_only_effective(signal_session):
+                reserve = getattr(repository, "reserve_evaluation_cut", None)
+                if reserve is not None:
+                    try:
+                        cut_marker = reserve(
+                            signal_session=signal_session, mode=CUT_MODE_PUBLICATION,
+                            activation_event_id=None, reserved_at=now,
+                        )
+                    except CutModeConflict:
+                        return self._publication_mode_conflict(
+                            repository, alpaca, release=release,
+                            signal_session=signal_session, now=now, activation=activation,
+                        )
             # Idempotent and retried on every non-deferred cycle; a failure is
             # post-publication degradation, never a Champion planner failure.
             post_step_failed = (
@@ -718,7 +750,10 @@ class ChampionPlanOnlyRunner:
                     next_session=activation[0],
                 )
                 self._collect_event_context(signal_session, release)
-                self._run_history_backfill(alpaca, None, now)
+                self._refresh_then_mature(
+                    repository, alpaca, None, now, signal_session=signal_session,
+                    pass_kind="UPKEEP",
+                )
                 self._run_signal_loss_rollup(signal_session, now)
                 return PlanOnlyCycleResult(
                     already_processed=True, nomination_coverage_complete=coverage_complete,
@@ -742,7 +777,10 @@ class ChampionPlanOnlyRunner:
                         next_session=activation[0],
                     )
                     self._collect_event_context(signal_session, release)
-                    self._run_history_backfill(alpaca, None, now)
+                    self._refresh_then_mature(
+                        repository, alpaca, None, now, signal_session=signal_session,
+                        pass_kind="UPKEEP",
+                    )
                     self._run_signal_loss_rollup(signal_session, now)
                     return PlanOnlyCycleResult(
                         already_processed=True, degraded_reason_codes=degraded,
@@ -751,79 +789,16 @@ class ChampionPlanOnlyRunner:
                 self._settings.massive_api_key, self._settings.massive_base_url
             )
             evaluated = published = 0
-            discovery_source_count = discovery_nominated = 0
             # W-34: the session's universe policy sets the nomination list
             # length and the assessment batch (legacy sessions: 100 and 10).
             universe_policy = paper_universe_policy(signal_session)
-            if not discovery_processed:
-                self._record_cut_started(repository, signal_session, now)
-                provider_snapshot = massive.full_market_snapshot()
-                discovery = nominate_from_full_market_snapshot(
-                    provider_snapshot,
-                    signal_session=signal_session,
-                    core_symbols=self._inputs.symbols,
-                    maximum_nominations=universe_policy.nomination_limit,
-                )
-                if not repository.persist_discovery(
-                    summary=discovery,
-                    provider_response=provider_snapshot,
-                    recorded_at=now,
-                ):
-                    raise RuntimeError("Universe discovery evidence conflicted.")
-                discovery_source_count = discovery.source_count
-                discovery_nominated = len(discovery.nominations)
-            work_items = (
-                repository.pending_universe_enrichments(
-                    signal_session=signal_session,
-                    discovery_version=DISCOVERY_VERSION,
-                    assessment_version=ASSESSMENT_VERSION,
-                    limit=universe_policy.enrichment_batch_size,
-                )
-                if self._settings.universe_discovery_enabled
-                else ()
-            )
-            discovery_assessed = 0
-            for work in work_items:
-                try:
-                    profile_response = massive.ticker_reference_response(
-                        work.symbol, as_of=signal_session
-                    )
-                except MassiveTickerProfileUnavailable as error:
-                    disposition = unavailable_nomination_profile(work, evidence=error.evidence)
-                    if not repository.persist_universe_unavailability(
-                        disposition=disposition, recorded_at=now,
-                    ):
-                        raise RuntimeError("Universe unavailable evidence conflicted.") from None
-                    continue
-                bars_response = massive.daily_bars_response(
-                    work.symbol,
-                    history[0].session_date,
-                    history[-1].session_date,
-                )
-                assessment = assess_nomination_profile_and_history(
-                    work,
-                    profile_response=profile_response,
-                    bars_response=bars_response,
-                    history_sessions=history,
-                    recorded_at=now,
-                )
-                if not repository.persist_universe_assessment(
-                    assessment=assessment,
-                    profile_response=profile_response,
-                    bars_response=bars_response,
-                    history_sessions=history,
-                    recorded_at=now,
-                ):
-                    raise RuntimeError("Universe assessment evidence conflicted.")
-                discovery_assessed += 1
-            enrichment_pending = (
-                repository.count_pending_universe_enrichments(
-                    signal_session=signal_session,
-                    discovery_version=DISCOVERY_VERSION,
-                    assessment_version=ASSESSMENT_VERSION,
-                )
-                if self._settings.universe_discovery_enabled
-                else 0
+            (
+                discovery_source_count, discovery_nominated, discovery_assessed,
+                enrichment_pending,
+            ) = self._run_discovery(
+                repository, massive, signal_session=signal_session, history=history,
+                now=now, discovery_processed=discovery_processed,
+                universe_policy=universe_policy, record_cut=True,
             )
             if enrichment_pending:
                 unresolved = unresolved_failure
@@ -853,6 +828,8 @@ class ChampionPlanOnlyRunner:
                     core_symbols=self._inputs.symbols,
                     core_buckets=self._inputs.universe_buckets,
                     recorded_at=now,
+                    # Part B only, so earlier repository fakes stay valid.
+                    **({} if cut_marker is None else {"binding_marker": cut_marker}),
                 )
                 target_symbols = universe.symbols
                 target_buckets = dict(universe.buckets)
@@ -1019,7 +996,10 @@ class ChampionPlanOnlyRunner:
             )
             # The backfill commits before the session is recorded as processed;
             # it never raises, so the record below is unchanged by its outcome.
-            self._run_history_backfill(alpaca, massive, now)
+            self._refresh_then_mature(
+                repository, alpaca, massive, now, signal_session=signal_session,
+                pass_kind="CUT_SECOND_PASS" if unprocessed_symbols else "UPKEEP",
+            )
             # A failed state write raises into the FAILURE path below; the next
             # cycle then finds the verified output and still does not recompute.
             self._record_processed(
@@ -1068,7 +1048,398 @@ class ChampionPlanOnlyRunner:
                         if self._event_context is not None:
                             self._event_context.close()
 
+    def _run_discovery(
+        self, repository: PlanOnlyRepository, massive: ClosableDailyBarsSource, *,
+        signal_session: date, history: tuple[MarketSession, ...], now: datetime,
+        discovery_processed: bool, universe_policy: Any, record_cut: bool,
+    ) -> tuple[int, int, int, int]:
+        """Discovery and one enrichment batch (shared by both cut modes).
+
+        Returns (source count, nominated, assessed this cycle, still pending).
+        ``record_cut`` (publication only) records the W-19 cut start.
+        """
+        discovery_source_count = discovery_nominated = 0
+        if not discovery_processed:
+            if record_cut:
+                self._record_cut_started(repository, signal_session, now)
+            provider_snapshot = massive.full_market_snapshot()
+            discovery = nominate_from_full_market_snapshot(
+                provider_snapshot,
+                signal_session=signal_session,
+                core_symbols=self._inputs.symbols,
+                maximum_nominations=universe_policy.nomination_limit,
+            )
+            if not repository.persist_discovery(
+                summary=discovery,
+                provider_response=provider_snapshot,
+                recorded_at=now,
+            ):
+                raise RuntimeError("Universe discovery evidence conflicted.")
+            discovery_source_count = discovery.source_count
+            discovery_nominated = len(discovery.nominations)
+        work_items = (
+            repository.pending_universe_enrichments(
+                signal_session=signal_session,
+                discovery_version=DISCOVERY_VERSION,
+                assessment_version=ASSESSMENT_VERSION,
+                limit=universe_policy.enrichment_batch_size,
+            )
+            if self._settings.universe_discovery_enabled
+            else ()
+        )
+        discovery_assessed = 0
+        for work in work_items:
+            try:
+                profile_response = massive.ticker_reference_response(
+                    work.symbol, as_of=signal_session
+                )
+            except MassiveTickerProfileUnavailable as error:
+                disposition = unavailable_nomination_profile(work, evidence=error.evidence)
+                if not repository.persist_universe_unavailability(
+                    disposition=disposition, recorded_at=now,
+                ):
+                    raise RuntimeError("Universe unavailable evidence conflicted.") from None
+                continue
+            bars_response = massive.daily_bars_response(
+                work.symbol,
+                history[0].session_date,
+                history[-1].session_date,
+            )
+            assessment = assess_nomination_profile_and_history(
+                work,
+                profile_response=profile_response,
+                bars_response=bars_response,
+                history_sessions=history,
+                recorded_at=now,
+            )
+            if not repository.persist_universe_assessment(
+                assessment=assessment,
+                profile_response=profile_response,
+                bars_response=bars_response,
+                history_sessions=history,
+                recorded_at=now,
+            ):
+                raise RuntimeError("Universe assessment evidence conflicted.")
+            discovery_assessed += 1
+        enrichment_pending = (
+            repository.count_pending_universe_enrichments(
+                signal_session=signal_session,
+                discovery_version=DISCOVERY_VERSION,
+                assessment_version=ASSESSMENT_VERSION,
+            )
+            if self._settings.universe_discovery_enabled
+            else 0
+        )
+        return (
+            discovery_source_count, discovery_nominated, discovery_assessed,
+            enrichment_pending,
+        )
+
+    def _publication_mode_conflict(
+        self, repository: PlanOnlyRepository, alpaca: ReadOnlyCalendarSource | None, *,
+        release: StrategyRelease, signal_session: date, now: datetime,
+        activation: tuple[MarketSession, MarketSession],
+    ) -> PlanOnlyCycleResult:
+        """The session's cut is reserved EVALUATION_ONLY (a resume inside a cut, Q11).
+
+        Its evidence population stays the only one: nothing is evaluated, published or
+        planned for it. The session is recorded processed so the next cut proceeds; the
+        refresh and maturation still run.
+        """
+        _LOGGER.warning(
+            "%s signal_session=%s mode=PUBLICATION; the evaluation-only population stands, "
+            "no plan is published for this session.", CUT_MODE_CONFLICT,
+            signal_session.isoformat(),
+        )
+        self._record_processed(
+            repository, release=release, signal_session=signal_session, now=now,
+            coverage_complete=True, degraded=(), retry_post_publication=False,
+            next_session=activation[0],
+        )
+        self._refresh_then_mature(
+            repository, alpaca, None, now, signal_session=signal_session, pass_kind="UPKEEP",
+        )
+        self._run_signal_loss_rollup(signal_session, now)
+        return PlanOnlyCycleResult(already_processed=True)
+
     def _run_frozen_cycle(self, now: datetime) -> PlanOnlyCycleResult:
+        """While FROZEN: the W-47 Part B evaluation cut from its switch, else upkeep only.
+
+        Before ``EVALUATION_ONLY_EFFECTIVE_SESSION`` (New York date of ``now``) this is
+        exactly today's upkeep-only frozen cycle. From it, when the latest row is FROZEN
+        with a valid identity, the evaluation-only cut runs (B-2); an identity that
+        cannot be read keeps the upkeep-only cycle and is logged.
+        """
+        if new_york_date(now) < evaluation_only_module.EVALUATION_ONLY_EFFECTIVE_SESSION:
+            return self._run_frozen_upkeep(now)
+        reader = getattr(self._authority, "evaluation_release", None)
+        if reader is None:
+            return self._run_frozen_upkeep(now)
+        try:
+            frozen = reader()
+        except Exception as error:
+            _LOGGER.error("EVALUATION_ONLY_IDENTITY_UNAVAILABLE error=%s; upkeep only.",
+                          type(error).__name__)
+            return self._run_frozen_upkeep(now)
+        if frozen is None:
+            return self._run_frozen_upkeep(now)
+        return self._run_evaluation_cut(now, frozen)
+
+    def _run_evaluation_cut(
+        self, now: datetime, frozen: EvaluationOnlyRelease,
+    ) -> PlanOnlyCycleResult:
+        """W-47 Part B (B-2): the nonexecuting evaluation cut while FROZEN.
+
+        Calendar, discovery, an evidence-only universe release, the Champion evaluation
+        with ``publish=False`` through ``persist_evaluation_only``, Shadow planning under
+        the unchanged identity, then the forward refresh and the second maturation pass.
+        Never publishes, submits, claims, promotes or resumes; appends no activation row;
+        never reads or writes the publication ``planner_runtime_state``. Its own durable
+        cadence (close + 20 minutes, normal retries) is keyed by the five-field identity.
+        """
+        release = frozen.release
+        repository: Any = self._repository_builder(self._settings, release=release)
+        if not all(hasattr(repository, name) for name in (
+            "get_evaluation_only_state", "persist_evaluation_only_state",
+            "reserve_evaluation_cut", "resolve_evidence_research_universe",
+            "persist_evaluation_only", "evaluation_only_output_status",
+        )):
+            return self._run_frozen_upkeep(now)
+        cadence_identity = SourceIdentity.for_release(release, new_york_date(now))
+        state = repository.get_evaluation_only_state(identity=cadence_identity)
+        if state is not None and now < state.updated_at:
+            return PlanOnlyCycleResult(strategy_frozen=True, unresolved_failure=True)
+        if state is not None and now < state.retry_after:
+            return PlanOnlyCycleResult(
+                strategy_frozen=True, unresolved_failure=state.outcome == "FAILURE",
+            )
+        # Reserve before provider I/O: a crash must not erase an unresolved cut.
+        repository.persist_evaluation_only_state(identity=cadence_identity, state=(
+            EvaluationOnlyState("FAILURE", now, now + _FAILURE_RETRY_INTERVAL, None)
+        ))
+        assert self._settings.alpaca_paper_api_key
+        assert self._settings.alpaca_paper_api_secret
+        alpaca: ReadOnlyCalendarSource | None = None
+        massive: ClosableDailyBarsSource | None = None
+        try:
+            alpaca = self._alpaca_builder(
+                self._settings.alpaca_paper_api_key,
+                self._settings.alpaca_paper_api_secret,
+                self._settings.alpaca_trading_base_url,
+                order_submission_enabled=False,
+            )
+            history, activation = _calendar_windows(
+                alpaca, now,
+                persist_coverage=getattr(repository, "persist_calendar_coverage", None),
+                persist_future=getattr(repository, "persist_future_calendar", None),
+            )
+            signal_session = history[-1].session_date
+            if not evaluation_only_effective(signal_session):
+                self._run_history_backfill(alpaca, None, now)
+                self._run_signal_loss_rollup(signal_session, now)
+                self._record_evaluation_only_success(
+                    repository, cadence_identity, now, signal_session, activation[0],
+                )
+                return PlanOnlyCycleResult(strategy_frozen=True)
+            repository.persist_activation_calendar(sessions=activation, recorded_at=now)
+            try:
+                marker = repository.reserve_evaluation_cut(
+                    signal_session=signal_session, mode=CUT_MODE_EVALUATION_ONLY,
+                    activation_event_id=frozen.activation_event_id, reserved_at=now,
+                )
+            except CutModeConflict:
+                # A freeze inside a publication cut: that population stands (Q11).
+                _LOGGER.warning(
+                    "%s signal_session=%s mode=EVALUATION_ONLY; the publication population "
+                    "stands, nothing is evaluated for this session.", CUT_MODE_CONFLICT,
+                    signal_session.isoformat(),
+                )
+                self._refresh_then_mature(
+                    repository, alpaca, None, now, signal_session=signal_session,
+                    pass_kind="UPKEEP",
+                )
+                self._run_signal_loss_rollup(signal_session, now)
+                self._record_evaluation_only_success(
+                    repository, cadence_identity, now, signal_session, activation[0],
+                )
+                return PlanOnlyCycleResult(strategy_frozen=True)
+            massive = self._massive_builder(
+                self._settings.massive_api_key or "", self._settings.massive_base_url
+            )
+            evaluated = self._evaluation_only_population(
+                repository, frozen=frozen, marker=marker, history=history,
+                activation=activation, now=now, massive=massive,
+            )
+            if evaluated is None:
+                # Discovery enrichment still pending: come back on the progress cadence.
+                repository.persist_evaluation_only_state(
+                    identity=cadence_identity,
+                    state=EvaluationOnlyState("PROGRESS", now, now + _PROGRESS_INTERVAL, None),
+                )
+                return PlanOnlyCycleResult(strategy_frozen=True)
+            self._refresh_then_mature(
+                repository, alpaca, massive, now, signal_session=signal_session,
+                pass_kind="CUT_SECOND_PASS" if evaluated else "UPKEEP",
+            )
+            self._run_signal_loss_rollup(signal_session, now)
+            self._record_evaluation_only_success(
+                repository, cadence_identity, now, signal_session, activation[0],
+            )
+            _LOGGER.info(
+                "EVALUATION_ONLY_CUT signal_session=%s evaluated=%d activation_event=%s; "
+                "no plan published, entry authority disabled.",
+                signal_session.isoformat(), evaluated, frozen.activation_event_id,
+            )
+            return PlanOnlyCycleResult(strategy_frozen=True)
+        except Exception:
+            repository.persist_evaluation_only_state(identity=cadence_identity, state=(
+                EvaluationOnlyState("FAILURE", now, now + _FAILURE_RETRY_INTERVAL, None)
+            ))
+            raise
+        finally:
+            try:
+                if alpaca is not None:
+                    alpaca.close()
+            finally:
+                if massive is not None:
+                    massive.close()
+
+    def _record_evaluation_only_success(
+        self, repository: Any, identity: SourceIdentity, now: datetime, signal_session: date,
+        next_session: MarketSession,
+    ) -> None:
+        repository.persist_evaluation_only_state(identity=identity, state=EvaluationOnlyState(
+            "SUCCESS", now,
+            _success_retry_after(
+                now, probe=_SUCCESS_PROBE_INTERVAL, signal_session=signal_session,
+                next_session=next_session,
+            ),
+            signal_session,
+        ))
+
+    def _evaluation_only_population(
+        self, repository: Any, *, frozen: EvaluationOnlyRelease, marker: Any,
+        history: tuple[MarketSession, ...], activation: tuple[MarketSession, MarketSession],
+        now: datetime, massive: ClosableDailyBarsSource,
+    ) -> int | None:
+        """Universe, Champion evaluation (publish=False) and Shadow planning of the cut.
+
+        Returns the evaluations written this cycle, or None while discovery enrichment
+        is pending. An already verified evidence population is never
+        recomputed: the first cut is never overwritten (Q11).
+        """
+        release = frozen.release
+        signal_session = history[-1].session_date
+        universe_policy = paper_universe_policy(signal_session)
+        universe = None
+        if self._settings.universe_discovery_enabled:
+            discovery_processed = repository.has_processed_discovery(
+                signal_session=signal_session, discovery_version=DISCOVERY_VERSION,
+            )
+            pending = self._run_discovery(
+                repository, massive, signal_session=signal_session, history=history,
+                now=now, discovery_processed=discovery_processed,
+                universe_policy=universe_policy, record_cut=False,
+            )[3]
+            if pending:
+                return None
+            universe = repository.resolve_evidence_research_universe(
+                signal_session=signal_session,
+                discovery_version=DISCOVERY_VERSION,
+                assessment_version=ASSESSMENT_VERSION,
+                base_universe_version=self._inputs.universe_version,
+                core_symbols=self._inputs.symbols,
+                core_buckets=self._inputs.universe_buckets,
+                recorded_at=now,
+                marker=marker,
+            )
+            target_symbols = universe.symbols
+            target_buckets = dict(universe.buckets)
+            universe_version = f"{universe.policy_version}:{universe.decision_hash[:12]}"
+            universe_release_hash: str | None = universe.decision_hash
+            universe_origins = universe.origins
+        else:
+            target_symbols = self._inputs.symbols
+            target_buckets = dict(self._inputs.universe_buckets)
+            universe_version = self._inputs.universe_version
+            universe_release_hash = None
+            universe_origins = None
+        status = repository.evaluation_only_output_status(
+            signal_session=signal_session, symbols=target_symbols,
+        )
+        evaluated = 0
+        source = _MemoizedDailyBarsSource(massive)
+        computed = status != CHAMPION_OUTPUT_VERIFIED
+        if computed:
+            workflow = self._workflow_builder(
+                source, _EvaluationOnlyChampionRepository(
+                    repository, activation_event_id=frozen.activation_event_id,
+                ),
+                release=release,
+            )
+            universe_sectors = self._freeze_sector_classification(
+                repository, signal_session=signal_session,
+                members=tuple((symbol, target_buckets[symbol]) for symbol in target_symbols),
+                now=now,
+            )
+            arguments: dict[str, Any] = (
+                {} if universe_sectors is None else {"universe_sectors": universe_sectors}
+            )
+            if universe_origins is not None:
+                arguments["universe_origins"] = universe_origins
+            summary = workflow.run(
+                symbols=target_symbols,
+                universe_version=universe_version,
+                universe_buckets=target_buckets,
+                history_sessions=history,
+                activation_sessions=activation,
+                portfolio=self._inputs.portfolio,
+                now=now,
+                held_symbols=repository.active_champion_plan_symbols(),
+                holdings_policy=repository,
+                publish=False,
+                **arguments,
+            )
+            _validate_champion_summary(
+                summary, signal_session=signal_session,
+                expected_evaluations=len(target_symbols),
+            )
+            if summary.published_plan_hashes or summary.published_plan_hash is not None:
+                raise RuntimeError("An evaluation-only cut reported a published plan.")
+            evaluated = summary.evaluated
+            if repository.evaluation_only_output_status(
+                signal_session=signal_session, symbols=target_symbols,
+            ) != CHAMPION_OUTPUT_VERIFIED:
+                raise RuntimeError("Evaluation-only durable output is incomplete.")
+        research_population = (
+            universe is not None and (
+                universe.research_population_complete if universe_origins is not None
+                else len(target_symbols) == PAPER_RESEARCH_UNIVERSE_SIZE
+                and universe.nomination_coverage_complete
+            )
+        )
+        if self._shadow_coordinator is not None and research_population:
+            # Q10: an admitted generation keeps planning under the unchanged identity;
+            # only the governor's promotion is blocked while FROZEN.
+            shadow_code, _pending = self._plan_shadow(
+                repository, release=release, signal_session=signal_session, now=now,
+                inputs={
+                    "symbols": target_symbols,
+                    "universe_version": universe_version,
+                    "universe_buckets": target_buckets,
+                    "universe_release_hash": universe_release_hash,
+                    "history_sessions": history,
+                    "activation_sessions": activation,
+                },
+                source=source if computed else None,
+                champion_conflict=False,
+            )
+            if shadow_code is not None:
+                _LOGGER.warning("EVALUATION_ONLY_SHADOW signal_session=%s code=%s",
+                                signal_session.isoformat(), shadow_code)
+        return evaluated
+
+    def _run_frozen_upkeep(self, now: datetime) -> PlanOnlyCycleResult:
         """Strategy frozen: publish nothing, keep release-independent upkeep running.
 
         History backfill (benchmark and traded-symbol forward bars included) and
@@ -1130,7 +1501,13 @@ class ChampionPlanOnlyRunner:
         progress_reader = getattr(repository, "shadow_planning_progress", None)
         recorder = getattr(repository, "record_shadow_planning_event", None)
         durable = progress_reader is not None and recorder is not None
-        key = (release.strategy_id, release.version, release.parameter_hash, signal_session)
+        key: tuple[object, ...] = (
+            release.strategy_id, release.version, release.parameter_hash, signal_session,
+        )
+        if evaluation_only_effective(signal_session):
+            # W-47 Part B (19.9.3): retry state scoped to the full source identity.
+            key = (*SourceIdentity.for_release(release, signal_session).as_json().values(),
+                   signal_session)
         state = self._cadence.shadow_session(key)
         if state is None:
             if inputs is None:
@@ -1290,12 +1667,13 @@ class ChampionPlanOnlyRunner:
                          signal_session.isoformat(), finished_at.isoformat())
 
     def _run_history_backfill(self, alpaca: ReadOnlyCalendarSource | None,
-                              massive: ClosableDailyBarsSource | None, now: datetime) -> None:
+                              massive: ClosableDailyBarsSource | None,
+                              now: datetime) -> HistoryBackfillResult | None:
         # Runs only after durable, verified Champion output; bounded and must
         # never turn that success into a failure.
         if self._history_backfill is not None and alpaca is not None:
             try:
-                self._history_backfill.run(
+                return self._history_backfill.run(
                     calendar_source=alpaca, massive=massive, now=now,
                     extra_symbols=self._inputs.symbols,
                     massive_builder=lambda: self._massive_builder(
@@ -1304,6 +1682,48 @@ class ChampionPlanOnlyRunner:
             except Exception as error:
                 _LOGGER.error("History backfill failed after planner success; error=%s",
                               type(error).__name__)
+        return None
+
+    def _refresh_then_mature(
+        self, repository: object, alpaca: ReadOnlyCalendarSource | None,
+        massive: ClosableDailyBarsSource | None, now: datetime, *, signal_session: date,
+        pass_kind: str,
+    ) -> object | None:
+        """Forward refresh, then (W-47 Part B, B-2 step 6; 18.2) a second, idempotent
+        maturation pass with its pass row, both modes.
+
+        Before the Part B switch only the refresh runs (byte-identical to main). The pass
+        runs only when the refresh attempted every pending-outcome target; otherwise no
+        pass row is written and the next cycle repeats it. Never raises.
+        """
+        if not evaluation_only_effective(signal_session):
+            self._run_history_backfill(alpaca, massive, now)
+            return None
+        refresh_started_at = self._clock()
+        result = self._run_history_backfill(alpaca, massive, now)
+        run_pass = getattr(repository, "run_maturation_pass", None)
+        if run_pass is None or result is None or not result.refresh_completed:
+            _LOGGER.warning(
+                "MATURATION_PASS_NOT_RUN signal_session=%s refresh=%s",
+                signal_session.isoformat(),
+                "none" if result is None else result.status,
+            )
+            return None
+        splits = _LazySplitSource(lambda: self._massive_builder(
+            self._settings.massive_api_key or "", self._settings.massive_base_url))
+        try:
+            return cast(object, run_pass(
+                refresh_started_at=refresh_started_at, pass_kind=pass_kind,
+                refresh_targets=result.pending_targets,
+                refresh_failed_targets=result.pending_failed,
+                clock=self._clock, split_source=splits,
+            ))
+        except Exception as error:
+            _LOGGER.error("MATURATION_PASS_FAILED signal_session=%s error=%s",
+                          signal_session.isoformat(), type(error).__name__)
+            return None
+        finally:
+            splits.close()
 
     def _run_signal_loss_rollup(self, signal_session: date, now: datetime) -> None:
         # W-17 telemetry after durable planner SUCCESS: it measures, and its failure
@@ -1799,6 +2219,46 @@ def _postgres_shadow_close_coordinator(settings: Settings) -> ShadowCloseCoordin
         sources=PostgresShadowSourceEvaluationReader(factory),
         factory=factory,
     )
+
+
+class _EvaluationOnlyChampionRepository:
+    """The Champion workflow's repository during an evaluation-only cut (B-2 step 4).
+
+    Every outcome goes through ``persist_evaluation_only`` with the FROZEN activation
+    row; the publication ``persist_outcome`` is unreachable from this cut.
+    """
+
+    def __init__(self, repository: Any, *, activation_event_id: Any) -> None:
+        self._repository = repository
+        self._activation_event_id = activation_event_id
+
+    def persist_outcome(self, **values: Any) -> Any:
+        return self._repository.persist_evaluation_only(
+            **values, activation_event_id=self._activation_event_id,
+        )
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._repository, name)
+
+
+class _LazySplitSource:
+    """A provider client built only if a split lookup is needed, closed afterwards."""
+
+    def __init__(self, builder: Callable[[], Any]) -> None:
+        self._builder = builder
+        self._client: Any = None
+
+    def reference_splits(self, symbol: str) -> Any:
+        if self._client is None:
+            self._client = self._builder()
+        return self._client.reference_splits(symbol)
+
+    def close(self) -> None:
+        if self._client is not None:
+            try:
+                self._client.close()
+            finally:
+                self._client = None
 
 
 class _MemoizedDailyBarsSource:

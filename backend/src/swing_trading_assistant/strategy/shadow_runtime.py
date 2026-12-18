@@ -17,12 +17,17 @@ from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
-from typing import Protocol
+from typing import Any, Protocol
 
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant.evaluation_only import (
+    RELEASE_TABLE_EVIDENCE,
+    SourceIdentity,
+    evaluation_only_effective,
+)
 from swing_trading_assistant.execution.paper import (
     ActivationObservation,
     PaperExecutionGates,
@@ -34,6 +39,7 @@ from swing_trading_assistant.ingestion import (
 )
 from swing_trading_assistant.paper_universe_coverage import research_population_complete
 from swing_trading_assistant.persistence import PersistedOutcome
+from swing_trading_assistant.persistence.evaluation_cut import resolve_bound_release
 from swing_trading_assistant.planning import PaperTradePlan, PortfolioSnapshot
 from swing_trading_assistant.portfolio_policy import (
     RESEARCH_SIZING_POLICY,
@@ -721,28 +727,45 @@ class PostgresShadowSourceEvaluationReader:
             or set(universe_buckets) != set(symbols)
         ):
             return None
+        part_b = evaluation_only_effective(signal_session)
         with self._factory.begin() as session:
-            release_rows = tuple(
-                session.execute(
-                    text(
-                        """
-                        SELECT target_size, core_count, dynamic_count,
-                               decision_hash, selection_snapshot,
-                               paper_authority, live_authority, complete,
-                               operational_usable, policy_version
-                        FROM paper_universe_releases
-                        WHERE signal_session=:signal_session
-                          AND decision_hash=:decision_hash
-                        """
-                    ),
-                    {
-                        "signal_session": signal_session,
-                        "decision_hash": universe_release_hash,
-                    },
+            if part_b:
+                # W-47 Part B (19.3, 19.9.2): only this identity's own bound release, in
+                # either table; never another identity's, never an unbound row.
+                bound = resolve_bound_release(
+                    session, SourceIdentity.for_release(release, signal_session),
+                    signal_session,
                 )
-                .mappings()
-                .all()
-            )
+                if not bound.resolved or bound.release is None:
+                    return None
+                release_rows: tuple[Mapping[Any, Any], ...] = (
+                    {
+                        **bound.release,
+                        "evidence": bound.release_table == RELEASE_TABLE_EVIDENCE,
+                    },
+                ) if bound.release["decision_hash"] == universe_release_hash else ()
+            else:
+                release_rows = tuple(
+                    dict(row) for row in session.execute(
+                        text(
+                            """
+                            SELECT target_size, core_count, dynamic_count,
+                                   decision_hash, selection_snapshot,
+                                   paper_authority, live_authority, complete,
+                                   operational_usable, policy_version
+                            FROM paper_universe_releases
+                            WHERE signal_session=:signal_session
+                              AND decision_hash=:decision_hash
+                            """
+                        ),
+                        {
+                            "signal_session": signal_session,
+                            "decision_hash": universe_release_hash,
+                        },
+                    )
+                    .mappings()
+                    .all()
+                )
             rows = tuple(
                 session.execute(
                     text(
@@ -759,6 +782,7 @@ class PostgresShadowSourceEvaluationReader:
                           AND strategy.version=:strategy_version
                           AND strategy.parameter_hash=:parameter_hash
                           AND evaluation.signal_session=:signal_session
+                          AND (NOT :part_b OR strategy.code_hash=:code_hash)
                         ORDER BY instrument.symbol
                         """
                     ),
@@ -767,6 +791,8 @@ class PostgresShadowSourceEvaluationReader:
                         "strategy_version": release.version,
                         "parameter_hash": release.parameter_hash,
                         "signal_session": signal_session,
+                        "part_b": part_b,
+                        "code_hash": release.code_hash,
                     },
                 )
                 .mappings()
@@ -775,6 +801,16 @@ class PostgresShadowSourceEvaluationReader:
         if len(release_rows) != 1:
             return None
         authority = release_rows[0]
+        if authority.get("evidence"):
+            # B-3 reader predicate for an evidence row: disabled entry authority, no Live.
+            authority_valid = (
+                authority.get("entry_authority_state") == "DISABLED"
+                and authority["selection_snapshot"].get("live_authority") is False
+            )
+        else:
+            authority_valid = (
+                authority["paper_authority"] is True and authority["live_authority"] is False
+            )
         snapshot = authority["selection_snapshot"]
         if not isinstance(snapshot, dict):
             return None
@@ -786,8 +822,7 @@ class PostgresShadowSourceEvaluationReader:
         # A full research population of the release's own policy: 100 members
         # (legacy) or a wide release under its complete-release rule (W-34).
         if (
-            authority["paper_authority"] is not True
-            or authority["live_authority"] is not False
+            not authority_valid
             or not research_population_complete(authority)
             or authority["core_count"] + authority["dynamic_count"] != len(members)
             or snapshot.get("signal_session") != signal_session.isoformat()
@@ -814,6 +849,7 @@ class PostgresShadowSourceEvaluationReader:
                 or decision_snapshot.get("strategy_id") != release.strategy_id
                 or decision_snapshot.get("strategy_version") != release.version
                 or decision_snapshot.get("parameter_hash") != release.parameter_hash
+                or (part_b and decision_snapshot.get("code_hash") != release.code_hash)
                 or not isinstance(universe, dict)
                 or universe.get("version") != universe_version
                 or universe.get("bucket") != universe_buckets[symbol]

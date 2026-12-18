@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import uuid
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import text
@@ -24,6 +26,26 @@ class PaperStrategyAuthorityFrozen(PaperStrategyFrozen):
 
     Only this case is a healthy idle planner; any other block still fails closed.
     """
+
+
+@dataclass(frozen=True, slots=True)
+class EvaluationOnlyRelease:
+    """W-47 Part B (B-1): the FROZEN identity, read for nonexecuting evaluation only.
+
+    A reading, not authority: nothing that publishes, claims or promotes accepts it (the
+    publication, claim and promotion signatures take ``StrategyRelease``), and the
+    evaluation-only persistence branch checks the identity again under the activation
+    lock. ``entry_authority`` is always False.
+    """
+
+    release: StrategyRelease
+    activation_event_id: uuid.UUID
+    reason_codes: tuple[str, ...]
+    entry_authority: bool = False
+
+    def __post_init__(self) -> None:
+        if self.entry_authority is not False:
+            raise ValueError("An evaluation-only release never carries entry authority.")
 
 
 class PostgresPaperStrategyAuthority:
@@ -65,6 +87,58 @@ class PostgresPaperStrategyAuthority:
         if row is None:
             return BASELINE_RELEASE
         return _release_from_authority_row(dict(row))
+
+    def evaluation_release(self) -> EvaluationOnlyRelease | None:
+        """The latest row's identity when it is FROZEN, else None (B-1).
+
+        The same version, parameter hash and code hash validation as an active release
+        (``_release_from_authority_row`` lines below), applied to the FROZEN row; an
+        inconsistent identity raises, so nothing is evaluated under it.
+        """
+        with self._factory() as session:
+            row = (
+                session.execute(
+                    text(
+                        """
+                        WITH latest AS (
+                          SELECT *
+                          FROM paper_strategy_activation_events
+                          ORDER BY occurred_at DESC, id DESC
+                          LIMIT 1
+                        )
+                        SELECT latest.id AS activation_event_id, latest.action,
+                               latest.paper_authority, latest.live_authority,
+                               latest.reason_codes,
+                               strategy.strategy_id, strategy.version,
+                               strategy.parameter_hash, strategy.code_hash,
+                               parameters.schema_version, parameters.family,
+                               parameters.parameter_hash AS stored_parameter_hash,
+                               parameters.parameters
+                        FROM latest
+                        JOIN strategy_versions strategy
+                          ON strategy.id = latest.strategy_version_id
+                        JOIN strategy_parameter_sets parameters
+                          ON parameters.strategy_version_id = strategy.id
+                        """
+                    )
+                )
+                .mappings()
+                .one_or_none()
+            )
+        if row is None or row["action"] != "FROZEN":
+            return None
+        if row["paper_authority"] is not False:
+            raise RuntimeError("A FROZEN activation row unexpectedly grants Paper authority.")
+        values = dict(row)
+        release = _release_from_authority_row(
+            {**values, "action": "PROMOTED", "paper_authority": True}
+        )
+        codes = row["reason_codes"]
+        return EvaluationOnlyRelease(
+            release=release,
+            activation_event_id=uuid.UUID(str(row["activation_event_id"])),
+            reason_codes=tuple(str(code) for code in codes) if isinstance(codes, list) else (),
+        )
 
 
 def _release_from_authority_row(row: dict[str, Any]) -> StrategyRelease:

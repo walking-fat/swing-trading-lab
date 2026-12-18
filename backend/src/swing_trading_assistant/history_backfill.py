@@ -112,6 +112,13 @@ class HistoryBackfillResult:
     remaining: int = 0
     window_start: str | None = None
     window_end: str | None = None
+    # W-47 Part B (18.2): the pending-outcome part of the forward refresh. The refresh
+    # "ran to its end" only when every pending target was attempted (none skipped by the
+    # deadline); a per-symbol failure is counted, not a failure of the pass.
+    pending_targets: int = 0
+    pending_failed: int = 0
+    pending_skipped: int = 0
+    refresh_completed: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +127,19 @@ class BackfillCandidate:
     earliest_stored: date | None
     exhausted: bool
     failed_for_window_end: bool
+
+
+@dataclass(frozen=True, slots=True)
+class PendingOutcomeTarget:
+    """W-47 Part B (B-4, Q12): bars a setup-qualified candidate still needs.
+
+    ``through`` is the 10th session after the signal, capped at the last completed
+    session; ``gaps`` are missing intermediate sessions before the symbol's latest stored
+    bar, which the forward refresh (after the latest stored bar) would never fetch.
+    """
+
+    through: date
+    gaps: tuple[date, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +174,10 @@ class HistoryBackfillRepository(Protocol):
     def traded_symbol_targets(
         self, *, window_start: date, window_end: date
     ) -> Mapping[str, date]: ...
+
+    def pending_outcome_targets(
+        self, *, window_start: date, window_end: date
+    ) -> Mapping[str, PendingOutcomeTarget]: ...
 
     def store(
         self,
@@ -349,13 +373,27 @@ def run_history_backfill(
             massive = massive_factory()
         return massive
 
-    forward = _forward_refresh(
-        repository=repository, massive_factory=_source,
-        targets=_forward_targets(repository, window, universe=symbols),
-        window=window, now=now, deadline=started + config.max_seconds, monotonic=monotonic,
+    pending, pending_readable = _pending_targets(repository, window)
+    targets = _forward_targets(repository, window, universe=symbols, pending=pending)
+    deadline = started + config.max_seconds
+    gap_inserted, gap_failures = _fill_pending_gaps(
+        repository=repository, massive_factory=_source, pending=pending, window=window,
+        now=now, deadline=deadline, monotonic=monotonic,
     )
-    inserted += forward[0]
-    failures.extend(forward[1])
+    inserted += gap_inserted
+    failures.extend(gap_failures)
+    forward = _forward_refresh(
+        repository=repository, massive_factory=_source, targets=targets,
+        window=window, now=now, deadline=deadline, monotonic=monotonic,
+    )
+    inserted += forward.inserted
+    failures.extend(forward.failures)
+    pending_failed = sum(
+        1 for symbol in pending
+        if f"pending_outcome:{symbol}" in forward.failures
+        or f"pending_outcome_gap:{symbol}" in gap_failures
+        or (symbol in forward.failed_symbols)
+    )
     return HistoryBackfillResult(
         status="COMPLETE" if len(candidates) == completed else "PARTIAL",
         symbols_attempted=attempted,
@@ -365,18 +403,97 @@ def run_history_backfill(
         remaining=len(candidates) - completed,
         window_start=window_start.isoformat(),
         window_end=window_end.isoformat(),
+        pending_targets=len(pending),
+        pending_failed=pending_failed,
+        pending_skipped=sum(1 for symbol in pending if symbol in forward.skipped),
+        refresh_completed=pending_readable and not any(
+            symbol in forward.skipped for symbol in pending
+        ),
     )
+
+
+def _pending_targets(
+    repository: HistoryBackfillRepository, window: tuple[MarketSession, ...],
+) -> tuple[Mapping[str, PendingOutcomeTarget], bool]:
+    """(targets, readable). An unreadable target list means the refresh cannot have
+    attempted every pending target, so no maturation pass may follow it (18.2)."""
+    reader = getattr(repository, "pending_outcome_targets", None)
+    if reader is None:
+        return {}, True
+    try:
+        return dict(reader(
+            window_start=window[0].session_date, window_end=window[-1].session_date,
+        )), True
+    except Exception as error:  # informational bars must never abort the hook
+        _LOGGER.warning("Pending-outcome bar targets unavailable: %s", type(error).__name__)
+        return {}, False
+
+
+def _fill_pending_gaps(
+    *,
+    repository: HistoryBackfillRepository,
+    massive_factory: Callable[[], DailyBarsSource],
+    pending: Mapping[str, PendingOutcomeTarget],
+    window: tuple[MarketSession, ...],
+    now: datetime,
+    deadline: float,
+    monotonic: Callable[[], float],
+) -> tuple[int, list[str]]:
+    """Bounded backward request for missing intermediate sessions only (Q12).
+
+    Stored bars are never overwritten: the existing ``store`` path keeps the first
+    version and records any different payload as a revision.
+    """
+    by_date = {session.session_date: session for session in window}
+    inserted = 0
+    failures: list[str] = []
+    for symbol in sorted(pending):
+        gaps = tuple(by_date[day] for day in pending[symbol].gaps if day in by_date)
+        if not gaps or monotonic() > deadline:
+            continue
+        try:
+            response = massive_factory().daily_bars_response(
+                symbol, gaps[0].session_date, gaps[-1].session_date
+            )
+            present: set[date] = set()
+            for raw in response.results:
+                try:
+                    present.add(massive_bar_stamp(raw["t"]).session_date)
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+            expected = tuple(session for session in gaps if session.session_date in present)
+            if not expected:
+                continue
+            bars = normalize_massive_daily_bars(
+                response, expected_sessions=expected, ingested_at=now
+            )
+            outcome = repository.store(
+                symbol=symbol, sessions=expected, bars=bars, provider_response=response,
+                requested_start=gaps[0].session_date, requested_end=gaps[-1].session_date,
+                recorded_at=now,
+            )
+            if outcome.conflict_session is None:
+                inserted += outcome.bars_inserted
+        except Exception as error:  # one symbol must never abort the planner hook
+            failures.append(f"pending_outcome_gap:{symbol}")
+            _LOGGER.warning("Pending gap bars failed for %s: %s", symbol, type(error).__name__)
+    return inserted, failures
 
 
 def _forward_targets(
     repository: HistoryBackfillRepository, window: tuple[MarketSession, ...],
     *, universe: Sequence[str] = (),
+    pending: Mapping[str, PendingOutcomeTarget] | None = None,
 ) -> dict[str, tuple[str, date]]:
     """Symbol -> (failure label, last session that must be stored).
 
     Benchmarks first (unchanged behaviour); then traded symbols in name order;
     then universe members, always through the window end. A failed traded-symbol
     read only drops those targets for this cycle.
+
+    W-47 Part B (Q12): pending-outcome targets merge on the **latest** required
+    session; a pending target never shortens a benchmark, traded or universe target,
+    and none of those shortens a pending one.
     """
     window_end = window[-1].session_date
     targets = {symbol: ("benchmark", window_end) for symbol in BENCHMARK_SYMBOLS}
@@ -390,10 +507,23 @@ def _forward_targets(
     for symbol in sorted(traded):
         if symbol not in targets:
             targets[symbol] = ("traded", min(traded[symbol], window_end))
+    for symbol, target in sorted((pending or {}).items()):
+        through = min(target.through, window_end)
+        label, existing = targets.get(symbol, ("pending_outcome", through))
+        targets[symbol] = (label, max(existing, through))
     for symbol in universe:
         label, _through = targets.get(symbol, ("universe", window_end))
         targets[symbol] = (label, window_end)
     return targets
+
+
+@dataclass(frozen=True, slots=True)
+class ForwardRefreshResult:
+    inserted: int
+    failures: list[str]
+    # Targets never attempted because the deadline had passed (18.2: blocks the pass).
+    skipped: frozenset[str] = frozenset()
+    failed_symbols: frozenset[str] = frozenset()
 
 
 def _forward_refresh(
@@ -405,17 +535,24 @@ def _forward_refresh(
     now: datetime,
     deadline: float,
     monotonic: Callable[[], float],
-) -> tuple[int, list[str]]:
+) -> ForwardRefreshResult:
     """Fetch completed sessions after each symbol's latest stored bar, up to its target.
 
-    A symbol without any stored bar is left to the backward backfill above.
+    A symbol without any stored bar is left to the backward backfill above. A target
+    reached after the deadline is reported as skipped, never silently dropped (GPT's
+    deadline-skip finding, 18.9).
     """
     inserted = 0
     failures: list[str] = []
+    skipped: set[str] = set()
+    failed_symbols: set[str] = set()
     latest = repository.latest_stored(symbols=tuple(targets), window_end=window[-1].session_date)
     for symbol, (label, through) in targets.items():
         last = latest.get(symbol)
-        if last is None or monotonic() > deadline:
+        if last is None:
+            continue
+        if monotonic() > deadline:
+            skipped.add(symbol)
             continue
         expected = tuple(
             session for session in window if last < session.session_date <= through
@@ -439,8 +576,9 @@ def _forward_refresh(
                 inserted += outcome.bars_inserted
         except Exception as error:  # one symbol must never abort the planner hook
             failures.append(f"{label}:{symbol}")
+            failed_symbols.add(symbol)
             _LOGGER.warning("Forward bars failed for %s: %s", symbol, type(error).__name__)
-    return inserted, failures
+    return ForwardRefreshResult(inserted, failures, frozenset(skipped), frozenset(failed_symbols))
 
 
 class HistoryBackfillRunner:
@@ -515,6 +653,63 @@ ORDER BY instrument.symbol
 """
 
 
+PENDING_OUTCOME_TARGETS_SQL = """
+WITH pending AS (
+  SELECT evaluation.id, evaluation.instrument_id, evaluation.signal_session
+  FROM strategy_evaluations evaluation
+  WHERE evaluation.status = ANY(:statuses)
+    AND evaluation.signal_session BETWEEN :start AND :window_end
+    AND (SELECT count(*) FROM (
+           SELECT horizon_sessions FROM shadow_candidate_outcomes
+           WHERE evaluation_id = evaluation.id
+           UNION
+           SELECT horizon_sessions FROM shadow_candidate_outcome_states
+           WHERE evaluation_id = evaluation.id) AS covered) < 4
+)
+SELECT instrument.symbol,
+       (SELECT market.session_date FROM market_sessions market
+        WHERE market.session_date > pending.signal_session
+        ORDER BY market.session_date OFFSET 9 LIMIT 1) AS tenth_session,
+       ARRAY(
+         SELECT market.session_date FROM market_sessions market
+         WHERE market.session_date > pending.signal_session
+           AND market.session_date <= :window_end
+           AND market.session_date < (
+             SELECT max(bar.session_date) FROM daily_bars bar
+             WHERE bar.instrument_id = pending.instrument_id
+               AND bar.provider = :provider AND bar.adjustment_basis = :basis
+               AND bar.quality_status = 'VALID' AND bar.is_complete = true)
+           AND NOT EXISTS (
+             SELECT 1 FROM daily_bars bar
+             WHERE bar.instrument_id = pending.instrument_id
+               AND bar.session_date = market.session_date
+               AND bar.provider = :provider AND bar.adjustment_basis = :basis
+               AND bar.quality_status = 'VALID' AND bar.is_complete = true)
+         ORDER BY market.session_date LIMIT 10
+       ) AS gaps
+FROM pending
+JOIN instruments instrument ON instrument.id = pending.instrument_id
+ORDER BY instrument.symbol, pending.signal_session
+"""
+
+
+def _snapshot_members(snapshot: object) -> list[str]:
+    if not isinstance(snapshot, dict):
+        return []
+    symbols: list[str] = []
+    core = snapshot.get("core_symbols")
+    if isinstance(core, list):
+        symbols.extend(str(symbol) for symbol in core if isinstance(symbol, str))
+    dynamic = snapshot.get("dynamic_members")
+    if isinstance(dynamic, list):
+        symbols.extend(
+            str(member["symbol"])
+            for member in dynamic
+            if isinstance(member, dict) and isinstance(member.get("symbol"), str)
+        )
+    return symbols
+
+
 class _StoreConflict(Exception):
     def __init__(self, session_date: str) -> None:
         super().__init__(session_date)
@@ -526,6 +721,12 @@ class PostgresHistoryBackfillRepository:
         self._factory = factory
 
     def universe_symbols(self) -> tuple[str, ...]:
+        """Members whose bars are kept current. Chooses bars only; grants nothing.
+
+        The latest publication release, as before. W-47 Part B (19.3 readers): plus the
+        latest evidence release of the active identity (the latest activation row's) and
+        of each identity an open generation registers as its source.
+        """
         with self._factory() as session:
             row = session.execute(
                 text(
@@ -537,20 +738,80 @@ class PostgresHistoryBackfillRepository:
                     """
                 )
             ).scalar_one_or_none()
-        if not isinstance(row, dict):
-            return ()
+            snapshots = [row] + list(self._evidence_snapshots(session))
         symbols: list[str] = []
-        core = row.get("core_symbols")
-        if isinstance(core, list):
-            symbols.extend(str(symbol) for symbol in core if isinstance(symbol, str))
-        dynamic = row.get("dynamic_members")
-        if isinstance(dynamic, list):
-            symbols.extend(
-                str(member["symbol"])
-                for member in dynamic
-                if isinstance(member, dict) and isinstance(member.get("symbol"), str)
+        for snapshot in snapshots:
+            symbols.extend(_snapshot_members(snapshot))
+        return tuple(dict.fromkeys(symbols))
+
+    @staticmethod
+    def _evidence_snapshots(session: Session) -> Sequence[object]:
+        from swing_trading_assistant.strategy.shadow_generation_store import (
+            load_open_generation_programs,
+        )
+
+        identities: set[tuple[str, str, str]] = set()
+        active = session.execute(text("""
+            SELECT strategy.strategy_id, strategy.version, strategy.parameter_hash
+            FROM paper_strategy_activation_events latest
+            JOIN strategy_versions strategy ON strategy.id = latest.strategy_version_id
+            ORDER BY latest.occurred_at DESC, latest.id DESC LIMIT 1
+        """)).one_or_none()
+        if active is not None:
+            identities.add((str(active[0]), str(active[1]), str(active[2])))
+        try:
+            programs = load_open_generation_programs(session)
+        except Exception as error:  # chooses bars only: never abort the hook
+            _LOGGER.warning("Open generation sources unavailable: %s", type(error).__name__)
+            programs = ()
+        for program in programs:
+            identities.add(
+                (program.strategy_id, program.base_strategy_version, program.base_parameter_hash)
             )
-        return tuple(symbols)
+        snapshots: list[object] = []
+        for strategy_id, version, parameter_hash in sorted(identities):
+            snapshots.extend(session.execute(text("""
+                SELECT selection_snapshot FROM paper_research_universe_evidence
+                WHERE strategy_id = :strategy_id AND strategy_version = :version
+                  AND parameter_hash = :parameter_hash
+                ORDER BY signal_session DESC, created_at DESC, id DESC
+                LIMIT 1
+            """), {"strategy_id": strategy_id, "version": version,
+                   "parameter_hash": parameter_hash}).scalars().all())
+        return snapshots
+
+    def pending_outcome_targets(
+        self, *, window_start: date, window_end: date
+    ) -> Mapping[str, PendingOutcomeTarget]:
+        """W-47 Part B (B-4, Q12): setup-qualified candidates still lacking a state.
+
+        Only Part B signal sessions (on or after the switch); REJECTED evaluations are
+        never targets. The target is the 10th market session after the signal, capped at
+        ``window_end``; gaps are stored-calendar sessions after the signal and before the
+        symbol's latest stored bar that have no stored bar.
+        """
+        from swing_trading_assistant.evaluation_only import (
+            EVALUATION_ONLY_EFFECTIVE_SESSION,
+            SETUP_QUALIFIED_STATUSES,
+        )
+
+        start = max(window_start, EVALUATION_ONLY_EFFECTIVE_SESSION)
+        with self._factory() as session:
+            rows = session.execute(text(PENDING_OUTCOME_TARGETS_SQL), {
+                "statuses": list(SETUP_QUALIFIED_STATUSES), "start": start,
+                "window_end": window_end, "provider": _PROVIDER, "basis": _ADJUSTMENT_BASIS,
+            }).mappings().all()
+        targets: dict[str, PendingOutcomeTarget] = {}
+        for row in rows:
+            symbol = str(row["symbol"])
+            through = min(row["tenth_session"] or window_end, window_end)
+            gaps = tuple(sorted(row["gaps"] or ()))
+            current = targets.get(symbol)
+            if current is not None:
+                through = max(through, current.through)
+                gaps = tuple(sorted(set(gaps) | set(current.gaps)))
+            targets[symbol] = PendingOutcomeTarget(through=through, gaps=gaps)
+        return targets
 
     def ensure_instruments(self, *, symbols: Sequence[str], recorded_at: datetime) -> None:
         with self._factory.begin() as session:

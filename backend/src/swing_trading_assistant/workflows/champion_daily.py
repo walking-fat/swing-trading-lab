@@ -9,6 +9,7 @@ from decimal import Decimal
 from statistics import median
 from typing import Protocol
 
+from swing_trading_assistant.evaluation_only import ENTRY_AUTHORITY_DISABLED
 from swing_trading_assistant.ingestion import (
     MarketSession,
     NormalizedDailyBar,
@@ -179,8 +180,16 @@ class ChampionDailyWorkflow:
         holdings_policy: HoldingsPolicyGate | None = None,
         universe_sectors: Mapping[str, SectorClassification] | None = None,
         universe_origins: UniverseOrigins | None = None,
+        publish: bool = True,
     ) -> ChampionRunSummary:
         """Evaluate and publish plans; ``held_symbols`` already have an ACTIVE plan.
+
+        ``publish=False`` (W-47 Part B, B-2 step 3, Q9): the evaluation-only cut while the
+        Champion is FROZEN. Ranking, capacity, holdings and same-symbol checks run exactly
+        as for publication; every setup-qualified candidate is stored as
+        ``ENTRY_AUTHORITY_DISABLED`` with ``selected: false``, its ordinary selection rank
+        (null wherever the active process gives null) and every reason the active process
+        records plus ``ENTRY_AUTHORITY_DISABLED``. No plan is passed to persistence.
 
         A held symbol is evaluated and ranked exactly as before (so no other
         symbol's selection changes), but no new plan is published for it. With
@@ -521,6 +530,11 @@ class ChampionDailyWorkflow:
                 selection_snapshot["canonical_sector"] = sectors[symbol]
                 selection_snapshot["sector_policy_version"] = SECTOR_CLASSIFICATION_POLICY
                 selection_snapshot["positions_per_sector"] = MAX_POSITIONS_PER_SECTOR
+            if not publish:
+                selection_snapshot["selected"] = False
+                codes = selection_snapshot["reason_codes"]
+                assert isinstance(codes, list)
+                selection_snapshot["reason_codes"] = [*codes, ENTRY_AUTHORITY_DISABLED]
             snapshot["portfolio_selection"] = selection_snapshot
             evaluated[symbol] = Evaluation(
                 result.candidate,
@@ -532,10 +546,13 @@ class ChampionDailyWorkflow:
         non_executable: list[str] = []
         for symbol in normalized_symbols:
             result = evaluated[symbol]
-            plan = selected_plans.get(symbol)
+            plan = selected_plans.get(symbol) if publish else None
             if result.candidate is None:
                 status = "REJECTED"
                 rejected += 1
+            elif not publish:
+                status = ENTRY_AUTHORITY_DISABLED
+                accepted += 1
             else:
                 accepted += 1
                 if plan is None:
@@ -562,6 +579,8 @@ class ChampionDailyWorkflow:
         shadow_outcomes_matured = self._repository.persist_matured_shadow_outcomes(
             recorded_at=now
         )
+        if not publish:
+            published_symbols = ()
         return ChampionRunSummary(
             signal_session=signal_session,
             effective_regime=regime,

@@ -5,9 +5,10 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import uuid
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
@@ -16,13 +17,25 @@ from zoneinfo import ZoneInfo
 from sqlalchemy import text
 from sqlalchemy.orm import Session, sessionmaker
 
+from swing_trading_assistant.deployed_revision import deployed_revision
+from swing_trading_assistant.evaluation_only import (
+    CUT_MODE_PUBLICATION,
+    ENTRY_AUTHORITY_DISABLED,
+    EVALUATION_ONLY_STATUSES,
+    RELEASE_TABLE_PUBLICATION,
+    SETUP_QUALIFIED_STATUSES,
+    SourceIdentity,
+    evaluation_only_effective,
+)
 from swing_trading_assistant.ingestion import MarketSession, NormalizedDailyBar
 from swing_trading_assistant.paper_universe import (
     EligibleDynamicCandidate,
     PaperResearchUniverse,
+    build_evidence_snapshot,
     build_paper_research_universe,
     paper_universe_policy,
 )
+from swing_trading_assistant.persistence import evaluation_cut, split_reference
 from swing_trading_assistant.persistence.paper_execution import (
     PersistenceConflict,
     _portfolio_commitment_from_session,
@@ -58,6 +71,23 @@ from swing_trading_assistant.sector_classification import (
     SectorHoldingsFile,
     classify_universe_members,
 )
+from swing_trading_assistant.shadow_outcome_states import (
+    MATURATION_CRITERION,
+    MATURED,
+    MISSING_HORIZON_BAR,
+    PASS_KINDS,
+    REGISTERED_ADJUSTMENT_BASIS,
+    UNAVAILABLE,
+    BarVersion,
+    SplitLookupEvidence,
+    close_revision_count,
+    decide_state,
+    first_stored_dates,
+    missing_horizon_bar_terminal,
+    new_york_date,
+    required_coverage_through,
+    signal_bar_lineage,
+)
 from swing_trading_assistant.shadow_outcomes import (
     SHADOW_OUTCOME_HORIZONS,
     calculate_shadow_outcome,
@@ -75,6 +105,8 @@ from swing_trading_assistant.universe_enrichment import (
     UniverseNominationAssessment,
     UniverseNominationProfileUnavailable,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 # Backward-compatible names for persisted baseline fixtures and diagnostics.
 STRATEGY_ID = BASELINE_RELEASE.strategy_id
@@ -202,6 +234,17 @@ class PostgresChampionRepository:
         return row[0], row[1], row[2]
 
     def _shadow_planning_entity(self, signal_session: date) -> uuid.UUID:
+        """Durable Shadow planning scope (attempts, completion, close) of one session.
+
+        W-47 Part B (19.9.3): from ``EVALUATION_ONLY_EFFECTIVE_SESSION`` on, the scope is
+        the full five-field source identity, so one identity's attempts or completion never
+        satisfy another's. Transition: the switch is keyed on the signal session, so a
+        session in flight when Part B is deployed (signal session before the switch) keeps
+        its original four-field scope and its attempt count is never reset.
+        """
+        if evaluation_only_effective(signal_session):
+            identity = SourceIdentity.for_release(self._release, signal_session)
+            return _id(f"shadow-planning-session:{identity.key}:{signal_session}")
         return _id(f"shadow-planning-session:{self._planner_release_key()}:{signal_session}")
 
     def shadow_planning_progress(self, *, signal_session: date) -> tuple[int, str | None]:
@@ -548,6 +591,13 @@ class PostgresChampionRepository:
         met revised inputs. A partial crash whose recompute inserts missing rows
         and conflicts in the same cycle never qualifies.
         """
+        return self._output_status(
+            signal_session=signal_session, symbols=symbols, state=_planner_evaluation_state,
+        )
+
+    def _output_status(
+        self, *, signal_session: date, symbols: tuple[str, ...], state: Any,
+    ) -> str:
         expected = {symbol.strip().upper() for symbol in symbols}
         if not expected or any(not symbol for symbol in expected):
             raise ValueError("At least one non-empty symbol is required.")
@@ -582,7 +632,7 @@ class PostgresChampionRepository:
             published_at = max(row["created_at"] for row in rows)
             later_conflict = False
             for row in rows:
-                usable, later = _planner_evaluation_state(
+                usable, later = state(
                     session, row=dict(row), signal_session=signal_session,
                     release=self._release, published_at=published_at,
                 )
@@ -590,6 +640,20 @@ class PostgresChampionRepository:
                     return CHAMPION_OUTPUT_INCOMPLETE
                 later_conflict = later_conflict or later
             return CHAMPION_OUTPUT_LATER_CONFLICT if later_conflict else CHAMPION_OUTPUT_VERIFIED
+
+    def evaluation_only_output_status(
+        self, *, signal_session: date, symbols: tuple[str, ...]
+    ) -> str:
+        """W-47 Part B: classify a durable evaluation-only population (sibling verifier).
+
+        Same rules as ``champion_output_status`` with ``_evaluation_only_output_state``,
+        which accepts only ENTRY_AUTHORITY_DISABLED and REJECTED. A population written in
+        the other mode, or partly so, is never VERIFIED here.
+        """
+        return self._output_status(
+            signal_session=signal_session, symbols=symbols,
+            state=_evaluation_only_output_state,
+        )
 
     def has_processed_discovery(self, *, signal_session: date, discovery_version: str) -> bool:
         if not discovery_version.strip():
@@ -952,6 +1016,7 @@ class PostgresChampionRepository:
         core_symbols: tuple[str, ...],
         core_buckets: tuple[tuple[str, str], ...],
         recorded_at: datetime,
+        binding_marker: evaluation_cut.CutMarker | None = None,
     ) -> PaperResearchUniverse:
         """Bind eligible daily discoveries to immutable Paper-only authority.
 
@@ -959,99 +1024,27 @@ class PostgresChampionRepository:
         target size and the nomination list read: nominations ranked within its
         nomination limit (legacy: 100, which is every nomination of a legacy
         discovery run, so legacy releases are unchanged).
+
+        W-47 Part B (19.9.2): with ``binding_marker`` (a PUBLICATION cut marker, from the
+        Part B switch on) the release and its binding are written in one transaction under
+        the session's serialized publication ownership. A row this transaction did not
+        insert is never claimed: only an existing binding to this same marker is reused,
+        so a second identity, or a row written before 0053, binds nothing.
         """
         if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
             raise ValueError("recorded_at must be timezone-aware.")
         policy = paper_universe_policy(signal_session)
         with self._factory.begin() as session:
-            parameters = {
-                "signal_session": signal_session, "discovery_version": discovery_version,
-                "assessment_version": assessment_version,
-                "nomination_limit": policy.nomination_limit,
-            }
-            if policy.origin_tiers:
-                _require_full_nomination_list(
-                    session, parameters, nomination_limit=policy.nomination_limit
-                )
-            coverage = session.execute(text("""
-                SELECT count(*) AS nominated,
-                       count(*) FILTER (WHERE a.id IS NULL AND u.id IS NULL) AS pending
-                FROM universe_nominations n
-                JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
-                LEFT JOIN universe_nomination_assessments a ON a.nomination_id = n.id
-                  AND a.assessment_version = :assessment_version
-                LEFT JOIN universe_nomination_unavailability u ON u.nomination_id = n.id
-                  AND u.assessment_version = :assessment_version
-                WHERE d.signal_session = :signal_session
-                  AND d.discovery_version = :discovery_version AND d.complete = true
-                  AND n.liquidity_rank <= :nomination_limit
-            """), parameters).mappings().one()
-            if coverage["pending"]:
-                raise ValueError("Paper universe processing still has pending nominations.")
-            unavailable_rows = session.execute(text("""
-                SELECT u.nomination_id, u.symbol, u.status AS reason, u.http_status,
-                       u.observed_at, u.assessment_version, u.provider, u.endpoint
-                FROM universe_nomination_unavailability u
-                JOIN universe_nominations n ON n.id = u.nomination_id
-                JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
-                WHERE d.signal_session = :signal_session
-                  AND d.discovery_version = :discovery_version
-                  AND d.complete = true AND u.assessment_version = :assessment_version
-                  AND n.liquidity_rank <= :nomination_limit
-                ORDER BY n.liquidity_rank, n.symbol
-            """), parameters).mappings().all()
-            unavailable = tuple({
-                **dict(row), "nomination_id": str(row["nomination_id"]),
-                "observed_at": row["observed_at"].isoformat(),
-            } for row in unavailable_rows)
-            rows = (
-                session.execute(
-                    text(
-                        """
-                        SELECT nomination.id AS nomination_id,
-                               assessment.id AS assessment_id,
-                               nomination.symbol, nomination.liquidity_rank
-                        FROM universe_nominations nomination
-                        JOIN universe_discovery_runs run
-                          ON run.id = nomination.discovery_run_id
-                        JOIN universe_nomination_assessments assessment
-                          ON assessment.nomination_id = nomination.id
-                         AND assessment.assessment_version = :assessment_version
-                        WHERE run.signal_session = :signal_session
-                          AND run.discovery_version = :discovery_version
-                          AND run.complete = true
-                          AND assessment.complete = true
-                          AND assessment.eligible = true
-                          AND assessment.status = 'ELIGIBLE_FOR_MANIFEST_REVIEW'
-                          AND assessment.executable = false
-                          AND nomination.liquidity_rank <= :nomination_limit
-                        ORDER BY nomination.liquidity_rank, nomination.symbol
-                        LIMIT :nomination_limit
-                        """
-                    ),
-                    parameters,
-                )
-                .mappings()
-                .all()
-            )
-            candidates = tuple(
-                EligibleDynamicCandidate(
-                    nomination_id=row["nomination_id"],
-                    assessment_id=row["assessment_id"],
-                    symbol=row["symbol"],
-                    liquidity_rank=row["liquidity_rank"],
-                )
-                for row in rows
-            )
-            universe = build_paper_research_universe(
-                signal_session=signal_session,
-                base_universe_version=base_universe_version,
-                core_symbols=core_symbols,
+            if binding_marker is not None:
+                if (binding_marker.mode != CUT_MODE_PUBLICATION
+                        or binding_marker.signal_session != signal_session):
+                    raise ValueError("A publication release binds only its own cut marker.")
+                evaluation_cut.publication_lock(session, signal_session)
+            universe = _build_research_universe(
+                session, policy=policy, signal_session=signal_session,
+                discovery_version=discovery_version, assessment_version=assessment_version,
+                base_universe_version=base_universe_version, core_symbols=core_symbols,
                 core_buckets=core_buckets,
-                dynamic_candidates=candidates,
-                unavailable_nominations=unavailable,
-                nomination_count=coverage["nominated"],
-                policy=policy,
             )
             snapshot = dict(universe.selection_snapshot)
             release_id = _id(
@@ -1149,7 +1142,95 @@ class PostgresChampionRepository:
                     },
                     occurred_at=now,
                 )
+            # A row this transaction did not insert is never claimed (19.9.2).
+            if binding_marker is not None and inserted is not None:
+                evaluation_cut.bind_release(
+                    session, marker=binding_marker,
+                    release_table=RELEASE_TABLE_PUBLICATION, release_id=release_id,
+                    policy_version=universe.policy_version,
+                    decision_hash=universe.decision_hash, bound_at=now,
+                )
             return universe
+
+    def resolve_evidence_research_universe(
+        self,
+        *,
+        signal_session: date,
+        discovery_version: str,
+        assessment_version: str,
+        base_universe_version: str,
+        core_symbols: tuple[str, ...],
+        core_buckets: tuple[tuple[str, str], ...],
+        recorded_at: datetime,
+        marker: evaluation_cut.CutMarker,
+    ) -> PaperResearchUniverse:
+        """W-47 Part B (B-3, Q8; 19.9): the session's evidence-only universe release.
+
+        The same deterministic universe as a publication cut, with its own snapshot
+        (``build_evidence_snapshot``: entry authority DISABLED, the FROZEN activation row
+        and the source identity, no ``paper_authority`` key) and decision hash, written to
+        ``paper_research_universe_evidence`` and bound to the EVALUATION_ONLY marker in
+        one transaction under the session's publication ownership. Never touches
+        ``paper_universe_releases``.
+        """
+        if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
+            raise ValueError("recorded_at must be timezone-aware.")
+        if marker.signal_session != signal_session:
+            raise ValueError("The evidence release binds only its own cut marker.")
+        policy = paper_universe_policy(signal_session)
+        if marker.identity.source_universe_policy_version != policy.complete_version:
+            raise ValueError("The cut marker's policy family is not the session's.")
+        with self._factory.begin() as session:
+            evaluation_cut.publication_lock(session, signal_session)
+            universe = _build_research_universe(
+                session, policy=policy, signal_session=signal_session,
+                discovery_version=discovery_version, assessment_version=assessment_version,
+                base_universe_version=base_universe_version, core_symbols=core_symbols,
+                core_buckets=core_buckets,
+            )
+            assert marker.activation_event_id is not None
+            snapshot = build_evidence_snapshot(
+                universe.selection_snapshot,
+                activation_event_id=str(marker.activation_event_id),
+                source_identity=marker.identity.as_json(),
+            )
+            decision_hash = hashlib.sha256(
+                json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            evaluation_cut.write_evidence_release(
+                session, marker=marker, policy_version=universe.policy_version,
+                base_universe_version=base_universe_version,
+                target_size=universe.target_size, core_count=universe.core_count,
+                dynamic_count=universe.dynamic_count, decision_hash=decision_hash,
+                selection_snapshot=snapshot,
+                complete=universe.nomination_coverage_complete,
+                recorded_at=recorded_at.astimezone(UTC),
+            )
+            return replace(universe, decision_hash=decision_hash, selection_snapshot=snapshot)
+
+    def reserve_evaluation_cut(
+        self, *, signal_session: date, mode: str, activation_event_id: uuid.UUID | None,
+        reserved_at: datetime,
+    ) -> evaluation_cut.CutMarker:
+        """Reserve this release's cut marker for the session (B-2 Q11; 19.9.2)."""
+        with self._factory.begin() as session:
+            return evaluation_cut.reserve_marker(
+                session, identity=SourceIdentity.for_release(self._release, signal_session),
+                signal_session=signal_session, mode=mode, deployed_revision=deployed_revision(),
+                activation_event_id=activation_event_id, reserved_at=reserved_at,
+            )
+
+    def get_evaluation_only_state(
+        self, *, identity: SourceIdentity,
+    ) -> evaluation_cut.EvaluationOnlyState | None:
+        with self._factory() as session:
+            return evaluation_cut.read_evaluation_only_state(session, identity)
+
+    def persist_evaluation_only_state(
+        self, *, identity: SourceIdentity, state: evaluation_cut.EvaluationOnlyState,
+    ) -> None:
+        with self._factory.begin() as session:
+            evaluation_cut.write_evaluation_only_state(session, identity, state)
 
     def persist_universe_assessment(
         self,
@@ -1442,6 +1523,69 @@ class PostgresChampionRepository:
         plan: PaperTradePlan | None,
         recorded_at: datetime,
     ) -> PersistedOutcome:
+        return self._persist_evaluation(
+            symbol=symbol, sessions=sessions, bars=bars, provider_response=provider_response,
+            evaluation=evaluation, regime=regime, evaluation_status=evaluation_status,
+            plan=plan, recorded_at=recorded_at, frozen_activation_event_id=None,
+        )
+
+    def persist_evaluation_only(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        evaluation: Evaluation,
+        regime: Regime,
+        evaluation_status: str,
+        plan: PaperTradePlan | None,
+        recorded_at: datetime,
+        activation_event_id: uuid.UUID,
+    ) -> PersistedOutcome:
+        """W-47 Part B (B-2 step 4): the dedicated evaluation-only persistence branch.
+
+        A separate method, not a flag on ``persist_outcome``. Under the same activation
+        lock it requires the latest activation row to be FROZEN with no Paper or Live
+        authority, to be exactly ``activation_event_id``, and to bind a version, parameter
+        hash and code hash equal to the stored ``strategy_versions`` and
+        ``strategy_parameter_sets`` rows and to this repository's release. It never runs the
+        BASELINE bootstrap (no ``strategy_versions`` or activation insert), refuses any plan
+        and writes only ``ENTRY_AUTHORITY_DISABLED`` or ``REJECTED`` evaluations. Ordinary
+        publication verification (``_verify_promoted_release``) is unchanged.
+        """
+        if plan is not None:
+            raise ValueError("An evaluation-only cut never publishes a plan.")
+        if evaluation_status not in EVALUATION_ONLY_STATUSES or (
+            (evaluation.candidate is None) != (evaluation_status == "REJECTED")
+        ):
+            raise ValueError("Evaluation-only status does not match the evaluation.")
+        if not isinstance(activation_event_id, uuid.UUID):
+            raise ValueError("The FROZEN activation row identity is required.")
+        return self._persist_evaluation(
+            symbol=symbol, sessions=sessions, bars=bars, provider_response=provider_response,
+            evaluation=evaluation, regime=regime, evaluation_status=evaluation_status,
+            plan=None, recorded_at=recorded_at,
+            frozen_activation_event_id=activation_event_id,
+        )
+
+    def _persist_evaluation(
+        self,
+        *,
+        symbol: str,
+        sessions: tuple[MarketSession, ...],
+        bars: tuple[NormalizedDailyBar, ...],
+        provider_response: MassiveDailyBarsResponse,
+        evaluation: Evaluation,
+        regime: Regime,
+        evaluation_status: str,
+        plan: PaperTradePlan | None,
+        recorded_at: datetime,
+        frozen_activation_event_id: uuid.UUID | None,
+    ) -> PersistedOutcome:
+        evaluation_only = frozen_activation_event_id is not None
+        if evaluation_only and plan is not None:
+            raise ValueError("An evaluation-only cut never publishes a plan.")
         if recorded_at.tzinfo is None:
             raise ValueError("recorded_at must be timezone-aware.")
         if not bars:
@@ -1579,92 +1723,15 @@ class PostgresChampionRepository:
                 )
                 return PersistedOutcome(evaluation_id, None, None, False, False, quarantined=True)
 
-            session.execute(
-                text(
-                    """
-                    INSERT INTO strategy_versions
-                      (id, strategy_id, version, parameter_hash, code_hash, status, activated_at)
-                    VALUES (:id, :strategy_id, :version, :parameter_hash, :code_hash,
-                            'ACTIVE', :activated_at)
-                    ON CONFLICT (strategy_id, version) DO NOTHING
-                    """
-                ),
-                {
-                    "id": strategy_version_id,
-                    "strategy_id": release.strategy_id,
-                    "version": release.version,
-                    "parameter_hash": release.parameter_hash,
-                    "code_hash": release.code_hash,
-                    "activated_at": now,
-                },
-            )
-            if release == BASELINE_RELEASE:
-                session.execute(
-                    text(
-                        """
-                    INSERT INTO strategy_parameter_sets
-                      (id, strategy_version_id, source_hypothesis_id, schema_version,
-                       family, parameter_hash, parameters, created_at)
-                    VALUES
-                      (:id, :strategy_version_id, NULL, :schema_version,
-                       'trend_pullback_v1', :parameter_hash,
-                       CAST(:parameters AS jsonb), :created_at)
-                    ON CONFLICT (strategy_version_id) DO NOTHING
-                        """
-                    ),
-                    {
-                        "id": _id(
-                            "strategy-parameters:"
-                            f"{release.strategy_id}:{release.version}"
-                        ),
-                        "strategy_version_id": strategy_version_id,
-                        "schema_version": PARAMETER_SCHEMA_VERSION,
-                        "parameter_hash": release.parameter_hash,
-                        "parameters": _json(release.parameters.as_json_value()),
-                        "created_at": now,
-                    },
-                )
-                session.execute(
-                    text(
-                        """
-                    INSERT INTO paper_strategy_activation_events
-                      (id, strategy_version_id, prior_strategy_version_id, trial_id,
-                       action, reason_codes, idempotency_key, paper_authority,
-                       live_authority, occurred_at)
-                    VALUES
-                      (:id, :strategy_version_id, NULL, NULL, 'BASELINE',
-                       CAST(:reason_codes AS jsonb), :idempotency_key,
-                       true, false, :occurred_at)
-                    ON CONFLICT (idempotency_key) DO NOTHING
-                        """
-                    ),
-                    {
-                        "id": _id(
-                            "strategy-activation:"
-                            f"{release.strategy_id}:{release.version}"
-                        ),
-                        "strategy_version_id": strategy_version_id,
-                        "reason_codes": _json(
-                            ["RESEARCH_12_POLICY_BOUND_BASELINE_RELEASE"]
-                        ),
-                        "idempotency_key": (
-                            "strategy-baseline:"
-                            f"{release.strategy_id}:{release.version}"
-                        ),
-                        "occurred_at": now,
-                    },
+            if evaluation_only:
+                assert frozen_activation_event_id is not None
+                strategy_version_id = _verify_frozen_release(
+                    session, release, activation_event_id=frozen_activation_event_id,
                 )
             else:
-                # Governance owns non-baseline version identities. Its immutable
-                # UUID is not the bootstrap namespace used by this repository.
-                strategy_version_id = session.execute(
-                    text(
-                        "SELECT id FROM strategy_versions "
-                        "WHERE strategy_id=:strategy_id AND version=:version"
-                    ),
-                    {"strategy_id": release.strategy_id, "version": release.version},
-                ).scalar_one()
-                _verify_promoted_release(session, release, strategy_version_id)
+                strategy_version_id = self._bootstrap_or_verify_release(
+                    session, release, strategy_version_id, now,
+                )
             feature_id = _id(f"features:{evaluation_key}:{input_hash}")
             session.execute(
                 text(
@@ -1849,7 +1916,10 @@ class PostgresChampionRepository:
                         idempotency_key=f"plan-skipped:{decision_hash}",
                         data={
                             "symbol": symbol,
-                            "reason": "CAPACITY_OR_MINIMUM_SIZE",
+                            "reason": (
+                                ENTRY_AUTHORITY_DISABLED if evaluation_only
+                                else "CAPACITY_OR_MINIMUM_SIZE"
+                            ),
                             # Exact portfolio-selection codes (e.g. the holdings
                             # policy), as in the evaluation snapshot.
                             "selection_reason_codes": (
@@ -2030,176 +2100,838 @@ class PostgresChampionRepository:
                 created_plan,
             )
 
+    def _bootstrap_or_verify_release(
+        self, session: Session, release: StrategyRelease, strategy_version_id: uuid.UUID,
+        now: datetime,
+    ) -> uuid.UUID:
+        """The publication path's identity step, unchanged: BASELINE bootstrap or the
+        promoted-release verifier; returns the evaluation's strategy version id."""
+        session.execute(
+            text(
+                """
+                INSERT INTO strategy_versions
+                  (id, strategy_id, version, parameter_hash, code_hash, status, activated_at)
+                VALUES (:id, :strategy_id, :version, :parameter_hash, :code_hash,
+                        'ACTIVE', :activated_at)
+                ON CONFLICT (strategy_id, version) DO NOTHING
+                """
+            ),
+            {
+                "id": strategy_version_id,
+                "strategy_id": release.strategy_id,
+                "version": release.version,
+                "parameter_hash": release.parameter_hash,
+                "code_hash": release.code_hash,
+                "activated_at": now,
+            },
+        )
+        if release == BASELINE_RELEASE:
+            session.execute(
+                text(
+                    """
+                INSERT INTO strategy_parameter_sets
+                  (id, strategy_version_id, source_hypothesis_id, schema_version,
+                   family, parameter_hash, parameters, created_at)
+                VALUES
+                  (:id, :strategy_version_id, NULL, :schema_version,
+                   'trend_pullback_v1', :parameter_hash,
+                   CAST(:parameters AS jsonb), :created_at)
+                ON CONFLICT (strategy_version_id) DO NOTHING
+                    """
+                ),
+                {
+                    "id": _id(
+                        "strategy-parameters:"
+                        f"{release.strategy_id}:{release.version}"
+                    ),
+                    "strategy_version_id": strategy_version_id,
+                    "schema_version": PARAMETER_SCHEMA_VERSION,
+                    "parameter_hash": release.parameter_hash,
+                    "parameters": _json(release.parameters.as_json_value()),
+                    "created_at": now,
+                },
+            )
+            session.execute(
+                text(
+                    """
+                INSERT INTO paper_strategy_activation_events
+                  (id, strategy_version_id, prior_strategy_version_id, trial_id,
+                   action, reason_codes, idempotency_key, paper_authority,
+                   live_authority, occurred_at)
+                VALUES
+                  (:id, :strategy_version_id, NULL, NULL, 'BASELINE',
+                   CAST(:reason_codes AS jsonb), :idempotency_key,
+                   true, false, :occurred_at)
+                ON CONFLICT (idempotency_key) DO NOTHING
+                    """
+                ),
+                {
+                    "id": _id(
+                        "strategy-activation:"
+                        f"{release.strategy_id}:{release.version}"
+                    ),
+                    "strategy_version_id": strategy_version_id,
+                    "reason_codes": _json(
+                        ["RESEARCH_12_POLICY_BOUND_BASELINE_RELEASE"]
+                    ),
+                    "idempotency_key": (
+                        "strategy-baseline:"
+                        f"{release.strategy_id}:{release.version}"
+                    ),
+                    "occurred_at": now,
+                },
+            )
+        else:
+            # Governance owns non-baseline version identities. Its immutable
+            # UUID is not the bootstrap namespace used by this repository.
+            strategy_version_id = session.execute(
+                text(
+                    "SELECT id FROM strategy_versions "
+                    "WHERE strategy_id=:strategy_id AND version=:version"
+                ),
+                {"strategy_id": release.strategy_id, "version": release.version},
+            ).scalar_one()
+            _verify_promoted_release(session, release, strategy_version_id)
+        return strategy_version_id
+
     def persist_matured_shadow_outcomes(self, *, recorded_at: datetime) -> int:
-        """Append every newly matured close-to-close candidate outcome."""
+        """Append every newly matured close-to-close candidate outcome.
+
+        This is the pass at the end of the Champion run (before the forward refresh): it
+        stamps the cycle's ``now`` and writes no maturation-pass row (18.2, 18.4).
+        W-47 Part B: a setup-qualified evaluation of a signal session on or after the
+        switch matures only with its terminal state row in the same transaction (B-4,
+        18.5); every other evaluation matures exactly as before.
+        """
         if recorded_at.tzinfo is None:
             raise ValueError("recorded_at must be timezone-aware.")
-        now = recorded_at.astimezone(UTC)
-        created = 0
+        return self._mature(pass_clock_at=recorded_at.astimezone(UTC))[0]
+
+    def _mature(self, *, pass_clock_at: datetime) -> tuple[int, int]:
+        """(outcomes written, states written), all stamped ``pass_clock_at`` (18.4)."""
+        now = pass_clock_at.astimezone(UTC)
+        created = states = 0
+        revision = deployed_revision()
         with self._factory.begin() as session:
             evaluations = (
-                session.execute(
-                    text(
-                        """
-                    SELECT evaluation.id AS evaluation_id,
-                           evaluation.instrument_id,
-                           evaluation.signal_session,
-                           signal_bar.close AS signal_close,
-                           signal_bar.raw_content_hash AS signal_bar_hash
-                    FROM strategy_evaluations evaluation
-                    JOIN daily_bars signal_bar
-                      ON signal_bar.instrument_id = evaluation.instrument_id
-                     AND signal_bar.session_date = evaluation.signal_session
-                     AND signal_bar.provider = 'massive'
-                     AND signal_bar.adjustment_basis =
-                         'split-adjusted-dividend-unadjusted'
-                     AND signal_bar.quality_status = 'VALID'
-                     AND signal_bar.is_complete = true
-                    WHERE evaluation.status IN
-                          ('ACCEPTED', 'REJECTED', 'CAPACITY_SKIPPED')
-                      AND (SELECT count(*)
-                           FROM shadow_candidate_outcomes outcome
-                           WHERE outcome.evaluation_id = evaluation.id) < 4
-                    ORDER BY evaluation.signal_session, evaluation.id
-                    """
-                    )
-                )
-                .mappings()
-                .all()
+                session.execute(text(_MATURATION_CANDIDATES_SQL)).mappings().all()
             )
+            completed: tuple[date, ...] | None = None
             for evaluation in evaluations:
-                future_rows = (
-                    session.execute(
-                        text(
-                            """
-                        SELECT market.session_date, bar.high, bar.low, bar.close,
-                               bar.raw_content_hash
-                        FROM market_sessions market
-                        LEFT JOIN daily_bars bar
-                          ON bar.instrument_id = :instrument_id
-                         AND bar.session_date = market.session_date
-                         AND bar.provider = 'massive'
-                         AND bar.adjustment_basis =
-                             'split-adjusted-dividend-unadjusted'
-                         AND bar.quality_status = 'VALID'
-                         AND bar.is_complete = true
-                        WHERE market.session_date > :signal_session
-                        ORDER BY market.session_date
-                        LIMIT 10
-                        """
-                        ),
-                        {
-                            "instrument_id": evaluation["instrument_id"],
-                            "signal_session": evaluation["signal_session"],
-                        },
+                if (
+                    evaluation["status"] in SETUP_QUALIFIED_STATUSES
+                    and evaluation_only_effective(evaluation["signal_session"])
+                ):
+                    if completed is None:
+                        completed = tuple(session.execute(text("""
+                            SELECT session_date FROM market_sessions
+                            WHERE close_at <= :now ORDER BY session_date
+                        """), {"now": now}).scalars().all())
+                    outcomes, written = _mature_with_states(
+                        session, evaluation=evaluation, now=now, revision=revision,
+                        completed=completed,
                     )
-                    .mappings()
-                    .all()
+                    created += outcomes
+                    states += written
+                else:
+                    created += _mature_outcomes_only(session, evaluation=evaluation, now=now)
+        return created, states
+
+    def run_maturation_pass(
+        self,
+        *,
+        refresh_started_at: datetime,
+        pass_kind: str,
+        refresh_targets: int,
+        refresh_failed_targets: int,
+        clock: Callable[[], datetime],
+        split_source: split_reference.SplitReferenceSource | None = None,
+    ) -> MaturationPassRecord | None:
+        """W-47 Part B (18.2): one post-refresh maturation pass and its pass row.
+
+        Called only after a forward refresh that attempted every pending-outcome target.
+        ``completed_session`` follows ``refresh_started_at`` (never the cycle's ``now``).
+        Split lookups for symbols that need one are made first (each in its own
+        transaction); the pass clock is then read and stamped on every outcome and state;
+        the pass row is written in its own transaction after the maturation commit, so a
+        crash in between leaves no row and the next pass repeats the idempotent work.
+        """
+        if pass_kind not in PASS_KINDS:
+            raise ValueError("Unknown maturation pass kind.")
+        if refresh_started_at.tzinfo is None:
+            raise ValueError("refresh_started_at must be timezone-aware.")
+        refresh_started_at = refresh_started_at.astimezone(UTC)
+        with self._factory() as session:
+            completed_session = session.execute(text("""
+                SELECT max(session_date) FROM market_sessions WHERE close_at <= :at
+            """), {"at": refresh_started_at}).scalar_one()
+        if completed_session is None:
+            return None
+        if split_source is not None:
+            self._refresh_split_lookups(split_source, clock=clock)
+        pass_clock_at = max(clock().astimezone(UTC), refresh_started_at)
+        outcomes, states = self._mature(pass_clock_at=pass_clock_at)
+        completed_at = max(clock().astimezone(UTC), pass_clock_at)
+        record = MaturationPassRecord(
+            id=uuid.uuid4(), refresh_started_at=refresh_started_at,
+            completed_session=completed_session, pass_kind=pass_kind,
+            criterion_id=MATURATION_CRITERION, pass_clock_at=pass_clock_at,
+            completed_at=completed_at, deployed_revision=deployed_revision(),
+            refresh_targets=refresh_targets, refresh_failed_targets=refresh_failed_targets,
+            outcomes_written=outcomes, states_written=states,
+        )
+        with self._factory.begin() as session:
+            session.execute(text("""
+                INSERT INTO shadow_maturation_passes
+                  (id, refresh_started_at, completed_session, pass_kind, criterion_id,
+                   pass_clock_at, completed_at, deployed_revision, refresh_targets,
+                   refresh_failed_targets, outcomes_written, states_written)
+                VALUES (:id, :refresh_started_at, :completed_session, :pass_kind,
+                        :criterion_id, :pass_clock_at, :completed_at, :deployed_revision,
+                        :refresh_targets, :refresh_failed_targets, :outcomes_written,
+                        :states_written)
+            """), asdict(record))
+        return record
+
+    def _refresh_split_lookups(
+        self, source: split_reference.SplitReferenceSource, *, clock: Callable[[], datetime],
+    ) -> int:
+        """At most one lookup per symbol per pass, for symbols needing a state (18.3)."""
+        today = new_york_date(clock())
+        with self._factory() as session:
+            rows = session.execute(text(_SPLIT_LOOKUP_NEEDS_SQL), {
+                "statuses": list(SETUP_QUALIFIED_STATUSES), "now": clock().astimezone(UTC),
+                "today": today,
+            }).mappings().all()
+        made = 0
+        for row in rows:
+            if not evaluation_only_effective(row["first_signal_session"]):
+                continue
+            split_reference.record_split_lookup(
+                self._factory, symbol=row["symbol"], instrument_id=row["instrument_id"],
+                source=source, clock=clock,
+            )
+            made += 1
+        return made
+
+
+def _build_research_universe(
+    session: Session,
+    *,
+    policy: Any,
+    signal_session: date,
+    discovery_version: str,
+    assessment_version: str,
+    base_universe_version: str,
+    core_symbols: tuple[str, ...],
+    core_buckets: tuple[tuple[str, str], ...],
+) -> PaperResearchUniverse:
+    """The session's deterministic universe from stored discovery (no write)."""
+    parameters = {
+        "signal_session": signal_session, "discovery_version": discovery_version,
+        "assessment_version": assessment_version,
+        "nomination_limit": policy.nomination_limit,
+    }
+    if policy.origin_tiers:
+        _require_full_nomination_list(
+            session, parameters, nomination_limit=policy.nomination_limit
+        )
+    coverage = session.execute(text("""
+        SELECT count(*) AS nominated,
+               count(*) FILTER (WHERE a.id IS NULL AND u.id IS NULL) AS pending
+        FROM universe_nominations n
+        JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
+        LEFT JOIN universe_nomination_assessments a ON a.nomination_id = n.id
+          AND a.assessment_version = :assessment_version
+        LEFT JOIN universe_nomination_unavailability u ON u.nomination_id = n.id
+          AND u.assessment_version = :assessment_version
+        WHERE d.signal_session = :signal_session
+          AND d.discovery_version = :discovery_version AND d.complete = true
+          AND n.liquidity_rank <= :nomination_limit
+    """), parameters).mappings().one()
+    if coverage["pending"]:
+        raise ValueError("Paper universe processing still has pending nominations.")
+    unavailable_rows = session.execute(text("""
+        SELECT u.nomination_id, u.symbol, u.status AS reason, u.http_status,
+               u.observed_at, u.assessment_version, u.provider, u.endpoint
+        FROM universe_nomination_unavailability u
+        JOIN universe_nominations n ON n.id = u.nomination_id
+        JOIN universe_discovery_runs d ON d.id = n.discovery_run_id
+        WHERE d.signal_session = :signal_session
+          AND d.discovery_version = :discovery_version
+          AND d.complete = true AND u.assessment_version = :assessment_version
+          AND n.liquidity_rank <= :nomination_limit
+        ORDER BY n.liquidity_rank, n.symbol
+    """), parameters).mappings().all()
+    unavailable = tuple({
+        **dict(row), "nomination_id": str(row["nomination_id"]),
+        "observed_at": row["observed_at"].isoformat(),
+    } for row in unavailable_rows)
+    rows = (
+        session.execute(
+            text(
+                """
+                SELECT nomination.id AS nomination_id,
+                       assessment.id AS assessment_id,
+                       nomination.symbol, nomination.liquidity_rank
+                FROM universe_nominations nomination
+                JOIN universe_discovery_runs run
+                  ON run.id = nomination.discovery_run_id
+                JOIN universe_nomination_assessments assessment
+                  ON assessment.nomination_id = nomination.id
+                 AND assessment.assessment_version = :assessment_version
+                WHERE run.signal_session = :signal_session
+                  AND run.discovery_version = :discovery_version
+                  AND run.complete = true
+                  AND assessment.complete = true
+                  AND assessment.eligible = true
+                  AND assessment.status = 'ELIGIBLE_FOR_MANIFEST_REVIEW'
+                  AND assessment.executable = false
+                  AND nomination.liquidity_rank <= :nomination_limit
+                ORDER BY nomination.liquidity_rank, nomination.symbol
+                LIMIT :nomination_limit
+                """
+            ),
+            parameters,
+        )
+        .mappings()
+        .all()
+    )
+    candidates = tuple(
+        EligibleDynamicCandidate(
+            nomination_id=row["nomination_id"],
+            assessment_id=row["assessment_id"],
+            symbol=row["symbol"],
+            liquidity_rank=row["liquidity_rank"],
+        )
+        for row in rows
+    )
+    universe = build_paper_research_universe(
+        signal_session=signal_session,
+        base_universe_version=base_universe_version,
+        core_symbols=core_symbols,
+        core_buckets=core_buckets,
+        dynamic_candidates=candidates,
+        unavailable_nominations=unavailable,
+        nomination_count=coverage["nominated"],
+        policy=policy,
+    )
+    return universe
+
+
+_MATURATION_CANDIDATES_SQL = """
+    SELECT evaluation.id AS evaluation_id,
+           evaluation.instrument_id,
+           evaluation.signal_session,
+           evaluation.status,
+           signal_bar.close AS signal_close,
+           signal_bar.raw_content_hash AS signal_bar_hash,
+           signal_bar.ingested_at AS signal_bar_ingested_at
+    FROM strategy_evaluations evaluation
+    JOIN daily_bars signal_bar
+      ON signal_bar.instrument_id = evaluation.instrument_id
+     AND signal_bar.session_date = evaluation.signal_session
+     AND signal_bar.provider = 'massive'
+     AND signal_bar.adjustment_basis =
+         'split-adjusted-dividend-unadjusted'
+     AND signal_bar.quality_status = 'VALID'
+     AND signal_bar.is_complete = true
+    WHERE evaluation.status IN
+          ('ACCEPTED', 'REJECTED', 'CAPACITY_SKIPPED', 'ENTRY_AUTHORITY_DISABLED')
+      AND (SELECT count(*) FROM (
+             SELECT outcome.horizon_sessions
+             FROM shadow_candidate_outcomes outcome
+             WHERE outcome.evaluation_id = evaluation.id
+             UNION
+             SELECT state.horizon_sessions
+             FROM shadow_candidate_outcome_states state
+             WHERE state.evaluation_id = evaluation.id) AS covered) < 4
+    ORDER BY evaluation.signal_session, evaluation.id
+"""
+
+# Symbols with a Part B setup-qualified evaluation still needing a state, whose first
+# horizon session has closed, and without a verified lookup reaching today.
+_SPLIT_LOOKUP_NEEDS_SQL = """
+    SELECT instrument.symbol, evaluation.instrument_id,
+           min(evaluation.signal_session) AS first_signal_session
+    FROM strategy_evaluations evaluation
+    JOIN instruments instrument ON instrument.id = evaluation.instrument_id
+    WHERE evaluation.status = ANY(:statuses)
+      AND (SELECT count(*) FROM shadow_candidate_outcome_states state
+           WHERE state.evaluation_id = evaluation.id) < 4
+      AND EXISTS (SELECT 1 FROM market_sessions market
+                  WHERE market.session_date > evaluation.signal_session
+                    AND market.close_at <= :now)
+      AND NOT EXISTS (SELECT 1 FROM split_reference_lookups lookup
+                      WHERE lookup.instrument_id = evaluation.instrument_id
+                        AND lookup.outcome = 'OK' AND lookup.all_pages_read
+                        AND lookup.empty_contract_established
+                        AND lookup.coverage_through >= :today)
+    GROUP BY instrument.symbol, evaluation.instrument_id
+    ORDER BY instrument.symbol
+"""
+
+
+@dataclass(frozen=True, slots=True)
+class MaturationPassRecord:
+    """One ``shadow_maturation_passes`` row (18.2)."""
+
+    id: uuid.UUID
+    refresh_started_at: datetime
+    completed_session: date
+    pass_kind: str
+    criterion_id: str
+    pass_clock_at: datetime
+    completed_at: datetime
+    deployed_revision: str | None
+    refresh_targets: int
+    refresh_failed_targets: int
+    outcomes_written: int
+    states_written: int
+
+
+def _mature_outcomes_only(
+    session: Session, *, evaluation: Mapping[Any, Any], now: datetime,
+) -> int:
+    """The pre-Part-B maturation of one evaluation, unchanged (no state row)."""
+    created = 0
+    future_rows = (
+        session.execute(
+            text(
+                """
+            SELECT market.session_date, bar.high, bar.low, bar.close,
+                   bar.raw_content_hash
+            FROM market_sessions market
+            LEFT JOIN daily_bars bar
+              ON bar.instrument_id = :instrument_id
+             AND bar.session_date = market.session_date
+             AND bar.provider = 'massive'
+             AND bar.adjustment_basis =
+                 'split-adjusted-dividend-unadjusted'
+             AND bar.quality_status = 'VALID'
+             AND bar.is_complete = true
+            WHERE market.session_date > :signal_session
+            ORDER BY market.session_date
+            LIMIT 10
+            """
+            ),
+            {
+                "instrument_id": evaluation["instrument_id"],
+                "signal_session": evaluation["signal_session"],
+            },
+        )
+        .mappings()
+        .all()
+    )
+    complete_rows = []
+    for row in future_rows:
+        if any(row[field] is None for field in ("high", "low", "close")):
+            break
+        complete_rows.append(row)
+    future_bars = tuple(
+        DailyBar(
+            row["session_date"],
+            row["close"],
+            row["high"],
+            row["low"],
+            row["close"],
+            Decimal("0"),
+        )
+        for row in complete_rows
+    )
+    for horizon in SHADOW_OUTCOME_HORIZONS:
+        if len(future_bars) < horizon:
+            continue
+        metrics = calculate_shadow_outcome(
+            signal_session=evaluation["signal_session"],
+            signal_close=evaluation["signal_close"],
+            future_bars=future_bars,
+            horizon_sessions=horizon,
+        )
+        source_bar_hashes = [
+            str(evaluation["signal_bar_hash"]),
+            *(str(row["raw_content_hash"]) for row in complete_rows[:horizon]),
+        ]
+        outcome_value = {
+            "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
+            "evaluation_id": str(evaluation["evaluation_id"]),
+            "horizon_sessions": horizon,
+            "signal_session": metrics.signal_session.isoformat(),
+            "observed_through_session": (metrics.observed_through_session.isoformat()),
+            "signal_close": str(metrics.signal_close),
+            "horizon_close": str(metrics.horizon_close),
+            "maximum_high": str(metrics.maximum_high),
+            "minimum_low": str(metrics.minimum_low),
+            "close_return": str(metrics.close_return),
+            "max_favorable_excursion": str(metrics.max_favorable_excursion),
+            "max_adverse_excursion": str(metrics.max_adverse_excursion),
+            "source_bar_hashes": source_bar_hashes,
+        }
+        outcome_hash = _hash_json(outcome_value)
+        outcome_id = _id(f"shadow-outcome:{outcome_hash}")
+        inserted = session.execute(
+            text(
+                """
+                INSERT INTO shadow_candidate_outcomes
+                  (id, evaluation_id, horizon_sessions, basis,
+                   signal_session, observed_through_session,
+                   signal_close, horizon_close, maximum_high,
+                   minimum_low, close_return,
+                   max_favorable_excursion, max_adverse_excursion,
+                   source_bar_hashes, outcome_hash, created_at)
+                VALUES
+                  (:id, :evaluation_id, :horizon_sessions, :basis,
+                   :signal_session, :observed_through_session,
+                   :signal_close, :horizon_close, :maximum_high,
+                   :minimum_low, :close_return,
+                   :max_favorable_excursion, :max_adverse_excursion,
+                   CAST(:source_bar_hashes AS jsonb), :outcome_hash,
+                   :created_at)
+                ON CONFLICT (evaluation_id, horizon_sessions) DO NOTHING
+                RETURNING id
+                """
+            ),
+            {
+                "id": outcome_id,
+                "evaluation_id": evaluation["evaluation_id"],
+                "horizon_sessions": horizon,
+                "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
+                "signal_session": metrics.signal_session,
+                "observed_through_session": (metrics.observed_through_session),
+                "signal_close": metrics.signal_close,
+                "horizon_close": metrics.horizon_close,
+                "maximum_high": metrics.maximum_high,
+                "minimum_low": metrics.minimum_low,
+                "close_return": metrics.close_return,
+                "max_favorable_excursion": (metrics.max_favorable_excursion),
+                "max_adverse_excursion": metrics.max_adverse_excursion,
+                "source_bar_hashes": _json(source_bar_hashes),
+                "outcome_hash": outcome_hash,
+                "created_at": now,
+            },
+        ).scalar_one_or_none()
+        if inserted is None:
+            continue
+        created += 1
+        _append_audit(
+            session,
+            action="SHADOW_CANDIDATE_OUTCOME_MATURED",
+            entity_type="shadow_candidate_outcome",
+            entity_id=outcome_id,
+            idempotency_key=f"shadow-outcome:{outcome_hash}",
+            data={
+                "evaluation_id": str(evaluation["evaluation_id"]),
+                "horizon_sessions": horizon,
+                "outcome_hash": outcome_hash,
+            },
+            occurred_at=now,
+        )
+    return created
+
+
+def _insert_outcome(
+    session: Session,
+    *,
+    evaluation: Mapping[Any, Any],
+    horizon: int,
+    future_bars: tuple[DailyBar, ...],
+    source_bar_hashes: list[str],
+    now: datetime,
+) -> uuid.UUID | None:
+    """Insert one outcome row exactly as the pre-Part-B pass does; None if it exists."""
+    metrics = calculate_shadow_outcome(
+        signal_session=evaluation["signal_session"],
+        signal_close=evaluation["signal_close"],
+        future_bars=future_bars,
+        horizon_sessions=horizon,
+    )
+    outcome_value = {
+        "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
+        "evaluation_id": str(evaluation["evaluation_id"]),
+        "horizon_sessions": horizon,
+        "signal_session": metrics.signal_session.isoformat(),
+        "observed_through_session": (metrics.observed_through_session.isoformat()),
+        "signal_close": str(metrics.signal_close),
+        "horizon_close": str(metrics.horizon_close),
+        "maximum_high": str(metrics.maximum_high),
+        "minimum_low": str(metrics.minimum_low),
+        "close_return": str(metrics.close_return),
+        "max_favorable_excursion": str(metrics.max_favorable_excursion),
+        "max_adverse_excursion": str(metrics.max_adverse_excursion),
+        "source_bar_hashes": source_bar_hashes,
+    }
+    outcome_hash = _hash_json(outcome_value)
+    outcome_id = _id(f"shadow-outcome:{outcome_hash}")
+    inserted = session.execute(
+        text(
+            """
+            INSERT INTO shadow_candidate_outcomes
+              (id, evaluation_id, horizon_sessions, basis,
+               signal_session, observed_through_session,
+               signal_close, horizon_close, maximum_high,
+               minimum_low, close_return,
+               max_favorable_excursion, max_adverse_excursion,
+               source_bar_hashes, outcome_hash, created_at)
+            VALUES
+              (:id, :evaluation_id, :horizon_sessions, :basis,
+               :signal_session, :observed_through_session,
+               :signal_close, :horizon_close, :maximum_high,
+               :minimum_low, :close_return,
+               :max_favorable_excursion, :max_adverse_excursion,
+               CAST(:source_bar_hashes AS jsonb), :outcome_hash,
+               :created_at)
+            ON CONFLICT (evaluation_id, horizon_sessions) DO NOTHING
+            RETURNING id
+            """
+        ),
+        {
+            "id": outcome_id,
+            "evaluation_id": evaluation["evaluation_id"],
+            "horizon_sessions": horizon,
+            "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
+            "signal_session": metrics.signal_session,
+            "observed_through_session": (metrics.observed_through_session),
+            "signal_close": metrics.signal_close,
+            "horizon_close": metrics.horizon_close,
+            "maximum_high": metrics.maximum_high,
+            "minimum_low": metrics.minimum_low,
+            "close_return": metrics.close_return,
+            "max_favorable_excursion": (metrics.max_favorable_excursion),
+            "max_adverse_excursion": metrics.max_adverse_excursion,
+            "source_bar_hashes": _json(source_bar_hashes),
+            "outcome_hash": outcome_hash,
+            "created_at": now,
+        },
+    ).scalar_one_or_none()
+    if inserted is None:
+        return None
+    _append_audit(
+        session,
+        action="SHADOW_CANDIDATE_OUTCOME_MATURED",
+        entity_type="shadow_candidate_outcome",
+        entity_id=outcome_id,
+        idempotency_key=f"shadow-outcome:{outcome_hash}",
+        data={
+            "evaluation_id": str(evaluation["evaluation_id"]),
+            "horizon_sessions": horizon,
+            "outcome_hash": outcome_hash,
+        },
+        occurred_at=now,
+    )
+    return outcome_id
+
+
+def _mature_with_states(
+    session: Session,
+    *,
+    evaluation: Mapping[Any, Any],
+    now: datetime,
+    revision: str | None,
+    completed: tuple[date, ...],
+) -> tuple[int, int]:
+    """W-47 Part B (B-4, 14.1 item 3, 18.4-18.6): outcomes with their terminal states.
+
+    One row per (evaluation, horizon), written once: MATURED with its outcome in this
+    transaction, or terminally UNAVAILABLE without one. While a lookup is retried or a
+    horizon bar is missing before the export cut, nothing is written (still immature).
+    """
+    evaluation_id = evaluation["evaluation_id"]
+    instrument_id = evaluation["instrument_id"]
+    signal_session = evaluation["signal_session"]
+    covered = set(session.execute(text("""
+        SELECT horizon_sessions FROM shadow_candidate_outcomes WHERE evaluation_id = :id
+        UNION
+        SELECT horizon_sessions FROM shadow_candidate_outcome_states WHERE evaluation_id = :id
+    """), {"id": evaluation_id}).scalars().all())
+    future_rows = session.execute(text("""
+        SELECT market.session_date, market.close_at, bar.high, bar.low, bar.close,
+               bar.raw_content_hash, bar.ingested_at
+        FROM market_sessions market
+        LEFT JOIN daily_bars bar
+          ON bar.instrument_id = :instrument_id
+         AND bar.session_date = market.session_date
+         AND bar.provider = 'massive'
+         AND bar.adjustment_basis = 'split-adjusted-dividend-unadjusted'
+         AND bar.quality_status = 'VALID'
+         AND bar.is_complete = true
+        WHERE market.session_date > :signal_session
+        ORDER BY market.session_date
+        LIMIT 10
+    """), {"instrument_id": instrument_id, "signal_session": signal_session}).mappings().all()
+    complete_rows = []
+    for row in future_rows:
+        if any(row[field] is None for field in ("high", "low", "close")):
+            break
+        complete_rows.append(row)
+    clock_date = new_york_date(now)
+    completed_session = completed[-1] if completed else None
+    outcomes = states = 0
+    revisions: dict[date, list[BarVersion]] | None = None
+    originals: dict[date, BarVersion] | None = None
+    for horizon in SHADOW_OUTCOME_HORIZONS:
+        if horizon in covered:
+            continue
+        if len(future_rows) < horizon:
+            continue  # the calendar does not reach the horizon yet: immature
+        horizon_session = future_rows[horizon - 1]["session_date"]
+        if len(complete_rows) < horizon:
+            if completed_session is not None and missing_horizon_bar_terminal(
+                horizon_session=horizon_session, completed_session=completed_session,
+            ):
+                states += _insert_state(
+                    session, evaluation_id=evaluation_id, horizon=horizon,
+                    outcome_id=None, state=UNAVAILABLE, reason=MISSING_HORIZON_BAR,
+                    lookup=None, values={}, revision=revision, now=now,
                 )
-                complete_rows = []
-                for row in future_rows:
-                    if any(row[field] is None for field in ("high", "low", "close")):
-                        break
-                    complete_rows.append(row)
-                future_bars = tuple(
-                    DailyBar(
-                        row["session_date"],
-                        row["close"],
-                        row["high"],
-                        row["low"],
-                        row["close"],
-                        Decimal("0"),
-                    )
-                    for row in complete_rows
-                )
-                for horizon in SHADOW_OUTCOME_HORIZONS:
-                    if len(future_bars) < horizon:
-                        continue
-                    metrics = calculate_shadow_outcome(
-                        signal_session=evaluation["signal_session"],
-                        signal_close=evaluation["signal_close"],
-                        future_bars=future_bars,
-                        horizon_sessions=horizon,
-                    )
-                    source_bar_hashes = [
-                        str(evaluation["signal_bar_hash"]),
-                        *(str(row["raw_content_hash"]) for row in complete_rows[:horizon]),
-                    ]
-                    outcome_value = {
-                        "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
-                        "evaluation_id": str(evaluation["evaluation_id"]),
-                        "horizon_sessions": horizon,
-                        "signal_session": metrics.signal_session.isoformat(),
-                        "observed_through_session": (metrics.observed_through_session.isoformat()),
-                        "signal_close": str(metrics.signal_close),
-                        "horizon_close": str(metrics.horizon_close),
-                        "maximum_high": str(metrics.maximum_high),
-                        "minimum_low": str(metrics.minimum_low),
-                        "close_return": str(metrics.close_return),
-                        "max_favorable_excursion": str(metrics.max_favorable_excursion),
-                        "max_adverse_excursion": str(metrics.max_adverse_excursion),
-                        "source_bar_hashes": source_bar_hashes,
-                    }
-                    outcome_hash = _hash_json(outcome_value)
-                    outcome_id = _id(f"shadow-outcome:{outcome_hash}")
-                    inserted = session.execute(
-                        text(
-                            """
-                            INSERT INTO shadow_candidate_outcomes
-                              (id, evaluation_id, horizon_sessions, basis,
-                               signal_session, observed_through_session,
-                               signal_close, horizon_close, maximum_high,
-                               minimum_low, close_return,
-                               max_favorable_excursion, max_adverse_excursion,
-                               source_bar_hashes, outcome_hash, created_at)
-                            VALUES
-                              (:id, :evaluation_id, :horizon_sessions, :basis,
-                               :signal_session, :observed_through_session,
-                               :signal_close, :horizon_close, :maximum_high,
-                               :minimum_low, :close_return,
-                               :max_favorable_excursion, :max_adverse_excursion,
-                               CAST(:source_bar_hashes AS jsonb), :outcome_hash,
-                               :created_at)
-                            ON CONFLICT (evaluation_id, horizon_sessions) DO NOTHING
-                            RETURNING id
-                            """
-                        ),
-                        {
-                            "id": outcome_id,
-                            "evaluation_id": evaluation["evaluation_id"],
-                            "horizon_sessions": horizon,
-                            "basis": "SIGNAL_CLOSE_MARK_TO_MARKET",
-                            "signal_session": metrics.signal_session,
-                            "observed_through_session": (metrics.observed_through_session),
-                            "signal_close": metrics.signal_close,
-                            "horizon_close": metrics.horizon_close,
-                            "maximum_high": metrics.maximum_high,
-                            "minimum_low": metrics.minimum_low,
-                            "close_return": metrics.close_return,
-                            "max_favorable_excursion": (metrics.max_favorable_excursion),
-                            "max_adverse_excursion": metrics.max_adverse_excursion,
-                            "source_bar_hashes": _json(source_bar_hashes),
-                            "outcome_hash": outcome_hash,
-                            "created_at": now,
-                        },
-                    ).scalar_one_or_none()
-                    if inserted is None:
-                        continue
-                    created += 1
-                    _append_audit(
-                        session,
-                        action="SHADOW_CANDIDATE_OUTCOME_MATURED",
-                        entity_type="shadow_candidate_outcome",
-                        entity_id=outcome_id,
-                        idempotency_key=f"shadow-outcome:{outcome_hash}",
-                        data={
-                            "evaluation_id": str(evaluation["evaluation_id"]),
-                            "horizon_sessions": horizon,
-                            "outcome_hash": outcome_hash,
-                        },
-                        occurred_at=now,
-                    )
-        return created
+            continue
+        window = complete_rows[:horizon]
+        first_from, first_through = first_stored_dates(
+            [evaluation["signal_bar_ingested_at"], *(row["ingested_at"] for row in window)]
+        )
+        if first_through > clock_date:
+            # 18.4 guard: cannot happen when the clock is read after the refresh.
+            _LOGGER.warning(
+                "OUTCOME_STATE_DEFERRED_CHRONOLOGY evaluation=%s horizon=%d", evaluation_id,
+                horizon,
+            )
+            continue
+        required = required_coverage_through(horizon_session, first_through)
+        decision = decide_state(
+            signal_session=signal_session, horizon_session=horizon_session,
+            bars_first_stored_from=first_from, bars_first_stored_through=first_through,
+            covering_lookup=split_reference.covering_lookup(
+                session, instrument_id=instrument_id, required_through=required),
+            latest_lookup=split_reference.latest_lookup(session, instrument_id=instrument_id),
+            completed_sessions_after_horizon=sum(day > horizon_session for day in completed),
+        )
+        if decision.state is None:
+            continue
+        if revisions is None or originals is None:
+            originals, revisions = _window_versions(
+                session, instrument_id=instrument_id, signal_session=signal_session,
+                through=future_rows[-1]["session_date"],
+            )
+        window_dates = [signal_session, *(row["session_date"] for row in window)]
+        source_bar_hashes = [
+            str(evaluation["signal_bar_hash"]), *(str(row["raw_content_hash"]) for row in window)
+        ]
+        lineage, _skipped = signal_bar_lineage(
+            originals[signal_session], revisions.get(signal_session, []), evidence_cutoff=now,
+        )
+        values = {
+            "bars_first_stored_from": first_from,
+            "bars_first_stored_through": first_through,
+            "required_coverage_through": required,
+            "source_bar_hashes": source_bar_hashes,
+            "signal_bar_lineage_hashes": list(lineage),
+            "close_revision_count": close_revision_count(
+                [originals[day] for day in window_dates],
+                [revisions.get(day, []) for day in window_dates],
+                evidence_cutoff=now,
+            ),
+            "adjustment_vintage_verified": decision.adjustment_vintage_verified,
+        }
+        outcome_id = None
+        if decision.state == MATURED:
+            future_bars = tuple(
+                DailyBar(row["session_date"], row["close"], row["high"], row["low"],
+                         row["close"], Decimal("0"))
+                for row in window
+            )
+            outcome_id = _insert_outcome(
+                session, evaluation=evaluation, horizon=horizon, future_bars=future_bars,
+                source_bar_hashes=source_bar_hashes, now=now,
+            )
+            if outcome_id is None:
+                continue
+            outcomes += 1
+        states += _insert_state(
+            session, evaluation_id=evaluation_id, horizon=horizon, outcome_id=outcome_id,
+            state=decision.state, reason=decision.reason, lookup=decision.lookup,
+            values=values, revision=revision, now=now,
+        )
+    return outcomes, states
+
+
+def _window_versions(
+    session: Session, *, instrument_id: uuid.UUID, signal_session: date, through: date,
+) -> tuple[dict[date, BarVersion], dict[date, list[BarVersion]]]:
+    """Every stored bar's original and its revisions from the signal session on."""
+    originals = {
+        row["session_date"]: BarVersion(row["close"], str(row["raw_content_hash"]), None)
+        for row in session.execute(text("""
+            SELECT session_date, close, raw_content_hash FROM daily_bars
+            WHERE instrument_id = :instrument_id AND provider = 'massive'
+              AND adjustment_basis = 'split-adjusted-dividend-unadjusted'
+              AND session_date BETWEEN :start AND :end
+        """), {"instrument_id": instrument_id, "start": signal_session, "end": through})
+        .mappings()
+    }
+    revisions: dict[date, list[BarVersion]] = {}
+    for row in session.execute(text("""
+        SELECT session_date, close, raw_content_hash, observed_at, id FROM daily_bar_revisions
+        WHERE instrument_id = :instrument_id AND provider = 'massive'
+          AND adjustment_basis = 'split-adjusted-dividend-unadjusted'
+          AND session_date BETWEEN :start AND :end
+        ORDER BY observed_at, id
+    """), {"instrument_id": instrument_id, "start": signal_session, "end": through}).mappings():
+        revisions.setdefault(row["session_date"], []).append(BarVersion(
+            row["close"], str(row["raw_content_hash"]), row["observed_at"], str(row["id"]),
+        ))
+    return originals, revisions
+
+
+def _insert_state(
+    session: Session,
+    *,
+    evaluation_id: uuid.UUID,
+    horizon: int,
+    outcome_id: uuid.UUID | None,
+    state: str,
+    reason: str | None,
+    lookup: SplitLookupEvidence | None,
+    values: Mapping[str, Any],
+    revision: str | None,
+    now: datetime,
+) -> int:
+    inserted = session.execute(text("""
+        INSERT INTO shadow_candidate_outcome_states
+          (id, evaluation_id, horizon_sessions, outcome_id, state, reason, adjustment_basis,
+           split_lookup_id, split_lookup_verified, split_coverage_scope, split_coverage_from,
+           split_coverage_through, bars_first_stored_from, bars_first_stored_through,
+           required_coverage_through, adjustment_vintage_verified, source_bar_hashes,
+           signal_bar_lineage_hashes, close_revision_count, evidence_cutoff,
+           deployed_revision_at_materialisation, recorded_at)
+        VALUES (:id, :evaluation_id, :horizon, :outcome_id, :state, :reason, :basis,
+                :lookup_id, :lookup_verified, :scope, NULL, :through, :first_from,
+                :first_through, :required, :vintage, CAST(:source AS jsonb),
+                CAST(:lineage AS jsonb), :revisions, :cutoff, :revision, :recorded_at)
+        ON CONFLICT (evaluation_id, horizon_sessions) DO NOTHING
+        RETURNING id
+    """), {
+        "id": _id(f"shadow-outcome-state:{evaluation_id}:{horizon}"),
+        "evaluation_id": evaluation_id, "horizon": horizon, "outcome_id": outcome_id,
+        "state": state, "reason": reason,
+        "basis": REGISTERED_ADJUSTMENT_BASIS if values else None,
+        "lookup_id": None if lookup is None else lookup.id,
+        "lookup_verified": None if lookup is None else lookup.verified,
+        "scope": None if lookup is None or not lookup.verified else lookup.coverage_scope,
+        "through": None if lookup is None or not lookup.verified else lookup.coverage_through,
+        "first_from": values.get("bars_first_stored_from"),
+        "first_through": values.get("bars_first_stored_through"),
+        "required": values.get("required_coverage_through"),
+        "vintage": values.get("adjustment_vintage_verified"),
+        "source": None if "source_bar_hashes" not in values else _json(values["source_bar_hashes"]),
+        "lineage": (
+            None if "signal_bar_lineage_hashes" not in values
+            else _json(values["signal_bar_lineage_hashes"])
+        ),
+        "revisions": values.get("close_revision_count"),
+        "cutoff": now if values else None,
+        "revision": revision,
+        "recorded_at": now,
+    }).scalar_one_or_none()
+    return int(inserted is not None)
 
 
 def _store_sessions(
@@ -2696,6 +3428,64 @@ def _append_audit(
     )
 
 
+def _verify_frozen_release(
+    session: Session,
+    release: StrategyRelease,
+    *,
+    activation_event_id: uuid.UUID,
+) -> uuid.UUID:
+    """W-47 Part B: the latest activation row is exactly this FROZEN identity (B-2 step 4).
+
+    Called under the activation lock. Returns the stored strategy version id; never writes.
+    """
+    row = (
+        session.execute(
+            text(
+                """
+                WITH latest AS (
+                  SELECT *
+                  FROM paper_strategy_activation_events
+                  ORDER BY occurred_at DESC, id DESC
+                  LIMIT 1
+                )
+                SELECT latest.id AS activation_event_id, latest.action,
+                       latest.paper_authority, latest.live_authority, strategy.id,
+                       strategy.strategy_id, strategy.version,
+                       strategy.parameter_hash, strategy.code_hash,
+                       parameters.schema_version, parameters.family,
+                       parameters.parameter_hash AS stored_parameter_hash,
+                       parameters.parameters
+                FROM latest
+                JOIN strategy_versions strategy
+                  ON strategy.id = latest.strategy_version_id
+                JOIN strategy_parameter_sets parameters
+                  ON parameters.strategy_version_id = strategy.id
+                """
+            )
+        )
+        .mappings()
+        .one_or_none()
+    )
+    if row is None:
+        raise ValueError("Frozen Paper strategy identity is unavailable.")
+    if (
+        row["activation_event_id"] != activation_event_id
+        or row["action"] != "FROZEN"
+        or row["paper_authority"] is not False
+        or row["live_authority"] is not False
+        or row["strategy_id"] != release.strategy_id
+        or row["version"] != release.version
+        or row["parameter_hash"] != release.parameter_hash
+        or row["stored_parameter_hash"] != release.parameter_hash
+        or row["code_hash"] != release.code_hash
+        or row["schema_version"] != PARAMETER_SCHEMA_VERSION
+        or row["family"] != "trend_pullback_v1"
+        or row["parameters"] != release.parameters.as_json_value()
+    ):
+        raise ValueError("The latest FROZEN activation does not bind this evaluation identity.")
+    return uuid.UUID(str(row["id"]))
+
+
 def _verify_promoted_release(
     session: Session,
     release: StrategyRelease,
@@ -2755,6 +3545,28 @@ def _planner_evaluation_state(
     published_at: datetime,
 ) -> tuple[bool, bool]:
     """Return (usable as published, has an input conflict recorded after publication)."""
+    return _evaluation_state(
+        session, row=row, signal_session=signal_session, release=release,
+        published_at=published_at, statuses=frozenset({"ACCEPTED", "REJECTED", "CAPACITY_SKIPPED"}),
+    )
+
+
+def _evaluation_only_output_state(
+    session: Session, *, row: dict[str, Any], signal_session: date, release: StrategyRelease,
+    published_at: datetime,
+) -> tuple[bool, bool]:
+    """W-47 Part B sibling verifier: ENTRY_AUTHORITY_DISABLED and REJECTED under the
+    FROZEN identity, for an evaluation-only cut's restart and the Shadow rebuild."""
+    return _evaluation_state(
+        session, row=row, signal_session=signal_session, release=release,
+        published_at=published_at, statuses=frozenset(EVALUATION_ONLY_STATUSES),
+    )
+
+
+def _evaluation_state(
+    session: Session, *, row: dict[str, Any], signal_session: date, release: StrategyRelease,
+    published_at: datetime, statuses: frozenset[str],
+) -> tuple[bool, bool]:
     from swing_trading_assistant.ingestion import BarIngestionError, normalize_massive_daily_bars
     from swing_trading_assistant.strategy.shadow_planning_replay import FrozenDailyBarsSource
     from swing_trading_assistant.strategy.shadow_qualification import ShadowEvidenceError
@@ -2763,7 +3575,7 @@ def _planner_evaluation_state(
     hashes = snapshot.get("bar_content_hashes") if isinstance(snapshot, dict) else None
     if (
         row["parameter_hash"] != release.parameter_hash or row["code_hash"] != release.code_hash
-        or row["status"] not in {"ACCEPTED", "REJECTED", "CAPACITY_SKIPPED"}
+        or row["status"] not in statuses
         or not isinstance(snapshot, dict) or snapshot.get("schema_version") != "1.0"
         or snapshot.get("status") != row["status"]
         or snapshot.get("strategy_id") != release.strategy_id

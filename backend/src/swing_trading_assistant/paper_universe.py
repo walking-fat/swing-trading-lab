@@ -470,6 +470,33 @@ def paper_research_universe_snapshot(
     }
 
 
+def build_evidence_snapshot(
+    snapshot: Mapping[str, Any],
+    *,
+    activation_event_id: str,
+    source_identity: Mapping[str, str],
+) -> dict[str, object]:
+    """W-47 Part B (B-3, Q8): the hashed snapshot of an evidence-only release.
+
+    The publication snapshot builders write ``"paper_authority": True``; an evidence
+    release expresses disabled entry authority instead: the same selection facts, no
+    ``paper_authority`` key, ``entry_authority_state: DISABLED``, the dated FROZEN
+    activation row and the five-field source identity (19.9.1). Its sha256 is the
+    evidence release's decision hash.
+    """
+    evidence = {
+        key: value for key, value in snapshot.items()
+        if key not in {"paper_authority", "live_authority"}
+    }
+    if "entry_authority_state" in evidence or "source_identity" in evidence:
+        raise ValueError("Snapshot is already an evidence snapshot.")
+    evidence["live_authority"] = False
+    evidence["entry_authority_state"] = "DISABLED"
+    evidence["activation_event_id"] = str(activation_event_id)
+    evidence["source_identity"] = {str(key): str(value) for key, value in source_identity.items()}
+    return evidence
+
+
 def wide_research_population_complete(
     *,
     core_count: int,

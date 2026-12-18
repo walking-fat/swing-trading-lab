@@ -26,6 +26,10 @@ Specification
   revisions); a MATURED state recorded, or an outcome created, before the New York date on
   which one of its source bars was first stored is INVALID (B3 chronology, enforced in
   ``scripts.docs27_analysis.observe``).
+* W-47 Part B build (design note section 19.9.4): the field notes of ``sessions.jsonl``
+  ``release_source`` and ``release_dual_source_conflict`` scope release selection and the
+  conflict to the study's registered source identity. The contract id stays
+  ``docs27-export-v3``; no column, kind or nullability changes.
 
 Columns marked **"defined by W-47 Part B, names proposed here"** come from Part B tables or from
 ``S/research_completeness.py`` (``STUDY_SESSION_COMPLETENESS_SQL``), neither of which exists at
@@ -254,16 +258,23 @@ _register(
                 "release_source",
                 "text",
                 True,
-                note="the one release chosen from the union of the two release tables; null"
-                " when the session has no release; " + PART_B,
+                note="the one release bound to the study's registered source identity (W-47"
+                " section 19.9: strategy_id, version, parameter_hash, code_hash and"
+                " source_universe_policy_version), chosen from the union of the two release"
+                " tables through that identity's cut marker and release binding; a release of"
+                " another identity in the same session is never chosen and is not a conflict;"
+                " null when the session has no release for the registered identity; " + PART_B,
             ),
             _c("release_policy_version", "text", True, note="the release's policy_version"),
             _c("release_decision_hash", "sha256", True, note="the release's full decision_hash"),
             _c(
                 "release_dual_source_conflict",
                 "bool",
-                note="both tables hold a release for the session with different membership or"
-                " decision hash (B-3, Q8); " + PART_B,
+                note="the registered source identity holds two releases for the session, in"
+                " either table or one in each (B-3, Q8, as scoped by W-47 section 19.9.4):"
+                " the session is then unavailable. Coexisting releases of other identities"
+                " alone never set it; a foreign-identity evaluation still makes the session"
+                " unavailable under the analysis's identity-mismatch rule; " + PART_B,
             ),
             _c(
                 "release_decision_hash_verified",

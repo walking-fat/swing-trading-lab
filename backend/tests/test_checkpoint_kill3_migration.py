@@ -50,11 +50,13 @@ def _module(revision: str) -> Any:
     return ScriptDirectory.from_config(Config("alembic.ini")).get_revision(revision).module
 
 
-def test_0052_follows_0051_and_is_the_readiness_head() -> None:
+def test_0052_follows_0051_and_precedes_the_readiness_head() -> None:
     script = ScriptDirectory.from_config(Config("alembic.ini"))
     assert script.get_revision(REVISION).down_revision == PREVIOUS
-    assert ALEMBIC_HEAD == REVISION
-    assert script.get_current_head() == REVISION
+    # W-47 Part B's 0053_evaluation_only_evidence follows 0052 and is now the head.
+    chain = [revision.revision for revision in script.iterate_revisions(ALEMBIC_HEAD, PREVIOUS)]
+    assert REVISION in chain
+    assert script.get_current_head() == ALEMBIC_HEAD
     assert len(REVISION) <= 32
 
 
