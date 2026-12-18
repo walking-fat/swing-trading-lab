@@ -132,8 +132,8 @@ def reserve_marker(
     """Reserve (or re-read) the session's one marker; raise if it holds the other mode.
 
     The first reservation is never replaced: a later cycle of the same cut keeps the
-    original deployed revision (14.1 item 6). A later cycle under another revision is
-    recorded as an append-only audit row, so the cut's provenance can be judged.
+    original deployed revision (14.1 item 6). A cycle that then does cut work on the
+    incomplete cut under another revision is recorded by ``record_cut_work_revision``.
     """
     if mode not in CUT_MODES:
         raise ValueError("Unknown evaluation cut mode.")
@@ -164,26 +164,38 @@ def reserve_marker(
         raise CutModeConflict(
             f"Signal session {signal_session.isoformat()} is reserved as {marker.mode}."
         )
-    if marker.deployed_revision != deployed_revision:
-        key = (f"evaluation-cut-revision:{marker.id}:"
-               f"{deployed_revision or 'unknown'}")
-        session.execute(text("""
-            INSERT INTO audit_events
-              (id, actor, action, entity_type, entity_id, event_data, occurred_at,
-               idempotency_key)
-            VALUES (:id, 'system:champion-v1-worker', :action, 'evaluation_cut_marker',
-                    :entity_id, CAST(:data AS jsonb), :occurred_at, :key)
-            ON CONFLICT (idempotency_key) DO NOTHING
-        """), {
-            "id": _id(f"audit:{key}"), "action": CUT_REVISION_CHANGED, "entity_id": marker.id,
-            "data": json.dumps({
-                "signal_session": signal_session.isoformat(), "mode": mode,
-                "marker_revision": marker.deployed_revision,
-                "cycle_revision": deployed_revision,
-            }, sort_keys=True),
-            "occurred_at": reserved_at.astimezone(UTC), "key": key,
-        })
     return marker
+
+
+def record_cut_work_revision(
+    session: Session, *, marker: CutMarker, deployed_revision: str | None, at: datetime,
+) -> bool:
+    """Record a cycle doing cut work on a not yet complete cut under another revision.
+
+    14.1 item 6: only a partly completed cut that spans two deployments needs its
+    provenance demonstrated. The caller calls this only when the cycle does cut work on a
+    cut whose output is not yet complete (fix round 1, item 2); a later cycle of a
+    completed cut under another revision records nothing. Returns True when written.
+    """
+    if marker.deployed_revision == deployed_revision:
+        return False
+    key = f"evaluation-cut-revision:{marker.id}:{deployed_revision or 'unknown'}"
+    session.execute(text("""
+        INSERT INTO audit_events
+          (id, actor, action, entity_type, entity_id, event_data, occurred_at,
+           idempotency_key)
+        VALUES (:id, 'system:champion-v1-worker', :action, 'evaluation_cut_marker',
+                :entity_id, CAST(:data AS jsonb), :occurred_at, :key)
+        ON CONFLICT (idempotency_key) DO NOTHING
+    """), {
+        "id": _id(f"audit:{key}"), "action": CUT_REVISION_CHANGED, "entity_id": marker.id,
+        "data": json.dumps({
+            "signal_session": marker.signal_session.isoformat(), "mode": marker.mode,
+            "marker_revision": marker.deployed_revision, "cycle_revision": deployed_revision,
+        }, sort_keys=True),
+        "occurred_at": at.astimezone(UTC), "key": key,
+    })
+    return True
 
 
 def cut_provenance_demonstrated(session: Session, marker: CutMarker) -> bool:
@@ -484,6 +496,7 @@ __all__ = [
     "publication_lock",
     "read_evaluation_only_state",
     "read_marker",
+    "record_cut_work_revision",
     "reserve_marker",
     "resolve_bound_release",
     "write_evaluation_only_state",

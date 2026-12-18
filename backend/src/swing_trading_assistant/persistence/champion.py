@@ -1220,6 +1220,20 @@ class PostgresChampionRepository:
                 activation_event_id=activation_event_id, reserved_at=reserved_at,
             )
 
+    def record_evaluation_cut_work(self, *, signal_session: date, at: datetime) -> bool:
+        """This cycle does cut work on the session's not yet complete cut (14.1 item 6):
+        under a revision other than the marker's, the cut's provenance must be shown."""
+        with self._factory.begin() as session:
+            marker = evaluation_cut.read_marker(
+                session, SourceIdentity.for_release(self._release, signal_session),
+                signal_session,
+            )
+            if marker is None:
+                return False
+            return evaluation_cut.record_cut_work_revision(
+                session, marker=marker, deployed_revision=deployed_revision(), at=at,
+            )
+
     def get_evaluation_only_state(
         self, *, identity: SourceIdentity,
     ) -> evaluation_cut.EvaluationOnlyState | None:
@@ -2297,16 +2311,19 @@ class PostgresChampionRepository:
         self, source: split_reference.SplitReferenceSource, *, clock: Callable[[], datetime],
     ) -> int:
         """At most one lookup per symbol per pass, for symbols needing a state (18.3)."""
+        import swing_trading_assistant.evaluation_only as evaluation_only_module
+
         today = new_york_date(clock())
         with self._factory() as session:
             rows = session.execute(text(_SPLIT_LOOKUP_NEEDS_SQL), {
                 "statuses": list(SETUP_QUALIFIED_STATUSES), "now": clock().astimezone(UTC),
                 "today": today,
+                # Only Part B evaluations need a state: an earlier evaluation of the same
+                # symbol never gets one and must not hide the symbol (fix round 1, item 1).
+                "effective": evaluation_only_module.EVALUATION_ONLY_EFFECTIVE_SESSION,
             }).mappings().all()
         made = 0
         for row in rows:
-            if not evaluation_only_effective(row["first_signal_session"]):
-                continue
             split_reference.record_split_lookup(
                 self._factory, symbol=row["symbol"], instrument_id=row["instrument_id"],
                 source=source, clock=clock,
@@ -2452,11 +2469,11 @@ _MATURATION_CANDIDATES_SQL = """
 # Symbols with a Part B setup-qualified evaluation still needing a state, whose first
 # horizon session has closed, and without a verified lookup reaching today.
 _SPLIT_LOOKUP_NEEDS_SQL = """
-    SELECT instrument.symbol, evaluation.instrument_id,
-           min(evaluation.signal_session) AS first_signal_session
+    SELECT instrument.symbol, evaluation.instrument_id
     FROM strategy_evaluations evaluation
     JOIN instruments instrument ON instrument.id = evaluation.instrument_id
     WHERE evaluation.status = ANY(:statuses)
+      AND evaluation.signal_session >= :effective
       AND (SELECT count(*) FROM shadow_candidate_outcome_states state
            WHERE state.evaluation_id = evaluation.id) < 4
       AND EXISTS (SELECT 1 FROM market_sessions market

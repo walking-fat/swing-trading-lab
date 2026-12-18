@@ -282,6 +282,21 @@ def test_b13a_i_coexisting_releases_do_not_fail_the_study_session(  # type: igno
         assert foreign == 0
         assert da.R_RELEASE_CONFLICT not in reasons and da.R_IDENTITY not in reasons
         assert parsed["sessions.jsonl"][0]["release_source"] == "paper_research_universe_evidence"
+        # The Shadow reader half: each identity's reader resolves its own release only.
+        assert set(_shadow(factory, universe)) == set(CORE)
+        other_release = replace(BASELINE_RELEASE, code_hash="f" * 64)
+        assert PostgresShadowSourceEvaluationReader(factory).read(
+            release=other_release, signal_session=SIGNAL,
+            universe_version=f"{universe.policy_version}:{universe.decision_hash[:12]}",
+            universe_release_hash=universe.decision_hash, symbols=CORE,
+            universe_buckets=dict.fromkeys(CORE, "core_technology"),
+        ) is None
+        assert PostgresShadowSourceEvaluationReader(factory).read(
+            release=other_release, signal_session=SIGNAL,
+            universe_version=f"{POLICY}:{digest[:12]}", universe_release_hash=digest,
+            symbols=("CAND", "FLAT"),
+            universe_buckets=dict.fromkeys(("CAND", "FLAT"), "core_technology"),
+        ) is None  # its own (incomplete) publication release, never ours
 
 
 def test_b13a_ii_foreign_identity_evaluation_is_identity_mismatch_in_v3(  # type: ignore[no-untyped-def]
@@ -367,3 +382,44 @@ def test_docs27_export_writes_a_valid_v3_export_from_part_b_rows(monkeypatch, tm
         assert {plan["plan_state"] for plan in files["plans.jsonl"]} == {"NOT_PUBLISHED"}
         assert {e["status"] for e in files["evaluations.jsonl"]} == {
             ENTRY_AUTHORITY_DISABLED, "REJECTED"}
+
+
+def test_18_6_session_with_a_quarantined_member_reads_incomplete(monkeypatch, tmp_path) -> None:  # type: ignore[no-untyped-def]
+    """18.6: a setup-qualified symbol dropped by quarantine leaves no evaluation row; the
+    session is unavailable, never silently thinner (research_completeness._quarantined)."""
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection, reasons=(PAUSE,))
+        repository = PostgresChampionRepository(factory)
+        marker = repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY, activation_event_id=frozen,
+            reserved_at=CUT,
+        )
+        members = ("CAND1", "FLAT", "QUAR")
+        universe = repository.resolve_evidence_research_universe(
+            signal_session=SIGNAL, discovery_version="d", assessment_version="a",
+            base_universe_version="core-test-v1", core_symbols=members,
+            core_buckets=tuple((s, "core_technology") for s in members),
+            recorded_at=CUT, marker=marker,
+        )
+        run_evaluation_only(
+            factory, activation_event_id=frozen, symbols=("CAND1", "FLAT"),
+            feed=source(("CAND1",), ("FLAT",)),
+            universe_version=f"{universe.policy_version}:{universe.decision_hash[:12]}",
+        )
+        key = (f"{IDENTITY.strategy_id}:{IDENTITY.version}:QUAR:{SIGNAL.isoformat()}")
+        connection.execute(text("""
+            INSERT INTO audit_events (id, actor, action, entity_type, entity_id, event_data,
+                                      occurred_at, idempotency_key)
+            VALUES (gen_random_uuid(), 'test', 'EVALUATION_INPUT_CONFLICT_QUARANTINED',
+                    'instrument', gen_random_uuid(), CAST(:data AS jsonb), :at, :key)
+        """), {"data": f'{{"evaluation_key": "{key}"}}', "at": CUT, "key": f"q:{key}"})
+        verdict = _assess(factory)
+        assert verdict.quarantined_member_count == 1
+        assert rc.MEMBER_QUARANTINED in verdict.completeness_failures
+        assert rc.EVALUATION_MISSING not in verdict.completeness_failures
+        assert not verdict.study_session_complete
+        parsed, reasons, _foreign = _session_reasons(factory, tmp_path, foreign=False)
+        assert parsed["sessions.jsonl"][0]["quarantined_member_count"] == 1
+        assert da.R_QUARANTINED in reasons

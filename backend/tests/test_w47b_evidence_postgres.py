@@ -711,3 +711,33 @@ def test_b13m_shadow_state_scoped_to_the_identity(monkeypatch: pytest.MonkeyPatc
         switch_on(monkeypatch, SIGNAL + timedelta_days(1))
         assert repository.shadow_planning_progress(signal_session=SIGNAL) == (0, None)
         connection.execute(text("SELECT 1"))
+
+
+def test_fix2_provenance_only_for_cut_work_on_an_incomplete_cut(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Fix round 1, item 2 (14.1 item 6): re-reading a marker under another revision (any
+    later cycle) leaves provenance true; cut work on the incomplete cut under another
+    revision makes it false. The runtime half (when cut work is recorded) is in
+    test_w47b_runtime."""
+    from swing_trading_assistant.deployed_revision import REVISION_ENVIRONMENT_KEY
+
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        frozen = freeze(connection)
+        repository = PostgresChampionRepository(factory)
+        monkeypatch.setenv(REVISION_ENVIRONMENT_KEY, "a" * 40)
+        marker = repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY,
+            activation_event_id=frozen, reserved_at=CUT)
+        assert not repository.record_evaluation_cut_work(signal_session=SIGNAL, at=CUT)
+        monkeypatch.setenv(REVISION_ENVIRONMENT_KEY, "b" * 40)
+        again = repository.reserve_evaluation_cut(
+            signal_session=SIGNAL, mode=CUT_MODE_EVALUATION_ONLY,
+            activation_event_id=frozen, reserved_at=CUT + timedelta_minutes(30))
+        assert again.deployed_revision == "a" * 40
+        with factory() as session:
+            assert cuts.cut_provenance_demonstrated(session, marker)
+        assert repository.record_evaluation_cut_work(
+            signal_session=SIGNAL, at=CUT + timedelta_minutes(31))
+        with factory() as session:
+            assert not cuts.cut_provenance_demonstrated(session, marker)

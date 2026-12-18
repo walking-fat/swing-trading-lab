@@ -751,3 +751,64 @@ def test_18_8_6_v3_reads_a_null_materialisation_revision_invalid(db, monkeypatch
     observation = _observe(factory, evaluation, signal_hash, 1, tmp_path)
     assert (observation.state, observation.reason) == (
         "INVALID", "MATERIALISATION_REVISION_UNVERIFIED")
+
+
+def test_fix1_symbol_with_a_pre_switch_candidate_gets_its_lookup_and_states(  # type: ignore[no-untyped-def]
+    db, monkeypatch,
+) -> None:
+    """Fix round 1, item 1: an earlier (pre-switch) qualified evaluation of the same symbol,
+    which never gets a state, must not hide the symbol from the split lookup."""
+    connection, factory = db
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    instrument, evaluation, _ = _window(connection, "BOTH", TEN)
+    earlier = SESSIONS[240].session_date
+    old_hash = _bar(connection, instrument, earlier, "90", ny_noon(earlier))
+    _evaluation(connection, instrument, status="ACCEPTED", signal_bar_hash=old_hash,
+                signal_session=earlier)
+    splits = Splits()
+    record = PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=LATE, pass_kind="UPKEEP", refresh_targets=0,
+        refresh_failed_targets=0, clock=lambda: LATE, split_source=splits,
+    )
+    assert splits.calls == ["BOTH"]
+    assert record is not None
+    assert {row["state"] for row in _states(connection, evaluation).values()} == {"MATURED"}
+    assert len(_states(connection, evaluation)) == 4
+
+
+def test_fix4_universe_symbols_is_inert_at_the_placeholder_and_survives_errors(  # type: ignore[no-untyped-def]
+    db, monkeypatch,
+) -> None:
+    """Fix round 1, item 4: before the switch universe_symbols issues exactly the old
+    query; from it, an error in the evidence path never aborts the backfill's session."""
+    from sqlalchemy import event
+
+    import swing_trading_assistant.evaluation_only as evaluation_only
+    from swing_trading_assistant.strategy import shadow_generation_store
+
+    connection, factory = db
+    repository = PostgresHistoryBackfillRepository(factory)
+    statements: list[str] = []
+
+    def count(_conn, _cursor, statement, *_args):  # type: ignore[no-untyped-def]
+        statements.append(statement)
+
+    event.listen(connection, "before_cursor_execute", count)
+    monkeypatch.setattr(evaluation_only, "EVALUATION_ONLY_EFFECTIVE_SESSION", date(2099, 1, 1))
+    assert repository.universe_symbols() == ()
+    reads = [s for s in statements if "SELECT" in s.upper()]
+    assert len(reads) == 1 and "paper_universe_releases" in reads[0]
+    assert not any("paper_research_universe_evidence" in s or "activation_events" in s
+                   for s in statements)
+    event.remove(connection, "before_cursor_execute", count)
+
+    switch_on(monkeypatch, date(2000, 1, 3))
+
+    def broken(session):  # type: ignore[no-untyped-def]
+        session.execute(text("SELECT 1/0"))  # aborts the session's transaction
+
+    monkeypatch.setattr(shadow_generation_store, "load_open_generation_programs", broken)
+    assert repository.universe_symbols() == ()  # the error is contained
+    instrument = _instrument(connection, "LIVE")
+    _bar(connection, instrument, SIGNAL, "100", ny_noon(SIGNAL))
+    assert repository.latest_stored(symbols=("LIVE",), window_end=SIGNAL) == {"LIVE": SIGNAL}

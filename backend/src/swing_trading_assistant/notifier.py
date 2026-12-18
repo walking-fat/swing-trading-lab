@@ -512,8 +512,8 @@ class PostgresNotificationRepository:
                            (SELECT original.event_data
                             FROM audit_events link
                             JOIN audit_events original
-                              ON original.entity_id
-                                 = CAST(link.event_data->>'kill_activation_event_id' AS uuid)
+                              ON CAST(original.entity_id AS text)
+                                 = link.event_data->>'kill_activation_event_id'
                              AND original.action = 'PAPER_CHECKPOINT_KILL_RECORDED'
                             WHERE link.entity_id = activation.id
                               AND link.action = 'PAPER_CHECKPOINT_KILL_HARD_FREEZE_RECORDED'

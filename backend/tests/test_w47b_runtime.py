@@ -103,6 +103,8 @@ class EvidenceRepository(FakeRepository):
         self.evaluation_only_writes: list[dict[str, object]] = []
         self.published_outputs: set[date] = set()
         self.passes: list[dict[str, object]] = []
+        self.cut_work: list[tuple[date, datetime]] = []
+        self.discovered: set[date] = set()
 
     def reserve_evaluation_cut(self, *, signal_session, mode, activation_event_id, reserved_at):  # type: ignore[no-untyped-def]
         marker = self.markers.setdefault(signal_session, Marker(mode, signal_session))
@@ -149,6 +151,17 @@ class EvidenceRepository(FakeRepository):
     def run_maturation_pass(self, **values):  # type: ignore[no-untyped-def]
         self.passes.append(values)
         return None
+
+    def record_evaluation_cut_work(self, *, signal_session, at):  # type: ignore[no-untyped-def]
+        self.cut_work.append((signal_session, at))
+        return True
+
+    def has_processed_discovery(self, *, signal_session, discovery_version):  # type: ignore[no-untyped-def]
+        return signal_session in self.discovered
+
+    def persist_discovery(self, **values):  # type: ignore[no-untyped-def]
+        self.discovered.add(values["summary"].signal_session)
+        return True
 
 
 class EvaluationWorkflow(FakeWorkflow):
@@ -609,3 +622,54 @@ def test_b_shadow_injected_failure_is_retried_durably_within_the_bound(monkeypat
     assert events == [("STARTED", 1), ("STARTED", 2), ("COMPLETED", 2)]
     assert workflow.run_count == 1  # the evaluation-only population is never recomputed
     assert len(shadow.calls) == 2 and shadow.calls[1]["source"] is None
+
+
+def test_fix2_a_completed_cut_records_no_cut_work_a_partial_cut_does(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Fix round 1, item 2: cut work is recorded only while the cut is incomplete."""
+    factory, repository, workflow, authority, *_ = _frozen_factory(monkeypatch)
+    run_worker_cycle(settings=_discovery_settings(), factory=factory, now=NOW)
+    assert repository.cut_work  # the first cut did the work
+    done = len(repository.cut_work)
+    repository.evaluation_state = None  # a later cycle of the completed cut (e.g. a redeploy)
+    run_worker_cycle(settings=_discovery_settings(), factory=factory,
+                     now=NOW + timedelta(hours=5))
+    assert len(repository.cut_work) == done and workflow.run_count == 1
+    # A partial cut: the population is not verified, so the finishing cycle records work.
+    repository.completed_sessions.clear()
+    repository.evaluation_state = None
+    run_worker_cycle(settings=_discovery_settings(), factory=factory,
+                     now=NOW + timedelta(hours=6))
+    assert len(repository.cut_work) == done + 1 and workflow.run_count == 2
+
+
+def test_fix3_a_mode_conflict_keeps_the_pending_shadow_retry(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Fix round 1, item 3: a resume inside an evaluation-only cut (publication mode
+    conflict) still retries the session's pending Shadow attempt within its bound."""
+    import swing_trading_assistant.plan_only_runtime as runtime
+    from swing_trading_assistant.strategy.shadow_runtime import ShadowClosePlanResult
+
+    class Flaky(FakeShadowCloseCoordinator):
+        def run(self, **values: object):  # type: ignore[no-untyped-def]
+            self.calls.append(values)
+            if len(self.calls) == 1:
+                raise RuntimeError("injected Shadow failure")
+            return ShadowClosePlanResult(status="COMPLETE")
+
+    shadow = Flaky()
+    factory, repository, workflow, authority, *_ = _frozen_factory(monkeypatch, shadow=shadow)
+    monkeypatch.setattr(runtime, "PAPER_RESEARCH_UNIVERSE_SIZE", 2)
+    events: list[tuple[str, int]] = []
+    repository.shadow_planning_progress = lambda **_: (  # type: ignore[attr-defined]
+        sum(event == "STARTED" for event, _ in events), None)
+    repository.record_shadow_planning_event = (  # type: ignore[attr-defined]
+        lambda *, signal_session, event, attempt, reason, occurred_at:
+        events.append((event, attempt)))
+    run_worker_cycle(settings=_discovery_settings(), factory=factory, now=NOW)
+    assert events == [("STARTED", 1)]
+    authority.frozen = False  # resumed inside the evaluation-only cut's session
+    report = run_worker_cycle(settings=_discovery_settings(), factory=factory,
+                              now=NOW + timedelta(minutes=5))
+    assert repository.publication_calls == [] and workflow.run_count == 1
+    assert events == [("STARTED", 1), ("STARTED", 2), ("COMPLETED", 2)]
+    assert shadow.calls[1]["source"] is None
+    assert report.status in (WorkerCycleStatus.IDLE, WorkerCycleStatus.PLAN_ONLY_COMPLETE)

@@ -738,11 +738,26 @@ class PostgresHistoryBackfillRepository:
                     """
                 )
             ).scalar_one_or_none()
-            snapshots = [row] + list(self._evidence_snapshots(session))
+        snapshots = [row, *self._evidence_member_snapshots()]
         symbols: list[str] = []
         for snapshot in snapshots:
             symbols.extend(_snapshot_members(snapshot))
         return tuple(dict.fromkeys(symbols))
+
+    def _evidence_member_snapshots(self) -> Sequence[object]:
+        """Part B only (from its switch on), in its own session: an error here never
+        aborts the publication read or the rest of the backfill (fix round 1, item 4)."""
+        from swing_trading_assistant.evaluation_only import evaluation_only_effective
+        from swing_trading_assistant.shadow_outcome_states import new_york_date
+
+        if not evaluation_only_effective(new_york_date(datetime.now(UTC))):
+            return ()
+        try:
+            with self._factory() as session:
+                return self._evidence_snapshots(session)
+        except Exception as error:  # chooses bars only: never abort the hook
+            _LOGGER.warning("Evidence release members unavailable: %s", type(error).__name__)
+            return ()
 
     @staticmethod
     def _evidence_snapshots(session: Session) -> Sequence[object]:
@@ -759,11 +774,7 @@ class PostgresHistoryBackfillRepository:
         """)).one_or_none()
         if active is not None:
             identities.add((str(active[0]), str(active[1]), str(active[2])))
-        try:
-            programs = load_open_generation_programs(session)
-        except Exception as error:  # chooses bars only: never abort the hook
-            _LOGGER.warning("Open generation sources unavailable: %s", type(error).__name__)
-            programs = ()
+        programs = load_open_generation_programs(session)
         for program in programs:
             identities.add(
                 (program.strategy_id, program.base_strategy_version, program.base_parameter_hash)

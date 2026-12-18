@@ -868,6 +868,7 @@ class ChampionPlanOnlyRunner:
                 # independent set of plans. Persistence remains idempotent for
                 # outcomes already committed before the crash.
                 self._record_cut_started(repository, signal_session, now)
+                self._record_cut_work(repository, signal_session, now)
                 source = _MemoizedDailyBarsSource(massive)
                 workflow = self._workflow_builder(source, repository, release=release)
                 universe_sectors = self._freeze_sector_classification(
@@ -1087,6 +1088,9 @@ class ChampionPlanOnlyRunner:
             if self._settings.universe_discovery_enabled
             else ()
         )
+        if not discovery_processed or work_items:
+            # Discovery and enrichment are work on a cut that is not yet complete.
+            self._record_cut_work(repository, signal_session, now)
         discovery_assessed = 0
         for work in work_items:
             try:
@@ -1151,16 +1155,25 @@ class ChampionPlanOnlyRunner:
             "no plan is published for this session.", CUT_MODE_CONFLICT,
             signal_session.isoformat(),
         )
+        # A Shadow session already started for this session (by the evaluation-only cut)
+        # keeps its bounded retry across the mode change (fix round 1, item 3).
+        shadow_code, shadow_pending = self._plan_shadow(
+            repository, release=release, signal_session=signal_session, now=now,
+            inputs=None, source=None, champion_conflict=False,
+        )
+        degraded = _degraded_codes(
+            champion_conflict=False, post_step_failed=False, shadow_code=shadow_code,
+        )
         self._record_processed(
             repository, release=release, signal_session=signal_session, now=now,
-            coverage_complete=True, degraded=(), retry_post_publication=False,
+            coverage_complete=True, degraded=degraded, retry_post_publication=shadow_pending,
             next_session=activation[0],
         )
         self._refresh_then_mature(
             repository, alpaca, None, now, signal_session=signal_session, pass_kind="UPKEEP",
         )
         self._run_signal_loss_rollup(signal_session, now)
-        return PlanOnlyCycleResult(already_processed=True)
+        return PlanOnlyCycleResult(already_processed=True, degraded_reason_codes=degraded)
 
     def _run_frozen_cycle(self, now: datetime) -> PlanOnlyCycleResult:
         """While FROZEN: the W-47 Part B evaluation cut from its switch, else upkeep only.
@@ -1254,6 +1267,11 @@ class ChampionPlanOnlyRunner:
                     "stands, nothing is evaluated for this session.", CUT_MODE_CONFLICT,
                     signal_session.isoformat(),
                 )
+                # A pending Shadow retry of the publication cut keeps its bound (item 3).
+                _shadow_code, shadow_pending = self._plan_shadow(
+                    repository, release=frozen.release, signal_session=signal_session,
+                    now=now, inputs=None, source=None, champion_conflict=False,
+                )
                 self._refresh_then_mature(
                     repository, alpaca, None, now, signal_session=signal_session,
                     pass_kind="UPKEEP",
@@ -1261,6 +1279,7 @@ class ChampionPlanOnlyRunner:
                 self._run_signal_loss_rollup(signal_session, now)
                 self._record_evaluation_only_success(
                     repository, cadence_identity, now, signal_session, activation[0],
+                    retry_soon=shadow_pending,
                 )
                 return PlanOnlyCycleResult(strategy_frozen=True)
             massive = self._massive_builder(
@@ -1293,10 +1312,15 @@ class ChampionPlanOnlyRunner:
                 signal_session.isoformat(), evaluated, frozen.activation_event_id,
             )
             return PlanOnlyCycleResult(strategy_frozen=True)
-        except Exception:
-            repository.persist_evaluation_only_state(identity=cadence_identity, state=(
-                EvaluationOnlyState("FAILURE", now, now + _FAILURE_RETRY_INTERVAL, None)
-            ))
+        except Exception as error:
+            try:
+                repository.persist_evaluation_only_state(identity=cadence_identity, state=(
+                    EvaluationOnlyState("FAILURE", now, now + _FAILURE_RETRY_INTERVAL, None)
+                ))
+            except Exception as state_error:
+                # Never mask the cut's own failure; the reserved FAILURE state stands.
+                _LOGGER.error("EVALUATION_ONLY_STATE_WRITE_FAILED error=%s cut_error=%s",
+                              type(state_error).__name__, type(error).__name__)
             raise
         finally:
             try:
@@ -1376,6 +1400,7 @@ class ChampionPlanOnlyRunner:
         source = _MemoizedDailyBarsSource(massive)
         computed = status != CHAMPION_OUTPUT_VERIFIED
         if computed:
+            self._record_cut_work(repository, signal_session, now)
             workflow = self._workflow_builder(
                 source, _EvaluationOnlyChampionRepository(
                     repository, activation_event_id=frozen.activation_event_id,
@@ -1641,6 +1666,16 @@ class ChampionPlanOnlyRunner:
             nomination_coverage_complete=coverage_complete,
             degraded_reason_codes=degraded, retry_after=retry_after,
         )
+
+    def _record_cut_work(self, repository: object, signal_session: date, now: datetime) -> None:
+        """W-47 Part B (14.1 item 6; fix round 1, item 2): this cycle does cut work on a
+        cut that is not yet complete; a revision other than the marker's is recorded, so
+        the cut's provenance is judged. A completed cut's later cycles record nothing."""
+        if not evaluation_only_effective(signal_session):
+            return
+        record = getattr(repository, "record_evaluation_cut_work", None)
+        if record is not None:
+            record(signal_session=signal_session, at=now)
 
     def _record_cut_started(
         self, repository: PlanOnlyRepository, signal_session: date, now: datetime,
