@@ -518,6 +518,34 @@ def test_incident_mail_and_kill_mail_wording() -> None:
     assert (T0 + timedelta(days=2)).isoformat() in body
 
 
+def test_combined_row_mail_takes_the_original_kill_figures() -> None:
+    """W-47 section 16 (nonblocking, built with Part B): a combined kill + hard-freeze row's
+    own audit carries no figures; they come from the original kill row's record."""
+    from swing_trading_assistant.notifier import render_strategy_activation_email
+
+    original = {"rule": ck.KILL_RULE_2, "triggering_trade_count": 103, "cumulative_r": "-10.4",
+                "average_r": "-0.1009708737864077669902912621",
+                "breach_records": [{"rule": ck.KILL_RULE_2, "triggering_trade_count": 103,
+                                    "cumulative_r": "-10.4",
+                                    "average_r": "-0.1009708737864077669902912621"}],
+                "outstanding_entries_at_detection": {"count": 2,
+                                                     "by_class": {"SENT": 1, "WORKING": 1}}}
+    combined_audit = {"rule": ck.KILL_RULE_2, "kill_activation_event_id": "k-1",
+                      "account_drawdown_hard_freeze": True}
+    row = {"action": "FROZEN", "version": "research-v", "reason_codes": [*ck.KILL_CODES, HARD],
+           "paper_authority": False, "occurred_at": T0,
+           "checkpoint_kill_event": combined_audit,
+           "original_checkpoint_kill_event": original}
+    _subject, body, _priority = render_strategy_activation_email(row)
+    assert "n/a" not in body
+    assert "closed trade 103" in body and "-0.1010 R" in body
+    assert "Outstanding entries at detection: 2 (SENT 1, WORKING 1)" in body
+    # Without the original record (as before the fix), the figures read n/a.
+    _subject, before, _priority = render_strategy_activation_email(
+        {**row, "original_checkpoint_kill_event": None})
+    assert "closed trade n/a" in before
+
+
 def test_explain_reports_idle_after_kill() -> None:
     from swing_trading_assistant import explain
 

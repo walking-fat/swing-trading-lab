@@ -506,7 +506,20 @@ class PostgresNotificationRepository:
                                 'PAPER_CHECKPOINT_KILL_HARD_FREEZE_RECORDED')
                             ORDER BY kill.occurred_at DESC, kill.id DESC
                             LIMIT 1
-                           ) AS checkpoint_kill_event
+                           ) AS checkpoint_kill_event,
+                           -- A combined row's figures and outstanding snapshot live on
+                           -- the original kill row's audit: fetched through its id.
+                           (SELECT original.event_data
+                            FROM audit_events link
+                            JOIN audit_events original
+                              ON original.entity_id
+                                 = CAST(link.event_data->>'kill_activation_event_id' AS uuid)
+                             AND original.action = 'PAPER_CHECKPOINT_KILL_RECORDED'
+                            WHERE link.entity_id = activation.id
+                              AND link.action = 'PAPER_CHECKPOINT_KILL_HARD_FREEZE_RECORDED'
+                            ORDER BY original.occurred_at DESC, original.id DESC
+                            LIMIT 1
+                           ) AS original_checkpoint_kill_event
                     FROM paper_strategy_activation_events activation
                     JOIN strategy_versions strategy
                       ON strategy.id = activation.strategy_version_id
@@ -1631,13 +1644,27 @@ def _render_checkpoint_kill_email(
 
     The wording is rule-specific: Kill 2, Kill 3, or both found in one assessment.
     """
-    value = row.get("checkpoint_kill_event")
-    if isinstance(value, str):
-        try:
-            value = json.loads(value)
-        except ValueError:
-            value = None
-    event: Mapping[str, Any] = value if isinstance(value, Mapping) else {}
+    def _event(key: str) -> Mapping[str, Any]:
+        value = row.get(key)
+        if isinstance(value, str):
+            try:
+                value = json.loads(value)
+            except ValueError:
+                value = None
+        return value if isinstance(value, Mapping) else {}
+
+    event = _event("checkpoint_kill_event")
+    original = _event("original_checkpoint_kill_event")
+    if original and not event.get("breach_records"):
+        # A combined kill + hard-freeze row (W-47 section 16, nonblocking): its own audit
+        # names the original kill activation; the Kill figures and the outstanding-entry
+        # snapshot come from that original kill row's record, never shown as n/a.
+        event = {**event, **{
+            key: original[key]
+            for key in ("breach_records", "outstanding_entries_at_detection", "rule",
+                        "triggering_trade_count", "cumulative_r", "average_r")
+            if key in original
+        }}
     hard = HARD_FREEZE_REASON in reasons
     rules = checkpoint_kill.killed_rules(str(code) for code in reasons)
     records = event.get("breach_records")

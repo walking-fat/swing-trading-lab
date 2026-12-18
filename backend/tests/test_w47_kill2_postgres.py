@@ -204,6 +204,13 @@ def test_k20_k25_breach_while_active_kills_and_a_restart_stays_idle(
         # One published plan with no entry intent: retired by the kill.
         published = plans.plan(state="PUBLISHED_NO_SUBMISSION")
         plans.add([Decimal("-0.2")] * 100)
+        # One open position: filled, protected by its GTC stop intent, not yet exited.
+        open_plan = plans.plan(state="ACTIVE")
+        plans.fill(open_plan, "ENTRY", Decimal("100"), T0 + timedelta(days=1))
+        stop_intent = uuid.uuid4()
+        connection.execute(text(
+            "INSERT INTO order_intents (id,trade_plan_id,purpose) "
+            "VALUES (:id,:plan,'ENSURE_PROTECTIVE_STOP')"), {"id": stop_intent, "plan": open_plan})
         exit_events = _count(connection, "SELECT count(*) FROM paper_exit_events")
         at = T0 + timedelta(days=2)
         result = governor.reconcile(now=at)
@@ -228,7 +235,12 @@ def test_k20_k25_breach_while_active_kills_and_a_restart_stays_idle(
             "SELECT event_data FROM audit_events WHERE action=:action"),
             {"action": ck.KILL_RECORDED_AUDIT_ACTION}).scalar_one()
         assert audit["breach_record_id"] == str(breach["id"])
-        assert audit["outstanding_entries_at_detection"]["count"] == 0
+        # Only the open position's entry intent is listed (this temp-table harness has no
+        # dispatch journal, so its class reads UNSENT_RESERVATION; the real classes are
+        # pinned by k40-k45 in test_w47_kill_entries_postgres).
+        snapshot = audit["outstanding_entries_at_detection"]
+        assert snapshot["count"] == 1
+        assert [entry["trade_plan_id"] for entry in snapshot["entries"]] == [str(open_plan)]
         # The worker's claim gate is false under the kill row.
         assert not plan_contract_authority_is_valid({
             "authority_action": "EXPERIMENTAL",
@@ -243,8 +255,26 @@ def test_k20_k25_breach_while_active_kills_and_a_restart_stays_idle(
         # The planner gets a frozen cycle.
         with pytest.raises(PaperStrategyAuthorityFrozen):
             PostgresPaperStrategyAuthority(factory).active_release()
-        # Exits are not touched by the kill.
+        # Exits are not touched by the kill: the open position keeps its plan, its GTC
+        # stop intent and its exit lifecycle (A7 k20, tightened after GPT section 16).
         assert _count(connection, "SELECT count(*) FROM paper_exit_events") == exit_events
+        assert connection.execute(text("SELECT state FROM trade_plans WHERE id=:id"),
+                                  {"id": open_plan}).scalar_one() == "ACTIVE"
+        assert _count(connection, "SELECT count(*) FROM order_intents WHERE id=:id "
+                                  "AND purpose='ENSURE_PROTECTIVE_STOP'", id=stop_intent) == 1
+        # The position's exit lifecycle continues after the kill: its stop fills and it
+        # closes, and the next cycle's record counts it at its true position.
+        exited_at = at + timedelta(hours=3)
+        plans.fill(open_plan, "EXIT_SUBMIT_STOP_SELL", Decimal("95"), exited_at)
+        connection.execute(text(
+            "INSERT INTO paper_exit_events (id,trade_plan_id,phase,occurred_at) "
+            "VALUES (:id,:plan,'CLOSED',:at)"), {"id": uuid.uuid4(), "plan": open_plan,
+                                                  "at": exited_at})
+        with factory() as session:
+            population = ck.load_kill2_population(ck.session_runner(session),
+                                                  as_of=exited_at + timedelta(minutes=1))
+        assert population.rows[-1].plan_id == str(open_plan)
+        assert population.rows[-1].r == Decimal("-1")
         # k25: a new process reads the record and answers idle; nothing is appended.
         events = _count(connection, "SELECT count(*) FROM paper_strategy_activation_events")
         restarted = PostgresPaperStrategyGovernor(factory).reconcile(now=at + timedelta(days=30))
@@ -535,6 +565,18 @@ def test_k26iii_k27_kill_first_then_the_hard_freeze(monkeypatch: pytest.MonkeyPa
             assert promotion._performance_trips_since_authorization(
                 session, strategy_version_id=active["strategy_version_id"]) == 0  # k23
         _no_guard_trip(connection)
+        # The combined row's mail shows the original kill's figures and its outstanding
+        # snapshot, fetched through the original kill activation id (GPT section 16).
+        assert PostgresNotificationRepository(factory).enqueue_strategy_activation_events(
+            recipient_hash=RECIPIENT, not_before=T0 + timedelta(days=1),
+            now=T0 + timedelta(days=8)) == 2
+        kill_mail, combined_mail = _outbox(connection)
+        assert "hard freeze" not in kill_mail["subject"]
+        assert "hard freeze" in combined_mail["subject"]
+        assert "n/a" not in combined_mail["body"]
+        assert "closed trade 100" in combined_mail["body"]
+        assert "-0.2000 R" in combined_mail["body"]
+        assert "Outstanding entries at detection: 0" in combined_mail["body"]
 
 
 # --- k28: mail ------------------------------------------------------------------------

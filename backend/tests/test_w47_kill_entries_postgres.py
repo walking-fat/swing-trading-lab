@@ -1,6 +1,6 @@
 """W-47 Part A, Q5 fixtures on PostgreSQL: no entry crosses SENT under a killed authority.
 
-k40, k41, k43 and k43b run inside the real claim harness
+k40, k41, k43, k43b and k44's fill case run inside the real claim harness
 (``test_entry_claim_postgres.assert_real_research_plan_claim``), rolled back, through
 ``assert_postgres_w47_kill_entries``. k42 and k44 race or exercise the SENT boundary on
 committed rows in a disposable schema. Every case asserts that nothing crosses SENT
@@ -262,6 +262,36 @@ def assert_postgres_w47_kill_entries(factory, connection, plan, portfolio_id, no
         k43b.rollback()
     assert attempts() == []
 
+    # k44 (A7, tightened after GPT section 16): a working DAY entry fills part of its
+    # quantity after the kill. The remainder is cancelled under the existing rule, the GTC
+    # stop covers exactly the filled quantity, and the position's exit dispatch still
+    # crosses SENT under the kill (only SUBMIT_ENTRY is refused).
+    with connection.begin_nested() as k44:
+        killed_at = sent_entry_then_two_failed_lookups()
+        filled_quantity = max(1, min(5, int(plan.quantity) - 1))
+        partial = _PartialBroker(
+            _order(plan, client_id, now, status="partially_filled", filled=filled_quantity),
+            plan, filled_quantity,
+        )
+        _workflow, partly = recover(killed_at + timedelta(hours=1), partial, 2)
+        assert partial.lookups == [client_id]
+        assert partly.execution.filled_quantity == filled_quantity  # 5 of 11
+        assert partial.cancelled == [partial.order.broker_order_id]  # the remainder
+        [stop] = partial.submissions
+        assert stop.side is PaperOrderSide.SELL and stop.quantity == filled_quantity
+        assert stop.stop_price == plan.initial_stop and stop.time_in_force.value == "gtc"
+        assert partly.execution.protected_quantity == filled_quantity
+        assert outstanding_kinds() == []
+        assert attempts().count("SENT") == 1  # the entry was never re-posted
+        exits = connection.execute(text("""
+            SELECT d.command_kind, e.event_type FROM paper_dispatches d
+            JOIN paper_order_attempt_events e ON e.attempt_id = d.attempt_id
+            WHERE d.order_intent_id <> :entry AND e.event_type = 'SENT'
+        """), {"entry": ids["order_intent_id"]}).mappings().all()
+        assert exits and {row["event_type"] for row in exits} == {"SENT"}
+        k44.rollback()
+    assert attempts() == []
+
 
 def _raise_unavailable(client_order_id: str) -> AlpacaPaperOrder:
     from swing_trading_assistant.brokers import AlpacaPaperError
@@ -269,11 +299,13 @@ def _raise_unavailable(client_order_id: str) -> AlpacaPaperOrder:
     raise AlpacaPaperError("lookup unavailable")
 
 
-def _order(plan, client_id: str, now: datetime, *, status: str) -> AlpacaPaperOrder:  # type: ignore[no-untyped-def]
+def _order(plan, client_id: str, now: datetime, *, status: str,  # type: ignore[no-untyped-def]
+           filled: int | None = None) -> AlpacaPaperOrder:
     return AlpacaPaperOrder(
         broker_order_id=str(uuid.uuid4()), client_order_id=client_id, symbol=plan.symbol,
         quantity=Decimal(plan.quantity),
-        filled_quantity=Decimal(plan.quantity if status == "filled" else 0),
+        filled_quantity=Decimal(
+            filled if filled is not None else plan.quantity if status == "filled" else 0),
         side=PaperOrderSide.BUY,
         order_type="limit", time_in_force="day", status=status,
         limit_price=plan.maximum_entry, stop_price=None,
@@ -319,6 +351,35 @@ class _FillBroker(_Broker):
 
     def list_orders(self, **values: object) -> tuple[AlpacaPaperOrder, ...]:
         return ()
+
+
+class _PartialBroker(_FillBroker):
+    """k44: the entry is partially filled after the kill; the remainder can be cancelled."""
+
+    def __init__(self, order: AlpacaPaperOrder, plan, filled: int) -> None:  # type: ignore[no-untyped-def]
+        super().__init__(order, plan)
+        self.filled = filled
+        self.cancelled: list[str] = []
+
+    def cancel_order(self, broker_order_id: str) -> None:
+        from dataclasses import replace
+
+        self.cancelled.append(broker_order_id)
+        assert self.order is not None
+        self.order = replace(self.order, status="canceled",
+                             canceled_at=datetime.now(UTC).isoformat())
+
+    def list_positions(self) -> tuple[Any, ...]:
+        from swing_trading_assistant.brokers import AlpacaPaperPosition, AlpacaPositionSide
+
+        quantity = Decimal(self.filled)
+        return (AlpacaPaperPosition(
+            asset_id=str(uuid.uuid4()), symbol=self.plan.symbol, quantity=quantity,
+            available_quantity=quantity, side=AlpacaPositionSide.LONG,
+            average_entry_price=self.plan.maximum_entry,
+            current_price=self.plan.maximum_entry,
+            market_value=self.plan.maximum_entry * quantity,
+        ),)
 
 
 # --- k42, k44: the SENT boundary on committed rows, in a disposable schema ------------
@@ -492,8 +553,9 @@ def test_k42_concurrent_sent_boundary_serializes_on_the_portfolio_lock() -> None
 
 def test_k44_protection_and_remainder_dispatches_still_cross_sent_under_the_kill() -> None:
     """A partial fill after the kill keeps its GTC stop and remainder cancellation:
-    the refusal applies to SUBMIT_ENTRY only (the workflow half is in
-    test_paper_execution_workflow)."""
+    the refusal applies to SUBMIT_ENTRY only. The actual 5 of 11 fill, the remainder
+    cancellation, the GTC quantity and the exit dispatch are the k44 case inside
+    ``assert_postgres_w47_kill_entries`` (the real claim harness)."""
     from swing_trading_assistant.persistence.paper_workflow import PostgresPaperExecutionJournal
 
     schema = _Schema()
