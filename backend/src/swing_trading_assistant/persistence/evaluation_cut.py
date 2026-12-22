@@ -198,6 +198,28 @@ def record_cut_work_revision(
     return True
 
 
+def record_new_release_write(
+    session: Session, *, marker: CutMarker, release_table: str, release_id: uuid.UUID,
+    deployed_revision: str | None, at: datetime,
+) -> bool:
+    """Record the cycle's revision before it writes a new release (20.8.2 item 1).
+
+    Runs in the release's transaction, under the session's publication ownership and
+    before the insert, so a committed release never lacks the record. A reread of a
+    stored release is not cut work and records nothing.
+    """
+    if release_table not in (RELEASE_TABLE_PUBLICATION, RELEASE_TABLE_EVIDENCE):
+        raise ValueError("Unknown release table.")
+    if session.execute(
+        text(f"SELECT EXISTS (SELECT 1 FROM {release_table} WHERE id = :id)"),
+        {"id": release_id},
+    ).scalar_one():
+        return False
+    return record_cut_work_revision(
+        session, marker=marker, deployed_revision=deployed_revision, at=at,
+    )
+
+
 def cut_provenance_demonstrated(session: Session, marker: CutMarker) -> bool:
     """False when any later cycle of this cut ran under another revision (14.1 item 6)."""
     return not session.execute(text("""
@@ -497,6 +519,7 @@ __all__ = [
     "read_evaluation_only_state",
     "read_marker",
     "record_cut_work_revision",
+    "record_new_release_write",
     "reserve_marker",
     "resolve_bound_release",
     "write_evaluation_only_state",

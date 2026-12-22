@@ -22,6 +22,7 @@ from swing_trading_assistant.evaluation_only import (
     CUT_MODE_PUBLICATION,
     ENTRY_AUTHORITY_DISABLED,
     EVALUATION_ONLY_STATUSES,
+    RELEASE_TABLE_EVIDENCE,
     RELEASE_TABLE_PUBLICATION,
     SETUP_QUALIFIED_STATUSES,
     SourceIdentity,
@@ -1060,6 +1061,12 @@ class PostgresChampionRepository:
                 raise ValueError(
                     "Published universe cannot be replaced by another coverage policy."
                 )
+            if binding_marker is not None:
+                evaluation_cut.record_new_release_write(
+                    session, marker=binding_marker,
+                    release_table=RELEASE_TABLE_PUBLICATION, release_id=release_id,
+                    deployed_revision=deployed_revision(), at=now,
+                )
             inserted = session.execute(
                 text(
                     """
@@ -1197,6 +1204,12 @@ class PostgresChampionRepository:
             decision_hash = hashlib.sha256(
                 json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
             ).hexdigest()
+            evaluation_cut.record_new_release_write(
+                session, marker=marker, release_table=RELEASE_TABLE_EVIDENCE,
+                release_id=evaluation_cut.evidence_release_id(
+                    marker.identity, universe.policy_version, signal_session),
+                deployed_revision=deployed_revision(), at=recorded_at,
+            )
             evaluation_cut.write_evidence_release(
                 session, marker=marker, policy_version=universe.policy_version,
                 base_universe_version=base_universe_version,

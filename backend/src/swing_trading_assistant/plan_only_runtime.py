@@ -1070,6 +1070,9 @@ class ChampionPlanOnlyRunner:
                 core_symbols=self._inputs.symbols,
                 maximum_nominations=universe_policy.nomination_limit,
             )
+            # Before the first durable write of this incomplete cut (20.8.2 item 1): a
+            # crash right after discovery commits leaves the differing revision recorded.
+            self._record_cut_work(repository, signal_session, now)
             if not repository.persist_discovery(
                 summary=discovery,
                 provider_response=provider_snapshot,
@@ -1088,8 +1091,9 @@ class ChampionPlanOnlyRunner:
             if self._settings.universe_discovery_enabled
             else ()
         )
-        if not discovery_processed or work_items:
-            # Discovery and enrichment are work on a cut that is not yet complete.
+        if discovery_processed and work_items:
+            # Enrichment is work on a cut that is not yet complete (recorded above when
+            # this cycle also ran discovery), and is recorded before its first write.
             self._record_cut_work(repository, signal_session, now)
         discovery_assessed = 0
         for work in work_items:
@@ -1670,7 +1674,9 @@ class ChampionPlanOnlyRunner:
     def _record_cut_work(self, repository: object, signal_session: date, now: datetime) -> None:
         """W-47 Part B (14.1 item 6; fix round 1, item 2): this cycle does cut work on a
         cut that is not yet complete; a revision other than the marker's is recorded, so
-        the cut's provenance is judged. A completed cut's later cycles record nothing."""
+        the cut's provenance is judged. A completed cut's later cycles record nothing.
+        Called before the work's first durable write (20.8.2 item 1); a new release write
+        is recorded by the repository, in the release's own transaction."""
         if not evaluation_only_effective(signal_session):
             return
         record = getattr(repository, "record_evaluation_cut_work", None)
