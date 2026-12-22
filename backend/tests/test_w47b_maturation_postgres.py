@@ -972,7 +972,9 @@ def test_d1_definitive_split_findings_stay_immediate_before_the_refresh(db) -> N
 def test_split_lookups_skipped_by_the_deadline_stay_pending(db, monkeypatch, caplog) -> None:  # type: ignore[no-untyped-def]
     """Three symbols with an old failed lookup (past the retry sessions), time for one
     lookup per pass: the least recently looked-up goes first, the skipped ones get no
-    terminal state and are taken by the next passes, and each pass logs its call volume."""
+    terminal state and are taken by the next passes, and each pass logs its call volume.
+    The pass row (the cut's completion evidence) is withheld until every symbol had its
+    lookup, while each pass's own maturation is stored (21.2)."""
     connection, factory = db
     # Migration tests run alembic's fileConfig, which disables existing loggers.
     monkeypatch.setattr(champion._LOGGER, "disabled", False)
@@ -994,23 +996,63 @@ def test_split_lookups_skipped_by_the_deadline_stay_pending(db, monkeypatch, cap
 
     splits = Slow(fail=True)
 
-    def run(minutes: int) -> None:
+    def run(minutes: int):  # type: ignore[no-untyped-def]
         at = LATE + timedelta(minutes=minutes)
-        assert PostgresChampionRepository(factory).run_maturation_pass(
+        return PostgresChampionRepository(factory).run_maturation_pass(
             refresh_started_at=at, pass_kind="UPKEEP", refresh_targets=0,
             refresh_failed_targets=0, clock=lambda: at, split_source=splits,
-            split_lookup_max_seconds=60.0, monotonic=lambda: ticks["now"]) is not None
+            split_lookup_max_seconds=60.0, monotonic=lambda: ticks["now"])
+
+    def pass_rows() -> int:
+        return int(connection.execute(text(
+            "SELECT count(*) FROM shadow_maturation_passes")).scalar_one())
 
     def exhausted() -> set[str]:
         return {symbol for symbol, evaluation in evaluations.items()
                 if _states(connection, evaluation)}
 
     with caplog.at_level("INFO"):
-        run(0)
+        assert run(0) is None and pass_rows() == 0
     assert splits.calls == ["CCC"] and exhausted() == {"CCC"}
     assert ("SPLIT_LOOKUPS needed=3 made=1 skipped_by_deadline=2 http_requests=4 seconds=100.0"
             in caplog.text)
-    run(15)
+    assert "MATURATION_PASS_ROW_WITHHELD" in caplog.text
+    assert "symbols_without_lookup=2; outcomes=0 states=4 were stored" in caplog.text
+    assert run(15) is None and pass_rows() == 0
     assert splits.calls == ["CCC", "BBB"] and exhausted() == {"BBB", "CCC"}
-    run(30)
+    record = run(30)
+    assert record is not None and record.completed_session == F[-1] and pass_rows() == 1
     assert splits.calls == ["CCC", "BBB", "AAA"] and exhausted() == {"AAA", "BBB", "CCC"}
+
+
+def test_a_made_but_failed_lookup_counts_as_the_sessions_attempt(db) -> None:  # type: ignore[no-untyped-def]
+    """Both symbols stay on the needs list (their failed lookups are inside the retry
+    sessions), and only one lookup fits a pass. An attempt since the completed session
+    closed counts whatever its outcome and whichever pass made it, so the second pass
+    writes the row; one from before that close does not count."""
+    connection, factory = db
+    evaluations = []
+    for symbol in ("ONE", "TWO"):
+        instrument, evaluation, _ = _window(connection, symbol, TEN[:1])
+        evaluations.append(evaluation)
+        _lookup(factory, symbol, instrument, Splits(fail=True),
+                FUTURE[0].close_at - timedelta(hours=1))
+    ticks = {"now": 0.0}
+
+    class Slow(Splits):
+        def reference_splits(self, symbol):  # type: ignore[no-untyped-def]
+            ticks["now"] += 100.0
+            return super().reference_splits(symbol)
+
+    splits = Slow(fail=True)
+    records = []
+    for minutes in (21, 36):
+        at = FUTURE[0].close_at + timedelta(minutes=minutes)
+        records.append(PostgresChampionRepository(factory).run_maturation_pass(
+            refresh_started_at=at, pass_kind="UPKEEP", refresh_targets=2,
+            refresh_failed_targets=0, clock=lambda at=at: at, split_source=splits,
+            split_lookup_max_seconds=60.0, monotonic=lambda: ticks["now"]))
+    assert splits.calls == ["ONE", "TWO"]
+    assert records[0] is None and records[1] is not None
+    assert records[1].completed_session == F[0]
+    assert [_states(connection, evaluation) for evaluation in evaluations] == [{}, {}]

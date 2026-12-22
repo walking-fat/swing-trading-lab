@@ -2300,6 +2300,12 @@ class PostgresChampionRepository:
         transaction); the pass clock is then read and stamped on every outcome and state;
         the pass row is written in its own transaction after the maturation commit, so a
         crash in between leaves no row and the next pass repeats the idempotent work.
+
+        The row is the cut's completion evidence, so it is withheld (None, logged) while a
+        symbol that needs a state has no lookup attempt since ``completed_session`` closed,
+        as when the deadline skipped it. An attempt of any outcome in any pass counts, so
+        successive passes finish a list longer than one pass's time (21.2). The maturation
+        itself is committed either way.
         """
         if pass_kind not in PASS_KINDS:
             raise ValueError("Unknown maturation pass kind.")
@@ -2307,22 +2313,38 @@ class PostgresChampionRepository:
             raise ValueError("refresh_started_at must be timezone-aware.")
         refresh_started_at = refresh_started_at.astimezone(UTC)
         with self._factory() as session:
-            completed_session = session.execute(text("""
-                SELECT max(session_date) FROM market_sessions WHERE close_at <= :at
-            """), {"at": refresh_started_at}).scalar_one()
-        if completed_session is None:
+            completed = session.execute(text("""
+                SELECT session_date, close_at FROM market_sessions WHERE close_at <= :at
+                ORDER BY session_date DESC LIMIT 1
+            """), {"at": refresh_started_at}).one_or_none()
+        if completed is None:
             return None
+        completed_session: date = completed.session_date
+        needs_at = clock().astimezone(UTC)
         retried: frozenset[object] = frozenset()
         if split_source is not None:
             retried = self._refresh_split_lookups(
-                split_source, clock=clock, max_seconds=split_lookup_max_seconds,
-                monotonic=monotonic,
+                split_source, clock=clock, needs_at=needs_at,
+                max_seconds=split_lookup_max_seconds, monotonic=monotonic,
             )
         pass_clock_at = max(clock().astimezone(UTC), refresh_started_at)
         outcomes, states = self._mature(
             pass_clock_at=pass_clock_at,
             refresh=PostRefreshEvidence(completed_session, retried),
         )
+        # After the maturation: a symbol whose last states it wrote needs no lookup.
+        with self._factory() as session:
+            unattempted = [
+                row["symbol"] for row in _split_lookup_needs(session, needs_at)
+                if row["last_attempt"] is None or row["last_attempt"] < completed.close_at
+            ]
+        if unattempted:
+            _LOGGER.warning(
+                "MATURATION_PASS_ROW_WITHHELD completed_session=%s symbols_without_lookup=%d; "
+                "outcomes=%d states=%d were stored, the next pass continues.",
+                completed_session.isoformat(), len(unattempted), outcomes, states,
+            )
+            return None
         completed_at = max(clock().astimezone(UTC), pass_clock_at)
         record = MaturationPassRecord(
             id=uuid.uuid4(), refresh_started_at=refresh_started_at,
@@ -2347,7 +2369,7 @@ class PostgresChampionRepository:
 
     def _refresh_split_lookups(
         self, source: split_reference.SplitReferenceSource, *, clock: Callable[[], datetime],
-        max_seconds: float, monotonic: Callable[[], float],
+        needs_at: datetime, max_seconds: float, monotonic: Callable[[], float],
     ) -> frozenset[object]:
         """At most one lookup per symbol per pass, for symbols needing a state (18.3).
 
@@ -2356,17 +2378,8 @@ class PostgresChampionRepository:
         the least recently looked-up symbols go first, so none is skipped for good.
         """
         started = monotonic()
-        import swing_trading_assistant.evaluation_only as evaluation_only_module
-
-        today = new_york_date(clock())
         with self._factory() as session:
-            rows = session.execute(text(_SPLIT_LOOKUP_NEEDS_SQL), {
-                "statuses": list(SETUP_QUALIFIED_STATUSES), "now": clock().astimezone(UTC),
-                "today": today,
-                # Only Part B evaluations need a state: an earlier evaluation of the same
-                # symbol never gets one and must not hide the symbol (fix round 1, item 1).
-                "effective": evaluation_only_module.EVALUATION_ONLY_EFFECTIVE_SESSION,
-            }).mappings().all()
+            rows = _split_lookup_needs(session, needs_at)
         made: set[object] = set()
         for row in rows:
             if monotonic() - started > max_seconds:
@@ -2522,7 +2535,9 @@ _MATURATION_CANDIDATES_SQL = """
 # Symbols with a Part B setup-qualified evaluation still needing a state, whose first
 # horizon session has closed, and without a verified lookup reaching today.
 _SPLIT_LOOKUP_NEEDS_SQL = """
-    SELECT instrument.symbol, evaluation.instrument_id
+    SELECT instrument.symbol, evaluation.instrument_id,
+           (SELECT max(lookup.retrieved_at) FROM split_reference_lookups lookup
+            WHERE lookup.instrument_id = evaluation.instrument_id) AS last_attempt
     FROM strategy_evaluations evaluation
     JOIN instruments instrument ON instrument.id = evaluation.instrument_id
     WHERE evaluation.status = ANY(:statuses)
@@ -2538,10 +2553,20 @@ _SPLIT_LOOKUP_NEEDS_SQL = """
                         AND lookup.empty_contract_established
                         AND lookup.coverage_through >= :today)
     GROUP BY instrument.symbol, evaluation.instrument_id
-    ORDER BY (SELECT max(lookup.retrieved_at) FROM split_reference_lookups lookup
-              WHERE lookup.instrument_id = evaluation.instrument_id) NULLS FIRST,
-             instrument.symbol
+    ORDER BY last_attempt NULLS FIRST, instrument.symbol
 """
+
+
+def _split_lookup_needs(session: Session, at: datetime) -> Sequence[Mapping[Any, Any]]:
+    """Symbols needing a split lookup at ``at``, the least recently looked-up first."""
+    import swing_trading_assistant.evaluation_only as evaluation_only_module
+
+    return session.execute(text(_SPLIT_LOOKUP_NEEDS_SQL), {
+        "statuses": list(SETUP_QUALIFIED_STATUSES), "now": at, "today": new_york_date(at),
+        # Only Part B evaluations need a state: an earlier evaluation of the same
+        # symbol never gets one and must not hide the symbol (fix round 1, item 1).
+        "effective": evaluation_only_module.EVALUATION_ONLY_EFFECTIVE_SESSION,
+    }).mappings().all()
 
 
 @dataclass(frozen=True, slots=True)
