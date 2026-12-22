@@ -356,10 +356,10 @@ def test_b11j_post_horizon_split_before_a_late_intermediate_backfill(db) -> None
     assert 3 not in _outcomes(connection, evaluation)
 
 
-def test_unverified_lookups_fail_closed_before_f5(db) -> None:  # type: ignore[no-untyped-def]
-    """18.3: until F5 is recorded no lookup is verified, so every state is UNAVAILABLE."""
+def test_unverified_lookups_fail_closed_without_f5(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """18.3: with F5 not established no lookup is verified, so every state is UNAVAILABLE."""
     connection, factory = db
-    assert sr.F5_EMPTY_CONTRACT_ESTABLISHED is False
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", False)
     instrument, evaluation, _ = _window(connection, "PREF", TEN)
     sr.record_split_lookup(factory, symbol="PREF", instrument_id=instrument, source=Splits(),
                            clock=lambda: LATE)
@@ -443,6 +443,59 @@ def test_18_8_4_split_lookup_storage(db) -> None:  # type: ignore[no-untyped-def
         "SELECT execution_date FROM split_reference_events WHERE lookup_id = :id"),
         {"id": verified["id"]}).scalars().all()
     assert events == [F[3]]
+
+
+class _PageShape(Splits):
+    """One provider answer with the given raw page and no split record."""
+
+    def __init__(self, page: dict[str, Any]) -> None:
+        super().__init__()
+        self.page = page
+
+    def reference_splits(self, symbol: str) -> MassiveReferencePages:
+        self.calls.append(symbol)
+        return MassiveReferencePages(symbol, "/v3/reference/splits", (), (self.page,))
+
+
+@pytest.mark.parametrize("splits,outcome,verified", [
+    (Splits(), "OK", True),                                          # results: []
+    (Splits((F[3],), pages=3), "OK", True),                          # past one page
+    (Splits(results_key=False), "OK", False),                        # results absent
+    (Splits(pages=2, results_key=False), "OK", False),               # absent on every page
+    (_PageShape({"status": "OK", "results": None}), "OK", False),
+    (_PageShape({"status": "OK", "results": {}}), "OK", False),
+    (Splits(fail=True), "FAILED", False),                            # HTTP 503
+], ids=["empty_list", "three_pages", "absent", "absent_two_pages", "null", "not_a_list",
+        "http_failure"])
+def test_f5_shipped_flag_verifies_only_a_results_list(  # type: ignore[no-untyped-def]
+    db, splits, outcome, verified,
+) -> None:
+    """F5 as released (no override): an empty ``results`` list is a verified answer; an
+    absent or non-list ``results`` and an HTTP failure never are. Only a verified lookup
+    reaching today takes the symbol off that day's needs."""
+    connection, factory = db
+    assert sr.F5_EMPTY_CONTRACT_ESTABLISHED is True
+    instrument, _evaluation_id, _ = _window(connection, "FLAG", TEN)
+
+    def needs(at: datetime) -> list[str]:
+        with factory() as session:
+            return [row["symbol"] for row in champion._split_lookup_needs(session, at)]
+
+    assert needs(LATE) == ["FLAG"]
+    identifier = sr.record_split_lookup(
+        factory, symbol="FLAG", instrument_id=instrument, source=splits, clock=lambda: LATE)
+    row = connection.execute(text("SELECT * FROM split_reference_lookups WHERE id = :id"),
+                             {"id": identifier}).mappings().one()
+    assert row["outcome"] == outcome
+    assert row["empty_contract_established"] is verified
+    assert row["coverage_scope"] == ("FULL_SYMBOL_HISTORY" if verified else None)
+    assert row["coverage_through"] == (sos.new_york_date(LATE) if verified else None)
+    with factory() as session:
+        covering = sr.covering_lookup(
+            session, instrument_id=instrument, required_through=sos.new_york_date(LATE))
+    assert (covering is not None and covering.verified) is verified
+    assert needs(LATE) == ([] if verified else ["FLAG"])
+    assert needs(LATE + timedelta(days=1)) == ["FLAG"]  # coverage reaches its own day only
 
 
 # --- 18.8 item 5: signal-bar lineage -------------------------------------------------------
