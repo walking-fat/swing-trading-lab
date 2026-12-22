@@ -40,6 +40,10 @@ REQUEST_PARAMS = {"order": "asc", "sort": "execution_date", "limit": 1000}
 FULL_SYMBOL_HISTORY = "FULL_SYMBOL_HISTORY"
 # Set True only by the reviewed change that records the F5 adapter check (B-4, 18.3).
 F5_EMPTY_CONTRACT_ESTABLISHED = False
+# The lookups of one maturation pass get their own time bound inside the planner cycle, the
+# same rule as the forward refresh (history_backfill): checked before each lookup, so one
+# lookup in flight may finish past it. A skipped lookup stays pending for the next pass.
+MAX_SECONDS_PER_PASS = 180.0
 
 
 class SplitReferenceSource(Protocol):

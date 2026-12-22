@@ -168,6 +168,8 @@ class MassiveClient:
         self._retry_delay_cap_seconds = retry_delay_cap_seconds
         self._sleep = sleep
         self._now = now or (lambda: datetime.now(UTC))
+        # HTTP attempts of this client, retries included (read by the split-lookup log).
+        self.requests_made = 0
 
     def close(self) -> None:
         self._client.close()
@@ -507,6 +509,7 @@ class MassiveClient:
     ) -> httpx.Response:
         """Retry only idempotent provider reads with a strict attempt/delay bound."""
         for attempt in range(1, self._max_attempts + 1):
+            self.requests_made += 1
             try:
                 with diagnostics.request("massive"):
                     if timeout is None:

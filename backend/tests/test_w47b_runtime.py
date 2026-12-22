@@ -680,3 +680,25 @@ def test_fix3_a_mode_conflict_keeps_the_pending_shadow_retry(monkeypatch) -> Non
     assert events == [("STARTED", 1), ("STARTED", 2), ("COMPLETED", 2)]
     assert shadow.calls[1]["source"] is None
     assert report.status in (WorkerCycleStatus.IDLE, WorkerCycleStatus.PLAN_ONLY_COMPLETE)
+
+
+def test_split_source_reports_every_http_attempt_of_the_pass() -> None:
+    """20.4: the number logged per pass counts pages and retries, not lookups."""
+    import httpx
+
+    from swing_trading_assistant.plan_only_runtime import _LazySplitSource
+    from swing_trading_assistant.providers.massive import MassiveClient
+
+    statuses = iter([503, 200, 200])
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        status = next(statuses)
+        return httpx.Response(status, json={"status": "OK", "results": []}, request=request)
+
+    source = _LazySplitSource(lambda: MassiveClient(
+        "test", transport=httpx.MockTransport(answer), sleep=lambda _seconds: None))
+    assert source.requests_made == 0  # no lookup needed: no client, no call
+    source.reference_splits("AAA")
+    source.reference_splits("BBB")
+    assert source.requests_made == 3
+    source.close()

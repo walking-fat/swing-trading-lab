@@ -43,17 +43,19 @@ class Crash(RuntimeError):
 class Massive:
     """Two nominations, both eligible; bars for every member and sensor."""
 
-    def __init__(self, *, fail_snapshot: bool = False) -> None:
+    def __init__(self, *, fail_snapshot: bool = False,
+                 nominated: tuple[str, ...] = NOMINATED) -> None:
         self.fail_snapshot = fail_snapshot
+        self.nominated = nominated
 
     def full_market_snapshot(self) -> MassiveFullMarketSnapshotResponse:
         if self.fail_snapshot:
             raise Crash("before any cut work")
         updated = int(ny_noon(SIGNAL).timestamp()) * 1_000_000_000
-        names = [*NOMINATED, *(f"X{index:04d}" for index in range(1000))]
+        names = [*self.nominated, *(f"X{index:04d}" for index in range(1000))]
         rows = tuple(
             {"ticker": name, "updated": updated,
-             "day": {"c": 100, "v": 10_000_000 if name in NOMINATED else 1}}
+             "day": {"c": 100, "v": 10_000_000 if name in self.nominated else 1}}
             for name in names
         )
         return MassiveFullMarketSnapshotResponse(
@@ -132,7 +134,7 @@ def cycle(
     crash_after: str | None = None, fail_snapshot: bool = False,
     release: StrategyRelease | None = None,
     workflow_builder: Any = ChampionDailyWorkflow,
-    shadow: Any = None,
+    shadow: Any = None, nominated: tuple[str, ...] = NOMINATED,
 ) -> Any:
     """One cycle of a cold planner process. ``release`` pins a synthetic active identity;
     otherwise the stored activation rows decide (a FROZEN latest row evaluates only)."""
@@ -143,7 +145,8 @@ def cycle(
 
     runtime = DefaultWorkerRuntimeFactory(
         env=ENV,
-        massive_builder=lambda *_args: Massive(fail_snapshot=fail_snapshot),  # type: ignore[arg-type,return-value]
+        massive_builder=lambda *_args: Massive(  # type: ignore[arg-type,return-value]
+            fail_snapshot=fail_snapshot, nominated=nominated),
         alpaca_builder=lambda *_args, **_kwargs: Calendar(),  # type: ignore[arg-type,return-value]
         repository_builder=repository,
         workflow_builder=workflow_builder,

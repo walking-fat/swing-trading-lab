@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import logging
+import time
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
@@ -2288,6 +2289,8 @@ class PostgresChampionRepository:
         refresh_failed_targets: int,
         clock: Callable[[], datetime],
         split_source: split_reference.SplitReferenceSource | None = None,
+        split_lookup_max_seconds: float = split_reference.MAX_SECONDS_PER_PASS,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> MaturationPassRecord | None:
         """W-47 Part B (18.2): one post-refresh maturation pass and its pass row.
 
@@ -2311,7 +2314,10 @@ class PostgresChampionRepository:
             return None
         retried: frozenset[object] = frozenset()
         if split_source is not None:
-            retried = self._refresh_split_lookups(split_source, clock=clock)
+            retried = self._refresh_split_lookups(
+                split_source, clock=clock, max_seconds=split_lookup_max_seconds,
+                monotonic=monotonic,
+            )
         pass_clock_at = max(clock().astimezone(UTC), refresh_started_at)
         outcomes, states = self._mature(
             pass_clock_at=pass_clock_at,
@@ -2341,11 +2347,15 @@ class PostgresChampionRepository:
 
     def _refresh_split_lookups(
         self, source: split_reference.SplitReferenceSource, *, clock: Callable[[], datetime],
+        max_seconds: float, monotonic: Callable[[], float],
     ) -> frozenset[object]:
         """At most one lookup per symbol per pass, for symbols needing a state (18.3).
 
-        Returns the instruments whose lookup was made (whatever its outcome).
+        Returns the instruments whose lookup was made (whatever its outcome). One the
+        deadline skipped is not among them, so it stays pending and is never exhausted;
+        the least recently looked-up symbols go first, so none is skipped for good.
         """
+        started = monotonic()
         import swing_trading_assistant.evaluation_only as evaluation_only_module
 
         today = new_york_date(clock())
@@ -2359,11 +2369,19 @@ class PostgresChampionRepository:
             }).mappings().all()
         made: set[object] = set()
         for row in rows:
+            if monotonic() - started > max_seconds:
+                break
             split_reference.record_split_lookup(
                 self._factory, symbol=row["symbol"], instrument_id=row["instrument_id"],
                 source=source, clock=clock,
             )
             made.add(row["instrument_id"])
+        if rows:
+            _LOGGER.info(
+                "SPLIT_LOOKUPS needed=%d made=%d skipped_by_deadline=%d http_requests=%s "
+                "seconds=%.1f", len(rows), len(made), len(rows) - len(made),
+                getattr(source, "requests_made", None), monotonic() - started,
+            )
         return frozenset(made)
 
 
@@ -2520,7 +2538,9 @@ _SPLIT_LOOKUP_NEEDS_SQL = """
                         AND lookup.empty_contract_established
                         AND lookup.coverage_through >= :today)
     GROUP BY instrument.symbol, evaluation.instrument_id
-    ORDER BY instrument.symbol
+    ORDER BY (SELECT max(lookup.retrieved_at) FROM split_reference_lookups lookup
+              WHERE lookup.instrument_id = evaluation.instrument_id) NULLS FIRST,
+             instrument.symbol
 """
 
 

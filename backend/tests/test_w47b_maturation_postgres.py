@@ -16,6 +16,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import text
+from w47b_runner import universe_arguments
 from w47b_support import (
     FUTURE,
     KILL,
@@ -27,6 +28,7 @@ from w47b_support import (
     freeze,
     ny_noon,
     postgres,
+    publication_binding,
     seed_baseline,
     store_market_sessions,
     switch_on,
@@ -39,7 +41,7 @@ from swing_trading_assistant.history_backfill import (
     PostgresHistoryBackfillRepository,
     run_history_backfill,
 )
-from swing_trading_assistant.persistence import PostgresChampionRepository
+from swing_trading_assistant.persistence import PostgresChampionRepository, champion
 from swing_trading_assistant.persistence import split_reference as sr
 from swing_trading_assistant.persistence.champion import _id
 from swing_trading_assistant.providers import MassiveDailyBarsResponse
@@ -657,6 +659,37 @@ def test_b03_twin_without_part_b_stores_no_forward_bars(db, monkeypatch) -> None
     assert _outcomes(connection, evaluation) == {}
 
 
+def test_b03b_leaves_right_after_its_signal_and_appears_in_no_later_release(  # type: ignore[no-untyped-def]
+    db, monkeypatch,
+) -> None:
+    """Fixture 3 (Q12): a member of the signal session's release only. The next session's
+    real release does not hold it, so only its pending-outcome target asks for its bars;
+    all ten sessions are stored and every horizon matures."""
+    connection, factory = db
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    evaluation = _departed(connection, "LEFT")
+    repository = PostgresChampionRepository(factory)
+    later = [session.session_date for session in FUTURE[:2]]
+    for day, core in ((SIGNAL, ("LEFT", "STAY")), *((day, ("STAY",)) for day in later)):
+        at = ny_noon(day) + timedelta(hours=6)
+        repository.resolve_paper_research_universe(**universe_arguments(
+            signal_session=day, core_symbols=core, recorded_at=at,
+            core_buckets=tuple((symbol, "core_technology") for symbol in core),
+            **publication_binding(repository, day, at)))
+    held_in = connection.execute(text("""
+        SELECT signal_session FROM paper_universe_releases
+        WHERE selection_snapshot->'core_symbols' ? 'LEFT'
+    """)).scalars().all()
+    assert held_in == [SIGNAL]
+    provider = _Bars()
+    _result, record = _both_passes(factory, provider, Splits())
+    assert ("LEFT", F[0], F[9]) in provider.requests
+    outcomes = _outcomes(connection, evaluation)
+    assert set(outcomes) == {1, 3, 5, 10}
+    assert outcomes[10]["observed_through_session"] == F[9]
+    assert {row["created_at"] for row in outcomes.values()} == {record.pass_clock_at}
+
+
 def test_b03c_missing_intermediate_session_is_filled_by_a_bounded_request(db) -> None:  # type: ignore[no-untyped-def]
     connection, factory = db
     instrument = _instrument(connection, "HOLE")
@@ -931,3 +964,53 @@ def test_d1_definitive_split_findings_stay_immediate_before_the_refresh(db) -> N
     basis_states = _states(connection, basis_evaluation)
     assert basis_states[3]["reason"] == "ADJUSTMENT_BASIS_UNVERIFIED"
     assert basis_states[1]["state"] == "MATURED"
+
+
+# --- 20.4: the split lookups' time bound inside the cycle ---------------------------------
+
+
+def test_split_lookups_skipped_by_the_deadline_stay_pending(db, monkeypatch, caplog) -> None:  # type: ignore[no-untyped-def]
+    """Three symbols with an old failed lookup (past the retry sessions), time for one
+    lookup per pass: the least recently looked-up goes first, the skipped ones get no
+    terminal state and are taken by the next passes, and each pass logs its call volume."""
+    connection, factory = db
+    # Migration tests run alembic's fileConfig, which disables existing loggers.
+    monkeypatch.setattr(champion._LOGGER, "disabled", False)
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    evaluations = {}
+    for hours, symbol in enumerate(("CCC", "BBB", "AAA")):  # CCC's lookup is the oldest
+        instrument, evaluations[symbol], _ = _window(connection, symbol, TEN)
+        _lookup(factory, symbol, instrument, Splits(fail=True),
+                ny_noon(F[0]) + timedelta(hours=hours))
+    ticks = {"now": 0.0}
+
+    class Slow(Splits):
+        requests_made = 0
+
+        def reference_splits(self, symbol):  # type: ignore[no-untyped-def]
+            ticks["now"] += 100.0
+            self.requests_made += 4  # one page read with three retries
+            return super().reference_splits(symbol)
+
+    splits = Slow(fail=True)
+
+    def run(minutes: int) -> None:
+        at = LATE + timedelta(minutes=minutes)
+        assert PostgresChampionRepository(factory).run_maturation_pass(
+            refresh_started_at=at, pass_kind="UPKEEP", refresh_targets=0,
+            refresh_failed_targets=0, clock=lambda: at, split_source=splits,
+            split_lookup_max_seconds=60.0, monotonic=lambda: ticks["now"]) is not None
+
+    def exhausted() -> set[str]:
+        return {symbol for symbol, evaluation in evaluations.items()
+                if _states(connection, evaluation)}
+
+    with caplog.at_level("INFO"):
+        run(0)
+    assert splits.calls == ["CCC"] and exhausted() == {"CCC"}
+    assert ("SPLIT_LOOKUPS needed=3 made=1 skipped_by_deadline=2 http_requests=4 seconds=100.0"
+            in caplog.text)
+    run(15)
+    assert splits.calls == ["CCC", "BBB"] and exhausted() == {"BBB", "CCC"}
+    run(30)
+    assert splits.calls == ["CCC", "BBB", "AAA"] and exhausted() == {"AAA", "BBB", "CCC"}

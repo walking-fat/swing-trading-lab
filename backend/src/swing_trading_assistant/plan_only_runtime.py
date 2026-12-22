@@ -2345,6 +2345,10 @@ class _LazySplitSource:
             self._client = self._builder()
         return self._client.reference_splits(symbol)
 
+    @property
+    def requests_made(self) -> int | None:
+        return 0 if self._client is None else getattr(self._client, "requests_made", None)
+
     def close(self) -> None:
         if self._client is not None:
             try:
