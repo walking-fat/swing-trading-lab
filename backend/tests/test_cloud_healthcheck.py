@@ -1,3 +1,4 @@
+import subprocess
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -1628,3 +1629,78 @@ def test_only_the_planner_liveness_window_changed():
     assert {role: window.total_seconds() / 60
             for role, window in cloud_healthcheck.ROLE_HEARTBEAT_WINDOWS.items()} == {
         "worker": 10, "planner": 20, "notifier": 10, "advisor": 15, "governor": 30}
+
+
+def _psql_answer(answer):
+    def run(*args):
+        if args[:2] != ("docker", "exec"):
+            return "healthy"
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    return run
+
+
+def test_missing_maturation_pass_row_is_degraded_never_critical(monkeypatch):
+    calls = []
+
+    def run(*args):
+        calls.append(args)
+        return _psql_answer("2026-12-28\n")(*args)
+
+    report = _collect_with_run(monkeypatch, run, at=_IN_SESSION)
+    assert report["conditions"] == [{
+        "key": "maturation_pass_missing", "severity": "degraded", "sustain_seconds": 0,
+        "detail": "no qualifying pass row for session 2026-12-28",
+    }]
+    assert report["status"] == "degraded" and report["failed"] == ["maturation_pass_recorded"]
+    # The alert accepts the condition (key and detail) and never pages it.
+    state = cloud_health_alert.HealthAlertState()
+    pages = ()
+    for minute in range(6 * 60):
+        state, _events, keys = cloud_health_alert.step(
+            report, state, now=_IN_SESSION + timedelta(minutes=minute))
+        pages += keys
+    assert pages == () and state.status == "degraded"
+    assert state.conditions["maturation_pass_missing"].detail.endswith("2026-12-28")
+    # One read of the database, read-only and bounded.
+    (call,) = [args for args in calls if args[:2] == ("docker", "exec")]
+    options = call[call.index("-e") + 1]
+    assert "default_transaction_read_only=on" in options and "statement_timeout=" in options
+    assert call[-1] == cloud_healthcheck.MATURATION_PASS_QUERY
+
+
+def test_recorded_or_dormant_maturation_pass_is_silent(monkeypatch):
+    report = _collect_with_run(monkeypatch, _psql_answer("NONE\n"), at=_IN_SESSION)
+    assert report["status"] == "healthy" and report["conditions"] == []
+    assert "maturation_pass_recorded" not in report["checks"]
+    assert report["maturation_pass_missing"] == "NONE"
+
+
+@pytest.mark.parametrize("answer", [
+    subprocess.CalledProcessError(1, "docker"), subprocess.TimeoutExpired("docker", 15),
+    OSError("no docker"), UnicodeDecodeError("utf-8", b"x", 0, 1, "bad"),
+    "", "ERROR: relation does not exist", "2026-12-28\n2026-12-29",
+], ids=["exit", "timeout", "oserror", "decode", "empty", "text", "two_rows"])
+def test_a_failed_maturation_pass_check_changes_nothing_else(monkeypatch, answer):
+    baseline = _collect_with_run(monkeypatch, _psql_answer("NONE"), at=_IN_SESSION)
+    report = _collect_with_run(monkeypatch, _psql_answer(answer), at=_IN_SESSION)
+    assert report == {**baseline, "maturation_pass_missing": "UNKNOWN"}
+
+
+def test_maturation_pass_check_is_skipped_when_postgres_is_unhealthy(monkeypatch):
+    def run(*args):
+        assert args[:2] != ("docker", "exec")
+        return "unhealthy"
+
+    report = _collect_with_run(monkeypatch, run, at=_IN_SESSION)
+    assert report["maturation_pass_missing"] == "UNKNOWN"
+    assert [c["key"] for c in report["conditions"]] == ["postgres_down"]
+
+
+def test_maturation_pass_constants_match_the_application():
+    from swing_trading_assistant.evaluation_only import SETUP_QUALIFIED_STATUSES
+    from swing_trading_assistant.shadow_outcome_states import MATURATION_CRITERION
+
+    assert cloud_healthcheck.MATURATION_PASS_CRITERION == MATURATION_CRITERION
+    assert cloud_healthcheck.MATURATION_PASS_STATUSES == SETUP_QUALIFIED_STATUSES

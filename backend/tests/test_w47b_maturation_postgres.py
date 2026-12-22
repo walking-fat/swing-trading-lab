@@ -1109,3 +1109,102 @@ def test_a_made_but_failed_lookup_counts_as_the_sessions_attempt(db) -> None:  #
     assert records[0] is None and records[1] is not None
     assert records[1].completed_session == F[0]
     assert [_states(connection, evaluation) for evaluation in evaluations] == [{}, {}]
+
+
+# --- the host health check for a session without its pass row (section 22) ----------------
+
+
+def _missing(connection) -> str:  # type: ignore[no-untyped-def]
+    """The host check's own query (the database half of cloud_healthcheck)."""
+    from scripts.cloud_healthcheck import MATURATION_PASS_QUERY
+
+    return str(connection.exec_driver_sql(MATURATION_PASS_QUERY).scalar_one())
+
+
+def _cut_starts(factory, *days: date) -> None:  # type: ignore[no-untyped-def]
+    """The planner's own reservation at each cut's start (none before the switch)."""
+    for day in days:
+        publication_binding(PostgresChampionRepository(factory), day,
+                            ny_noon(day) + timedelta(hours=5))
+
+
+def _cut_pass(factory, day: date, split_source):  # type: ignore[no-untyped-def]
+    at = ny_noon(day) + timedelta(hours=6)
+    return PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=at, pass_kind="CUT_SECOND_PASS", refresh_targets=0,
+        refresh_failed_targets=0, clock=lambda: at, split_source=split_source)
+
+
+def test_health_a_withheld_pass_row_is_reported_from_the_next_cut_start(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    _window(connection, "WAIT", TEN)
+    _cut_starts(factory, SIGNAL)
+    assert _missing(connection) == "NONE"
+    _cut_starts(factory, F[0])
+    assert _missing(connection) == "NONE"  # nothing was waiting when SIGNAL closed
+    assert _cut_pass(factory, F[0], None) is None  # no lookup attempt: the row is withheld
+    assert _missing(connection) == "NONE"  # the next cut has not started
+    _cut_starts(factory, F[1])
+    assert _missing(connection) == F[0].isoformat()
+    # A row whose refresh began before the close is not completion evidence (18.2).
+    before_close = FUTURE[0].close_at - timedelta(minutes=5)
+    connection.execute(text("""
+        INSERT INTO shadow_maturation_passes
+          (id, refresh_started_at, completed_session, pass_kind, criterion_id, pass_clock_at,
+           completed_at, refresh_targets, refresh_failed_targets, outcomes_written,
+           states_written)
+        VALUES (:id, :at, :day, 'UPKEEP', :criterion, :at, :at, 0, 0, 0, 0)
+    """), {"id": uuid.uuid4(), "at": before_close, "day": F[0],
+           "criterion": sos.MATURATION_CRITERION})
+    assert _missing(connection) == F[0].isoformat()
+    # The following session has its row: the report clears when its successor's cut starts.
+    assert _cut_pass(factory, F[1], Splits()) is not None
+    _cut_starts(factory, F[2])
+    assert _missing(connection) == "NONE"
+
+
+def test_health_a_qualifying_pass_row_is_silent(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    _window(connection, "GOOD", TEN)
+    _cut_starts(factory, SIGNAL, F[0])
+    assert _cut_pass(factory, F[0], Splits()) is not None
+    _cut_starts(factory, F[1])
+    assert _missing(connection) == "NONE"
+
+
+def test_health_is_silent_while_part_b_is_dormant(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    switch_on(monkeypatch, date(2099, 1, 1))
+    _window(connection, "DORM", TEN)
+    _cut_starts(factory, SIGNAL, F[0], F[1])
+    assert connection.execute(text(
+        "SELECT count(*) FROM evaluation_cut_markers")).scalar_one() == 0
+    assert _missing(connection) == "NONE"
+
+
+def test_health_is_silent_for_evaluations_before_the_effective_session(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    switch_on(monkeypatch, F[0])
+    _window(connection, "PRIO", TEN)  # signal session before the switch: never gets a state
+    _cut_starts(factory, SIGNAL, F[0], F[1], F[2])
+    assert _missing(connection) == "NONE"
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("rejected", "NONE"), ("all_states_stored", "NONE"), ("still_waiting", F[10].isoformat()),
+])
+def test_health_reports_only_a_session_that_required_a_pass(db, case, expected) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    if case == "rejected":
+        instrument = _instrument(connection, "REJD")
+        signal_hash = _bar(connection, instrument, SIGNAL, "100", ny_noon(SIGNAL))
+        _evaluation(connection, instrument, status="REJECTED", signal_bar_hash=signal_hash)
+    else:
+        instrument, evaluation, _ = _window(connection, "DONE", TEN)
+        if case == "all_states_stored":
+            at = ny_noon(F[9]) + timedelta(hours=6)
+            _lookup(factory, "DONE", instrument, Splits(), at)
+            _mature(factory, at)
+            assert len(_states(connection, evaluation)) == 4
+    _cut_starts(factory, SIGNAL, F[11])
+    assert _missing(connection) == expected
