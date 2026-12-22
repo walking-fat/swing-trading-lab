@@ -1581,3 +1581,50 @@ def test_w41_event_gate_is_benign_only_as_sole_entry_block(monkeypatch):
     ])
     assert report["status"] == "degraded"
     assert "worker_execution" in report["warnings"]
+
+
+def _collect_with_run(monkeypatch, run, *, at, planner=None):
+    """collect_health with every docker call answered by ``run``; other roles healthy."""
+    monkeypatch.setattr(cloud_healthcheck, "_run", run)
+    monkeypatch.setattr(cloud_healthcheck, "_container_running", lambda name: True)
+    monkeypatch.setattr(cloud_healthcheck, "_api_ready", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_recent_backup", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_benchmark_dividends_fresh", lambda: True)
+    monkeypatch.setattr(cloud_healthcheck, "_container_environment", lambda name: {})
+    monkeypatch.setattr(cloud_healthcheck, "_gates_match", lambda role, env: True)
+    monkeypatch.setattr(cloud_healthcheck, "_runtime_report_healthy", lambda role, value: True)
+    healthy_worker = {"mode": "PAPER", "status": "IDLE", "submission_attempted": False,
+                      "reason_codes": ["NO_TRIGGERED_PLAN"]}
+    route = _route([healthy_worker], planner=[_planner_report()])
+
+    def recent(name, **kwargs):
+        if planner is not None and name == cloud_healthcheck.CONTAINERS["planner"]:
+            return planner(datetime.fromisoformat(kwargs["since"]))
+        return route(name, **kwargs)
+
+    monkeypatch.setattr(cloud_healthcheck, "_recent_reports", recent)
+    return cloud_healthcheck.collect_health(now=at)
+
+
+@pytest.mark.parametrize("age,alive", [
+    (timedelta(minutes=9), True), (timedelta(minutes=15), True),
+    (timedelta(minutes=20), True), (timedelta(minutes=20, seconds=1), False),
+    (timedelta(minutes=25), False),
+])
+def test_planner_liveness_window_is_twenty_minutes(monkeypatch, age, alive):
+    """A 538 s cycle plus about 265 s of split lookups is alive; past 20 minutes is not."""
+    written = _IN_SESSION - age
+    report = _collect_with_run(
+        monkeypatch, lambda *args: "healthy", at=_IN_SESSION,
+        planner=lambda since: (_planner_report(),) if written >= since else (),
+    )
+    assert report["checks"]["planner_heartbeat"] is alive
+    assert ("liveness:planner" in {c["key"] for c in report["conditions"]
+                                   if c["severity"] == "critical"}) is not alive
+    assert report["status"] == ("healthy" if alive else "unhealthy")
+
+
+def test_only_the_planner_liveness_window_changed():
+    assert {role: window.total_seconds() / 60
+            for role, window in cloud_healthcheck.ROLE_HEARTBEAT_WINDOWS.items()} == {
+        "worker": 10, "planner": 20, "notifier": 10, "advisor": 15, "governor": 30}

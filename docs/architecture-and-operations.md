@@ -57,7 +57,7 @@ The permanent regression list is the [safety scenario catalog](../backend/docs/1
 ## Health, alerts, backups
 - **`swing-healthcheck.timer`** runs every minute as root, outside Compose, via `python3 -m scripts.cloud_health_alert`.
   - `cloud_healthcheck.classify` decides critical vs degraded. Critical covers:
-    - role liveness (heartbeat windows 10/10/10/15/30 min for worker/planner/notifier/advisor/governor)
+    - role liveness (heartbeat windows 10/20/10/15/30 min for worker/planner/notifier/advisor/governor)
     - postgres
     - API readiness
     - unprotected position

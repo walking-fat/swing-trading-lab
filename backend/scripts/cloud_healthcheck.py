@@ -787,7 +787,9 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
 # Liveness window = poll interval + worst-case cycle + margin, never below 10 min.
 ROLE_HEARTBEAT_WINDOWS = {
     "worker": timedelta(minutes=10),    # 30s poll, ~2 min worst cycle
-    "planner": timedelta(minutes=10),   # 30s poll, plan-only/discovery cycle
+    # 30s poll. The 2026-12-22 end-of-day cycle took 538 s, and the W-47 Part B split
+    # lookups can add up to about 265 s: about 800 s, past a 10-minute window.
+    "planner": timedelta(minutes=20),
     "notifier": timedelta(minutes=10),  # 300s poll, <1 min cycle
     "advisor": timedelta(minutes=15),   # 300s poll, LLM analysis cycle
     "governor": timedelta(minutes=30),  # 900s poll, trial/activation cycle
