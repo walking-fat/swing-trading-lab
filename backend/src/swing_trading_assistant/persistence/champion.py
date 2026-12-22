@@ -80,6 +80,7 @@ from swing_trading_assistant.shadow_outcome_states import (
     REGISTERED_ADJUSTMENT_BASIS,
     UNAVAILABLE,
     BarVersion,
+    PostRefreshEvidence,
     SplitLookupEvidence,
     close_revision_count,
     decide_state,
@@ -2225,17 +2226,23 @@ class PostgresChampionRepository:
         """Append every newly matured close-to-close candidate outcome.
 
         This is the pass at the end of the Champion run (before the forward refresh): it
-        stamps the cycle's ``now`` and writes no maturation-pass row (18.2, 18.4).
+        stamps the cycle's ``now`` and writes no maturation-pass row (18.2, 18.4). A
+        missing horizon bar or a failed split lookup stays pending here (20.8.2 item 2).
         W-47 Part B: a setup-qualified evaluation of a signal session on or after the
         switch matures only with its terminal state row in the same transaction (B-4,
         18.5); every other evaluation matures exactly as before.
         """
         if recorded_at.tzinfo is None:
             raise ValueError("recorded_at must be timezone-aware.")
-        return self._mature(pass_clock_at=recorded_at.astimezone(UTC))[0]
+        return self._mature(pass_clock_at=recorded_at.astimezone(UTC), refresh=None)[0]
 
-    def _mature(self, *, pass_clock_at: datetime) -> tuple[int, int]:
-        """(outcomes written, states written), all stamped ``pass_clock_at`` (18.4)."""
+    def _mature(
+        self, *, pass_clock_at: datetime, refresh: PostRefreshEvidence | None,
+    ) -> tuple[int, int]:
+        """(outcomes written, states written), all stamped ``pass_clock_at`` (18.4).
+
+        ``refresh`` is None for the pass before the forward refresh.
+        """
         now = pass_clock_at.astimezone(UTC)
         created = states = 0
         revision = deployed_revision()
@@ -2256,7 +2263,7 @@ class PostgresChampionRepository:
                         """), {"now": now}).scalars().all())
                     outcomes, written = _mature_with_states(
                         session, evaluation=evaluation, now=now, revision=revision,
-                        completed=completed,
+                        completed=completed, refresh=refresh,
                     )
                     created += outcomes
                     states += written
@@ -2294,10 +2301,14 @@ class PostgresChampionRepository:
             """), {"at": refresh_started_at}).scalar_one()
         if completed_session is None:
             return None
+        retried: frozenset[object] = frozenset()
         if split_source is not None:
-            self._refresh_split_lookups(split_source, clock=clock)
+            retried = self._refresh_split_lookups(split_source, clock=clock)
         pass_clock_at = max(clock().astimezone(UTC), refresh_started_at)
-        outcomes, states = self._mature(pass_clock_at=pass_clock_at)
+        outcomes, states = self._mature(
+            pass_clock_at=pass_clock_at,
+            refresh=PostRefreshEvidence(completed_session, retried),
+        )
         completed_at = max(clock().astimezone(UTC), pass_clock_at)
         record = MaturationPassRecord(
             id=uuid.uuid4(), refresh_started_at=refresh_started_at,
@@ -2322,8 +2333,11 @@ class PostgresChampionRepository:
 
     def _refresh_split_lookups(
         self, source: split_reference.SplitReferenceSource, *, clock: Callable[[], datetime],
-    ) -> int:
-        """At most one lookup per symbol per pass, for symbols needing a state (18.3)."""
+    ) -> frozenset[object]:
+        """At most one lookup per symbol per pass, for symbols needing a state (18.3).
+
+        Returns the instruments whose lookup was made (whatever its outcome).
+        """
         import swing_trading_assistant.evaluation_only as evaluation_only_module
 
         today = new_york_date(clock())
@@ -2335,14 +2349,14 @@ class PostgresChampionRepository:
                 # symbol never gets one and must not hide the symbol (fix round 1, item 1).
                 "effective": evaluation_only_module.EVALUATION_ONLY_EFFECTIVE_SESSION,
             }).mappings().all()
-        made = 0
+        made: set[object] = set()
         for row in rows:
             split_reference.record_split_lookup(
                 self._factory, symbol=row["symbol"], instrument_id=row["instrument_id"],
                 source=source, clock=clock,
             )
-            made += 1
-        return made
+            made.add(row["instrument_id"])
+        return frozenset(made)
 
 
 def _build_research_universe(
@@ -2758,12 +2772,15 @@ def _mature_with_states(
     now: datetime,
     revision: str | None,
     completed: tuple[date, ...],
+    refresh: PostRefreshEvidence | None,
 ) -> tuple[int, int]:
     """W-47 Part B (B-4, 14.1 item 3, 18.4-18.6): outcomes with their terminal states.
 
     One row per (evaluation, horizon), written once: MATURED with its outcome in this
     transaction, or terminally UNAVAILABLE without one. While a lookup is retried or a
     horizon bar is missing before the export cut, nothing is written (still immature).
+    Those two end only after the refresh (``refresh``; 20.8.2 item 2): a bar the cycle's
+    refresh has yet to fetch, or a lookup it has yet to retry, is never given up first.
     """
     evaluation_id = evaluation["evaluation_id"]
     instrument_id = evaluation["instrument_id"]
@@ -2794,7 +2811,6 @@ def _mature_with_states(
             break
         complete_rows.append(row)
     clock_date = new_york_date(now)
-    completed_session = completed[-1] if completed else None
     outcomes = states = 0
     revisions: dict[date, list[BarVersion]] | None = None
     originals: dict[date, BarVersion] | None = None
@@ -2805,8 +2821,8 @@ def _mature_with_states(
             continue  # the calendar does not reach the horizon yet: immature
         horizon_session = future_rows[horizon - 1]["session_date"]
         if len(complete_rows) < horizon:
-            if completed_session is not None and missing_horizon_bar_terminal(
-                horizon_session=horizon_session, completed_session=completed_session,
+            if refresh is not None and missing_horizon_bar_terminal(
+                horizon_session=horizon_session, completed_session=refresh.completed_session,
             ):
                 states += _insert_state(
                     session, evaluation_id=evaluation_id, horizon=horizon,
@@ -2833,6 +2849,7 @@ def _mature_with_states(
                 session, instrument_id=instrument_id, required_through=required),
             latest_lookup=split_reference.latest_lookup(session, instrument_id=instrument_id),
             completed_sessions_after_horizon=sum(day > horizon_session for day in completed),
+            lookup_retried=refresh is not None and instrument_id in refresh.lookups_retried,
         )
         if decision.state is None:
             continue

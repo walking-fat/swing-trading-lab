@@ -19,6 +19,9 @@ failed or incomplete lookup stays immature (no row) and is retried on each matur
 for ``COVERAGE_RETRY_SESSIONS`` completed sessions after the horizon, then is terminal; a
 missing horizon bar stays immature until the study's predeclared export cut
 (``DOCS27_EXPORT_CUT_SESSION``, None until registration declares it), then is terminal.
+Both retry endings are taken only by a post-refresh pass (20.8.2 item 2): the pass before
+the forward refresh, or one whose split-lookup retry was not made for the symbol, leaves
+the horizon pending.
 """
 
 from __future__ import annotations
@@ -66,6 +69,19 @@ class SplitLookupEvidence:
 
 
 @dataclass(frozen=True, slots=True)
+class PostRefreshEvidence:
+    """What a completed forward refresh and its lookup retries allow a pass to end.
+
+    ``completed_session`` is the last session closed when the refresh began: a later
+    session's bar may never have been asked for. ``lookups_retried`` holds the instruments
+    whose split lookup was made in this pass; no other lookup counts as exhausted.
+    """
+
+    completed_session: date
+    lookups_retried: frozenset[object] = frozenset()
+
+
+@dataclass(frozen=True, slots=True)
 class StateDecision:
     """``state`` None: no row (immature, retried later)."""
 
@@ -96,13 +112,15 @@ def decide_state(
     covering_lookup: SplitLookupEvidence | None,
     latest_lookup: SplitLookupEvidence | None,
     completed_sessions_after_horizon: int,
+    lookup_retried: bool,
 ) -> StateDecision:
     """The 14.1 item 3 rule for a window whose bars are all stored.
 
     ``covering_lookup`` is the earliest verified lookup whose coverage reaches the
     required date (18.3); ``latest_lookup`` the most recent lookup of any outcome. Split
     events of an OK lookup are evidence even when its coverage is not verified, so the
-    two split conditions are checked first, then coverage.
+    two split conditions are checked first, then coverage. ``lookup_retried``: this pass
+    made the symbol's required lookup; without it, failed coverage is never exhausted.
     """
     required = required_coverage_through(horizon_session, bars_first_stored_through)
     lookup = covering_lookup if covering_lookup is not None else latest_lookup
@@ -120,7 +138,7 @@ def decide_state(
         and covering_lookup.coverage_through >= required
     ):
         return StateDecision(MATURED, None, True, covering_lookup)
-    if completed_sessions_after_horizon < COVERAGE_RETRY_SESSIONS:
+    if not lookup_retried or completed_sessions_after_horizon < COVERAGE_RETRY_SESSIONS:
         return StateDecision(None, None, None, lookup)
     reason = SPLIT_COVERAGE_FAILED if lookup.outcome != "OK" else SPLIT_COVERAGE_INCOMPLETE
     return StateDecision(UNAVAILABLE, reason, None, lookup)

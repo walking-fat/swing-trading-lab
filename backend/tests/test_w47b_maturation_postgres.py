@@ -190,7 +190,13 @@ def _outcomes(connection, evaluation) -> dict[int, dict[str, Any]]:  # type: ign
 
 
 def _mature(factory, at: datetime) -> tuple[int, int]:  # type: ignore[no-untyped-def]
-    return PostgresChampionRepository(factory)._mature(pass_clock_at=at)
+    """The post-refresh maturation at ``at``, every stored lookup made by this pass."""
+    with factory() as session:
+        instruments = session.execute(text(
+            "SELECT DISTINCT instrument_id FROM split_reference_lookups")).scalars().all()
+    completed = max(s.session_date for s in SESSIONS if s.close_at <= at)
+    return PostgresChampionRepository(factory)._mature(
+        pass_clock_at=at, refresh=sos.PostRefreshEvidence(completed, frozenset(instruments)))
 
 
 @pytest.fixture
@@ -812,3 +818,116 @@ def test_fix4_universe_symbols_is_inert_at_the_placeholder_and_survives_errors( 
     instrument = _instrument(connection, "LIVE")
     _bar(connection, instrument, SIGNAL, "100", ny_noon(SIGNAL))
     assert repository.latest_stored(symbols=("LIVE",), window_end=SIGNAL) == {"LIVE": SIGNAL}
+
+
+# --- 20.8.2 item 2 (D1): terminal states only after the cycle's refresh --------------------
+
+
+class _LastBar(_Bars):
+    """Serves every session; ``fail_symbol`` makes that symbol's fetch genuinely fail."""
+
+    def __init__(self, fail_symbol: str | None = None) -> None:
+        super().__init__()
+        self.fail_symbol = fail_symbol
+
+    def daily_bars_response(self, symbol, start, end):  # type: ignore[no-untyped-def]
+        response = super().daily_bars_response(symbol, start, end)
+        if symbol == self.fail_symbol:
+            raise MassiveError("Massive daily-bars request failed with HTTP 503.")
+        return response
+
+
+def _both_passes(factory, provider, splits, *, at: datetime = LATE):  # type: ignore[no-untyped-def]
+    """One cycle's maturation: the pre-refresh pass (the end of the Champion run), the
+    real forward refresh, then the post-refresh pass."""
+    repository = PostgresChampionRepository(factory)
+    repository.persist_matured_shadow_outcomes(recorded_at=at)
+    result = _backfill(factory, provider, now=at)
+    assert result.refresh_completed
+    record = repository.run_maturation_pass(
+        refresh_started_at=at, pass_kind="CUT_SECOND_PASS",
+        refresh_targets=result.pending_targets, refresh_failed_targets=result.pending_failed,
+        clock=lambda: at + timedelta(minutes=1), split_source=splits,
+    )
+    assert record is not None
+    return result, record
+
+
+@pytest.mark.parametrize("fetch_fails", [False, True], ids=["final_bar", "control_failed_fetch"])
+def test_d1_nine_bars_plus_the_final_bar_through_both_passes(db, monkeypatch, fetch_fails) -> None:  # type: ignore[no-untyped-def]
+    """A departed candidate with nine stored forward bars at the export cut: the refresh
+    asks for the tenth session and the horizon matures. Control: when that fetch fails,
+    the horizon is MISSING_HORIZON_BAR, decided by the post-refresh pass at the cut."""
+    connection, factory = db
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    monkeypatch.setattr(sos, "DOCS27_EXPORT_CUT_SESSION", F[9])
+    instrument, evaluation, _ = _window(connection, "NINE", ["110"] * 9)
+    _lookup(factory, "NINE", instrument, Splits(), ny_noon(F[8]) + timedelta(hours=6))
+    provider = _LastBar(fail_symbol="NINE" if fetch_fails else None)
+    at = ny_noon(F[9]) + timedelta(hours=6)  # the export-cut session has closed
+    result, record = _both_passes(factory, provider, Splits(), at=at)
+    assert ("NINE", F[9], F[9]) in provider.requests and result.pending_targets == 1
+    states, outcomes = _states(connection, evaluation), _outcomes(connection, evaluation)
+    assert {states[h]["state"] for h in (1, 3, 5)} == {"MATURED"}
+    if fetch_fails:
+        assert result.pending_failed == 1
+        assert states[10]["reason"] == "MISSING_HORIZON_BAR" and 10 not in outcomes
+    else:
+        assert states[10]["state"] == "MATURED"
+        assert outcomes[10]["observed_through_session"] == F[9]
+    assert states[10]["recorded_at"] == record.pass_clock_at
+
+
+def test_d1_a_pass_whose_refresh_began_before_the_cut_closed_ends_nothing(  # type: ignore[no-untyped-def]
+    db, monkeypatch,
+) -> None:
+    """The applicable cut follows the refresh's start: a pass clock past the close does not
+    make a bar missing that the refresh could not have asked for."""
+    connection, factory = db
+    monkeypatch.setattr(sos, "DOCS27_EXPORT_CUT_SESSION", F[9])
+    _instrument_id, evaluation, _ = _window(connection, "EDGE", ["110"] * 9)
+    close = FUTURE[9].close_at
+    for started, reason in ((close - timedelta(minutes=5), None),
+                            (close + timedelta(minutes=21), "MISSING_HORIZON_BAR")):
+        PostgresChampionRepository(factory).run_maturation_pass(
+            refresh_started_at=started, pass_kind="UPKEEP", refresh_targets=1,
+            refresh_failed_targets=1, clock=lambda: close + timedelta(minutes=30))
+        assert _states(connection, evaluation).get(10, {}).get("reason") == reason
+
+
+@pytest.mark.parametrize("retry_fails", [False, True], ids=["retry_succeeds", "control_fails"])
+def test_d1_failed_split_lookup_is_retried_before_it_is_exhausted(  # type: ignore[no-untyped-def]
+    db, monkeypatch, retry_fails,
+) -> None:
+    """An earlier failed lookup, past the three retry sessions: the pre-refresh pass leaves
+    it pending, this cycle's retry decides. Control: the retry fails too."""
+    connection, factory = db
+    monkeypatch.setattr(sr, "F5_EMPTY_CONTRACT_ESTABLISHED", True)
+    instrument, evaluation, _ = _window(connection, "RTRY", TEN)
+    _lookup(factory, "RTRY", instrument, Splits(fail=True), ny_noon(F[0]) + timedelta(hours=6))
+    splits = Splits(fail=retry_fails)
+    at = ny_noon(F[9]) + timedelta(hours=6)
+    _both_passes(factory, _Bars(), splits, at=at)
+    assert splits.calls == ["RTRY"]
+    states = _states(connection, evaluation)
+    if retry_fails:  # horizons 1, 3 and 5 are past their retry sessions, 10 is not
+        assert {h: states[h]["reason"] for h in states} == dict.fromkeys(
+            (1, 3, 5), "SPLIT_COVERAGE_FAILED")
+    else:
+        assert {h: states[h]["state"] for h in states} == dict.fromkeys(
+            (1, 3, 5, 10), "MATURED")
+
+
+def test_d1_definitive_split_findings_stay_immediate_before_the_refresh(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    split, split_evaluation, _ = _window(connection, "SPLT", TEN)
+    _lookup(factory, "SPLT", split, Splits((F[0],)), LATE)
+    late_store = ny_noon(F[6]) + timedelta(hours=5)
+    basis, basis_evaluation, _ = _window(connection, "BASE", TEN, stored={1: late_store})
+    _lookup(factory, "BASE", basis, Splits((F[5],)), LATE)
+    PostgresChampionRepository(factory).persist_matured_shadow_outcomes(recorded_at=LATE)
+    assert {row["reason"] for row in _states(connection, split_evaluation).values()} == {
+        "SPLIT_IN_WINDOW"}
+    basis_states = _states(connection, basis_evaluation)
+    assert basis_states[3]["reason"] == "ADJUSTMENT_BASIS_UNVERIFIED"
+    assert basis_states[1]["state"] == "MATURED"

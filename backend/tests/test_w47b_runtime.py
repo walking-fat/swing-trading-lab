@@ -422,6 +422,7 @@ def test_decide_state_rule(dates, first, expected) -> None:  # type: ignore[no-u
         signal_session=S, horizon_session=HZ, bars_first_stored_from=first[0],
         bars_first_stored_through=first[1], covering_lookup=_lookup(dates),
         latest_lookup=_lookup(dates), completed_sessions_after_horizon=0,
+        lookup_retried=False,  # definitive findings and maturity never wait for a retry
     )
     assert (decision.state, decision.reason) == expected
 
@@ -435,15 +436,21 @@ def test_decide_state_coverage_retry_policy() -> None:
             decision = sos.decide_state(
                 signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
                 bars_first_stored_through=HZ, covering_lookup=None, latest_lookup=latest,
-                completed_sessions_after_horizon=after,
+                completed_sessions_after_horizon=after, lookup_retried=True,
             )
             assert decision.state == state
+            # Without this cycle's own retry the lookup is never exhausted (20.8.2 item 2).
+            assert sos.decide_state(
+                signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
+                bars_first_stored_through=HZ, covering_lookup=None, latest_lookup=latest,
+                completed_sessions_after_horizon=after, lookup_retried=False,
+            ).state is None
             if state:
                 assert decision.reason == reason
     no_lookup = sos.decide_state(
         signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
         bars_first_stored_through=HZ, covering_lookup=None, latest_lookup=None,
-        completed_sessions_after_horizon=9)
+        completed_sessions_after_horizon=9, lookup_retried=True)
     assert no_lookup.state is None
 
 
