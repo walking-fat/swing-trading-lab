@@ -59,6 +59,7 @@ from swing_trading_assistant.persistence.evaluation_cut import (
     EvaluationOnlyState,
     ReleaseBindingRefused,
 )
+from swing_trading_assistant.persistence.split_reference import MAX_SECONDS_PER_LOOKUP
 from swing_trading_assistant.plan_only_state import (
     CHAMPION_CONFLICT_AFTER_PUBLICATION,
     CHAMPION_OUTPUT_LATER_CONFLICT,
@@ -1784,7 +1785,9 @@ class ChampionPlanOnlyRunner:
 
         Before the Part B switch only the refresh runs (byte-identical to main). The pass
         runs only when the refresh attempted every pending-outcome target; otherwise no
-        pass row is written and the next cycle repeats it. Never raises.
+        pass row is written and the next cycle repeats it. A pass that withheld its row
+        (split lookups cut short, 21.2) is repeated the same way: the idle probe after a
+        success runs an UPKEEP pass every 4 hours until the next cut. Never raises.
         """
         if not evaluation_only_effective(signal_session):
             self._run_history_backfill(alpaca, massive, now)
@@ -2343,7 +2346,7 @@ class _LazySplitSource:
     def reference_splits(self, symbol: str) -> Any:
         if self._client is None:
             self._client = self._builder()
-        return self._client.reference_splits(symbol)
+        return self._client.reference_splits(symbol, max_seconds=MAX_SECONDS_PER_LOOKUP)
 
     @property
     def requests_made(self) -> int | None:

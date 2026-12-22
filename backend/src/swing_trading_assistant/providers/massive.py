@@ -151,6 +151,7 @@ class MassiveClient:
         retry_delay_cap_seconds: float = 60.0,
         sleep: Callable[[float], None] = time.sleep,
         now: Callable[[], datetime] | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         if base_url.rstrip("/") != "https://api.massive.com":
             raise ValueError("MassiveClient only permits the official API endpoint.")
@@ -168,6 +169,7 @@ class MassiveClient:
         self._retry_delay_cap_seconds = retry_delay_cap_seconds
         self._sleep = sleep
         self._now = now or (lambda: datetime.now(UTC))
+        self._monotonic = monotonic
         # HTTP attempts of this client, retries included (read by the split-lookup log).
         self.requests_made = 0
 
@@ -447,15 +449,22 @@ class MassiveClient:
              "order": "asc", "sort": "ex_dividend_date", "limit": 1000},
         )
 
-    def reference_splits(self, symbol: str) -> MassiveReferencePages:
-        """Every split on record for ``symbol`` (used to restate dividend amounts)."""
+    def reference_splits(
+        self, symbol: str, *, max_seconds: float | None = None,
+    ) -> MassiveReferencePages:
+        """Every split on record for ``symbol`` (used to restate dividend amounts).
+
+        ``max_seconds`` bounds the whole read: past it no further page or retry starts and
+        the read raises ``MassiveError``; a request in flight still finishes."""
         return self._reference_pages(
             "/v3/reference/splits", symbol, "splits",
             {"order": "asc", "sort": "execution_date", "limit": 1000},
+            give_up_at=None if max_seconds is None else self._monotonic() + max_seconds,
         )
 
     def _reference_pages(
         self, path: str, symbol: str, operation: str, params: Mapping[str, str | int],
+        *, give_up_at: float | None = None,
     ) -> MassiveReferencePages:
         normalized = symbol.strip().upper()
         if not _valid_reference_symbol(normalized):
@@ -464,7 +473,10 @@ class MassiveClient:
         results: list[dict[str, Any]] = []
         pages: list[dict[str, Any]] = []
         for _ in range(MAX_REFERENCE_PAGES):
-            response = self._get(path, params=query, operation=operation)
+            if pages and give_up_at is not None and self._monotonic() > give_up_at:
+                raise MassiveError(f"Massive {operation} read exceeded its time bound.")
+            response = self._get(
+                path, params=query, operation=operation, give_up_at=give_up_at)
             if response.is_error:
                 raise MassiveError(
                     f"Massive {operation} request failed with HTTP {response.status_code}."
@@ -506,8 +518,11 @@ class MassiveClient:
         params: Mapping[str, str | int],
         operation: str,
         timeout: httpx.Timeout | None = None,
+        give_up_at: float | None = None,
     ) -> httpx.Response:
-        """Retry only idempotent provider reads with a strict attempt/delay bound."""
+        """Retry only idempotent provider reads with a strict attempt/delay bound.
+
+        ``give_up_at`` (monotonic): no retry sleep that would end past it is started."""
         for attempt in range(1, self._max_attempts + 1):
             self.requests_made += 1
             try:
@@ -519,7 +534,8 @@ class MassiveClient:
             except httpx.RequestError:
                 if attempt == self._max_attempts:
                     raise MassiveError(f"Massive {operation} request failed.") from None
-                self._sleep(self._retry_delay(None, attempt))
+                self._sleep_before_retry(
+                    self._retry_delay(None, attempt), operation, give_up_at)
                 continue
             if response.is_error:
                 diagnostics.event(
@@ -528,8 +544,17 @@ class MassiveClient:
                 return response
             if attempt == self._max_attempts:
                 return response
-            self._sleep(self._retry_delay(response.headers.get("Retry-After"), attempt))
+            self._sleep_before_retry(
+                self._retry_delay(response.headers.get("Retry-After"), attempt),
+                operation, give_up_at)
         raise AssertionError("Massive GET retry loop exhausted unexpectedly.")
+
+    def _sleep_before_retry(
+        self, delay: float, operation: str, give_up_at: float | None,
+    ) -> None:
+        if give_up_at is not None and self._monotonic() + delay > give_up_at:
+            raise MassiveError(f"Massive {operation} read exceeded its time bound.") from None
+        self._sleep(delay)
 
     def _retry_delay(self, retry_after: str | None, attempt: int) -> float:
         fallback = min(float(2 ** (attempt - 1)), self._retry_delay_cap_seconds)

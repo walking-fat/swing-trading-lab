@@ -44,6 +44,9 @@ F5_EMPTY_CONTRACT_ESTABLISHED = False
 # same rule as the forward refresh (history_backfill): checked before each lookup, so one
 # lookup in flight may finish past it. A skipped lookup stays pending for the next pass.
 MAX_SECONDS_PER_PASS = 180.0
+# One lookup's own bound, checked between pages and before each retry sleep. A lookup that
+# hits it is stored FAILED like any other adapter failure, never as a partial OK.
+MAX_SECONDS_PER_LOOKUP = 60.0
 
 
 class SplitReferenceSource(Protocol):

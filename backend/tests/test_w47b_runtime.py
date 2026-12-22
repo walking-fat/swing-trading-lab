@@ -702,3 +702,83 @@ def test_split_source_reports_every_http_attempt_of_the_pass() -> None:
     source.reference_splits("BBB")
     assert source.requests_made == 3
     source.close()
+
+
+@pytest.mark.parametrize("frozen", [True, False], ids=["evaluation_only", "publication"])
+def test_a_withheld_pass_is_repeated_for_the_same_session_without_a_tight_loop(
+    monkeypatch, frozen,
+) -> None:  # type: ignore[no-untyped-def]
+    """21.2: run_maturation_pass returned None (its row withheld). The idle cadence runs
+    another pass for the same session before the next close, and none in between."""
+    factory, repository, workflow, authority, *_ = _frozen_factory(monkeypatch)
+    authority.frozen = frozen
+
+    class Backfill:
+        def run(self, **values: object) -> HistoryBackfillResult:
+            return HistoryBackfillResult(status="COMPLETE", refresh_completed=True)
+
+    create = factory.create_plan_only
+
+    def with_backfill(settings):  # type: ignore[no-untyped-def]
+        runner = create(settings)
+        runner._history_backfill = Backfill()
+        return runner
+
+    monkeypatch.setattr(factory, "create_plan_only", with_backfill)
+    run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
+    assert [row["pass_kind"] for row in repository.passes] == ["CUT_SECOND_PASS"]
+    state = repository.evaluation_state if frozen else repository.runtime_state
+    assert state.outcome == "SUCCESS" and state.signal_session == SIGNAL
+    next_close = workflow.values["activation_sessions"][0].close_at  # type: ignore[index]
+    assert timedelta(minutes=15) <= state.retry_after - NOW <= timedelta(hours=4)
+    assert state.retry_after < next_close
+    run_worker_cycle(settings=_settings(), factory=factory,
+                     now=state.retry_after - timedelta(seconds=30))
+    assert len(repository.passes) == 1  # no tight loop
+    run_worker_cycle(settings=_settings(), factory=factory, now=state.retry_after)
+    assert [row["pass_kind"] for row in repository.passes] == ["CUT_SECOND_PASS", "UPKEEP"]
+    again = repository.evaluation_state if frozen else repository.runtime_state
+    assert again.signal_session == SIGNAL and workflow.run_count == 1
+
+
+@pytest.mark.parametrize("answers,expected_requests", [
+    (("page",) * 20, 3),       # each page takes 25 s: no page starts past 60 s
+    (("busy",) * 4, 2),        # Retry-After would sleep past the bound
+], ids=["between_pages", "before_a_retry_sleep"])
+def test_one_split_lookup_has_its_own_time_bound(answers, expected_requests) -> None:  # type: ignore[no-untyped-def]
+    """21.3 (b): past the bound the read raises (stored FAILED, never a partial OK); a
+    caller that gives no bound keeps every page and retry."""
+    import httpx
+
+    from swing_trading_assistant.plan_only_runtime import _LazySplitSource
+    from swing_trading_assistant.providers.massive import MassiveClient, MassiveError
+
+    def client():  # type: ignore[no-untyped-def]
+        ticks = {"now": 0.0}
+        served = iter(answers)
+
+        def answer(request: httpx.Request) -> httpx.Response:
+            ticks["now"] += 25.0
+            if next(served) == "busy":
+                return httpx.Response(429, headers={"Retry-After": "20"}, request=request)
+            return httpx.Response(200, request=request, json={
+                "status": "OK", "results": [],
+                "next_url": "https://api.massive.com/v3/reference/splits?cursor=x"})
+
+        def sleep(seconds: float) -> None:
+            ticks["now"] += seconds
+
+        return MassiveClient("test", transport=httpx.MockTransport(answer), sleep=sleep,
+                             monotonic=lambda: ticks["now"])
+
+    bounded = _LazySplitSource(client)
+    with pytest.raises(MassiveError, match="exceeded its time bound"):
+        bounded.reference_splits("AAA")
+    assert bounded.requests_made == expected_requests
+    bounded.close()
+    unbounded = client()
+    with pytest.raises(MassiveError) as error:
+        unbounded.reference_splits("AAA")
+    assert "time bound" not in str(error.value)
+    assert unbounded.requests_made == len(answers)
+    unbounded.close()
