@@ -19,7 +19,6 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from swing_trading_assistant.deployed_revision import deployed_revision
 from swing_trading_assistant.evaluation_only import (
-    CUT_MODE_PUBLICATION,
     ENTRY_AUTHORITY_DISABLED,
     EVALUATION_ONLY_STATUSES,
     RELEASE_TABLE_EVIDENCE,
@@ -1029,19 +1028,23 @@ class PostgresChampionRepository:
 
         W-47 Part B (19.9.2): with ``binding_marker`` (a PUBLICATION cut marker, from the
         Part B switch on) the release and its binding are written in one transaction under
-        the session's serialized publication ownership. A row this transaction did not
-        insert is never claimed: only an existing binding to this same marker is reused,
-        so a second identity, or a row written before 0053, binds nothing.
+        the session's serialized publication ownership. The marker must be this
+        repository's own (all five identity fields and the session). A stored row is
+        returned only when that marker's own binding resolves to it (20.8.2 item 3);
+        an unbound or another identity's row raises ``ReleaseBindingRefused``.
         """
         if recorded_at.tzinfo is None or recorded_at.utcoffset() is None:
             raise ValueError("recorded_at must be timezone-aware.")
         policy = paper_universe_policy(signal_session)
+        if binding_marker is not None or evaluation_only_effective(signal_session):
+            binding_marker = evaluation_cut.require_publication_marker(
+                binding_marker, signal_session=signal_session,
+                identity=SourceIdentity.for_release(self._release, signal_session),
+            )
         with self._factory.begin() as session:
             if binding_marker is not None:
-                if (binding_marker.mode != CUT_MODE_PUBLICATION
-                        or binding_marker.signal_session != signal_session):
-                    raise ValueError("A publication release binds only its own cut marker.")
                 evaluation_cut.publication_lock(session, signal_session)
+                evaluation_cut.verify_own_publication(session, binding_marker)
             universe = _build_research_universe(
                 session, policy=policy, signal_session=signal_session,
                 discovery_version=discovery_version, assessment_version=assessment_version,
@@ -1150,14 +1153,19 @@ class PostgresChampionRepository:
                     },
                     occurred_at=now,
                 )
-            # A row this transaction did not insert is never claimed (19.9.2).
             if binding_marker is not None and inserted is not None:
-                evaluation_cut.bind_release(
+                if not evaluation_cut.bind_release(
                     session, marker=binding_marker,
                     release_table=RELEASE_TABLE_PUBLICATION, release_id=release_id,
                     policy_version=universe.policy_version,
                     decision_hash=universe.decision_hash, bound_at=now,
-                )
+                ):
+                    raise evaluation_cut.ReleaseBindingRefused(
+                        "The new release could not be bound to this cut.")
+            elif binding_marker is not None:
+                # Stored by a writer without the lock after the check above: still refused
+                # unless it is this marker's own (19.9.2).
+                evaluation_cut.verify_own_publication(session, binding_marker)
             return universe
 
     def resolve_evidence_research_universe(

@@ -75,6 +75,33 @@ def database() -> Iterator[tuple[Connection, sessionmaker[Session]]]:
         engine.dispose()
 
 
+@contextmanager
+def throwaway_database() -> Iterator[sessionmaker[Session]]:
+    """A migrated database of its own, dropped afterwards: for fixtures that need several
+    real transactions, whose committed append-only rows could not be removed."""
+    from alembic import command
+    from alembic.config import Config
+    from sqlalchemy.engine import make_url
+
+    shared = make_url(os.environ["DATABASE_URL"])
+    name = "swing_w47b_" + uuid.uuid4().hex
+    url = shared.set(database=name)
+    admin = create_engine(shared, isolation_level="AUTOCOMMIT")
+    with admin.connect() as connection:
+        connection.exec_driver_sql(f'CREATE DATABASE "{name}"')
+    engine = create_engine(url)
+    try:
+        with pytest.MonkeyPatch.context() as patched:
+            patched.setenv("DATABASE_URL", url.render_as_string(hide_password=False))
+            command.upgrade(Config("alembic.ini"), "head")
+        yield sessionmaker(bind=engine)
+    finally:
+        engine.dispose()
+        with admin.connect() as connection:
+            connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        admin.dispose()
+
+
 def seed_baseline(connection: Connection, *, at: datetime = CUT - timedelta(days=30)) -> uuid.UUID:
     """The baseline version with the ids the publication path itself would use."""
     connection.execute(text("""
@@ -128,6 +155,18 @@ def counts(connection: Connection) -> dict[str, int]:
         for table in ("paper_strategy_activation_events", "trade_plans", "order_intents",
                       "paper_universe_releases", "strategy_versions")
     }
+
+
+def publication_binding(
+    repository: PostgresChampionRepository, signal_session: date, at: datetime,
+) -> dict[str, Any]:
+    """The resolver's marker argument as the planner passes it: from the switch on, the
+    cut's own reserved marker (a release without one is refused); before it, none."""
+    if not evaluation_only.evaluation_only_effective(signal_session):
+        return {}
+    return {"binding_marker": repository.reserve_evaluation_cut(
+        signal_session=signal_session, mode=evaluation_only.CUT_MODE_PUBLICATION,
+        activation_event_id=None, reserved_at=at)}
 
 
 def _factor(symbol: str) -> Decimal:

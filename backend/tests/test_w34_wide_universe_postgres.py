@@ -10,6 +10,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session, sessionmaker
 from test_champion_workflow import FakeSource, _candidate_response, _sensor_response, _sessions
+from w47b_support import publication_binding
 
 import swing_trading_assistant.paper_universe as paper_universe
 from swing_trading_assistant.ingestion import MarketSession
@@ -158,6 +159,7 @@ def test_wide_release_from_stored_discovery_and_its_legacy_tier(
             "signal_session": signal_session, "discovery_version": DISCOVERY_VERSION,
             "assessment_version": ASSESSMENT_VERSION, "base_universe_version": "core-v1",
             "core_symbols": CORE, "core_buckets": CORE_BUCKETS, "recorded_at": recorded_at,
+            **publication_binding(repository, signal_session, recorded_at),
         }
         universe = repository.resolve_paper_research_universe(**arguments)
         assert repository.resolve_paper_research_universe(**arguments) == universe
@@ -234,6 +236,7 @@ def test_wide_release_refuses_a_discovery_cut_under_the_legacy_cap(
                 signal_session=signal_session, discovery_version=DISCOVERY_VERSION,
                 assessment_version=ASSESSMENT_VERSION, base_universe_version="core-v1",
                 core_symbols=CORE, core_buckets=CORE_BUCKETS, recorded_at=recorded_at,
+                **publication_binding(repository, signal_session, recorded_at),
             )
     finally:
         outer.rollback()

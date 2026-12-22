@@ -57,12 +57,14 @@ from swing_trading_assistant.persistence import PostgresChampionRepository
 from swing_trading_assistant.persistence.evaluation_cut import (
     CutModeConflict,
     EvaluationOnlyState,
+    ReleaseBindingRefused,
 )
 from swing_trading_assistant.plan_only_state import (
     CHAMPION_CONFLICT_AFTER_PUBLICATION,
     CHAMPION_OUTPUT_LATER_CONFLICT,
     CHAMPION_OUTPUT_VERIFIED,
     POST_PUBLICATION_STEP_FAILED,
+    RELEASE_BINDING_REFUSED,
     SHADOW_PLANNING_FAILED_CLOSED,
     SHADOW_PLANNING_RETRY_PENDING,
     PlanOnlyRuntimeState,
@@ -742,6 +744,9 @@ class ChampionPlanOnlyRunner:
                 degraded = _degraded_codes(
                     champion_conflict=champion_conflict, post_step_failed=post_step_failed,
                     shadow_code=shadow_code,
+                    release_refused=RELEASE_BINDING_REFUSED in (
+                        self._cadence.degraded_reasons(release=release)
+                    ),
                 )
                 self._record_processed(
                     repository, release=release, signal_session=signal_session, now=now,
@@ -820,17 +825,24 @@ class ChampionPlanOnlyRunner:
             universe_release_hash: str | None = None
             universe_origins: UniverseOrigins | None = None
             if self._settings.universe_discovery_enabled:
-                universe = repository.resolve_paper_research_universe(
-                    signal_session=signal_session,
-                    discovery_version=DISCOVERY_VERSION,
-                    assessment_version=ASSESSMENT_VERSION,
-                    base_universe_version=self._inputs.universe_version,
-                    core_symbols=self._inputs.symbols,
-                    core_buckets=self._inputs.universe_buckets,
-                    recorded_at=now,
-                    # Part B only, so earlier repository fakes stay valid.
-                    **({} if cut_marker is None else {"binding_marker": cut_marker}),
-                )
+                try:
+                    universe = repository.resolve_paper_research_universe(
+                        signal_session=signal_session,
+                        discovery_version=DISCOVERY_VERSION,
+                        assessment_version=ASSESSMENT_VERSION,
+                        base_universe_version=self._inputs.universe_version,
+                        core_symbols=self._inputs.symbols,
+                        core_buckets=self._inputs.universe_buckets,
+                        recorded_at=now,
+                        # Part B only, so earlier repository fakes stay valid.
+                        **({} if cut_marker is None else {"binding_marker": cut_marker}),
+                    )
+                except ReleaseBindingRefused as refusal:
+                    return self._publication_release_refused(
+                        repository, alpaca, release=release, signal_session=signal_session,
+                        now=now, activation=activation, post_step_failed=post_step_failed,
+                        refusal=refusal,
+                    )
                 target_symbols = universe.symbols
                 target_buckets = dict(universe.buckets)
                 universe_version = f"{universe.policy_version}:{universe.decision_hash[:12]}"
@@ -1172,6 +1184,37 @@ class ChampionPlanOnlyRunner:
             repository, release=release, signal_session=signal_session, now=now,
             coverage_complete=True, degraded=degraded, retry_post_publication=shadow_pending,
             next_session=activation[0],
+        )
+        self._refresh_then_mature(
+            repository, alpaca, None, now, signal_session=signal_session, pass_kind="UPKEEP",
+        )
+        self._run_signal_loss_rollup(signal_session, now)
+        return PlanOnlyCycleResult(already_processed=True, degraded_reason_codes=degraded)
+
+    def _publication_release_refused(
+        self, repository: PlanOnlyRepository, alpaca: ReadOnlyCalendarSource | None, *,
+        release: StrategyRelease, signal_session: date, now: datetime,
+        activation: tuple[MarketSession, MarketSession], post_step_failed: bool,
+        refusal: ReleaseBindingRefused,
+    ) -> PlanOnlyCycleResult:
+        """The session's stored release is not this publisher's (20.8.2 item 3).
+
+        Nothing is evaluated, published or planned from it. The rows that decide this are
+        immutable, so the session is recorded processed with its own reason code instead
+        of failing every retry; the next cut proceeds, refresh and maturation still run.
+        """
+        _LOGGER.error(
+            "%s signal_session=%s detail=%s nothing evaluated or published for this session.",
+            RELEASE_BINDING_REFUSED, signal_session.isoformat(), str(refusal),
+        )
+        degraded = _degraded_codes(
+            champion_conflict=False, post_step_failed=post_step_failed, shadow_code=None,
+            release_refused=True,
+        )
+        self._record_processed(
+            repository, release=release, signal_session=signal_session, now=now,
+            coverage_complete=True, degraded=degraded,
+            retry_post_publication=post_step_failed, next_session=activation[0],
         )
         self._refresh_then_mature(
             repository, alpaca, None, now, signal_session=signal_session, pass_kind="UPKEEP",
@@ -2112,11 +2155,13 @@ def _champion_output_status(
 
 def _degraded_codes(
     *, champion_conflict: bool, post_step_failed: bool, shadow_code: str | None,
+    release_refused: bool = False,
 ) -> tuple[str, ...]:
     return tuple(code for code, present in (
         (CHAMPION_CONFLICT_AFTER_PUBLICATION, champion_conflict),
         (POST_PUBLICATION_STEP_FAILED, post_step_failed),
         (shadow_code or "", shadow_code is not None),
+        (RELEASE_BINDING_REFUSED, release_refused),
     ) if present)
 
 

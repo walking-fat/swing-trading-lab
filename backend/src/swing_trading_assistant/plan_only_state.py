@@ -24,11 +24,16 @@ POST_PUBLICATION_STEP_FAILED = "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED"
 # pending (informational), or failed repeatedly / closed for the session (degraded).
 SHADOW_PLANNING_RETRY_PENDING = "SHADOW_PLANNING_RETRY_PENDING"
 SHADOW_PLANNING_FAILED_CLOSED = "SHADOW_PLANNING_FAILED_CLOSED"
+# W-47 Part B (20.8.2 item 3): the session's stored universe release is not bound to this
+# publisher's cut marker (another identity's, or unbound). Nothing is evaluated or
+# published for the session; the next session proceeds.
+RELEASE_BINDING_REFUSED = "PLAN_ONLY_RELEASE_BINDING_REFUSED"
 PLANNER_DEGRADED_REASON_CODES = (
     CHAMPION_CONFLICT_AFTER_PUBLICATION,
     POST_PUBLICATION_STEP_FAILED,
     SHADOW_PLANNING_RETRY_PENDING,
     SHADOW_PLANNING_FAILED_CLOSED,
+    RELEASE_BINDING_REFUSED,
 )
 
 

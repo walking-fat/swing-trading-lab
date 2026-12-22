@@ -50,6 +50,14 @@ class CutModeConflict(RuntimeError):
     """The session's cut is reserved in the other mode (Q11): nothing is evaluated."""
 
 
+class ReleaseBindingRefused(RuntimeError):
+    """A publication cut may not use the session's stored release (19.9.2; 20.8.2 item 3).
+
+    The marker is not this publisher's, or the stored row is unbound or bound to another
+    identity. Immutable rows decide it, so a retry of the same session cannot succeed.
+    """
+
+
 def _id(name: str) -> uuid.UUID:
     return uuid.uuid5(_NAMESPACE, name)
 
@@ -381,6 +389,41 @@ def resolve_bound_release(
     return BoundRelease(RESOLVED, marker=marker, release_table=table, release=release)
 
 
+def require_publication_marker(
+    marker: CutMarker | None, *, identity: SourceIdentity, signal_session: date,
+) -> CutMarker:
+    """The marker of this publisher's own publication cut, or a refusal."""
+    if marker is None:
+        raise ReleaseBindingRefused("A publication cut needs its own cut marker.")
+    if (
+        marker.mode != CUT_MODE_PUBLICATION
+        or marker.signal_session != signal_session
+        or marker.identity != identity
+    ):
+        raise ReleaseBindingRefused("The cut marker is not this publisher's.")
+    return marker
+
+
+def verify_own_publication(session: Session, marker: CutMarker) -> None:
+    """Refuse a stored publication row this marker's own binding does not resolve to.
+
+    The caller holds ``publication_lock``. The session's rows of every policy version count:
+    a second identity never reads, reuses or replaces another identity's release.
+    """
+    stored = session.execute(text(
+        "SELECT id FROM paper_universe_releases WHERE signal_session = :session"
+    ), {"session": marker.signal_session}).scalars().all()
+    if not stored:
+        return
+    bound = resolve_bound_release(session, marker.identity, marker.signal_session)
+    if not bound.resolved or bound.marker != marker or bound.release is None or (
+        [bound.release["id"]] != list(stored)
+    ):
+        raise ReleaseBindingRefused(
+            f"The stored release is not bound to this cut: {bound.reason or 'OTHER_RELEASE'}."
+        )
+
+
 def evidence_release_id(
     identity: SourceIdentity, policy_version: str, signal_session: date,
 ) -> uuid.UUID:
@@ -511,6 +554,7 @@ __all__ = [
     "CutMarker",
     "CutModeConflict",
     "EvaluationOnlyState",
+    "ReleaseBindingRefused",
     "bind_release",
     "cut_provenance_demonstrated",
     "evidence_release_id",
@@ -520,8 +564,10 @@ __all__ = [
     "read_marker",
     "record_cut_work_revision",
     "record_new_release_write",
+    "require_publication_marker",
     "reserve_marker",
     "resolve_bound_release",
+    "verify_own_publication",
     "write_evaluation_only_state",
     "write_evidence_release",
     "_hash",

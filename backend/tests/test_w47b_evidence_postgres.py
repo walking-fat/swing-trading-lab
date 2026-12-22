@@ -10,12 +10,16 @@ runs the evaluation-only path.
 
 from __future__ import annotations
 
+import threading
+import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError, IntegrityError
+from w47b_runner import cycle, universe_arguments
 from w47b_support import (
     CUT,
     HISTORY,
@@ -29,6 +33,7 @@ from w47b_support import (
     seed_baseline,
     source,
     switch_on,
+    throwaway_database,
 )
 
 from swing_trading_assistant.evaluation_only import (
@@ -45,7 +50,11 @@ from swing_trading_assistant.paper_universe import (
 from swing_trading_assistant.paper_worker_runtime import plan_contract_authority_is_valid
 from swing_trading_assistant.persistence import PostgresChampionRepository
 from swing_trading_assistant.persistence import evaluation_cut as cuts
-from swing_trading_assistant.plan_only_state import CHAMPION_OUTPUT_VERIFIED
+from swing_trading_assistant.persistence.champion import _id
+from swing_trading_assistant.plan_only_state import (
+    CHAMPION_OUTPUT_VERIFIED,
+    RELEASE_BINDING_REFUSED,
+)
 from swing_trading_assistant.strategy.activation import PostgresPaperStrategyAuthority
 from swing_trading_assistant.strategy.release import BASELINE_RELEASE
 
@@ -610,37 +619,171 @@ def test_b13k_restart_after_commit_reuses_only_its_own_binding(
             _write_evidence(factory, marker, symbols=("CAND",))
 
 
+OTHER_RELEASE = replace(BASELINE_RELEASE, version="other-identity", code_hash="f" * 64)
+OTHER_IDENTITY = SourceIdentity.for_release(OTHER_RELEASE, SIGNAL)
+
+
+class _Contention:
+    """Makes the first publisher hold the publication lock until a second real
+    transaction is waiting for it (seen in pg_locks), then lets it commit."""
+
+    def __init__(self, factory, monkeypatch) -> None:  # type: ignore[no-untyped-def]
+        self.factory = factory
+        self.held = threading.Event()
+        self.first: int | None = None
+        self.waited = False
+        original = cuts.publication_lock
+
+        def lock(session, signal_session):  # type: ignore[no-untyped-def]
+            original(session, signal_session)
+            if self.first == threading.get_ident() and not self.held.is_set():
+                self.held.set()
+                self._until_a_waiter()
+
+        monkeypatch.setattr(cuts, "publication_lock", lock)
+
+    def _until_a_waiter(self) -> None:
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            with self.factory() as session:
+                if session.execute(text("""
+                    SELECT count(*) FROM pg_locks
+                    WHERE locktype = 'advisory' AND NOT granted
+                      AND database = (SELECT oid FROM pg_database
+                                      WHERE datname = current_database())
+                """)).scalar_one():
+                    self.waited = True
+                    return
+            time.sleep(0.02)
+
+    def run(self, first, second):  # type: ignore[no-untyped-def]
+        def leading():  # type: ignore[no-untyped-def]
+            self.first = threading.get_ident()
+            return first()
+
+        def following():  # type: ignore[no-untyped-def]
+            assert self.held.wait(30)
+            return second()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            one, two = pool.submit(leading), pool.submit(following)
+            results = one.result(timeout=60), two.result(timeout=60)
+        assert self.waited, "the second transaction never contended for the lock"
+        return results
+
+
 def test_b13l_concurrent_different_identity_publication(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A second identity's publication cut on a session that already has a publication
-    row binds nothing and its readers get no release (19.9.2; one row per session)."""
+    """Two planners of independent identities, two real transactions contending for the
+    session's publication lock: the second is refused before its workflow runs, publishes
+    nothing, keeps a stable reason code and does not loop (20.8.2 item 3; 19.9.2)."""
+    switch_on(monkeypatch)
+    built: list[str] = []
+
+    def never(*_args, **_kwargs):  # type: ignore[no-untyped-def]
+        built.append("workflow")
+        raise AssertionError("the refused publisher must not reach its workflow")
+
+    with throwaway_database() as factory:
+        with factory.kw["bind"].begin() as connection:
+            seed_baseline(connection)
+        first, second = _Contention(factory, monkeypatch).run(
+            lambda: cycle(factory, now=CUT),
+            lambda: cycle(factory, now=CUT, release=OTHER_RELEASE, workflow_builder=never),
+        )
+        assert first.evaluated == 4 and first.degraded_reason_codes == ()
+        assert second.degraded_reason_codes == (RELEASE_BINDING_REFUSED,)
+        assert second.evaluated == second.published == 0 and not second.unresolved_failure
+        with factory() as session:
+            assert cuts.resolve_bound_release(session, IDENTITY, SIGNAL).status == cuts.RESOLVED
+            refused = cuts.resolve_bound_release(session, OTHER_IDENTITY, SIGNAL)
+            assert (refused.status, refused.reason) == (
+                cuts.NO_RELEASE, "RELEASE_BINDING_MISSING")
+            stored = {name: session.execute(text(f"SELECT count(*) FROM {name}")).scalar_one()
+                      for name in ("universe_release_bindings", "paper_universe_releases",
+                                   "strategy_evaluations")}
+            assert stored == {"universe_release_bindings": 1, "paper_universe_releases": 1,
+                              "strategy_evaluations": 4}
+            assert session.execute(text("""
+                SELECT count(*) FROM strategy_evaluations evaluation
+                JOIN strategy_versions version ON version.id = evaluation.strategy_version_id
+                WHERE version.version = 'other-identity'
+            """)).scalar_one() == 0
+        state = PostgresChampionRepository(
+            factory, release=OTHER_RELEASE).get_plan_only_runtime_state()
+        assert state is not None
+        assert (state.outcome, state.signal_session) == ("SUCCESS", SIGNAL)
+        # A cold restart later meets the same immutable rows and gives the same code.
+        again = cycle(factory, now=CUT + timedelta_minutes(300), release=OTHER_RELEASE,
+                      workflow_builder=never)
+        assert again.degraded_reason_codes == (RELEASE_BINDING_REFUSED,)
+        assert not again.unresolved_failure and built == []
+
+
+def test_b13l_positive_same_identity_restart_reuses_its_own_binding(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same identity contending with itself (a restart while the first transaction is
+    open), and a cold restart after the commit: the one bound release is reused."""
+    switch_on(monkeypatch)
+    with throwaway_database() as factory:
+        def publish():  # type: ignore[no-untyped-def]
+            repository = PostgresChampionRepository(factory)
+            marker = repository.reserve_evaluation_cut(
+                signal_session=SIGNAL, mode=CUT_MODE_PUBLICATION, activation_event_id=None,
+                reserved_at=CUT)
+            return repository.resolve_paper_research_universe(
+                **universe_arguments(recorded_at=CUT, binding_marker=marker))
+
+        first, second = _Contention(factory, monkeypatch).run(publish, publish)
+        assert first == second == publish()
+        with factory() as session:
+            bound = cuts.resolve_bound_release(session, IDENTITY, SIGNAL)
+            assert bound.status == cuts.RESOLVED and bound.release is not None
+            assert bound.release["decision_hash"] == first.decision_hash
+            assert session.execute(text(
+                "SELECT count(*) FROM universe_release_bindings")).scalar_one() == 1
+
+
+def test_d2_publisher_refuses_a_foreign_marker_and_unbound_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     switch_on(monkeypatch)
     with database() as (connection, factory):
         seed_baseline(connection)
         repository = PostgresChampionRepository(factory)
-        marker_x = repository.reserve_evaluation_cut(
-            signal_session=SIGNAL, mode=CUT_MODE_PUBLICATION, activation_event_id=None,
-            reserved_at=CUT,
-        )
-        universe = repository.resolve_paper_research_universe(
-            signal_session=SIGNAL, discovery_version="test", assessment_version="test",
-            base_universe_version="core-test-v1", core_symbols=("CAND", "FLAT"),
-            core_buckets=(("CAND", "core_technology"), ("FLAT", "core_technology")),
-            recorded_at=CUT, binding_marker=marker_x,
-        )
-        marker_y = _publication_marker(factory, OTHER)
-        other = PostgresChampionRepository(
-            factory, release=BASELINE_RELEASE,
-        ).resolve_paper_research_universe(
-            signal_session=SIGNAL, discovery_version="test", assessment_version="test",
-            base_universe_version="core-test-v1", core_symbols=("CAND", "FLAT"),
-            core_buckets=(("CAND", "core_technology"), ("FLAT", "core_technology")),
-            recorded_at=CUT, binding_marker=marker_y,
-        )
-        assert other.decision_hash == universe.decision_hash  # the one row, reread
-        assert _resolve(factory, IDENTITY).status == cuts.RESOLVED
-        assert _resolve(factory, OTHER).status == cuts.NO_RELEASE
-        assert connection.execute(text(
-            "SELECT count(*) FROM universe_release_bindings")).scalar_one() == 1
+        own = _publication_marker(factory, IDENTITY)
+        # Every identity field, the session and the mode must match; no marker is refused.
+        foreign = [replace(own, identity=replace(IDENTITY, **{field: value}))
+                   for field, value in (
+                       ("strategy_id", "other"), ("version", "other"),
+                       ("parameter_hash", "e" * 64), ("code_hash", "e" * 64),
+                       ("source_universe_policy_version", "paper-research-dynamic-300-v1"))]
+        foreign += [replace(own, signal_session=SIGNAL + timedelta_days(1)),
+                    replace(own, mode=CUT_MODE_EVALUATION_ONLY)]
+        for marker in (*foreign, None):
+            with pytest.raises(cuts.ReleaseBindingRefused):
+                repository.resolve_paper_research_universe(
+                    **universe_arguments(recorded_at=CUT, binding_marker=marker))
+        assert counts(connection)["paper_universe_releases"] == 0
+        # A new insert whose binding cannot be made is refused and leaves no release.
+        release_id = _id(f"paper-universe:paper-research-dynamic-100-v1:{SIGNAL.isoformat()}")
+        savepoint = connection.begin_nested()
+        with factory.begin() as session:
+            assert cuts.bind_release(
+                session, marker=_publication_marker(factory, OTHER),
+                release_table="paper_universe_releases", release_id=release_id,
+                policy_version="paper-research-dynamic-100-v1", decision_hash="d" * 64,
+                bound_at=CUT)
+        with pytest.raises(cuts.ReleaseBindingRefused, match="could not be bound"):
+            repository.resolve_paper_research_universe(
+                **universe_arguments(recorded_at=CUT, binding_marker=own))
+        assert counts(connection)["paper_universe_releases"] == 0
+        savepoint.rollback()
+        # An unbound row (written before 0053) is never claimed.
+        _insert_publication_release(connection)
+        with pytest.raises(cuts.ReleaseBindingRefused, match="RELEASE_BINDING_MISSING"):
+            repository.resolve_paper_research_universe(
+                **universe_arguments(recorded_at=CUT, binding_marker=own))
 
 
 def test_b13h_publication_state_survives_migration_0053() -> None:

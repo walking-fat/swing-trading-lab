@@ -118,6 +118,7 @@ def test_planner_degraded_completion_is_distinct_from_full_and_failure(monkeypat
     ("PLAN_ONLY_CHAMPION_INPUT_CONFLICT_AFTER_PUBLICATION", "planner_champion_conflict"),
     ("PLAN_ONLY_POST_PUBLICATION_STEP_FAILED", "planner_post_publication"),
     ("SHADOW_PLANNING_FAILED_CLOSED", "planner_shadow_planning"),  # PS-075
+    ("PLAN_ONLY_RELEASE_BINDING_REFUSED", "planner_release_binding"),  # W-47 Part B
 ])
 def test_ps_073_post_publication_degradation_is_a_warning_not_a_failed_cycle(
     monkeypatch, code, check,

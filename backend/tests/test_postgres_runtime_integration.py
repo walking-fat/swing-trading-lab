@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.orm import Session, sessionmaker
+from w47b_support import publication_binding
 
 from swing_trading_assistant.advisor import (
     STRATEGY_SHADOW_OUTCOME_SUMMARY_SQL,
@@ -2945,6 +2946,7 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable(
             "core_symbols": ("AAPL",),
             "core_buckets": (("AAPL", "core_technology"),),
             "recorded_at": recorded_at,
+            **publication_binding(repository, signal_session, recorded_at),
         }
         with pytest.raises(ValueError, match="pending"):
             repository.resolve_paper_research_universe(**release_arguments)
@@ -2990,6 +2992,7 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable(
             core_symbols=("AAPL",),
             core_buckets=(("AAPL", "core_technology"),),
             recorded_at=recorded_at,
+            **publication_binding(repository, signal_session, recorded_at),
         )
         replayed_universe = repository.resolve_paper_research_universe(
             signal_session=signal_session,
@@ -2999,6 +3002,7 @@ def test_ps_052_universe_enrichment_is_idempotent_immutable_and_non_executable(
             core_symbols=("AAPL",),
             core_buckets=(("AAPL", "core_technology"),),
             recorded_at=recorded_at,
+            **publication_binding(repository, signal_session, recorded_at),
         )
         assert paper_universe == replayed_universe
         assert paper_universe.symbols == ("AAPL", work.symbol)

@@ -101,6 +101,8 @@ PLANNER_DEGRADED_REASONS = {
     "PLAN_ONLY_POST_PUBLICATION_STEP_FAILED": "planner_post_publication",
     # Repeated or session-closing Shadow planning failure (research only).
     "SHADOW_PLANNING_FAILED_CLOSED": "planner_shadow_planning",
+    # The session's universe release is not this publisher's; nothing was published.
+    "PLAN_ONLY_RELEASE_BINDING_REFUSED": "planner_release_binding",
 }
 # A first Shadow planning failure with a bounded retry pending: informational.
 PLANNER_INFORMATIONAL_REASONS = frozenset({"SHADOW_PLANNING_RETRY_PENDING"})
