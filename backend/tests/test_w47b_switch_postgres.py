@@ -68,7 +68,7 @@ def _recorded_revisions(connection) -> list[str]:  # type: ignore[no-untyped-def
 
 
 @pytest.mark.parametrize("mode", [CUT_MODE_PUBLICATION, CUT_MODE_EVALUATION_ONLY])
-@pytest.mark.parametrize("stage", ["discovery", "release"])
+@pytest.mark.parametrize("stage", ["discovery", "enrichment", "release"])
 def test_a2_revision_b_crash_after_a_commit_then_recovery_under_a(
     monkeypatch, stage, mode,
 ) -> None:  # type: ignore[no-untyped-def]
@@ -83,14 +83,16 @@ def test_a2_revision_b_crash_after_a_commit_then_recovery_under_a(
         monkeypatch.setenv(REVISION_ENVIRONMENT_KEY, A)
         with pytest.raises(Crash):  # reserved under A; for "release", discovery done under A
             cycle(factory, now=CUT, fail_snapshot=stage == "discovery",
-                  crash_before="release")
+                  crash_before="enrichment" if stage == "enrichment" else "release")
         marker, demonstrated = _marker_and_provenance(factory)
         assert (marker.mode, marker.deployed_revision, demonstrated) == (mode, A, True)
 
         monkeypatch.setenv(REVISION_ENVIRONMENT_KEY, B)
         with pytest.raises(Crash, match=f"after {stage} committed"):
             cycle(factory, now=CUT + RETRY, crash_after=stage)
-        table = "universe_discovery_runs" if stage == "discovery" else "universe_release_bindings"
+        table = {"discovery": "universe_discovery_runs",
+                 "enrichment": "universe_nomination_assessments",
+                 "release": "universe_release_bindings"}[stage]
         assert connection.execute(text(f"SELECT count(*) FROM {table}")).scalar_one() == 1
         assert not _marker_and_provenance(factory)[1]  # already recorded at the crash
 

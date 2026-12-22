@@ -744,6 +744,39 @@ def test_b13l_positive_same_identity_restart_reuses_its_own_binding(
                 "SELECT count(*) FROM universe_release_bindings")).scalar_one() == 1
 
 
+def test_d2_a_row_stored_without_the_lock_after_the_first_check_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A writer that ignores the publication lock stores the very same release between the
+    first binding check and this publisher's insert: nothing binds it, so it is refused."""
+    switch_on(monkeypatch)
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        repository = PostgresChampionRepository(factory)
+        own = _publication_marker(factory, IDENTITY)
+        arguments = universe_arguments(recorded_at=CUT, binding_marker=own)
+        preview = connection.begin_nested()
+        repository.resolve_paper_research_universe(**arguments)
+        row = connection.execute(text(
+            "SELECT row_to_json(release)::text FROM paper_universe_releases release"
+        )).scalar_one()
+        preview.rollback()
+        assert counts(connection)["paper_universe_releases"] == 0
+        original = cuts.record_new_release_write
+
+        def raced(session, **values):  # type: ignore[no-untyped-def]
+            original(session, **values)  # the step right before the insert
+            session.execute(text("""
+                INSERT INTO paper_universe_releases
+                SELECT * FROM json_populate_record(NULL::paper_universe_releases,
+                                                   CAST(:row AS json))
+            """), {"row": row})
+
+        monkeypatch.setattr(cuts, "record_new_release_write", raced)
+        with pytest.raises(cuts.ReleaseBindingRefused, match="RELEASE_BINDING_MISSING"):
+            repository.resolve_paper_research_universe(**arguments)
+
+
 def test_d2_publisher_refuses_a_foreign_marker_and_unbound_rows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

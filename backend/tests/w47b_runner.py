@@ -112,6 +112,10 @@ class CrashingRepository(PostgresChampionRepository):
         return bool(self._hook("discovery", lambda: PostgresChampionRepository.persist_discovery(
             self, **values)))
 
+    def persist_universe_assessment(self, **values: Any) -> bool:
+        return bool(self._hook("enrichment", lambda: (
+            PostgresChampionRepository.persist_universe_assessment(self, **values))))
+
     def resolve_paper_research_universe(self, **values: Any) -> Any:
         return self._hook("release", lambda: (
             PostgresChampionRepository.resolve_paper_research_universe(self, **values)))
