@@ -156,7 +156,7 @@ restore missing historical coverage. Do not restart merely to erase an alert.
 The host health wrapper follows the T2 policy (2026-09-27) as amended by T12 (2026-09-28).
 `scripts.cloud_healthcheck.classify` maps each minute's observation to root-cause
 conditions. Only these are `critical` (host `unhealthy`): a role process down or
-its heartbeat missing beyond its window (worker/planner/notifier 10 min, advisor
+its heartbeat missing beyond its window (worker/notifier 10 min, planner 20 min, advisor
 15 min, governor 30 min = poll + worst-case cycle + margin); PostgreSQL down;
 `/health/ready` failing for 10 min (10 s probe timeout); an open position without
 matching broker protection; a reconciliation mismatch sustained 10 min; a

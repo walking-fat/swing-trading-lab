@@ -93,6 +93,46 @@ DIVIDEND_REPORT_PATTERN = re.compile(r"^dividends-\d{8}T\d{6}Z\.json$")
 # The timer runs on days 25-31 and 1-7, so passing runs are at most 18 days apart.
 DIVIDEND_REPORT_MAX_AGE = timedelta(days=21)
 
+# W-47 Part B: the session before the newest evaluation cut has no qualifying maturation
+# pass row (18.2 criterion), so it has no cut-completion evidence and cannot get one: a
+# later refresh belongs to a later completed session. Degraded only, and cleared when the
+# following cut starts. Facts come from the stored rows, so no copy of the Part B switch is
+# needed here: a cut marker is written only for sessions on or after it, and without a
+# marker (dormant) the answer is NONE.
+# "Required a pass" = a Part B setup-qualified evaluation of an earlier session still had a
+# horizon without a state row when this session closed.
+MATURATION_PASS_CRITERION = "w47b-post-refresh-maturation-v1"
+MATURATION_PASS_STATUSES = ("ACCEPTED", "CAPACITY_SKIPPED", "ENTRY_AUTHORITY_DISABLED")
+MATURATION_PASS_SESSION_OPTIONS = (
+    "-c default_transaction_read_only=on -c statement_timeout=5000"
+)
+MATURATION_PASS_QUERY = f"""
+    WITH cut AS (
+      SELECT max(signal_session) AS newest, min(signal_session) AS effective
+      FROM evaluation_cut_markers
+    ), previous AS (
+      SELECT market.session_date, market.close_at FROM market_sessions market, cut
+      WHERE market.session_date < cut.newest AND market.session_date >= cut.effective
+      ORDER BY market.session_date DESC LIMIT 1
+    )
+    SELECT coalesce((
+      SELECT previous.session_date::text FROM previous, cut
+      WHERE NOT EXISTS (
+          SELECT 1 FROM shadow_maturation_passes pass
+          WHERE pass.completed_session = previous.session_date
+            AND pass.criterion_id = '{MATURATION_PASS_CRITERION}'
+            AND pass.refresh_started_at >= previous.close_at)
+        AND EXISTS (
+          SELECT 1 FROM strategy_evaluations evaluation
+          WHERE evaluation.status IN ({", ".join(f"'{s}'" for s in MATURATION_PASS_STATUSES)})
+            AND evaluation.signal_session >= cut.effective
+            AND evaluation.signal_session < previous.session_date
+            AND (SELECT count(*) FROM shadow_candidate_outcome_states state
+                 WHERE state.evaluation_id = evaluation.id
+                   AND state.recorded_at < previous.close_at) < 4)
+    ), 'NONE')
+"""
+
 # Planner reason codes on a COMPLETE task whose Champion output is durable but a
 # post-publication part is degraded (wire contract with plan_only_state). Each
 # maps to its own degraded health check; none is critical and none is mailed.
@@ -620,6 +660,26 @@ def _benchmark_dividends_fresh(
     return isinstance(body, dict) and body.get("passed") is True
 
 
+def _maturation_pass_missing() -> str:
+    """``MATURATION_PASS_QUERY``'s answer: a session date, ``NONE`` or ``UNKNOWN``.
+
+    Read-only by session default and bounded by a statement timeout. A failed or
+    unreadable check is ``UNKNOWN`` (informational), never an error or a condition.
+    """
+    try:
+        answer = _run(
+            "docker", "exec", "-e",
+            f"PGOPTIONS={MATURATION_PASS_SESSION_OPTIONS}",
+            CONTAINERS["postgres"], "psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1",
+            "-U", "swing", "-d", "swing", "-c", MATURATION_PASS_QUERY,
+        ).strip()
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return "UNKNOWN"
+    if answer == "NONE" or re.fullmatch(r"\d{4}-\d{2}-\d{2}", answer):
+        return answer
+    return "UNKNOWN"
+
+
 # PS-100: the journal-side checkpoint codes (``persistence/paper_execution.py``
 # ``record_pre_entry_checkpoint`` and the preflight in ``paper_worker_runtime``).
 # Each means the broker checkpoint could not be matched to the journal, so it is
@@ -787,7 +847,9 @@ def _worker_failure_summary(report: Mapping[str, Any]) -> dict[str, Any]:
 # Liveness window = poll interval + worst-case cycle + margin, never below 10 min.
 ROLE_HEARTBEAT_WINDOWS = {
     "worker": timedelta(minutes=10),    # 30s poll, ~2 min worst cycle
-    "planner": timedelta(minutes=10),   # 30s poll, plan-only/discovery cycle
+    # 30s poll. The 2026-12-22 end-of-day cycle took 538 s, and the W-47 Part B split
+    # lookups can add up to about 265 s: about 800 s, past a 10-minute window.
+    "planner": timedelta(minutes=20),
     "notifier": timedelta(minutes=10),  # 300s poll, <1 min cycle
     "advisor": timedelta(minutes=15),   # 300s poll, LLM analysis cycle
     "governor": timedelta(minutes=30),  # 900s poll, trial/activation cycle
@@ -1347,6 +1409,11 @@ def classify(report: Mapping[str, Any], *, now: datetime) -> list[dict[str, Any]
     for key in dict.fromkeys(PLANNER_DEGRADED_REASONS.values()):
         if checks.get(key) is False:
             conditions.append(condition(key, SEVERITY_DEGRADED))
+    if checks.get("maturation_pass_recorded") is False:
+        conditions.append(condition(
+            "maturation_pass_missing", SEVERITY_DEGRADED,
+            detail=f"no qualifying pass row for session {report.get('maturation_pass_missing')}",
+        ))
     if checks.get("governor_shadow") is False:
         reason = report.get("governor_shadow_failure_reason")
         conditions.append(condition(
@@ -1439,6 +1506,11 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
     checks["api_ready"] = _api_ready()
     checks["backup_fresh"] = _recent_backup()
     checks["benchmark_dividends_fresh"] = _benchmark_dividends_fresh()
+    maturation_pass_missing = (
+        _maturation_pass_missing() if checks["postgres_healthy"] else "UNKNOWN"
+    )
+    if maturation_pass_missing not in {"NONE", "UNKNOWN"}:
+        checks["maturation_pass_recorded"] = False
 
     for role in ("advisor", "governor", "notifier", "planner", "worker"):
         environment = _container_environment(CONTAINERS[role])
@@ -1519,6 +1591,8 @@ def collect_health(*, now: datetime | None = None) -> dict[str, Any]:
         # Informational only: never a condition (the governor already mailed it).
         "planner_strategy_frozen": planner_strategy_frozen,
         "governor_shadow_failure_reason": governor_shadow_failure_reason,
+        # W-47 Part B: a session date, NONE, or UNKNOWN (the check itself could not run).
+        "maturation_pass_missing": maturation_pass_missing,
         "execution_diagnostics": diagnostics,
         "worker_failure_reports": worker_failures,
         "worker_failure_report_count": worker_failure_count,

@@ -3,10 +3,11 @@
 One lookup is an unfiltered ``MassiveClient.reference_splits(symbol)`` read
 (``/v3/reference/splits``, fixed ``order/sort/limit``, no date filter), followed to the last
 page. A lookup is **verified** only when it succeeded, every page was read and the
-provider's valid empty-response contract is established (F5). Until the F5 adapter check is
-recorded, ``F5_EMPTY_CONTRACT_ESTABLISHED`` stays False, so every lookup is unverified and
-every outcome state is UNAVAILABLE with a coverage reason: the agreed fail-closed behaviour,
-not a defect. An absent ``results`` field never counts as an empty answer.
+provider's valid empty-response contract is established (F5). The F5 adapter check is
+recorded (see ``F5_EMPTY_CONTRACT_ESTABLISHED``): a page whose ``results`` is an empty list is
+the provider's valid "no split" answer. A page with an absent or non-list ``results`` never
+counts as an empty answer, whatever the flag says: its lookup stays unverified, and an outcome
+state without a verified lookup is UNAVAILABLE with a coverage reason (fail closed).
 
 Derivations (18.3): ``split_lookup_verified = outcome = OK AND all_pages_read AND
 empty_contract_established``; ``coverage_scope = FULL_SYMBOL_HISTORY`` and
@@ -38,8 +39,11 @@ ENDPOINT = "/v3/reference/splits"
 # The adapter's fixed parameters (S/providers/massive.py reference_splits): no date filter.
 REQUEST_PARAMS = {"order": "asc", "sort": "execution_date", "limit": 1000}
 FULL_SYMBOL_HISTORY = "FULL_SYMBOL_HISTORY"
-# Set True only by the reviewed change that records the F5 adapter check (B-4, 18.3).
-F5_EMPTY_CONTRACT_ESTABLISHED = False
+# F5 (B-4, 18.3): the adapter check is recorded, so an empty ``results`` list is an answer.
+# Evidence: docs/reviews/2026-12-22-w47b-f5-and-lookup-volume.md section 1; accepted in
+# docs/reviews/2026-12-14-w47-kill-record-design.md section 22. The flag never replaces the
+# per-page check (``_page_has_results_list``) in ``record_split_lookup``.
+F5_EMPTY_CONTRACT_ESTABLISHED = True
 # The lookups of one maturation pass get their own time bound inside the planner cycle, the
 # same rule as the forward refresh (history_backfill): checked before each lookup, so one
 # lookup in flight may finish past it. A skipped lookup stays pending for the next pass.
@@ -183,21 +187,46 @@ def _evidence(session: Session, row: Mapping[Any, Any]) -> SplitLookupEvidence:
         coverage_scope=row["coverage_scope"],
         coverage_through=row["coverage_through"],
         execution_dates=tuple(dates),
+        retrieved_at=row["retrieved_at"],
     )
 
 
 def covering_lookup(
     session: Session, *, instrument_id: uuid.UUID, required_through: date,
+    retrieved_from: datetime,
 ) -> SplitLookupEvidence | None:
-    """The earliest verified lookup whose coverage reaches ``required_through`` (18.3)."""
+    """The earliest verified lookup whose coverage reaches ``required_through`` (18.3) and
+    that was retrieved at or after ``retrieved_from``, the later of the horizon session's
+    close and the window's latest first-stored time (section 23.2)."""
     row = session.execute(text(f"""
         SELECT {_LOOKUP_COLUMNS} FROM split_reference_lookups lookup
         WHERE lookup.instrument_id = :instrument_id AND lookup.outcome = 'OK'
           AND lookup.all_pages_read AND lookup.empty_contract_established
           AND lookup.coverage_through >= :required
+          AND lookup.retrieved_at >= :retrieved_from
         ORDER BY lookup.retrieved_at, lookup.id LIMIT 1
-    """), {"instrument_id": instrument_id, "required": required_through}).mappings().first()
+    """), {"instrument_id": instrument_id, "required": required_through,
+           "retrieved_from": retrieved_from}).mappings().first()
     return None if row is None else _evidence(session, row)
+
+
+def listing_lookups(
+    session: Session, *, instrument_id: uuid.UUID, evidence_cutoff: datetime,
+) -> tuple[SplitLookupEvidence, ...]:
+    """Verified lookups retrieved by ``evidence_cutoff`` that list any split, earliest first.
+
+    A lookup too early to verify a horizon still shows a split, for every horizon whose
+    window or first-stored range holds it, whatever later lookups answer (23.2, 23.7)."""
+    rows = session.execute(text(f"""
+        SELECT {_LOOKUP_COLUMNS} FROM split_reference_lookups lookup
+        WHERE lookup.instrument_id = :instrument_id AND lookup.outcome = 'OK'
+          AND lookup.all_pages_read AND lookup.empty_contract_established
+          AND lookup.retrieved_at <= :cutoff
+          AND EXISTS (SELECT 1 FROM split_reference_events event
+                      WHERE event.lookup_id = lookup.id)
+        ORDER BY lookup.retrieved_at, lookup.id
+    """), {"instrument_id": instrument_id, "cutoff": evidence_cutoff}).mappings().all()
+    return tuple(_evidence(session, row) for row in rows)
 
 
 def latest_lookup(session: Session, *, instrument_id: uuid.UUID) -> SplitLookupEvidence | None:

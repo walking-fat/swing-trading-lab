@@ -88,6 +88,7 @@ from swing_trading_assistant.shadow_outcome_states import (
     missing_horizon_bar_terminal,
     new_york_date,
     required_coverage_through,
+    required_retrieval_from,
     signal_bar_lineage,
 )
 from swing_trading_assistant.shadow_outcomes import (
@@ -2533,7 +2534,8 @@ _MATURATION_CANDIDATES_SQL = """
 """
 
 # Symbols with a Part B setup-qualified evaluation still needing a state, whose first
-# horizon session has closed, and without a verified lookup reaching today.
+# horizon session has closed, and without a verified lookup retrieved at or after the close
+# of the latest completed session (section 23.2; a New York date alone is not enough).
 _SPLIT_LOOKUP_NEEDS_SQL = """
     SELECT instrument.symbol, evaluation.instrument_id,
            (SELECT max(lookup.retrieved_at) FROM split_reference_lookups lookup
@@ -2551,7 +2553,9 @@ _SPLIT_LOOKUP_NEEDS_SQL = """
                       WHERE lookup.instrument_id = evaluation.instrument_id
                         AND lookup.outcome = 'OK' AND lookup.all_pages_read
                         AND lookup.empty_contract_established
-                        AND lookup.coverage_through >= :today)
+                        AND lookup.retrieved_at >= (
+                          SELECT max(market.close_at) FROM market_sessions market
+                          WHERE market.close_at <= :now))
     GROUP BY instrument.symbol, evaluation.instrument_id
     ORDER BY last_attempt NULLS FIRST, instrument.symbol
 """
@@ -2562,7 +2566,7 @@ def _split_lookup_needs(session: Session, at: datetime) -> Sequence[Mapping[Any,
     import swing_trading_assistant.evaluation_only as evaluation_only_module
 
     return session.execute(text(_SPLIT_LOOKUP_NEEDS_SQL), {
-        "statuses": list(SETUP_QUALIFIED_STATUSES), "now": at, "today": new_york_date(at),
+        "statuses": list(SETUP_QUALIFIED_STATUSES), "now": at,
         # Only Part B evaluations need a state: an earlier evaluation of the same
         # symbol never gets one and must not hide the symbol (fix round 1, item 1).
         "effective": evaluation_only_module.EVALUATION_ONLY_EFFECTIVE_SESSION,
@@ -2884,9 +2888,10 @@ def _mature_with_states(
                 )
             continue
         window = complete_rows[:horizon]
-        first_from, first_through = first_stored_dates(
-            [evaluation["signal_bar_ingested_at"], *(row["ingested_at"] for row in window)]
-        )
+        stored_at = [
+            evaluation["signal_bar_ingested_at"], *(row["ingested_at"] for row in window)
+        ]
+        first_from, first_through = first_stored_dates(stored_at)
         if first_through > clock_date:
             # 18.4 guard: cannot happen when the clock is read after the refresh.
             _LOGGER.warning(
@@ -2895,12 +2900,17 @@ def _mature_with_states(
             )
             continue
         required = required_coverage_through(horizon_session, first_through)
+        horizon_close_at, last_stored_at = future_rows[horizon - 1]["close_at"], max(stored_at)
         decision = decide_state(
             signal_session=signal_session, horizon_session=horizon_session,
             bars_first_stored_from=first_from, bars_first_stored_through=first_through,
+            horizon_close_at=horizon_close_at, bars_last_stored_at=last_stored_at,
             covering_lookup=split_reference.covering_lookup(
-                session, instrument_id=instrument_id, required_through=required),
+                session, instrument_id=instrument_id, required_through=required,
+                retrieved_from=required_retrieval_from(horizon_close_at, last_stored_at)),
             latest_lookup=split_reference.latest_lookup(session, instrument_id=instrument_id),
+            listing_lookups=split_reference.listing_lookups(
+                session, instrument_id=instrument_id, evidence_cutoff=now),
             completed_sessions_after_horizon=sum(day > horizon_session for day in completed),
             lookup_retried=refresh is not None and instrument_id in refresh.lookups_retried,
         )
