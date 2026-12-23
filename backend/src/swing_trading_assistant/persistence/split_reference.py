@@ -211,20 +211,21 @@ def covering_lookup(
 
 
 def listing_lookups(
-    session: Session, *, instrument_id: uuid.UUID, required_through: date,
+    session: Session, *, instrument_id: uuid.UUID, evidence_cutoff: datetime,
 ) -> tuple[SplitLookupEvidence, ...]:
-    """Verified lookups reaching ``required_through`` that list any split, earliest first.
+    """Verified lookups retrieved by ``evidence_cutoff`` that list any split, earliest first.
 
-    Retrieved too early to verify a horizon, such a lookup still shows a split (23.2)."""
+    A lookup too early to verify a horizon still shows a split, for every horizon whose
+    window or first-stored range holds it, whatever later lookups answer (23.2, 23.7)."""
     rows = session.execute(text(f"""
         SELECT {_LOOKUP_COLUMNS} FROM split_reference_lookups lookup
         WHERE lookup.instrument_id = :instrument_id AND lookup.outcome = 'OK'
           AND lookup.all_pages_read AND lookup.empty_contract_established
-          AND lookup.coverage_through >= :required
+          AND lookup.retrieved_at <= :cutoff
           AND EXISTS (SELECT 1 FROM split_reference_events event
                       WHERE event.lookup_id = lookup.id)
         ORDER BY lookup.retrieved_at, lookup.id
-    """), {"instrument_id": instrument_id, "required": required_through}).mappings().all()
+    """), {"instrument_id": instrument_id, "cutoff": evidence_cutoff}).mappings().all()
     return tuple(_evidence(session, row) for row in rows)
 
 

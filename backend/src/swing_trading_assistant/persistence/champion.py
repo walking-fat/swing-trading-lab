@@ -2910,7 +2910,7 @@ def _mature_with_states(
                 retrieved_from=required_retrieval_from(horizon_close_at, last_stored_at)),
             latest_lookup=split_reference.latest_lookup(session, instrument_id=instrument_id),
             listing_lookups=split_reference.listing_lookups(
-                session, instrument_id=instrument_id, required_through=required),
+                session, instrument_id=instrument_id, evidence_cutoff=now),
             completed_sessions_after_horizon=sum(day > horizon_session for day in completed),
             lookup_retried=refresh is not None and instrument_id in refresh.lookups_retried,
         )

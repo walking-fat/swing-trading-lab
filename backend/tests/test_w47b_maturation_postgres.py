@@ -1321,6 +1321,54 @@ def test_r1_a_split_listed_before_the_close_is_still_evidence(db) -> None:  # ty
     assert _lookup_times(connection)[state["split_lookup_id"]] == dawn
 
 
+def test_r2_a_split_listed_once_counts_for_every_horizon(db) -> None:  # type: ignore[no-untyped-def]
+    """GPT's reproduction (section 23.7): the lookup after session 1 lists a split dated
+    session 1 and every later one answers with an empty list. No horizon may mature."""
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "ONCE", [])
+    for index in range(10):
+        _bar(connection, instrument, F[index], "50", _at(F[index], 16, 21))
+        splits = Splits((F[0],) if index == 0 else ())
+        assert _run_pass(factory, _at(F[index], 16, 25), splits) is not None
+        assert splits.calls == ["ONCE"]
+    states = _states(connection, evaluation)
+    assert {horizon: (row["state"], row["reason"]) for horizon, row in states.items()} == (
+        dict.fromkeys((1, 3, 5, 10), ("UNAVAILABLE", "SPLIT_IN_WINDOW")))
+    assert _outcomes(connection, evaluation) == {}
+    times = _lookup_times(connection)
+    assert {times[row["split_lookup_id"]] for row in states.values()} == {_at(F[0], 16, 25)}
+
+
+@pytest.mark.parametrize("day", [SIGNAL - timedelta(days=30), SIGNAL, F[4]],
+                         ids=["before_signal", "signal_session", "after_the_window"])
+def test_r2_a_listed_split_outside_the_window_and_stored_range_is_ignored(db, day) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "ELSE", ["100", "100", "100"])
+    first, second = _at(F[1], 17, 30), _at(F[2], 17, 30)
+    _lookup(factory, "ELSE", instrument, Splits((day,)), first)
+    assert _run_pass(factory, second, Splits()) is not None
+    with factory() as session:  # the listing lookup was read as evidence, and ruled out
+        assert len(sr.listing_lookups(
+            session, instrument_id=instrument, evidence_cutoff=second)) == 1
+    states = _states(connection, evaluation)
+    assert {horizon: row["state"] for horizon, row in states.items()} == {
+        1: "MATURED", 3: "MATURED"}
+
+
+def test_r2_a_lookup_after_the_evidence_cutoff_is_not_listed(db) -> None:  # type: ignore[no-untyped-def]
+    connection, factory = db
+    instrument = _instrument(connection, "PAST")
+    retrieved = _at(F[0], 16, 25)
+    identifier = _lookup(factory, "PAST", instrument, Splits((F[0],)), retrieved)
+    with factory() as session:
+        def listed(cutoff: datetime) -> list[object]:
+            return [lookup.id for lookup in sr.listing_lookups(
+                session, instrument_id=instrument, evidence_cutoff=cutoff)]
+
+        assert listed(retrieved - timedelta(seconds=1)) == []
+        assert listed(retrieved) == [identifier]
+
+
 def test_r1_holiday_early_close_and_weekend_follow_the_stored_close(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     """Item 5, the real calendar: Wed 2026-11-25 signal, Thanksgiving, Fri 11-27 closing at
     13:00, the weekend, Mon 11-30 closing at 16:00, Tue 12-01."""

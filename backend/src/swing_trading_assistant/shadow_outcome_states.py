@@ -14,6 +14,9 @@ session inclusive, in New York dates (14.1 item 3, GPT's text):
    first-stored time of the window's bars (section 23.2): an answer older than the evidence
    it vouches for verifies nothing, however its New York date reads.
 
+Conditions 1 and 2 read every verified lookup retrieved by the evidence cutoff that lists a
+split, whatever its coverage date: a later empty answer never cancels it (section 23.7).
+
 The first condition takes precedence. A split is never inferred from a price change, an
 ordinary correction never removes an outcome, and nothing is recomputed (Q13).
 
@@ -133,8 +136,8 @@ def decide_state(
     ``covering_lookup`` is the earliest verified lookup whose coverage reaches the
     required date (18.3) and that was retrieved late enough (section 23.2; checked again
     here, so no caller can bypass it); ``latest_lookup`` the most recent lookup of any
-    outcome. ``listing_lookups`` are the verified lookups that reach the required date and
-    list a split, however early in that day they were retrieved. Split events of an OK
+    outcome. ``listing_lookups`` are the verified lookups retrieved by the evidence cutoff
+    that list a split, however early they were retrieved (section 23.7). Split events of an OK
     lookup are evidence even when it verifies nothing, so the two split conditions are
     checked first, then coverage. ``lookup_retried``: this pass made the symbol's required
     lookup; without it, failed coverage is never exhausted.
