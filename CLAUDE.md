@@ -12,6 +12,7 @@ A **task worker / subagent** does only its assigned task in its own worktree and
 - Release steps: [.claude/skills/swing-release/SKILL.md](.claude/skills/swing-release/SKILL.md)
 - Authority: [tools/release/authority.md](tools/release/authority.md)
 - How the system runs: [docs/architecture-and-operations.md](docs/architecture-and-operations.md)
+- Public copy (what is private, when to publish): [.claude/skills/swing-public/SKILL.md](.claude/skills/swing-public/SKILL.md)
 
 **Always.**
 - Never deploy from a worktree; merge to `main` first.

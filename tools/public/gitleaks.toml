@@ -1,0 +1,19 @@
+# Rules for the public-copy check (tools/public/export_public.sh).
+# Default gitleaks rules, minus values that are known not to be secrets.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "File-hash manifests (path to SHA-1 or SHA-256) in release receipts"
+targetRules = ["generic-api-key"]
+regexTarget = "line"
+regexes = ['''"[^"]+": "([0-9a-f]{40}|[0-9a-f]{64})"''']
+
+[[allowlists]]
+description = "Identifier names, not credentials"
+targetRules = ["generic-api-key"]
+regexTarget = "line"
+regexes = [
+  '''known_key="kill3_breach_record_known"''',
+  ''''idempotency_key', 'second-kill3-breach'\)''',
+]

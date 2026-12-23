@@ -1,6 +1,6 @@
 .PHONY: check-env config docker-up docker-down env health migrate test test-host test-integration
 .PHONY: lint lint-host smoke plan verify-host
-.PHONY: release-classify release-test sync-check lock
+.PHONY: release-classify release-test sync-check lock public-export
 
 export PYTHONDONTWRITEBYTECODE := 1
 
@@ -67,6 +67,10 @@ release-test:
 
 sync-check:
 	python3 tools/release/sync_check.py
+
+# Build the scrubbed public copy next to this checkout (never pushes); see the script header.
+public-export:
+	tools/public/export_public.sh
 
 # Hash-locked backend dependencies (backend/requirements*.lock), resolved in a throwaway
 # py3.12 container. Existing pins are kept; only what pyproject.toml changes is re-resolved.
