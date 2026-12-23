@@ -41,6 +41,7 @@ from swing_trading_assistant.history_backfill import (
     PostgresHistoryBackfillRepository,
     run_history_backfill,
 )
+from swing_trading_assistant.ingestion import MarketSession
 from swing_trading_assistant.persistence import PostgresChampionRepository, champion
 from swing_trading_assistant.persistence import split_reference as sr
 from swing_trading_assistant.persistence.champion import _id
@@ -332,6 +333,10 @@ def test_b11i_failed_or_incomplete_lookup_follows_the_retry_policy(db) -> None: 
     from swing_trading_assistant.persistence.champion import _MATURATION_CANDIDATES_SQL
 
     targeted = connection.execute(text(_MATURATION_CANDIDATES_SQL)).mappings().all()
+    # The later horizons end on a lookup made after their own close (section 23.2).
+    _lookup(factory, "FAIL", failed_instrument, Splits(fail=True), LATE)
+    _lookup(factory, "INCP", incomplete_instrument, Splits(results_key=False), LATE,
+            contract=False)
     _mature(factory, LATE + timedelta(days=5))
     targeted_after = {row["evaluation_id"] for row in connection.execute(
         text(_MATURATION_CANDIDATES_SQL)).mappings()}
@@ -472,7 +477,7 @@ def test_f5_shipped_flag_verifies_only_a_results_list(  # type: ignore[no-untype
 ) -> None:
     """F5 as released (no override): an empty ``results`` list is a verified answer; an
     absent or non-list ``results`` and an HTTP failure never are. Only a verified lookup
-    reaching today takes the symbol off that day's needs."""
+    after the latest close takes the symbol off the needs list."""
     connection, factory = db
     assert sr.F5_EMPTY_CONTRACT_ESTABLISHED is True
     instrument, _evaluation_id, _ = _window(connection, "FLAG", TEN)
@@ -481,21 +486,25 @@ def test_f5_shipped_flag_verifies_only_a_results_list(  # type: ignore[no-untype
         with factory() as session:
             return [row["symbol"] for row in champion._split_lookup_needs(session, at)]
 
-    assert needs(LATE) == ["FLAG"]
+    evening = ny_noon(F[10]) + timedelta(hours=6)
+    assert needs(evening) == ["FLAG"]
     identifier = sr.record_split_lookup(
-        factory, symbol="FLAG", instrument_id=instrument, source=splits, clock=lambda: LATE)
+        factory, symbol="FLAG", instrument_id=instrument, source=splits, clock=lambda: evening)
     row = connection.execute(text("SELECT * FROM split_reference_lookups WHERE id = :id"),
                              {"id": identifier}).mappings().one()
     assert row["outcome"] == outcome
     assert row["empty_contract_established"] is verified
     assert row["coverage_scope"] == ("FULL_SYMBOL_HISTORY" if verified else None)
-    assert row["coverage_through"] == (sos.new_york_date(LATE) if verified else None)
+    assert row["coverage_through"] == (F[10] if verified else None)
     with factory() as session:
         covering = sr.covering_lookup(
-            session, instrument_id=instrument, required_through=sos.new_york_date(LATE))
+            session, instrument_id=instrument, required_through=F[10],
+            retrieved_from=evening)
     assert (covering is not None and covering.verified) is verified
-    assert needs(LATE) == ([] if verified else ["FLAG"])
-    assert needs(LATE + timedelta(days=1)) == ["FLAG"]  # coverage reaches its own day only
+    assert needs(evening) == ([] if verified else ["FLAG"])
+    # Enough until the next session closes (section 23.2), then a new lookup is needed.
+    assert needs(FUTURE[11].close_at - timedelta(seconds=1)) == ([] if verified else ["FLAG"])
+    assert needs(FUTURE[11].close_at) == ["FLAG"]
 
 
 # --- 18.8 item 5: signal-bar lineage -------------------------------------------------------
@@ -1208,3 +1217,146 @@ def test_health_reports_only_a_session_that_required_a_pass(db, case, expected) 
             assert len(_states(connection, evaluation)) == 4
     _cut_starts(factory, SIGNAL, F[11])
     assert _missing(connection) == expected
+
+
+# --- section 23.2: a lookup verifies only what already existed when it was retrieved ------
+
+
+def _at(day: date, hour: int, minute: int = 0) -> datetime:
+    return ny_noon(day) + timedelta(hours=hour - 12, minutes=minute)
+
+
+def _run_pass(factory, at: datetime, splits):  # type: ignore[no-untyped-def]
+    return PostgresChampionRepository(factory).run_maturation_pass(
+        refresh_started_at=at, pass_kind="UPKEEP", refresh_targets=0,
+        refresh_failed_targets=0, clock=lambda: at, split_source=splits)
+
+
+def _lookup_times(connection) -> dict[Any, datetime]:  # type: ignore[no-untyped-def]
+    return {row["id"]: row["retrieved_at"] for row in connection.execute(text(
+        "SELECT id, retrieved_at FROM split_reference_lookups")).mappings()}
+
+
+@pytest.mark.parametrize("late_split", [False, True], ids=["empty", "split_dated_p"])
+def test_r1_a_lookup_from_before_the_close_never_verifies_that_day(db, late_split) -> None:  # type: ignore[no-untyped-def]
+    """The audit's fixture, through run_maturation_pass. P = F[2], the third horizon day."""
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "DAWN", ["100", "100"])
+    dawn, evening = _at(F[2], 0, 20), _at(F[2], 16, 25)
+    early = Splits()
+    assert _run_pass(factory, dawn, early) is not None
+    assert early.calls == ["DAWN"]
+    assert set(_states(connection, evaluation)) == {1}
+    _bar(connection, instrument, F[2], "50", _at(F[2], 16, 21))
+    # The cut's pre-refresh pass, then a post-refresh pass without a split source.
+    PostgresChampionRepository(factory).persist_matured_shadow_outcomes(recorded_at=evening)
+    assert set(_states(connection, evaluation)) == {1}
+    # Item 3: the lookup before the close is not the session's attempt, so no pass row.
+    assert _run_pass(factory, evening, None) is None
+    assert set(_states(connection, evaluation)) == {1}
+    after = Splits((F[2],) if late_split else ())
+    record = _run_pass(factory, evening + timedelta(minutes=1), after)
+    assert after.calls == ["DAWN"]
+    assert record is not None and record.completed_session == F[2]
+    state = _states(connection, evaluation)[3]
+    if late_split:
+        assert (state["state"], state["reason"]) == ("UNAVAILABLE", "SPLIT_IN_WINDOW")
+        assert 3 not in _outcomes(connection, evaluation)
+    else:
+        assert state["state"] == "MATURED" and 3 in _outcomes(connection, evaluation)
+    assert _lookup_times(connection)[state["split_lookup_id"]] == evening + timedelta(minutes=1)
+
+
+@pytest.mark.parametrize("bar_day", [2, 6], ids=["same_evening", "past_the_retry_sessions"])
+def test_r1_a_bar_stored_after_the_evening_lookup_waits_one_session(db, bar_day) -> None:  # type: ignore[no-untyped-def]
+    """Item 1: the wait is one session (accepted by the audit), it leaves no state row, and
+    it alone never ends the horizon, even when the three retry sessions are already over."""
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "TARD", ["100", "100"])
+    for index in range(2, bar_day + 1):
+        assert _run_pass(factory, _at(F[index], 16, 25), Splits()) is not None
+    _bar(connection, instrument, F[2], "100", _at(F[bar_day], 22))
+    again = Splits()
+    for at in (_at(F[bar_day], 22, 5), _at(F[bar_day + 1], 2), _at(F[bar_day + 1], 15, 59)):
+        assert _run_pass(factory, at, again) is not None
+        assert set(_states(connection, evaluation)) == {1}
+    assert again.calls == []  # no repeated lookups while it waits
+    # Even a pass that claims the symbol's retry cannot exhaust it on the older lookup.
+    _mature(factory, _at(F[bar_day + 1], 15, 59))
+    assert set(_states(connection, evaluation)) == {1}
+    after = _at(F[bar_day + 1], 16, 25)
+    assert _run_pass(factory, after, again) is not None and again.calls == ["TARD"]
+    state = _states(connection, evaluation)[3]
+    assert state["state"] == "MATURED"
+    assert _lookup_times(connection)[state["split_lookup_id"]] == after
+
+
+@pytest.mark.parametrize("recovers", [False, True])
+def test_r1_failures_after_an_early_verified_lookup_use_the_normal_retries(db, recovers) -> None:  # type: ignore[no-untyped-def]
+    """Item 2: the early verified lookup neither verifies nor ends the horizon; only lookups
+    made after the close count, with the agreed three sessions."""
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "RETR", ["100", "100"])
+    assert _run_pass(factory, _at(F[2], 0, 20), Splits()) is not None
+    _bar(connection, instrument, F[2], "100", _at(F[2], 16, 21))
+    for index in (2, 3, 4):
+        _run_pass(factory, _at(F[index], 16, 25), Splits(fail=True))
+        assert set(_states(connection, evaluation)) == {1}
+    _run_pass(factory, _at(F[5], 16, 25), Splits(fail=not recovers))
+    state = _states(connection, evaluation)[3]
+    assert (state["state"], state["reason"]) == (
+        ("MATURED", None) if recovers else ("UNAVAILABLE", "SPLIT_COVERAGE_FAILED"))
+
+
+def test_r1_a_split_listed_before_the_close_is_still_evidence(db) -> None:  # type: ignore[no-untyped-def]
+    """Item 4: the early lookup lists P's split and the one after the close fails."""
+    connection, factory = db
+    instrument, evaluation, _ = _window(connection, "ERLY", ["100", "100"])
+    dawn = _at(F[2], 0, 20)
+    assert _run_pass(factory, dawn, Splits((F[2],))) is not None
+    _bar(connection, instrument, F[2], "50", _at(F[2], 16, 21))
+    _run_pass(factory, _at(F[2], 16, 25), Splits(fail=True))
+    state = _states(connection, evaluation)[3]
+    assert state["reason"] == "SPLIT_IN_WINDOW"
+    assert _lookup_times(connection)[state["split_lookup_id"]] == dawn
+
+
+def test_r1_holiday_early_close_and_weekend_follow_the_stored_close(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+    """Item 5, the real calendar: Wed 2026-11-25 signal, Thanksgiving, Fri 11-27 closing at
+    13:00, the weekend, Mon 11-30 closing at 16:00, Tue 12-01."""
+    signal = date(2026, 11, 25)
+    friday, monday, tuesday = date(2026, 11, 27), date(2026, 11, 30), date(2026, 12, 1)
+    switch_on(monkeypatch, signal)
+    monkeypatch.setenv(REVISION_ENVIRONMENT_KEY, REVISION)
+    calendar = tuple(
+        MarketSession(day, _at(day, 9, 30), _at(day, 13 if day == friday else 16))
+        for day in (signal, friday, monday, tuesday))
+    with database() as (connection, factory):
+        seed_baseline(connection)
+        store_market_sessions(connection, calendar)
+        instrument = _instrument(connection, "HOLI")
+        signal_hash = _bar(connection, instrument, signal, "100", _at(signal, 16, 21))
+        evaluation = _evaluation(connection, instrument, signal_bar_hash=signal_hash,
+                                 signal_session=signal)
+
+        def needed(at: datetime) -> bool:
+            with factory() as session:
+                return bool(champion._split_lookup_needs(session, at))
+
+        assert not needed(_at(date(2026, 11, 26), 17))  # the holiday closes nothing
+        assert not needed(_at(friday, 12, 59))
+        _lookup(factory, "HOLI", instrument, Splits(), _at(friday, 12, 59))
+        assert needed(_at(friday, 13))  # the early close, hours before 16:00
+        _bar(connection, instrument, friday, "100", _at(friday, 13, 21))
+        assert _run_pass(factory, _at(friday, 13, 25), None) is None
+        assert _states(connection, evaluation) == {}
+        splits = Splits()
+        record = _run_pass(factory, _at(friday, 13, 26), splits)
+        assert record is not None and record.completed_session == friday
+        assert _states(connection, evaluation)[1]["state"] == "MATURED"
+        # Horizon 3 waits: Friday's lookup lasts through the weekend to Monday's close.
+        for at in (_at(date(2026, 11, 28), 12), _at(date(2026, 11, 29), 23), _at(monday, 0, 20),
+                   _at(monday, 15, 59)):
+            assert _run_pass(factory, at, splits) is not None
+        assert splits.calls == ["HOLI"]
+        assert needed(_at(monday, 16))

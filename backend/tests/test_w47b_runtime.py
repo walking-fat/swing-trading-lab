@@ -397,11 +397,17 @@ def test_b03d_reentry_merges_targets_on_the_latest_session() -> None:
 # --- 14.1 item 3: the state rule ----------------------------------------------------------
 
 
-def _lookup(dates=(), *, verified=True, through=date(2026, 12, 31), outcome="OK"):  # type: ignore[no-untyped-def]
+HZ_CLOSE = datetime(2026, 12, 15, 21, tzinfo=UTC)
+STORED = HZ_CLOSE + timedelta(minutes=20)
+
+
+def _lookup(  # type: ignore[no-untyped-def]
+    dates=(), *, verified=True, through=date(2026, 12, 31), outcome="OK", at=STORED,
+):
     return sos.SplitLookupEvidence(id=1, outcome=outcome, verified=verified,
                                    coverage_scope="FULL_SYMBOL_HISTORY" if verified else None,
                                    coverage_through=through if verified else None,
-                                   execution_dates=tuple(dates))
+                                   execution_dates=tuple(dates), retrieved_at=at)
 
 
 S, HZ = date(2026, 12, 1), date(2026, 12, 15)
@@ -420,7 +426,8 @@ S, HZ = date(2026, 12, 1), date(2026, 12, 15)
 def test_decide_state_rule(dates, first, expected) -> None:  # type: ignore[no-untyped-def]
     decision = sos.decide_state(
         signal_session=S, horizon_session=HZ, bars_first_stored_from=first[0],
-        bars_first_stored_through=first[1], covering_lookup=_lookup(dates),
+        bars_first_stored_through=first[1], horizon_close_at=HZ_CLOSE,
+        bars_last_stored_at=STORED, covering_lookup=_lookup(dates),
         latest_lookup=_lookup(dates), completed_sessions_after_horizon=0,
         lookup_retried=False,  # definitive findings and maturity never wait for a retry
     )
@@ -435,23 +442,59 @@ def test_decide_state_coverage_retry_policy() -> None:
         for after, state in ((0, None), (2, None), (3, "UNAVAILABLE")):
             decision = sos.decide_state(
                 signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
-                bars_first_stored_through=HZ, covering_lookup=None, latest_lookup=latest,
+                bars_first_stored_through=HZ, horizon_close_at=HZ_CLOSE,
+                bars_last_stored_at=STORED, covering_lookup=None, latest_lookup=latest,
                 completed_sessions_after_horizon=after, lookup_retried=True,
             )
             assert decision.state == state
             # Without this cycle's own retry the lookup is never exhausted (20.8.2 item 2).
             assert sos.decide_state(
                 signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
-                bars_first_stored_through=HZ, covering_lookup=None, latest_lookup=latest,
+                bars_first_stored_through=HZ, horizon_close_at=HZ_CLOSE,
+                bars_last_stored_at=STORED, covering_lookup=None, latest_lookup=latest,
                 completed_sessions_after_horizon=after, lookup_retried=False,
             ).state is None
             if state:
                 assert decision.reason == reason
     no_lookup = sos.decide_state(
         signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
-        bars_first_stored_through=HZ, covering_lookup=None, latest_lookup=None,
+        bars_first_stored_through=HZ, horizon_close_at=HZ_CLOSE,
+                bars_last_stored_at=STORED, covering_lookup=None, latest_lookup=None,
         completed_sessions_after_horizon=9, lookup_retried=True)
     assert no_lookup.state is None
+
+
+@pytest.mark.parametrize("retrieved,stored,matured", [
+    (HZ_CLOSE, HZ_CLOSE - timedelta(days=1), True),  # exactly at the close
+    (HZ_CLOSE - timedelta(seconds=1), HZ_CLOSE - timedelta(days=1), False),
+    (STORED, STORED, True),  # exactly at the last bar's first-stored time
+    (STORED - timedelta(seconds=1), STORED, False),
+])
+def test_decide_state_refuses_a_lookup_older_than_its_evidence(  # type: ignore[no-untyped-def]
+    retrieved, stored, matured,
+) -> None:
+    """Section 23.2, fail closed whatever the caller passes: the lookup reaches the date
+    but not the instant, so nothing is verified and nothing is exhausted either."""
+    for latest in (_lookup(at=retrieved), _lookup(verified=False, outcome="FAILED", at=retrieved)):
+        decision = sos.decide_state(
+            signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
+            bars_first_stored_through=HZ, horizon_close_at=HZ_CLOSE, bars_last_stored_at=stored,
+            covering_lookup=_lookup(at=retrieved), latest_lookup=latest,
+            completed_sessions_after_horizon=9, lookup_retried=True)
+        assert decision.state == ("MATURED" if matured else None)
+        assert decision.reason is None
+
+
+def test_decide_state_keeps_a_split_listed_by_an_early_lookup() -> None:
+    early = _lookup((HZ,), at=HZ_CLOSE - timedelta(hours=15))
+    for latest in (_lookup(verified=False, outcome="FAILED"), _lookup()):
+        decision = sos.decide_state(
+            signal_session=S, horizon_session=HZ, bars_first_stored_from=S,
+            bars_first_stored_through=HZ, horizon_close_at=HZ_CLOSE, bars_last_stored_at=STORED,
+            covering_lookup=latest if latest.verified else None, latest_lookup=latest,
+            listing_lookups=(early,), completed_sessions_after_horizon=0, lookup_retried=False)
+        assert (decision.state, decision.reason) == ("UNAVAILABLE", "SPLIT_IN_WINDOW")
+        assert decision.lookup is early
 
 
 def test_missing_horizon_bar_is_terminal_only_at_the_export_cut() -> None:

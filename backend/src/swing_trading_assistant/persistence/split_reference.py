@@ -187,21 +187,45 @@ def _evidence(session: Session, row: Mapping[Any, Any]) -> SplitLookupEvidence:
         coverage_scope=row["coverage_scope"],
         coverage_through=row["coverage_through"],
         execution_dates=tuple(dates),
+        retrieved_at=row["retrieved_at"],
     )
 
 
 def covering_lookup(
     session: Session, *, instrument_id: uuid.UUID, required_through: date,
+    retrieved_from: datetime,
 ) -> SplitLookupEvidence | None:
-    """The earliest verified lookup whose coverage reaches ``required_through`` (18.3)."""
+    """The earliest verified lookup whose coverage reaches ``required_through`` (18.3) and
+    that was retrieved at or after ``retrieved_from``, the later of the horizon session's
+    close and the window's latest first-stored time (section 23.2)."""
     row = session.execute(text(f"""
         SELECT {_LOOKUP_COLUMNS} FROM split_reference_lookups lookup
         WHERE lookup.instrument_id = :instrument_id AND lookup.outcome = 'OK'
           AND lookup.all_pages_read AND lookup.empty_contract_established
           AND lookup.coverage_through >= :required
+          AND lookup.retrieved_at >= :retrieved_from
         ORDER BY lookup.retrieved_at, lookup.id LIMIT 1
-    """), {"instrument_id": instrument_id, "required": required_through}).mappings().first()
+    """), {"instrument_id": instrument_id, "required": required_through,
+           "retrieved_from": retrieved_from}).mappings().first()
     return None if row is None else _evidence(session, row)
+
+
+def listing_lookups(
+    session: Session, *, instrument_id: uuid.UUID, required_through: date,
+) -> tuple[SplitLookupEvidence, ...]:
+    """Verified lookups reaching ``required_through`` that list any split, earliest first.
+
+    Retrieved too early to verify a horizon, such a lookup still shows a split (23.2)."""
+    rows = session.execute(text(f"""
+        SELECT {_LOOKUP_COLUMNS} FROM split_reference_lookups lookup
+        WHERE lookup.instrument_id = :instrument_id AND lookup.outcome = 'OK'
+          AND lookup.all_pages_read AND lookup.empty_contract_established
+          AND lookup.coverage_through >= :required
+          AND EXISTS (SELECT 1 FROM split_reference_events event
+                      WHERE event.lookup_id = lookup.id)
+        ORDER BY lookup.retrieved_at, lookup.id
+    """), {"instrument_id": instrument_id, "required": required_through}).mappings().all()
+    return tuple(_evidence(session, row) for row in rows)
 
 
 def latest_lookup(session: Session, *, instrument_id: uuid.UUID) -> SplitLookupEvidence | None:

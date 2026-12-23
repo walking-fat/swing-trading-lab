@@ -9,7 +9,10 @@ session inclusive, in New York dates (14.1 item 3, GPT's text):
 2. Otherwise, earliest first-stored date < execution_date <= latest first-stored date:
    UNAVAILABLE, ADJUSTMENT_BASIS_UNVERIFIED.
 3. Verified split coverage is required through the later of the horizon session and the
-   latest first-stored date; failed or incomplete coverage gives its own reason.
+   latest first-stored date; failed or incomplete coverage gives its own reason. The lookup
+   must also have been retrieved at or after both the horizon session's close and the latest
+   first-stored time of the window's bars (section 23.2): an answer older than the evidence
+   it vouches for verifies nothing, however its New York date reads.
 
 The first condition takes precedence. A split is never inferred from a price change, an
 ordinary correction never removes an outcome, and nothing is recomputed (Q13).
@@ -21,7 +24,7 @@ missing horizon bar stays immature until the study's predeclared export cut
 (``DOCS27_EXPORT_CUT_SESSION``, None until registration declares it), then is terminal.
 Both retry endings are taken only by a post-refresh pass (20.8.2 item 2): the pass before
 the forward refresh, or one whose split-lookup retry was not made for the symbol, leaves
-the horizon pending.
+the horizon pending. A lookup retrieved too early to verify the horizon never exhausts it.
 """
 
 from __future__ import annotations
@@ -66,6 +69,7 @@ class SplitLookupEvidence:
     coverage_scope: str | None
     coverage_through: date | None
     execution_dates: tuple[date, ...]
+    retrieved_at: datetime
 
 
 @dataclass(frozen=True, slots=True)
@@ -103,45 +107,72 @@ def required_coverage_through(horizon_session: date, bars_first_stored_through: 
     return max(horizon_session, bars_first_stored_through)
 
 
+def required_retrieval_from(horizon_close_at: datetime, bars_last_stored_at: datetime) -> datetime:
+    """The earliest retrieval that can verify the window (section 23.2)."""
+    if horizon_close_at.tzinfo is None or bars_last_stored_at.tzinfo is None:
+        raise ValueError("Timezone-aware timestamps are required.")
+    return max(horizon_close_at, bars_last_stored_at)
+
+
 def decide_state(
     *,
     signal_session: date,
     horizon_session: date,
     bars_first_stored_from: date,
     bars_first_stored_through: date,
+    horizon_close_at: datetime,
+    bars_last_stored_at: datetime,
     covering_lookup: SplitLookupEvidence | None,
     latest_lookup: SplitLookupEvidence | None,
+    listing_lookups: Sequence[SplitLookupEvidence] = (),
     completed_sessions_after_horizon: int,
     lookup_retried: bool,
 ) -> StateDecision:
     """The 14.1 item 3 rule for a window whose bars are all stored.
 
     ``covering_lookup`` is the earliest verified lookup whose coverage reaches the
-    required date (18.3); ``latest_lookup`` the most recent lookup of any outcome. Split
-    events of an OK lookup are evidence even when its coverage is not verified, so the
-    two split conditions are checked first, then coverage. ``lookup_retried``: this pass
-    made the symbol's required lookup; without it, failed coverage is never exhausted.
+    required date (18.3) and that was retrieved late enough (section 23.2; checked again
+    here, so no caller can bypass it); ``latest_lookup`` the most recent lookup of any
+    outcome. ``listing_lookups`` are the verified lookups that reach the required date and
+    list a split, however early in that day they were retrieved. Split events of an OK
+    lookup are evidence even when it verifies nothing, so the two split conditions are
+    checked first, then coverage. ``lookup_retried``: this pass made the symbol's required
+    lookup; without it, failed coverage is never exhausted.
     """
     required = required_coverage_through(horizon_session, bars_first_stored_through)
-    lookup = covering_lookup if covering_lookup is not None else latest_lookup
-    if lookup is None:
-        return StateDecision(None, None, None, None)
-    dates = lookup.execution_dates if lookup.outcome == "OK" else ()
-    if any(signal_session < day <= horizon_session for day in dates):
-        return StateDecision(UNAVAILABLE, SPLIT_IN_WINDOW, False, lookup)
-    if any(bars_first_stored_from < day <= bars_first_stored_through for day in dates):
-        return StateDecision(UNAVAILABLE, ADJUSTMENT_BASIS_UNVERIFIED, False, lookup)
-    if (
+    retrieval_from = required_retrieval_from(horizon_close_at, bars_last_stored_at)
+    covers = (
         covering_lookup is not None
         and covering_lookup.verified
         and covering_lookup.coverage_through is not None
         and covering_lookup.coverage_through >= required
-    ):
+        and covering_lookup.retrieved_at >= retrieval_from
+    )
+    evidence = [
+        lookup
+        for lookup in (*listing_lookups, covering_lookup, None if covers else latest_lookup)
+        if lookup is not None and lookup.outcome == "OK"
+    ]
+    for lookup in evidence:
+        if any(signal_session < day <= horizon_session for day in lookup.execution_dates):
+            return StateDecision(UNAVAILABLE, SPLIT_IN_WINDOW, False, lookup)
+    for lookup in evidence:
+        if any(bars_first_stored_from < day <= bars_first_stored_through
+               for day in lookup.execution_dates):
+            return StateDecision(UNAVAILABLE, ADJUSTMENT_BASIS_UNVERIFIED, False, lookup)
+    if covers:
         return StateDecision(MATURED, None, True, covering_lookup)
-    if not lookup_retried or completed_sessions_after_horizon < COVERAGE_RETRY_SESSIONS:
-        return StateDecision(None, None, None, lookup)
-    reason = SPLIT_COVERAGE_FAILED if lookup.outcome != "OK" else SPLIT_COVERAGE_INCOMPLETE
-    return StateDecision(UNAVAILABLE, reason, None, lookup)
+    if (
+        latest_lookup is None
+        or not lookup_retried
+        or latest_lookup.retrieved_at < retrieval_from  # too early to verify: no attempt yet
+        or completed_sessions_after_horizon < COVERAGE_RETRY_SESSIONS
+    ):
+        return StateDecision(None, None, None, latest_lookup)
+    reason = (
+        SPLIT_COVERAGE_FAILED if latest_lookup.outcome != "OK" else SPLIT_COVERAGE_INCOMPLETE
+    )
+    return StateDecision(UNAVAILABLE, reason, None, latest_lookup)
 
 
 def missing_horizon_bar_terminal(
