@@ -103,6 +103,9 @@ DIVIDEND_REPORT_MAX_AGE = timedelta(days=21)
 # horizon without a state row when this session closed.
 MATURATION_PASS_CRITERION = "w47b-post-refresh-maturation-v1"
 MATURATION_PASS_STATUSES = ("ACCEPTED", "CAPACITY_SKIPPED", "ENTRY_AUTHORITY_DISABLED")
+MATURATION_PASS_SESSION_OPTIONS = (
+    "-c default_transaction_read_only=on -c statement_timeout=5000"
+)
 MATURATION_PASS_QUERY = f"""
     WITH cut AS (
       SELECT max(signal_session) AS newest, min(signal_session) AS effective
@@ -666,7 +669,7 @@ def _maturation_pass_missing() -> str:
     try:
         answer = _run(
             "docker", "exec", "-e",
-            "PGOPTIONS=-c default_transaction_read_only=on -c statement_timeout=5000",
+            f"PGOPTIONS={MATURATION_PASS_SESSION_OPTIONS}",
             CONTAINERS["postgres"], "psql", "-X", "-q", "-A", "-t", "-v", "ON_ERROR_STOP=1",
             "-U", "swing", "-d", "swing", "-c", MATURATION_PASS_QUERY,
         ).strip()

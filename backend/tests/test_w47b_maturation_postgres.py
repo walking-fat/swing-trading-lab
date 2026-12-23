@@ -1360,3 +1360,24 @@ def test_r1_holiday_early_close_and_weekend_follow_the_stored_close(monkeypatch)
             assert _run_pass(factory, at, splits) is not None
         assert splits.calls == ["HOLI"]
         assert needed(_at(monday, 16))
+
+
+def test_health_session_options_take_effect() -> None:
+    """The host check's two session options, applied by PostgreSQL itself."""
+    import os
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.exc import DBAPIError
+
+    from scripts.cloud_healthcheck import MATURATION_PASS_QUERY, MATURATION_PASS_SESSION_OPTIONS
+
+    engine = create_engine(os.environ["DATABASE_URL"],
+                           connect_args={"options": MATURATION_PASS_SESSION_OPTIONS})
+    try:
+        with engine.connect() as connection:
+            assert connection.execute(text("SHOW statement_timeout")).scalar_one() == "5s"
+            assert connection.exec_driver_sql(MATURATION_PASS_QUERY).scalar_one() == "NONE"
+            with pytest.raises(DBAPIError, match="read-only transaction"):
+                connection.execute(text("CREATE TABLE health_must_not_write (id integer)"))
+    finally:
+        engine.dispose()
