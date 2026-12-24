@@ -122,7 +122,8 @@ Backend containers run in `/app/backend`.
   - The owner's decision records, work board, review notes and strategy studies are left
     out of every commit. Some links and code comments point to those files; they are
     private on purpose.
-  - The host address, SSH key file names and local paths are replaced with placeholders.
+  - The host address, SSH key file names, local paths and a few account details are
+    replaced with placeholders.
     Commit ids therefore differ from ids quoted in the docs.
 
 ## Working on this repository
