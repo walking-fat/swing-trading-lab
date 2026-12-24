@@ -16,5 +16,6 @@ A **task worker / subagent** does only its assigned task in its own worktree and
 
 **Always.**
 - Never deploy from a worktree; merge to `main` first.
+- Commit messages and code on `main` go public. Owner quotes, dollar figures, results and strategy reasoning belong in `docs/`, not in a commit message or a code comment.
 - One release at a time, outside US market hours.
 - Close-out = merged + deployed (if code) + `make sync-check` clean + worktree/branch removed + board updated (coordinator).

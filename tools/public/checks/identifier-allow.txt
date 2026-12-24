@@ -1,0 +1,12 @@
+# Identifier values that may appear in the public copy (checked by
+# tools/public/check_public.py). One exact value per line. List a value only when it
+# identifies nobody: a vendor's no-reply address, a made-up test value. This file is
+# public, so never list a real private value here: remove it at the source, or add a
+# replacement rule (owner decision, see the swing-public skill).
+
+# Co-author lines on commits
+noreply@anthropic.com
+noreply@openai.com
+
+# Made-up value in backend/tests/test_explain.py
+db-PASSWORD-xyz@dbhost.internal

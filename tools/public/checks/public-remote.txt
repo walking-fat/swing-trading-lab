@@ -1,0 +1,2 @@
+# The one remote the public copy may be pushed to (checked by tools/public/push_public.sh).
+https://github.com/walking-fat/swing-trading-lab.git

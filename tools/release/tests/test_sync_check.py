@@ -195,6 +195,49 @@ class RepoTests(unittest.TestCase):
         self.assertIn("claude/work: unmerged (1 commit(s) ahead)", lines)
         self.assertIn("claude/dirty: dirty", lines)
 
+    def test_public_extra_remote_and_visibility(self):
+        sections, text = self.report()
+        self.assertIn("origin is not on GitHub", text)
+        self.git("remote", "add", "public", str(self.origin))
+        self.assertEqual(self.bad(), ["public"])
+        self.git("remote", "remove", "public")
+        orig = sync_check.repo_visibility
+        self.addCleanup(setattr, sync_check, "repo_visibility", orig)
+        sync_check.repo_visibility = lambda url: "PUBLIC"
+        self.assertEqual(self.bad(), ["public"])
+        self.assertIn("must be private", self.report()[1])
+        sync_check.repo_visibility = lambda url: "PRIVATE"
+        self.assertEqual(self.bad(), [])
+
+        def fail(url):
+            raise RuntimeError("gh: not logged in")
+        sync_check.repo_visibility = fail
+        self.assertEqual(self.bad(), ["public"])
+
+    def test_public_origin_is_the_public_remote(self):
+        self.commit({"tools/public/checks/public-remote.txt": f"# public\n{self.origin}\n"})
+        self.git("push", "-q", "origin", "main")
+        self.assertEqual(self.bad(), ["public"])
+        self.assertIn("is the public repository", self.report()[1])
+
+    def test_public_copy_pending_is_reported_not_failed(self):
+        self.commit({"tools/public/rules/private-paths.txt": "docs\n"})
+        self.git("push", "-q", "origin", "main")
+        copy = self.repo.parent / sync_check.PUBLIC_COPY_NAME
+        subprocess.run(["git", "init", "-q", "-b", "main", str(copy)], check=True)
+        self.assertIn("no usable build stamp", self.report()[1])
+        (copy / ".git" / "public-export-stamp").write_text(f"source={self.head()}\ncopy=x\n")
+        self.assertIn("nothing new for the public copy", self.report()[1])
+        self.commit({"docs/handoff/README.md": BOARD.format(rows="") + "\nnote\n"})
+        self.assertIn("nothing new for the public copy", self.report()[1])
+        self.commit({"tools/x.py": "x\n"})
+        self.commit({"tools/y.py": "y\n", "docs/z.md": "z\n"})
+        self.git("push", "-q", "origin", "main")
+        _, text = self.report()
+        self.assertIn("2 commit(s) on main since the last build", text)
+        self.assertIn("has not been pushed yet", text)
+        self.assertEqual(self.bad(), [], text)
+
     def test_board_in_progress_rows(self):
         self.commit({"docs/handoff/README.md":
                      BOARD.format(rows="| Fix X | worker | claude/x | developing |\n")})
