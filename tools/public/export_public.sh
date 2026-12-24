@@ -16,17 +16,19 @@
 #      commit message
 #      (tools/public/rules/replacements.txt, "old==>new" per line);
 #   3. maps the author email to the GitHub noreply address (tools/public/rules/mailmap);
-#   4. leaves tools/public/rules/ out of the copy, because it lists the removed values;
-#   5. fails unless gitleaks is clean and nothing from steps 1 and 2 is left anywhere;
-#   6. fails on a document or data file that is not on the approved list, and on any
+#   4. adds the co-author line to old commits that have none
+#      (tools/public/rules/coauthors.txt, by commit id in this repository);
+#   5. leaves tools/public/rules/ out of the copy, because it lists the removed values;
+#   6. fails unless gitleaks is clean and nothing from steps 1 and 2 is left anywhere;
+#   7. fails on a document or data file that is not on the approved list, and on any
 #      address, email, account id or similar value that is not on the allow list
 #      (check_public.py, lists in tools/public/checks/);
-#   7. records what it was built from, and the deployed/* tags it checked, in the copy's
+#   8. records what it was built from, and the deployed/* tags it checked, in the copy's
 #      .git/public-export-stamp and installs a pre-push hook there, so the copy can only be pushed by push_public.sh.
-# Steps 5 and 6 compare a merge commit with each parent, treat every file as text, and read
+# Steps 6 and 7 compare a merge commit with each parent, treat every file as text, and read
 # the files at main once more as a whole. The tags of an existing copy are replaced by the
 # checked ones.
-# Commit dates, messages and co-author lines are kept.
+# Commit dates, messages and existing co-author lines are kept.
 #
 # The same main and the same rules always give the same commit ids, so a later run
 # fast-forwards the copy and a normal push updates the public remote. Changing a file in
@@ -41,6 +43,7 @@ ref="${1:-main}"
 rules="$here/rules/replacements.txt"
 mailmap="$here/rules/mailmap"
 private="$here/rules/private-paths.txt"
+coauthors="$here/rules/coauthors.txt"
 gitleaks_config="$here/gitleaks.toml"
 
 if [ "$ref" = main ]; then
@@ -53,7 +56,7 @@ fi
 for tool in git-filter-repo gitleaks python3; do
   command -v "$tool" >/dev/null || { echo "export: $tool is not installed" >&2; exit 2; }
 done
-for f in "$rules" "$mailmap" "$private"; do
+for f in "$rules" "$mailmap" "$private" "$coauthors"; do
   [ -s "$f" ] || { echo "export: rules file is missing: $f" >&2; exit 2; }
 done
 if [ -e "$out" ] && [ ! -f "$out/.git/public-export" ]; then
@@ -67,11 +70,28 @@ trap 'rm -rf "$work"' EXIT
 git clone --quiet --no-local --single-branch --branch "$ref" "$src" "$work/repo"
 cd "$work/repo"
 source_id="$(git rev-parse HEAD)"
-git filter-repo --quiet \
+# The callback gets each commit with the id it has in this repository (original_id).
+PUBLIC_COAUTHORS="$coauthors" git filter-repo --quiet \
   --paths-from-file "$private" --invert-paths \
   --replace-text "$rules" \
   --replace-message "$rules" \
-  --mailmap "$mailmap"
+  --mailmap "$mailmap" \
+  --commit-callback '
+import os
+table = globals().get("_coauthors")
+if table is None:
+    table = {}
+    with open(os.environ["PUBLIC_COAUTHORS"], "rb") as rows:
+        for row in rows:
+            row = row.strip()
+            if row and not row.startswith(b"#"):
+                commit_id, line = row.split(b" ", 1)
+                table[commit_id] = line
+    globals()["_coauthors"] = table
+line = table.get(commit.original_id)
+if line and b"co-authored-by:" not in commit.message.lower():
+    commit.message = commit.message.rstrip(b"\n") + b"\n\n" + line + b"\n"
+'
 [ "$(git branch --show-current)" = main ] || git branch -m main
 
 echo "export: checking the copy"

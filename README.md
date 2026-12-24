@@ -182,8 +182,9 @@ How the work is organised:
 - **Playbooks in the repository.** Each role, the release flow and the publishing flow
   have a short skill file under `.claude/skills/`.
 - **Attribution in every commit.** Since 2026-09-28 a commit hook requires a
-  `Co-Authored-By` line naming the AI model. Commits before that date with no such line
-  were written with Codex, which is why GitHub's contributor list does not show it.
+  `Co-Authored-By` line naming the AI model. Earlier commits had no such line. The owner
+  attributed them afterwards (nearly all to Codex), and the public copy adds that line to
+  each of them.
 
 ## Run it yourself
 
@@ -238,13 +239,15 @@ Backend containers run in `/app/backend`.
   to email only.
 - The public repository is a copy of a private operating repository, produced by
   [tools/public/export_public.sh](tools/public/export_public.sh). Commits, dates and
-  messages are the originals. Two things differ from the private repository:
+  messages are the originals. Three things differ from the private repository:
   - The owner's decision records, work board, review notes and strategy studies are left
     out of every commit. Some links and code comments point to those files; they are
     private on purpose.
   - The host address, SSH key file names, local paths and a few account details are
     replaced with placeholders.
-    Commit ids therefore differ from ids quoted in the docs.
+  - Commits made before the co-author rule get their co-author line added to the message.
+
+  Commit ids therefore differ from ids quoted in the docs.
 
 ## Working on this repository
 

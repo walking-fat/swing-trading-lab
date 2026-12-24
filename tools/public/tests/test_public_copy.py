@@ -134,6 +134,7 @@ class EndToEndTests(unittest.TestCase):
         (tools / "rules/replacements.txt").write_text("secret-host==>public-host\n")
         (tools / "rules/mailmap").write_text("Tester <tester@example.com> <tester@example.com>\n")
         (tools / "rules/private-paths.txt").write_text("tools/public/rules\ndocs\n")
+        (tools / "rules/coauthors.txt").write_text("# none\n")
         (tools / "checks").mkdir()
         (tools / "checks/public-remote.txt").write_text(f"# test\n{self.public_remote}\n")
         (tools / "checks/identifier-allow.txt").write_text("# none\n")
@@ -192,6 +193,27 @@ class EndToEndTests(unittest.TestCase):
         stamp = (self.copy / ".git/public-export-stamp").read_text()
         self.assertIn(f"source={self.git(self.private, 'rev-parse', 'main')}", stamp)
         self.assertIn(f"copy={copy_id}", stamp)
+
+    def test_build_adds_listed_coauthor_lines(self):
+        line = "Co-authored-by: Codex <noreply@openai.com>"
+        first = self.git(self.private, "rev-parse", "main")
+        (self.private / "README.md").write_text("# Lab\nSecond.\n")
+        self.commit("second\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+        second = self.git(self.private, "rev-parse", "main")
+        (self.private / "README.md").write_text("# Lab\nThird.\n")
+        self.commit("third")
+        allow = self.private / "tools/public/checks/identifier-allow.txt"
+        allow.write_text("".join(f"{value}\n" for value in (
+            "noreply@openai.com", "noreply@anthropic.com")))
+        rules = self.private / "tools/public/rules/coauthors.txt"
+        rules.write_text(f"# test\n{first} {line}\n{second} {line}\n")
+        self.commit("list the co-authors\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+        self.built()
+        bodies = self.git(self.copy, "log", "--reverse", "--format=%B%x00", "main").split("\x00")
+        bodies = [body.strip() for body in bodies if body.strip()]
+        self.assertEqual(bodies[0], f"first\n\n{line}")
+        self.assertEqual(bodies[1], "second\n\nCo-Authored-By: Claude <noreply@anthropic.com>")
+        self.assertEqual(bodies[2], "third")
 
     def test_build_fails_on_unlisted_document(self):
         self.built()
