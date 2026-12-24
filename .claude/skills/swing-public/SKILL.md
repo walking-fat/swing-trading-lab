@@ -22,8 +22,8 @@ The private repository `origin` is the operating repository. The public reposito
 2. **Check.** `make sync-check` is clean and `main` is pushed to `origin`.
 3. **Build.** `make public-export`. It writes `../swing-trading-lab` and stops if a secret, a host identifier or a private path is left. Do not work around a failure: fix the rule or the source, then build again.
 4. **Summarise for the owner.** In `../swing-trading-lab`: the new commits (`git log --oneline origin/main..main`, or the full count on the first push), the files changed since the last push (`git diff --stat origin/main main`), and any file new to the public copy that is a document. Ask for the yes.
-5. **Push.** `git -C ../swing-trading-lab push origin main --follow-tags`. Never `--force` without the owner's yes for that push.
-6. **Verify.** `git -C ../swing-trading-lab status -sb` shows nothing ahead. Open the repository page and check that the README renders.
+5. **Push.** `git -C ../swing-trading-lab push origin main`, then `git -C ../swing-trading-lab push origin 'refs/tags/deployed/*:refs/tags/deployed/*'` (about half the `deployed/*` tags are lightweight, and `--follow-tags` does not send those). Never `--force` without the owner's yes for that push.
+6. **Verify.** `git -C ../swing-trading-lab status -sb` shows nothing ahead, and `git -C ../swing-trading-lab ls-remote --tags origin 'refs/tags/deployed/*' | grep -vc '\^{}'` equals the local tag count. Open the repository page and check that the README renders.
 
 ## First push only
 
