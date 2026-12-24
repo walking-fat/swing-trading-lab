@@ -3,9 +3,12 @@
 [extend]
 useDefault = true
 
+# Only in the two retired release-receipt folders, and only on a file-name-to-hash line.
 [[allowlists]]
-description = "File-hash manifests (path to SHA-1 or SHA-256) in release receipts"
+description = "File-hash manifests (file name to SHA-1 or SHA-256) in release receipts"
 targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^deploy/(mixed-contract|switch-lifecycle)/(baseline|extra-baseline|release)\.json$''']
 regexTarget = "line"
 regexes = ['''"[^"]+": "([0-9a-f]{40}|[0-9a-f]{64})"''']
 
