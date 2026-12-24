@@ -25,8 +25,10 @@ from datetime import date
 from swing_trading_assistant.paper_universe import paper_universe_policy
 from swing_trading_assistant.strategy.release import StrategyRelease
 
-# Placeholder: byte-identical to main until a reviewed release sets the real session.
-EVALUATION_ONLY_EFFECTIVE_SESSION = date(2099, 1, 1)
+# Owner, 2026-12-23: the first Part B signal session is Monday 2027-01-04. Before its cut a
+# rollback is plain. After it, a revision with a later date writes outcomes without state
+# rows, which is permanent: docs/reviews/2026-12-23-w47b-switch-release.md, section 3.
+EVALUATION_ONLY_EFFECTIVE_SESSION = date(2027, 1, 4)
 
 ENTRY_AUTHORITY_DISABLED = "ENTRY_AUTHORITY_DISABLED"
 # docs/27's setup-qualified admission statuses (B-4, Q12; docs27_schema ELIGIBLE_STATUSES).

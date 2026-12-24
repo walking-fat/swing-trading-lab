@@ -1191,6 +1191,36 @@ def test_health_is_silent_while_part_b_is_dormant(db, monkeypatch) -> None:  # t
     assert _missing(connection) == "NONE"
 
 
+def test_rollback_after_the_switch_leaves_outcomes_that_never_get_a_state(  # type: ignore[no-untyped-def]
+    db, monkeypatch,
+) -> None:
+    """The switch release's rollback note, section 3: a revision whose date is later (2099)
+    matures Part B evaluations without states and writes no pass row; stored states stay, and
+    switching back on never fills the hole. The health check does not report it."""
+    connection, factory = db
+    _, evaluation, _ = _window(connection, "BACK", TEN)
+    _cut_starts(factory, SIGNAL, F[0])
+    assert _cut_pass(factory, F[0], Splits()) is not None
+    _cut_starts(factory, F[1])
+    assert set(_states(connection, evaluation)) == set(_outcomes(connection, evaluation)) == {1}
+
+    switch_on(monkeypatch, date(2099, 1, 1))  # the rolled-back revision
+    repository = PostgresChampionRepository(factory)
+    third = ny_noon(F[2]) + timedelta(hours=6)
+    assert repository.persist_matured_shadow_outcomes(recorded_at=third) > 0
+    assert 3 in _outcomes(connection, evaluation)
+    assert set(_states(connection, evaluation)) == {1}
+    assert _missing(connection) == "NONE"
+
+    switch_on(monkeypatch)  # rolled forward again
+    lost = set(_outcomes(connection, evaluation)) - {1}
+    _lookup(factory, "BACK", connection.execute(text(
+        "SELECT instrument_id FROM strategy_evaluations WHERE id = :id"),
+        {"id": evaluation}).scalar_one(), Splits(), LATE)
+    _mature(factory, LATE)
+    assert not lost & set(_states(connection, evaluation))
+
+
 def test_health_is_silent_for_evaluations_before_the_effective_session(db, monkeypatch) -> None:  # type: ignore[no-untyped-def]
     connection, factory = db
     switch_on(monkeypatch, F[0])

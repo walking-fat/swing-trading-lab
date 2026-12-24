@@ -98,7 +98,7 @@ DIVIDEND_REPORT_MAX_AGE = timedelta(days=21)
 # later refresh belongs to a later completed session. Degraded only, and cleared when the
 # following cut starts. Facts come from the stored rows, so no copy of the Part B switch is
 # needed here: a cut marker is written only for sessions on or after it, and without a
-# marker (dormant) the answer is NONE.
+# marker (before the first Part B cut) the answer is NONE.
 # "Required a pass" = a Part B setup-qualified evaluation of an earlier session still had a
 # horizon without a state row when this session closed.
 MATURATION_PASS_CRITERION = "w47b-post-refresh-maturation-v1"
