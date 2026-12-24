@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the public copy of this repository. It never pushes and never changes this repo.
-# When and how to publish: .claude/skills/swing-public/SKILL.md.
+# When and how to publish: .claude/skills/swing-public/SKILL.md. Pushing: push_public.sh.
 #
 #   tools/public/export_public.sh              build from main into ../swing-trading-lab
 #   tools/public/export_public.sh <other-ref>  preview build into ../swing-trading-lab-preview
@@ -17,7 +17,12 @@
 #      (tools/public/rules/replacements.txt, "old==>new" per line);
 #   3. maps the author email to the GitHub noreply address (tools/public/rules/mailmap);
 #   4. leaves tools/public/rules/ out of the copy, because it lists the removed values;
-#   5. fails unless gitleaks is clean and nothing from steps 1 and 2 is left anywhere.
+#   5. fails unless gitleaks is clean and nothing from steps 1 and 2 is left anywhere;
+#   6. fails on a document or data file that is not on the approved list, and on any
+#      address, email, account id or similar value that is not on the allow list
+#      (check_public.py, lists in tools/public/checks/);
+#   7. records what it was built from in the copy's .git/public-export-stamp and installs a
+#      pre-push hook there, so the copy can only be pushed by push_public.sh.
 # Commit dates, messages and co-author lines are kept.
 #
 # The same main and the same rules always give the same commit ids, so a later run
@@ -58,6 +63,7 @@ trap 'rm -rf "$work"' EXIT
 
 git clone --quiet --no-local --single-branch --branch "$ref" "$src" "$work/repo"
 cd "$work/repo"
+source_id="$(git rev-parse HEAD)"
 git filter-repo --quiet \
   --paths-from-file "$private" --invert-paths \
   --replace-text "$rules" \
@@ -113,6 +119,7 @@ if grep -E '(^|/)(\.env(\.[^/]+)?|[^/]+\.(pem|key|p12|pfx|dump|bundle))$' "$work
   echo "export: a secret-type file is in the copy" >&2
   fail=1
 fi
+python3 "$here/check_public.py" "$work/repo" --checks "$here/checks" || fail=1
 [ "$fail" = 0 ] || { echo "export: FAILED, nothing was written to $out" >&2; exit 1; }
 
 commits="$(git rev-list --count main)"
@@ -135,4 +142,16 @@ else
   mv "$work/repo" "$out"
   echo "$ref" > "$out/.git/public-export"
 fi
+printf 'source=%s\ncopy=%s\nbuilt=%s\n' "$source_id" "$(git -C "$out" rev-parse main)" \
+  "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$out/.git/public-export-stamp"
+cat > "$out/.git/hooks/pre-push" <<'HOOK'
+#!/bin/sh
+# Installed by tools/public/export_public.sh of the private repository.
+if [ "${PUBLIC_PUSH_GUARD:-}" = 1 ] && [ "$(cat "$(git rev-parse --git-dir)/public-export")" = main ]; then
+  exit 0
+fi
+echo "push refused: publish only with 'make public-push' in the private checkout (swing-public skill)." >&2
+exit 1
+HOOK
+chmod +x "$out/.git/hooks/pre-push"
 echo "export: OK $out is at $head_id ($commits commits). Nothing was pushed."

@@ -5,7 +5,8 @@ Usage: sync_check.py [--no-fetch] [--no-host]   (make sync-check)
 
 Reports local main vs origin/main, the newest deployed/* tag vs the host role markers,
 runtime code on main that is not deployed, host health, host schema vs the migration head
-on main, every worktree/branch with its status, and the board's "In progress" rows.
+on main, every worktree/branch with its status, the board's "In progress" rows, and the
+public copy (origin is still private, no second remote here, what is not yet published).
 Exit 0 when everything is in sync, 1 otherwise. Changes nothing except `git fetch`
 updating remote-tracking refs. Coordinator runs it before and after work (CLAUDE.md).
 """
@@ -20,8 +21,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "public"))
 import _common  # noqa: E402
 import capture_baseline  # noqa: E402
+import check_public as public_rules  # noqa: E402
 
 REPO = _common.REPO
 MAIN = "main"
@@ -35,6 +38,9 @@ CONTAINER_ROLES = ("api", "planner", "worker", "advisor", "governor", "notifier"
 MIGRATIONS = "backend/migrations/versions"
 BOARD = "docs/handoff/README.md"
 HEALTH_MAX_AGE_S = 10 * 60
+PUBLIC_COPY_NAME = "swing-trading-lab"
+PUBLIC_REMOTE = "tools/public/checks/public-remote.txt"
+PRIVATE_PATHS = "tools/public/rules/private-paths.txt"
 EMPTY_CELLS = {"", "-", "—", "(none)", "none"}
 
 
@@ -65,6 +71,18 @@ def remote_has_tag(tag: str) -> bool:
 def host_snapshot() -> dict:
     """Markers, schema and last health sample via the read-only baseline command."""
     return capture_baseline.parse(_common.ssh(capture_baseline.FULL_CMD, timeout=120))
+
+
+def repo_visibility(url: str) -> str | None:
+    """PRIVATE or PUBLIC for a GitHub repository (asks gh); None when it is not on GitHub."""
+    if "github.com" not in url:
+        return None
+    result = subprocess.run(["gh", "repo", "view", url, "--json", "visibility",
+                             "--jq", ".visibility"], capture_output=True, text=True,
+                            check=False, timeout=30)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.strip()[:200] or "gh failed")
+    return result.stdout.strip().upper()
 
 
 # --- report --------------------------------------------------------------------------
@@ -321,6 +339,70 @@ def check_board() -> Section:
     return s
 
 
+def public_copy_dir() -> Path:
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    return Path(common).parent.parent / PUBLIC_COPY_NAME
+
+
+def public_commits_since(source: str) -> int:
+    """Commits in source..main that change at least one file that goes public."""
+    rules = REPO / PRIVATE_PATHS
+    is_private = public_rules.private_matcher(rules) if rules.is_file() else (lambda _path: False)
+    log = git("-c", "core.quotePath=false", "log", "--format=%x01", "--name-only",
+              f"{source}..{MAIN}")
+    return sum(1 for block in log.split("\x01")
+               if any(line and not is_private(line) for line in block.splitlines()))
+
+
+def check_public_copy(do_fetch: bool) -> Section:
+    """The private repository stays private; what is waiting to be published is only reported."""
+    s = Section("public")
+    remotes = git("remote").split()
+    origin_url = git("remote", "get-url", "origin").strip() if "origin" in remotes else ""
+    for name in remotes:
+        if name != "origin":
+            s.bad(f"extra remote '{name}' in the private checkout (only origin belongs here)")
+    remote_file = REPO / PUBLIC_REMOTE
+    public_urls = public_rules.read_list(remote_file) if remote_file.is_file() else set()
+    if origin_url in public_urls:
+        s.bad("origin of the private checkout is the public repository")
+    if do_fetch:
+        try:
+            visibility = repo_visibility(origin_url)
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            s.bad(f"cannot check that origin is private: {exc}")
+        else:
+            if visibility is None:
+                s.info("origin is not on GitHub; visibility not checked")
+            elif visibility == "PRIVATE":
+                s.info("origin is private")
+            else:
+                s.bad(f"origin is {visibility}: the operating repository must be private")
+    copy = public_copy_dir()
+    if not (copy / ".git").is_dir():
+        s.info(f"no public copy at {copy}")
+        return s
+    stamp = copy / ".git" / "public-export-stamp"
+    values = dict(line.split("=", 1) for line in stamp.read_text().splitlines()
+                  if "=" in line) if stamp.is_file() else {}
+    source = values.get("source")
+    if not source or not resolve(source):
+        s.info("public copy has no usable build stamp: make public-export")
+        return s
+    pending = public_commits_since(source)
+    if pending:
+        s.info(f"{pending} commit(s) on {MAIN} since the last build ({short(source)}) change "
+               "public files; publish with /swing-public when the owner wants")
+    else:
+        s.info(f"built from {short(source)}; nothing new for the public copy on {MAIN}")
+    code, out = run("rev-list", "--count", f"refs/remotes/origin/{MAIN}..{MAIN}", cwd=copy)
+    if code != 0:
+        s.info("the built copy has not been pushed yet")
+    elif out.strip() != "0":
+        s.info(f"{out.strip()} built commit(s) not pushed to the public repository")
+    return s
+
+
 # --- main ----------------------------------------------------------------------------
 
 def collect(do_fetch: bool = True, do_host: bool = True,
@@ -340,7 +422,8 @@ def collect(do_fetch: bool = True, do_host: bool = True,
         sections[-1].bad(f"host not checked: {host_error or '--no-host'}")
     checks: list[Callable[[], Section]] = [
         lambda: check_runtime(tag_sha), lambda: check_health(snap, now),
-        lambda: check_schema(snap), check_worktrees, check_board]
+        lambda: check_schema(snap), check_worktrees, check_board,
+        lambda: check_public_copy(do_fetch)]
     for check in checks:
         sections.append(check())
     return sections
