@@ -199,10 +199,19 @@ def _frozen_factory(monkeypatch, *, shadow=None, switch: date | None = SIGNAL): 
     return factory, repository, workflow, authority, backfills, rollups, massive
 
 
-def test_placeholder_keeps_the_frozen_cycle_identical_to_main(monkeypatch) -> None:  # type: ignore[no-untyped-def]
+def test_the_effective_session_is_the_approved_one() -> None:
+    """Owner, 2026-12-23: signal session 2027-01-04, a Monday; the session before is not
+    governed."""
+    assert date(2027, 1, 4) == evaluation_only.EVALUATION_ONLY_EFFECTIVE_SESSION
+    assert evaluation_only.EVALUATION_ONLY_EFFECTIVE_SESSION.weekday() == 0
+    assert not evaluation_only.evaluation_only_effective(date(2026, 12, 31))
+    assert evaluation_only.evaluation_only_effective(date(2027, 1, 4))
+
+
+def test_before_the_switch_the_frozen_cycle_is_upkeep_only(monkeypatch) -> None:  # type: ignore[no-untyped-def]
     factory, repository, workflow, authority, backfills, _, massive = _frozen_factory(
         monkeypatch, switch=None)
-    assert date(2099, 1, 1) == evaluation_only.EVALUATION_ONLY_EFFECTIVE_SESSION
+    assert sos.new_york_date(NOW) < evaluation_only.EVALUATION_ONLY_EFFECTIVE_SESSION
     report = run_worker_cycle(settings=_settings(), factory=factory, now=NOW)
     assert report.reason_codes == ("PAPER_STRATEGY_FROZEN",)
     assert authority.reads == 0 and workflow.run_count == 0 and massive == []
