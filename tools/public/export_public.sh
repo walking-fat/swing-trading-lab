@@ -12,7 +12,8 @@
 #   1. removes the owner's private records from every commit
 #      (tools/public/rules/private-paths.txt: decisions, work board, review notes,
 #      strategy specs and studies);
-#   2. replaces host identifiers and local paths in every file and commit message
+#   2. replaces host identifiers, local paths and a few account details in every file and
+#      commit message
 #      (tools/public/rules/replacements.txt, "old==>new" per line);
 #   3. maps the author email to the GitHub noreply address (tools/public/rules/mailmap);
 #   4. leaves tools/public/rules/ out of the copy, because it lists the removed values;
