@@ -12,10 +12,11 @@
 # It refuses unless all of this holds:
 #   - it runs in the main checkout, and main there is pushed to origin;
 #   - the copy was built from main by export_public.sh, from exactly that main, and has not
-#     been touched since (same commit as the build stamp, nothing uncommitted);
+#     been touched since (same commit and deployed/* tags as the build stamp, nothing
+#     uncommitted);
 #   - the copy's remote is the one in tools/public/checks/public-remote.txt, and is not the
 #     private repository;
-#   - the push only adds commits to the public repository (unless FORCE=1).
+#   - the push only adds commits and tags to the public repository (unless FORCE=1).
 # The copy's pre-push hook refuses every push that does not come from this script.
 set -euo pipefail
 
@@ -70,8 +71,15 @@ if [ -n "$remote_id" ]; then
 fi
 
 local_tags="$(git -C "$out" for-each-ref --format='%(refname) %(objectname)' "$tags" | sort)"
+[ "$local_tags" = "$(sed -n 's/^tag=//p' "$stamp" | sort)" ] \
+  || stop "The deployed/* tags of the copy changed after the build. Run make public-export."
 remote_tags="$(git -C "$out" ls-remote origin "$tags" | { grep -v '\^{}$' || true; } | awk '{print $2" "$1}' | sort)"
-new_tags="$(comm -23 <(printf '%s\n' "$local_tags") <(printf '%s\n' "$remote_tags") | grep -c . || true)"
+new_tag_names="$(comm -23 <(printf '%s\n' "$local_tags") <(printf '%s\n' "$remote_tags") | awk '{print $1}')"
+new_tags="$(printf '%s\n' "$new_tag_names" | grep -c . || true)"
+moved_tags="$(awk 'NR==FNR {public[$1]; next} $1 in public {print $1}' \
+  <(printf '%s\n' "$remote_tags") <(printf '%s\n' "$new_tag_names" | grep . || true))"
+[ -z "$moved_tags" ] || [ "$force" = 1 ] \
+  || stop "Published tag(s) moved: $moved_tags. Replacing them needs the owner's yes: FORCE=1."
 new_commits="$(git -C "$out" rev-list --count "$range")"
 
 echo "push: copy ${copy_id:0:7}, built from private main ${main_id:0:7}, to $expected"
@@ -79,8 +87,9 @@ if [ -n "$remote_id" ] && [ "$range" = main ]; then
   echo "push: FORCE. This replaces the public history (public main is ${remote_id:0:7})."
 fi
 echo "push: $new_commits new commit(s), $new_tags new or moved deployed/* tag(s)"
+[ -z "$new_tag_names" ] || printf '%s\n' "$new_tag_names" | sed 's|^refs/tags/|  |'
 if [ "$new_commits" != 0 ]; then
-  git -C "$out" --no-pager log --oneline "$range" | head -40
+  git -C "$out" --no-pager log --oneline -n 40 "$range"
   [ "$new_commits" -le 40 ] || echo "... $((new_commits - 40)) more"
   if [ "$range" != main ]; then
     git -C "$out" --no-pager diff --stat "$remote_id" main | tail -1
@@ -107,11 +116,11 @@ fi
 
 export PUBLIC_PUSH_GUARD=1
 if [ "$range" = main ] && [ -n "$remote_id" ]; then
-  git -C "$out" push --force-with-lease="main:$remote_id" origin main
+  git -C "$out" push --no-follow-tags --force-with-lease="main:$remote_id" origin main
   [ -z "$local_tags" ] || git -C "$out" push --force origin "$tags:$tags"
 else
-  git -C "$out" push origin main
-  [ -z "$local_tags" ] || git -C "$out" push origin "$tags:$tags"
+  git -C "$out" push --no-follow-tags origin main
+  [ -z "$local_tags" ] || git -C "$out" push ${moved_tags:+--force} origin "$tags:$tags"
 fi
 
 git -C "$out" fetch --quiet origin

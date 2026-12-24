@@ -30,6 +30,8 @@ ACCOUNT_ID = "PA" + "3" + "ABCDEFGH1"
 ARN = "arn:aws:iam::" + "4" * 12 + ":role/x"
 PHONE = "415" + "-" + "555" + "-" + "0134"
 HOME = "/Users/" + "alice" + "/x"
+IPV6 = ":".join(["2606", "4700", "", "6810", "85e5"])
+AWS_KEY = "AKIA" + "Q3EGRT7XW2PLMN5V"
 
 
 class PureTests(unittest.TestCase):
@@ -48,7 +50,12 @@ class PureTests(unittest.TestCase):
 
     def test_identifiers_found(self):
         cases = {
-            "ip address": [f"host = '{REAL_IP}'", f"ssh ubuntu@{PRIVATE_IP}", f"allow {PRIVATE_IP}/32"],
+            "ip address": [f"host = '{REAL_IP}'", f"ssh ubuntu@{PRIVATE_IP}", f"allow {PRIVATE_IP}/32",
+                           f"Host moved to {REAL_IP}.", f"was {REAL_IP}. Then", f"{REAL_IP}..."],
+            "ipv6 address": [f"host {IPV6}", f"http://[{IPV6}]:80/", f"Moved to {IPV6}.",
+                             f"{IPV6}: timeout", f"host:{IPV6}/64", IPV6.upper(),
+                             ":".join(["2606", "4700", "1", "2", "3", "4", "5", "6"]),
+                             "on " + "fd12:3456" + "::1", "on " + "fe80" + "::a1b2:c3d4"],
             "host name with an address": ["on ip-" + PRIVATE_IP.replace(".", "-")],
             "email address": [f"mail {REAL_EMAIL} now"],
             "broker account or key id": [f"key={KEY_ID}", f"account {ACCOUNT_ID}"],
@@ -70,7 +77,11 @@ class PureTests(unittest.TestCase):
             "x <16745867+someone@users.noreply.github.com>", "cd /Users/owner/x",
             "/home/ubuntu/app", "arn:aws:iam::123456789012:role/x", "2026-12-23T08:00:00",
             "on ip-10-0-0-10", "example-team.cloudflareaccess.com", "sha 0123456789abcdef",
-            "1,234,567.89", "id 4155550134",
+            "1,234,567.89", "id 4155550134", "version 1.2.3.4.5", "version 1.2.3.4.5.",
+            "::1", "[::]:8000", "2001:db8::7", "fd00::/8", "at 08:00:00", "2026:12:24 08:00:00",
+            "a[::2] b[1::2] c[2000::5] d[2000::] e[-3000::-1]", "std::vector<int>", "face::add(1)",
+            "deadbeef::cafe", "2606abcd::x", "aa:bb:cc:dd:ee:ff", "SHA1 " + "2f:3a:" * 9 + "2f:3a",
+            "2026-12-24T08:00:00+00:00", "3600:60:1",
         ]
         for line in clean:
             self.assertEqual(check_public.scan_text(line, set()), [], line)
@@ -216,6 +227,77 @@ class EndToEndTests(unittest.TestCase):
         self.assertIn(f"email address: {REAL_EMAIL}", result.stderr)
         self.assertNotIn("ip address", result.stderr)
 
+    def merge_with(self, files: dict[str, str]) -> None:
+        """A merge commit that brings in files neither of its parents has."""
+        self.git(self.private, "checkout", "--quiet", "-b", "side")
+        (self.private / "side.py").write_text("X = 1\n")
+        self.commit("side")
+        self.git(self.private, "checkout", "--quiet", "main")
+        self.git(self.private, "merge", "--quiet", "--no-ff", "--no-commit", "side")
+        for name, text in files.items():
+            (self.private / name).write_text(text)
+        self.commit("merge side", push=True)
+
+    def test_build_fails_on_content_that_enters_in_a_merge(self):
+        self.merge_with({"PLAN.md": f"Host {REAL_IP}, ask {REAL_EMAIL}\n"})
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("  PLAN.md", result.stderr)
+        self.assertIn(f"ip address: {REAL_IP}", result.stderr)
+        self.assertIn(f"email address: {REAL_EMAIL}", result.stderr)
+        self.assertFalse(self.copy.exists())
+
+    def test_build_runs_gitleaks_on_content_that_enters_in_a_merge(self):
+        self.merge_with({"conf.py": f'aws = "{AWS_KEY}"\n'})
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("leaks found", result.stdout + result.stderr)
+
+    def test_build_accepts_a_clean_merge(self):
+        self.merge_with({"extra.py": "Y = 1\n"})
+        self.built()
+
+    def test_build_fails_on_account_id_without_punctuation(self):
+        (self.private / "app.py").write_text(f'ACCOUNT = "{ACCOUNT_ID}"\n')
+        self.commit("add app")
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"broker account or key id: {ACCOUNT_ID}", result.stderr)
+
+    def test_build_fails_on_address_at_the_end_of_a_sentence(self):
+        (self.private / "app.py").write_text(f"# Host moved to {REAL_IP}.\n")
+        self.commit("add app")
+        result = self.export()
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"ip address: {REAL_IP}", result.stderr)
+
+    def test_build_reports_secret_files_on_a_long_list(self):
+        for n in range(1500):
+            (self.private / f"{n:04d}-{'x' * 80}.pem").write_text("none\n")
+        self.commit("many files")
+        result = self.export()
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("a secret-type file is in the copy", result.stderr)
+
+    def test_check_reads_every_kind_of_added_line(self):
+        cases = {
+            "plain text": f"HOST = '{REAL_IP}'\n".encode(),
+            "binary": b"\0\1\2\n" + REAL_IP.encode() + b"\n\0",
+            "utf-16": f"host {REAL_IP}\n".encode("utf-16"),
+            "after a form feed": f"x = 1\f# {REAL_IP}\n".encode(),
+            "after a carriage return": f"x = 1\r# {REAL_IP}\n".encode(),
+            "looks like a file header": f"++ {REAL_IP}\n".encode(),
+        }
+        for name, content in cases.items():
+            with self.subTest(name):
+                (self.private / "app.py").write_bytes(content)
+                self.commit("add app")
+                result = sh(sys.executable, str(self.private / "tools/public/check_public.py"),
+                            str(self.private), cwd=self.private)
+                self.assertEqual(result.returncode, 1)
+                self.assertRegex(result.stderr, f"ip address: {REAL_IP}   first in \\w+ app.py")
+                self.git(self.private, "reset", "--quiet", "--hard", "HEAD~1")
+
     # --- push ---
 
     def test_dry_run_pushes_nothing_then_confirm_pushes(self):
@@ -249,6 +331,61 @@ class EndToEndTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.public_main(), copy_id)
         self.assertIn("deployed/2026-01-01", self.git(self.public_remote, "tag"))
+
+    def test_first_push_with_a_long_commit_list(self):
+        for n in range(60):
+            self.git(self.private, "commit", "--quiet", "--allow-empty", "-m", f"{n} " + "x " * 1500)
+        self.git(self.private, "push", "--quiet", "origin", "main")
+        copy_id = self.built()
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stdout[-300:] + result.stderr)
+        self.assertIn("... 21 more", result.stdout)
+        result = self.push(copy_id[:7])
+        self.assertEqual(result.returncode, 0, result.stdout[-300:] + result.stderr)
+        self.assertEqual(self.public_main(), copy_id)
+
+    def test_dry_run_names_the_new_tags(self):
+        self.git(self.private, "tag", "deployed/2026-01-01")
+        self.published()
+        self.git(self.private, "tag", "deployed/2026-01-02")
+        self.built()
+        result = self.push()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tag(s)\n  deployed/2026-01-02\n", result.stdout)
+        self.assertNotIn("deployed/2026-01-01", result.stdout)
+
+    def test_refuses_tag_created_or_moved_after_the_build(self):
+        self.git(self.private, "tag", "deployed/2026-01-01")
+        (self.private / "app.py").write_text("X = 1\n")
+        self.commit("second", push=True)
+        copy_id = self.built()
+        for args in (("tag", "-m", f"ask {REAL_EMAIL}", "deployed/by-hand"),
+                     ("tag", "--force", "deployed/2026-01-01", "main")):
+            with self.subTest(args[-1]):
+                self.git(self.copy, *args)
+                result = self.push(copy_id[:7])
+                self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+                self.assertIn("tags of the copy changed after the build", result.stderr)
+                self.assertEqual(self.public_main(), "")
+                self.built()  # a new build puts the checked tags back
+        result = self.push(copy_id[:7])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.public_remote, "tag"), "deployed/2026-01-01")
+
+    def test_moved_public_tag_needs_force(self):
+        self.git(self.private, "tag", "deployed/2026-01-01")
+        self.published()
+        (self.private / "app.py").write_text("X = 1\n")
+        self.commit("second", push=True)
+        self.git(self.private, "tag", "--force", "deployed/2026-01-01")
+        copy_id = self.built()
+        result = self.push(copy_id[:7])
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Published tag(s) moved", result.stderr)
+        self.assertNotEqual(self.public_main(), copy_id)
+        result = self.push(copy_id[:7], force=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.git(self.public_remote, "rev-parse", "deployed/2026-01-01"), copy_id)
 
     def test_plain_git_push_is_refused_by_the_hook(self):
         self.built()
